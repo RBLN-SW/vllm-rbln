@@ -27,9 +27,11 @@ from vllm_rbln.patches.registry import (
 from . import (
     afmoe,
     attention,
+    ax_k1,
     axk2,
     axk3,
     compressed_tensors_config,
+    compressed_tensors_moe_method,
     deepseek_mtp,
     deepseek_v2,
     deepseek_v4,
