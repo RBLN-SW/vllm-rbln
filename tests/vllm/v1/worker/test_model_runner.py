@@ -16,6 +16,7 @@
 # attention metadata it binds. No model is loaded or compiled.
 
 import contextlib
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -1431,6 +1432,78 @@ class TestKVConnector:
             "get_kv_connector_kv_cache_events",
             "clear_connector_metadata",
         ]
+
+
+class LMCacheMPConnector:
+    """Stands in for LMCache's connector, which the runner recognizes by name."""
+
+    def __init__(self) -> None:
+        self.registered: list[dict] = []
+
+    def register_kv_caches(self, caches: dict) -> None:
+        self.registered.append(caches)
+
+    def set_host_xfer_buffer_ops(self, _op) -> None:
+        pass
+
+
+class RblnNixlConnector(LMCacheMPConnector):
+    """Any connector other than LMCache's."""
+
+
+class TestWarmUpKvConnectorTransfers:
+    """LMCache builds its RBLN transfer programs on the thread the worker calls
+    from, for the caches the connector was handed."""
+
+    @staticmethod
+    def _connect(monkeypatch, connector, platform) -> None:
+        import vllm.v1.worker.gpu.kv_connector as upstream
+
+        import vllm_rbln.v1.worker.model_runner as module
+
+        for owner in (module, upstream):
+            monkeypatch.setattr(owner, "has_kv_transfer_group", lambda: True)
+            monkeypatch.setattr(owner, "get_kv_transfer_group", lambda: connector)
+        monkeypatch.setitem(sys.modules, "lmcache.v1.platform.devices.rbln", platform)
+
+    def test_lmcache_warms_up_the_caches_it_registered(
+        self, make_model_runner, monkeypatch
+    ):
+        connector, warmed = LMCacheMPConnector(), list[dict]()
+        self._connect(
+            monkeypatch, connector, SimpleNamespace(warm_up_kv_transfer=warmed.append)
+        )
+        runner = make_model_runner(layers=("layer.0", "layer.1"))
+        runner.register_kv_caches_with_connector()
+
+        runner.warm_up_kv_connector_transfers()
+
+        (registered,) = connector.registered
+        (caches,) = warmed
+        assert list(caches) == list(registered)
+        assert [id(t) for t in caches.values()] == [id(t) for t in registered.values()]
+
+    def test_other_connectors_build_nothing(self, make_model_runner, monkeypatch):
+        warmed: list = []
+        self._connect(
+            monkeypatch,
+            RblnNixlConnector(),
+            SimpleNamespace(warm_up_kv_transfer=warmed.append),
+        )
+        runner = make_model_runner(layers=("layer.0", "layer.1"))
+
+        runner.warm_up_kv_connector_transfers()
+
+        assert warmed == []
+
+    def test_an_lmcache_without_the_hook_leaves_it_to_the_first_transfer(
+        self, make_model_runner, monkeypatch
+    ):
+        # An older LMCache still serves; its first transfer builds the programs.
+        self._connect(monkeypatch, LMCacheMPConnector(), SimpleNamespace())
+        runner = make_model_runner(layers=("layer.0", "layer.1"))
+
+        runner.warm_up_kv_connector_transfers()
 
 
 class TestStrictKVProducer:

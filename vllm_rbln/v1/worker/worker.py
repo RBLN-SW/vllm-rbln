@@ -321,6 +321,7 @@ class RBLNWorker(WorkerBase):
             if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
                 self.model_runner.register_kv_caches_with_connector()
                 finalize_kv_cache_registrations(get_kv_transfer_group())
+                self.model_runner.warm_up_kv_connector_transfers()
             return applied
 
     @worker_fail_fast
@@ -368,6 +369,7 @@ class RBLNWorker(WorkerBase):
                 ):
                     with set_current_vllm_config(self.vllm_config, check_compile=False):
                         finalize_kv_cache_registrations(get_kv_transfer_group())
+                        self.model_runner.warm_up_kv_connector_transfers()
                 # The ranks leave warm-up apart, and nothing collective is left
                 # before the first request: the skew would land in its first DP
                 # all-reduce and be billed to the prefill it runs.
