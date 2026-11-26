@@ -13,10 +13,8 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
-from vllm.sequence import IntermediateTensors
 
 
 @dataclass(frozen=True)
@@ -45,20 +43,9 @@ class InputBuffer:
 class StagedModelInputs:
     input_ids: torch.Tensor
     positions: torch.Tensor
-    intermediate_tensors: IntermediateTensors | None
-    inputs_embeds: torch.Tensor | None
     token_indices: torch.Tensor | None
     # For Eagle3 drafter
     hidden_states: torch.Tensor | None = None
-
-    def as_kwargs(self) -> dict[str, Any]:
-        return {
-            "input_ids": self.input_ids,
-            "positions": self.positions,
-            "intermediate_tensors": self.intermediate_tensors,
-            "inputs_embeds": self.inputs_embeds,
-            "token_indices": self.token_indices,
-        }
 
 
 class InputStager:
@@ -74,8 +61,6 @@ class InputStager:
         *,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None = None,
-        inputs_embeds: torch.Tensor | None = None,
         token_indices: torch.Tensor | None = None,
         hidden_states: torch.Tensor | None = None,
         layout: InputLayout,
@@ -96,8 +81,6 @@ class InputStager:
         return StagedModelInputs(
             input_ids=buf.input_ids,
             positions=buf.positions,
-            intermediate_tensors=intermediate_tensors,
-            inputs_embeds=inputs_embeds,
             token_indices=self._stage_token_indices(token_indices, layout),
             hidden_states=self._stage_hidden_states(hidden_states, layout),
         )
