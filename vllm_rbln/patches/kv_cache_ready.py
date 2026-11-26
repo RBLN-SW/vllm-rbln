@@ -41,7 +41,7 @@ if hasattr(KVConnectorBase_V1, "on_kv_cache_ready"):
 
 _REASON = (
     "vllm-project/vllm#66574 adds the startup-ready connector hook after vLLM "
-    "0.31.0; LMCache's multiprocess connector refuses a worker without it. "
+    "0.34.0; LMCache's multiprocess connector refuses a worker without it. "
     "TODO(vllm-rbln): delete when the pinned vLLM includes that PR."
 )
 

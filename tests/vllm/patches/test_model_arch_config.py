@@ -17,9 +17,9 @@
 from types import SimpleNamespace
 
 import pytest
+from transformers import Glm5NextConfig
 from vllm.config import SpeculativeConfig
 from vllm.transformers_utils.config import get_hf_text_config
-from vllm.transformers_utils.configs.glm5_next import Glm5NextConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     ModelArchConfigConvertorBase,

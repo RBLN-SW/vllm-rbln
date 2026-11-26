@@ -42,6 +42,22 @@ def _register_fp8_block_kernel() -> None:
             block_kernels.insert(0, kernel_cls)
 
 
+@add_registration(
+    reason=(
+        "Fp8MoEMethod is no CustomOp to register_oot, and upstream's FP8 MoE "
+        "oracle takes no out-of-tree backend yet (its TODO in "
+        "fused_moe/oracle/fp8.py), so an Fp8Config whose MoE layers take the "
+        "RBLN block-fp8 MoE method replaces 'fp8'; other layers keep upstream's."
+    ),
+)
+def register_rbln_fp8_config() -> None:
+    from vllm.model_executor.layers.quantization import register_quantization_config
+
+    from vllm_rbln.model_executor.layers.quantization.fp8 import RBLNFp8Config
+
+    register_quantization_config("fp8")(RBLNFp8Config)
+
+
 def _register_unpacked_wna16_linear_kernel() -> None:
     from vllm.model_executor.kernels import linear
     from vllm.platforms import PlatformEnum

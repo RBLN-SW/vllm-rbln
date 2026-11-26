@@ -358,7 +358,7 @@ environment_variables = {
 # Partition for the mega-cache config signature: COMPILE vars are hashed into
 # the bundle key, NON_COMPILE vars are ignored. test_mega_cache.py asserts the
 # two sets exactly cover environment_variables — classify every new var here.
-# An `RBLNConfig` field goes in NON_COMPILE: `RBLNConfig.compute_hash()` already
+# An `RBLNConfig` field goes in NON_COMPILE: `RBLNConfig.compile_factors()` already
 # keys the bundle on the resolved value, whichever route supplied it.
 RBLN_COMPILE_ENV = frozenset(
     {

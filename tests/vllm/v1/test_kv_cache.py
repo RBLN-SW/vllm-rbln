@@ -158,9 +158,6 @@ class TestRBLNSlidingWindowManager:
         )
         assert hits == (([], [], []), 0)
 
-    def test_get_num_common_prefix_blocks_is_zero(self):
-        assert _manager().get_num_common_prefix_blocks("r") == 0
-
 
 class TestRegistration:
     def test_platform_registers_rbln_sliding_window_manager(self):
@@ -330,14 +327,6 @@ class TestCoordinatorCallsTheOverrides:
             )
             == 1
         )
-
-    def test_remove_skipped_blocks_through_the_coordinator_is_a_noop(self):
-        # The in-place ring buffer never skips a block; what matters is that
-        # the call lands.
-        coord = self._coordinator()
-        coord.allocate_new_blocks("r", num_tokens=1024, num_tokens_main_model=1024)
-        coord.remove_skipped_blocks("r", 512, 1024)
-        assert len(coord.single_type_managers[0].req_to_blocks["r"]) == 1
 
 
 class TestRBLNMambaManager:

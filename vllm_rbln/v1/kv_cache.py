@@ -155,8 +155,10 @@ class RBLNSlidingWindowManager(SingleTypeKVCacheManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
     ) -> None:
-        """One block per request, matching `allocate_new_blocks`.
+        """One block per request, matching `allocate_new_blocks`, which records
+        no block for zeroing either.
 
         Overrides the base `cdiv(num_total_computed_tokens, block_size)`
         formula — that fits upstream SWA's block-table layout but not RBLN's
@@ -194,17 +196,6 @@ class RBLNSlidingWindowManager(SingleTypeKVCacheManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         pass
-
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        pass
-
-    def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
-        return 0
 
 
 #: kv_transfer_params key a producer sets to the token count its extra recurrent
@@ -389,9 +380,13 @@ class RBLNMambaManager(MambaManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
     ) -> None:
         super().allocate_external_computed_blocks(
-            request_id, num_local_computed_tokens, num_external_computed_tokens
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing,
         )
         block_idx = self._received_boundary.pop(request_id, None)
         if block_idx is None:
@@ -402,7 +397,7 @@ class RBLNMambaManager(MambaManager):
         )
         (block,) = self.block_pool.get_new_blocks(1)
         blocks[block_idx] = block
-        if self._record_new_block_ids:
+        if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.append(block.block_id)
         # The block counted as cached while it was a null placeholder.
         self.num_cached_block[request_id] = min(

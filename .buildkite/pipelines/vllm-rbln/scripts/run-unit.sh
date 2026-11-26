@@ -13,12 +13,12 @@ if [ "${1:-}" = "--group" ]; then
   case "$group" in
     sample)
       paths=(
-        tests/vllm/v1/sample
+        tests/vllm/v1/worker/sample
         --shard-count "${BUILDKITE_PARALLEL_JOB_COUNT:-1}"
         --shard-index "${BUILDKITE_PARALLEL_JOB:-0}"
       )
       ;;
-    others) paths+=(--ignore tests/vllm/v1/sample) ;;
+    others) paths+=(--ignore tests/vllm/v1/worker/sample) ;;
     *) echo "unknown unit group: $group" >&2; exit 2 ;;
   esac
   LANE_NAME="${LANE_NAME}-$group"

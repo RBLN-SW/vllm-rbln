@@ -28,16 +28,20 @@ import torch
 import torch.rbln  # noqa: F401  # a hard dependency; see pyproject.
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
-from vllm.v1.core.kv_cache_utils import (
+from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block,
+    get_kv_cache_config_builder,
     get_kv_cache_groups,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.utils import clear_layer_kv_caches
 
 from vllm_rbln.compilation.backends import program_input_bindings, set_compile_stage
 from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.attention.kv_cache_bindings import kv_cache_tensor_key
 from vllm_rbln.v1.core.utils import sub_block_size_in_use
+from vllm_rbln.v1.worker.attn_utils import init_kv_cache
 from vllm_rbln.v1.worker.kv_placement import (
     ChipletMemory,
     KvGrowth,
@@ -59,7 +63,7 @@ from vllm_rbln.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
+    from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
 
 logger = init_logger(__name__)
 
@@ -240,9 +244,11 @@ class DynamicKvSizer:
             self.vllm_config, dict(self.model_runner.get_kv_cache_spec())
         )
         # Mirrors vllm's capacity check, which holds back the null block.
-        one_request = _max_memory_usage_bytes_from_groups(self.vllm_config, groups)
+        one_request = _max_memory_usage_bytes_from_groups(
+            get_kv_cache_config_builder(self.vllm_config), self.vllm_config, groups
+        )
         if groups:
-            one_request += _pool_bytes_per_block(groups)
+            one_request += _pool_bytes_per_block(self.vllm_config, groups)
         if estimate < one_request:
             logger.warning(
                 "[Dynamic KV] the pre-compile estimate (%.2f GiB) is short of one "
@@ -433,9 +439,13 @@ class DynamicKvSizer:
         """The KV growth the captured programs' placements imply, the hint they
         were traced with, and the device they run on."""
         programs = list(self.programs)
-        selected = select_kv_inputs(
-            programs, self.model_runner.kv_cache_allocations, self.program_inputs
-        )
+        kv_caches = self.model_runner.kv_caches
+        assert kv_caches is not None
+        # One name a byte window: layers on one extent share it.
+        allocations: dict[tuple, str] = {}
+        for name, cache in zip(kv_caches.names, kv_caches.caches, strict=True):
+            allocations.setdefault(kv_cache_tensor_key(cache), name)
+        selected = select_kv_inputs(programs, allocations, self.program_inputs)
         hint_blocks = self.model_runner.kv_cache_config.num_blocks
         groups: dict[int, tuple[list[Any], Any]] = {}
         for spec, program in selected:
@@ -453,7 +463,7 @@ class DynamicKvSizer:
             )
         cfg = self.model_runner.kv_cache_config
         tensors = cfg.kv_cache_tensors
-        num_caches = len(self.model_runner.kv_cache_allocations)
+        num_caches = len(allocations)
         specs = [spec for spec, _ in selected]
         logger.info(
             "[Dynamic KV] the slope is summed over %d KV input(s) from %d set(s); "
@@ -619,7 +629,7 @@ class DynamicKvSizer:
         self.kv_blocks_before_shrink = None
 
         current = self.model_runner.kv_cache_config.num_blocks
-        if target == current and self.model_runner.kv_caches:
+        if target == current and self.model_runner.kv_caches is not None:
             logger.info(
                 "[Dynamic KV] KV cache already holds %d blocks; nothing to reallocate.",
                 target,
@@ -658,38 +668,18 @@ class DynamicKvSizer:
         before the replacement is allocated, or the peak is base + old + new."""
         mr = self.model_runner
 
-        kv_device_types = {kv_cache.device.type for kv_cache in mr.kv_caches}
+        assert mr.kv_caches is not None
+        kv_device_types = {kv_cache.device.type for kv_cache in mr.kv_caches.caches}
         was_device_resident = bool(kv_device_types - {"meta", "cpu"})
-
-        # The rebind reassigns every one of these from one ordered name list.
-        mr.kv_caches = []
-        mr.kv_cache_bases = []
-        mr.kv_cache_names = []
-        mr.kv_cache_positions = {}
-        mr.kv_cache_copy_indices = []
-        mr.kv_cache_block_axes = {}
-        mr.kv_cache_allocations = {}
+        # The block-aux caches too, which the plan does not name.
+        layer_names = mr.kv_caches.names
+        mr.kv_caches = None
         self.program_inputs = {}
 
-        # Each layer's view is parked on its Attention module; the next bind
-        # overwrites it only after the new tensors exist.
-        forward_context = mr.compilation_config.static_forward_context
-        unbound = 0
-        for layer_name in dict.fromkeys(
-            [name for t in old_cfg.kv_cache_tensors for name in t.layers]
-            + list(mr.aux_kv_cache_specs)
-        ):
-            layer = forward_context.get(layer_name)
-            if layer is None:
-                logger.warning(
-                    "[Dynamic KV] layer %s has a KV cache tensor but no entry in "
-                    "the static forward context; its binding cannot be dropped "
-                    "before the reallocation.",
-                    layer_name,
-                )
-                continue
-            layer.kv_cache = None
-            unbound += 1
+        # Each layer's view is parked on its Attention module too.
+        forward_context = mr.vllm_config.compilation_config.static_forward_context
+        clear_layer_kv_caches(forward_context[name] for name in layer_names)
+        unbound = len(layer_names)
 
         # A reference cycle would defer the free past the new allocation.
         gc.collect()
@@ -735,15 +725,14 @@ class DynamicKvSizer:
     def reallocate(self, new_num_blocks: int) -> None:
         """Rebuild only the KV cache tensors at `new_num_blocks`; the dim is
         `mark_dynamic`'d, so nothing recompiles."""
-        # Not `initialize_kv_cache()`: `initialize_attn_backend` asserts the
-        # attn groups are empty, and nothing there depends on num_blocks.
+        # Not `initialize_kv_cache()`: the attention groups, their builders and
+        # the block tables do not depend on num_blocks.
         mr = self.model_runner
         old_cfg = mr.kv_cache_config
         old_num_blocks = old_cfg.num_blocks
 
         new_cfg = kv_cache_config_at(old_cfg, new_num_blocks)
         self.cache_config.num_gpu_blocks = new_num_blocks
-        self.cache_config.num_cpu_blocks = new_num_blocks
 
         logger.info(
             "[Dynamic KV] reallocating KV cache: %d -> %d blocks",
@@ -753,9 +742,11 @@ class DynamicKvSizer:
         mr.kv_cache_config = new_cfg
         # Release before allocating (see `release_kv_cache_tensors`); the
         # sizing has usually done it already.
-        if mr.kv_caches:
+        if mr.kv_caches is not None:
             self.release_kv_cache_tensors(old_cfg)
-        mr.initialize_kv_cache_tensors(new_cfg, mr._kernel_block_sizes)
+        mr.kv_caches = init_kv_cache(
+            mr.vllm_config, new_cfg, mr.attn_groups, mr.kernel_block_sizes, mr.device
+        )
 
         # Warm-up latched the adaptive buffer sizes at the old num_blocks;
         # without this the next forward raises "variable dim changed".

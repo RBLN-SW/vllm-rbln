@@ -16,7 +16,11 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from tests.vllm.v1.attention.utils import make_builder, make_common_attn_metadata
+from tests.vllm.v1.attention.utils import (
+    build_metadata,
+    make_builder,
+    make_common_attn_metadata,
+)
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.v1.attention.backends.glm5_next import (
     RBLNGlm5NextMetadataBuilder,
@@ -43,7 +47,8 @@ def _build(builder, *, query_lens, seq_lens, block_table, is_prefill, **kwargs):
     starts = [0]
     for q in query_lens:
         starts.append(starts[-1] + q)
-    md = builder.build(
+    md = build_metadata(
+        builder,
         make_common_attn_metadata(
             num_reqs=len(seq_lens),
             query_start_loc=torch.tensor(starts),

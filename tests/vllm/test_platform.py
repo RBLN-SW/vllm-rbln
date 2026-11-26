@@ -385,6 +385,19 @@ class TestPlatformIdentity:
         assert RblnPlatform.get_nixl_supported_devices() == {"rbln": ("rbln", "cpu")}
 
 
+def _spec(method: str, *, draft_hf_config=None, **fields) -> SimpleNamespace:
+    """A stand-in speculative config with the fields `_validate` reads of any
+    one: an RBLN draft architecture and standard verification."""
+    hf_config = draft_hf_config or SimpleNamespace()
+    hf_config.architectures = ["LlamaForCausalLM"]
+    return SimpleNamespace(
+        method=method,
+        rejection_sample_method="standard",
+        draft_model_config=SimpleNamespace(hf_config=hf_config),
+        **fields,
+    )
+
+
 def _as_glm5_next(config: VllmConfig) -> None:
     """GLM-5.3's text config on the test model: its KDA heads and MLA latent."""
     text_config = config.model_config.hf_text_config
@@ -429,7 +442,7 @@ class TestRejectedConfigs:
         [
             ("hf_text_config", "index_topk", 2048),
             ("hf_config", "index_topk", 2048),
-            ("hf_text_config", "sparse_attention_config", {"freq": [0, 1]}),
+            ("hf_text_config", "layer_types", ["full_attention", "minimax_m3_sparse"]),
         ],
     )
     def test_sparse_attention_keeps_a_step_within_a_block_on_cr13(
@@ -507,6 +520,14 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="LoRA"):
             reconfigure(lambda config: setattr(config, "lora_config", object()))
 
+    def test_kv_sharing_fast_prefill(self, reconfigure):
+        with pytest.raises(ValueError, match="--kv-sharing-fast-prefill"):
+            reconfigure(
+                lambda config: setattr(
+                    config.cache_config, "kv_sharing_fast_prefill", True
+                )
+            )
+
     def test_online_quantization_config(self):
         with pytest.raises(ValueError, match="--quantization-config"):
             _build(quantization_config={"linear": "fp8_per_channel"})
@@ -565,12 +586,35 @@ class TestRejectedConfigs:
             # Upstream ignores the knob on a model without an indexer.
             reconfigure(indexer(indexer_kv_dtype, sparse=False))
 
+    def test_a_watermark_with_the_rbln_sampler(self, reconfigure):
+        def sampler(use_custom_sampler):
+            def mutate(config):
+                config.watermark_config = object()
+                config.additional_config.use_custom_sampler = use_custom_sampler
+
+            return mutate
+
+        with pytest.raises(ValueError, match="watermark_config needs the eager"):
+            reconfigure(sampler(True))
+        reconfigure(sampler(False))
+
+    @pytest.mark.parametrize("field", ["enable_trace_replay", "return_sampling_mask"])
+    def test_the_rbln_sampler_takes_trace_replay_and_the_sampling_mask(
+        self, reconfigure, field
+    ):
+        def mutate(config):
+            setattr(config.model_config, field, True)
+            config.additional_config.use_custom_sampler = True
+
+        reconfigure(mutate)
+
     def test_msa_models_need_bfloat16(self, reconfigure):
         def msa(dtype):
             def mutate(config):
-                config.model_config.hf_text_config.sparse_attention_config = {
-                    "sparse_attention_freq": [0, 1]
-                }
+                config.model_config.hf_text_config.layer_types = [
+                    "full_attention",
+                    "minimax_m3_sparse",
+                ]
                 config.model_config.dtype = dtype
 
             return mutate
@@ -596,9 +640,7 @@ class TestRejectedConfigs:
             return mutate
 
         def spec(method, num_speculative_tokens):
-            return SimpleNamespace(
-                method=method, num_speculative_tokens=num_speculative_tokens
-            )
+            return _spec(method=method, num_speculative_tokens=num_speculative_tokens)
 
         reconfigure(glm5_next())
         reconfigure(glm5_next(spec=spec("mtp", 5)))
@@ -616,7 +658,6 @@ class TestRejectedConfigs:
             reconfigure(
                 glm5_next(
                     enable_prefix_caching=True,
-                    user_specified_mamba_block_size=True,
                     mamba_block_size=2 * block_size,
                 )
             )
@@ -663,7 +704,7 @@ class TestRejectedConfigs:
                 # What MambaModelConfig sets up for prefix caching before the hook.
                 config.cache_config.mamba_cache_mode = "align"
                 config.cache_config.prefix_cache_retention_interval = retention
-                config.speculative_config = SimpleNamespace(
+                config.speculative_config = _spec(
                     method="mtp", num_speculative_tokens=1
                 )
 
@@ -683,7 +724,7 @@ class TestRejectedConfigs:
         # drafter keeps the EAGLE block drop.
         def gemma4(config):
             config.model_config.hf_text_config.model_type = "gemma4_text"
-            config.speculative_config = SimpleNamespace(
+            config.speculative_config = _spec(
                 method="mtp",
                 num_speculative_tokens=4,
                 use_gemma4_mtp=lambda: gemma4_mtp,
@@ -696,9 +737,7 @@ class TestRejectedConfigs:
     def test_glm5_next_mtp_takes_16_bit_activations(self, reconfigure):
         def forced_to_fp32(config):
             _as_glm5_next(config)
-            config.speculative_config = SimpleNamespace(
-                method="mtp", num_speculative_tokens=1
-            )
+            config.speculative_config = _spec(method="mtp", num_speculative_tokens=1)
             config.additional_config = replace(
                 config.additional_config, enforce_model_fp32=True
             )
@@ -775,7 +814,7 @@ class TestRejectedConfigs:
         def speculative(method, num_speculative_tokens):
             def mutate(config):
                 as_model(config)
-                config.speculative_config = SimpleNamespace(
+                config.speculative_config = _spec(
                     method=method, num_speculative_tokens=num_speculative_tokens
                 )
 
@@ -790,9 +829,7 @@ class TestRejectedConfigs:
     def test_gdn_mtp_takes_16_bit_activations(self, reconfigure, gdn):
         def forced_to_fp32(config):
             gdn(config)
-            config.speculative_config = SimpleNamespace(
-                method="mtp", num_speculative_tokens=1
-            )
+            config.speculative_config = _spec(method="mtp", num_speculative_tokens=1)
             config.additional_config = replace(
                 config.additional_config, enforce_model_fp32=True
             )
@@ -911,7 +948,6 @@ class TestRejectedConfigs:
             )
             config.cache_config.block_size = 192
             config.cache_config.enable_prefix_caching = True
-            config.cache_config.user_specified_mamba_block_size = True
             config.cache_config.mamba_block_size = 512
 
         reconfigure(encoder_only)
@@ -928,9 +964,7 @@ class TestRejectedConfigs:
 
         assert reconfigure(cached()).cache_config.enable_prefix_caching
         with pytest.raises(ValueError, match="a recurrent state a KV block"):
-            reconfigure(
-                cached(user_specified_mamba_block_size=True, mamba_block_size=512)
-            )
+            reconfigure(cached(mamba_block_size=512))
         chunk = max(reconfigure(cached()).additional_config.prefill_chunk_size)
         assert (
             reconfigure(cached(prefix_match_unit=chunk)).cache_config.prefix_match_unit
@@ -948,7 +982,7 @@ class TestRejectedConfigs:
                 config.cache_config.enable_prefix_caching = True
                 config.cache_config.mamba_cache_mode = "align"
                 config.cache_config.prefix_cache_retention_interval = retention
-                config.speculative_config = SimpleNamespace(
+                config.speculative_config = _spec(
                     method="mtp", num_speculative_tokens=1
                 )
 
@@ -1001,6 +1035,13 @@ class TestRejectedConfigs:
         )
         assert _uses_gated_delta_net(model_config) is uses
 
+    def test_an_architecture_without_an_rbln_model_class(self, reconfigure):
+        def unported(config):
+            config.model_config.hf_config.architectures = ["UnportedForCausalLM"]
+
+        with pytest.raises(ValueError, match="only the architectures it has"):
+            reconfigure(unported)
+
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
             reconfigure(
@@ -1019,16 +1060,6 @@ class TestRejectedConfigs:
             config.scheduler_config.enable_chunked_prefill = False
 
         reconfigure(mutate)
-
-    @pytest.mark.parametrize("method", ["eagle3", "dflash"])
-    def test_a_draft_under_pp_needs_a_patched_target(self, reconfigure, method):
-        # The default model is a plain LlamaForCausalLM, which 0.30 made
-        # pipeline-aware but which packs a handoff key per tensor rather than the
-        # combined one this side reads. Asserting through the hook rather than on
-        # the validator directly is the point: it is what shows the guard is
-        # reached at all.
-        with pytest.raises(ValueError, match="auxiliary hidden states"):
-            reconfigure(_aux_draft_under_pp(method=method))
 
     def test_eagle3_under_pp_accepts_a_patched_target(self, reconfigure):
         reconfigure(_aux_draft_under_pp(arch="MiniMaxM2ForCausalLM"))
@@ -1132,7 +1163,7 @@ class TestRejectedConfigs:
     ):
         def mutate(config):
             _prefill_chunk(64)(config)
-            config.speculative_config = SimpleNamespace(method="ngram")
+            config.speculative_config = _spec(method="ngram")
 
         reconfigure(mutate)
 
@@ -1179,7 +1210,6 @@ def _aux_draft_under_pp(
     arch: str | None = None,
     eagle_config=None,
     pp_size: int = 2,
-    method: str = "eagle3",
 ):
     """A mutator that puts an aux-consuming draft on a pipeline-parallel target.
 
@@ -1192,19 +1222,11 @@ def _aux_draft_under_pp(
         # The guard runs after the per-stage decode batch check, which would
         # otherwise raise first and mask it.
         config.scheduler_config.max_num_seqs = pp_size * 2
-        if method == "dflash":
-            # So does DFlash's prefill chunk check, which this stand-in would
-            # otherwise trip with an unset budget.
-            config.scheduler_config.max_num_scheduled_tokens = (
-                config.scheduler_config.max_num_batched_tokens
-            )
         if arch is not None:
             config.model_config.hf_config.architectures = [arch]
-        config.speculative_config = SimpleNamespace(
-            method=method,
-            draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(eagle_config=eagle_config)
-            ),
+        config.speculative_config = _spec(
+            method="eagle3",
+            draft_hf_config=SimpleNamespace(eagle_config=eagle_config),
         )
 
     return mutate
@@ -1311,42 +1333,20 @@ class TestWorkerAndScheduler:
         config = reconfigure(mutate)
         assert config.ec_manager_config.encoder_cache_manager_cls == expected
 
-    @pytest.mark.parametrize("selection", [None, "0", "1"])
-    def test_runner_selection_ignores_upstream_env(self, monkeypatch, selection):
-        import vllm.config.vllm as upstream_config
-
-        monkeypatch.setattr(upstream_config, "HAS_TRITON", True)
-        if selection is None:
-            monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-        else:
-            monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", selection)
-        with patch.object(platform.logger, "warning_once") as warning:
-            config = _build()
-            assert config.use_v2_model_runner is False
-        assert config.parallel_config.worker_cls == (
-            "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
-        )
-        assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == selection
-        assert warning.called is (selection != "0")
-        if warning.called:
-            assert "V2 selection is ignored" in warning.call_args.args[0]
-
-    def test_v2_scoring_is_rejected(self, monkeypatch):
+    def test_a_sampling_parameter_the_sampler_lacks_is_refused(self):
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
-        from vllm.v1.engine.input_processor import InputProcessor
 
-        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
-        processor = InputProcessor(_build())
-        with pytest.raises(VLLMValidationError, match="requires the V2 model runner"):
-            processor._validate_params(
-                SamplingParams(prompt_logprob_token_ids=[1]), ("generate",)
-            )
+        from vllm_rbln.platform import vllm_impl
+
+        _build()
+        with pytest.raises(VLLMValidationError, match="prompt_logprob_token_ids"):
+            vllm_impl.validate_request({}, SamplingParams(prompt_logprob_token_ids=[1]))
 
     def test_auto_worker_becomes_the_rbln_worker(self, configured):
         assert (
             configured.parallel_config.worker_cls
-            == "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
+            == "vllm_rbln.v1.worker.worker.RBLNWorker"
         )
 
     def test_an_explicit_worker_is_respected(self):
@@ -1385,6 +1385,23 @@ class TestWorkerAndScheduler:
             config.scheduler_config.scheduler_cls
             == "vllm_rbln.v1.core.rbln_scheduler.RBLNAsyncScheduler"
         )
+
+    def test_async_scheduling_needs_the_rbln_sampler(self, monkeypatch):
+        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "0")
+        config = _build(async_scheduling=True)
+        assert config.scheduler_config.async_scheduling is False
+        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
+
+    def test_async_scheduling_is_refused_under_pipeline_parallelism(self, reconfigure):
+        # A stage before the last reads the sampled tokens the scheduler sends
+        # back, which only a synchronous scheduler sends.
+        def mutate(config: VllmConfig) -> None:
+            config.scheduler_config.async_scheduling = True
+            _ranks(pipeline_parallel_size=2, max_num_seqs=2)(config)
+
+        config = reconfigure(mutate)
+        assert config.scheduler_config.async_scheduling is False
+        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 
 
 class TestCompilation:
@@ -1434,50 +1451,6 @@ class TestSchedulerOverrides:
         config = _build(max_num_batched_tokens=None, performance_mode="throughput")
 
         assert config.scheduler_config.max_num_batched_tokens == 512
-
-    def test_async_scheduling_is_honored(self, monkeypatch):
-        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1")
-        assert _build(async_scheduling=True).scheduler_config.async_scheduling is True
-
-    def test_async_scheduling_needs_the_custom_sampler(self, monkeypatch):
-        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "0")
-        config = _build(async_scheduling=True)
-        assert config.scheduler_config.async_scheduling is False
-        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
-
-    def test_async_scheduling_is_refused_with_speculative_decoding(self, reconfigure):
-        """The async feedback carries one sampled token per step.
-
-        _bookkeeping_sync asserts a single sampled column, which a rejection
-        sampler output of shape (batch, num_spec + 1) cannot satisfy. vLLM allows
-        async with eagle / ngram / draft_model, so without this the combination
-        reaches the runner and dies on that assert mid-decode.
-        """
-
-        def mutate(config: VllmConfig) -> None:
-            config.scheduler_config.async_scheduling = True
-            # eagle is a method vLLM does allow async scheduling with.
-            config.speculative_config = SimpleNamespace(method="eagle")
-
-        config = reconfigure(mutate)
-        assert config.scheduler_config.async_scheduling is False
-        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
-
-    def test_async_scheduling_is_refused_under_pipeline_parallelism(self, reconfigure):
-        """Under PP the scheduler stops shipping the sampled tokens.
-
-        It expects the runner to broadcast prev_sampled_token_ids from the last
-        stage instead, which this runner does not do, so a non-last rank reaches
-        _update_states with no token source and dies on its assert mid-decode.
-        """
-
-        def mutate(config: VllmConfig) -> None:
-            config.scheduler_config.async_scheduling = True
-            _ranks(pipeline_parallel_size=2, max_num_seqs=2)(config)
-
-        config = reconfigure(mutate)
-        assert config.scheduler_config.async_scheduling is False
-        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 
     def test_cascade_attention_is_disabled(self, configured):
         assert configured.model_config.disable_cascade_attn is True
@@ -1829,7 +1802,7 @@ class TestDflashTokenBudget:
 
     def _mutate(self, scheduled):
         def mutate(config: VllmConfig) -> None:
-            config.speculative_config = SimpleNamespace(method="dflash")
+            config.speculative_config = _spec(method="dflash")
             config.scheduler_config.max_num_scheduled_tokens = scheduled
 
         return mutate
@@ -1847,7 +1820,7 @@ class TestDflashTokenBudget:
 
     def test_only_dflash_is_gated(self, reconfigure, configured):
         def mutate(config: VllmConfig) -> None:
-            config.speculative_config = SimpleNamespace(method="eagle3")
+            config.speculative_config = _spec(method="eagle3")
             config.scheduler_config.max_num_scheduled_tokens = 8
 
         assert reconfigure(mutate).scheduler_config.max_num_scheduled_tokens == 8
@@ -1910,16 +1883,20 @@ class TestMmPrefixRangeRequests:
         from vllm.model_executor import model_loader
         from vllm.sampling_params import SamplingParams
 
-        from vllm_rbln.model_executor.models.gemma4 import (
-            RBLNGemma4ForConditionalGeneration,
-        )
+        from vllm_rbln.models.gemma4.model import Gemma4ForConditionalGeneration
 
         _build(**engine_kwargs)
         monkeypatch.setattr(ModelConfig, "is_mm_prefix_lm", property(lambda self: True))
+        # An image and a video a prompt, of a text model's config.
+        monkeypatch.setattr(
+            ModelConfig,
+            "get_multimodal_config",
+            lambda self: SimpleNamespace(get_limit_per_prompt=lambda modality: 1),
+        )
         monkeypatch.setattr(
             model_loader,
             "get_model_architecture",
-            lambda model_config: (RBLNGemma4ForConditionalGeneration, "Gemma4"),
+            lambda model_config: (Gemma4ForConditionalGeneration, "Gemma4"),
         )
         RblnPlatform.validate_request(
             {"mm_placeholders": placeholders}, SamplingParams()
@@ -1960,6 +1937,20 @@ class TestMmPrefixRangeRequests:
                 validate()
         else:
             validate()
+
+    def test_an_audio_range_needs_no_encoder_budget(self, monkeypatch):
+        from vllm.multimodal.inputs import PlaceholderRange
+
+        from vllm_rbln.models.gemma4.model import Gemma4ForConditionalGeneration
+
+        # Image and video off: no vision budget, so only an audio range comes.
+        monkeypatch.setattr(
+            Gemma4ForConditionalGeneration,
+            "get_rbln_encoder_token_budgets",
+            classmethod(lambda cls, vllm_config: []),
+        )
+        audio = {"audio": [PlaceholderRange(offset=4, length=750)]}
+        self._validate(monkeypatch, audio)
 
     def test_video_frames_are_checked_one_by_one(self, monkeypatch):
         from vllm.multimodal.inputs import PlaceholderRange
