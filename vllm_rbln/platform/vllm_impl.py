@@ -15,7 +15,7 @@
 """The vllm model path's half of the platform hooks."""
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.logger import init_logger
@@ -77,31 +77,51 @@ def validate_request(
     from vllm.model_executor.model_loader import get_model_architecture
     from vllm.sampling_params import SamplingParams
 
+    from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
     from vllm_rbln.v1.core.utils import is_strict_kv_producer
+    from vllm_rbln.v1.worker.sample.sampler import unsupported_sampling_params
 
     assert _vllm_config is not None, "validate_request ran before check_and_update"
     model_config = _vllm_config.model_config
     # A range longer than the model's longest has no encoder graph or would be
     # split by a step; either is an engine assert, so refuse the request here.
     # Image and video ranges only, the ones the scheduler keeps whole.
-    if model_config.is_mm_prefix_lm and processed_inputs.get("mm_placeholders"):
+    placeholders = (
+        processed_inputs.get("mm_placeholders") or {}
+        if model_config.is_mm_prefix_lm
+        else {}
+    )
+    ranges = [
+        (modality, last + 1 - first)
+        for modality in ("image", "video")
+        for placeholder in placeholders.get(modality, [])
+        for first, last in placeholder.extract_embeds_range()
+    ]
+    if ranges:
         model_cls, _ = get_model_architecture(model_config)
-        longest = model_cls.max_mm_prefix_range_len(_vllm_config)
-        for modality in ("image", "video"):
-            for placeholder in processed_inputs["mm_placeholders"].get(modality, []):
-                for first, last in placeholder.extract_embeds_range():
-                    if last + 1 - first > longest:
-                        raise VLLMValidationError(
-                            f"{modality.capitalize()} range of "
-                            f"{last + 1 - first} tokens is above {longest}, the "
-                            "longest the compiled graphs hold. Request a smaller "
-                            "one, or restart with a larger compiled encoder "
-                            "budget.",
-                            parameter="mm_processor_kwargs",
-                            value=last + 1 - first,
-                        )
+        # An image at the largest compiled encoder budget is the longest range.
+        longest = max(
+            cast(
+                type[SupportsRBLNEncoderGraph], model_cls
+            ).get_rbln_encoder_token_budgets(_vllm_config)
+        )
+        for modality, length in ranges:
+            if length > longest:
+                raise VLLMValidationError(
+                    f"{modality.capitalize()} range of {length} tokens is above "
+                    f"{longest}, the longest the compiled graphs hold. Request a "
+                    "smaller one, or restart with a larger compiled encoder "
+                    "budget.",
+                    parameter="mm_processor_kwargs",
+                    value=length,
+                )
     if not isinstance(params, SamplingParams):
         return
+    if unsupported := unsupported_sampling_params(params):
+        raise VLLMValidationError(
+            f"The RBLN sampler does not support {', '.join(unsupported)} yet.",
+            parameter=unsupported[0],
+        )
     if not is_strict_kv_producer(_vllm_config):
         return
     if params.max_tokens is None or params.max_tokens > 1:
@@ -193,6 +213,40 @@ def _validate(vllm_config: "VllmConfig") -> None:
     if vllm_config.lora_config is not None:
         raise ValueError("LoRA is not supported on RBLN.")
 
+    # Only the KV-sharing models (Gemma3n, Gemma4 E2B/E4B) take the fast
+    # prefill path, and RBLN serves none of them.
+    if vllm_config.cache_config.kv_sharing_fast_prefill:
+        raise ValueError("--kv-sharing-fast-prefill is not supported on RBLN.")
+
+    from vllm_rbln.models import SUPPORTED_MODELS
+
+    # As upstream resolves them: a pooling checkpoint's *ForSequenceClassification
+    # runs its *ForCausalLM wrapped by the pooling adapter.
+    architectures = [
+        model_config.registry._normalize_arch(arch, model_config)
+        for arch in model_config.hf_config.architectures or []
+    ]
+    if not set(architectures) & set(SUPPORTED_MODELS):
+        raise ValueError(
+            "The 'vllm' model impl on RBLN serves only the architectures it has "
+            f"an RBLN model class for; got {architectures}, supported: "
+            f"{sorted(SUPPORTED_MODELS)}."
+        )
+    if (spec := vllm_config.speculative_config) is not None:
+        if spec.method in ("eagle", "eagle3", "mtp", "dflash"):
+            draft_architectures = spec.draft_model_config.hf_config.architectures
+            if not set(draft_architectures or []) & set(SUPPORTED_MODELS):
+                raise ValueError(
+                    "The 'vllm' model impl on RBLN serves only the draft "
+                    "architectures it has an RBLN model class for; got "
+                    f"{draft_architectures}."
+                )
+        if spec.rejection_sample_method not in ("standard", "synthetic"):
+            raise ValueError(
+                "RBLN verifies drafts with the 'standard' or 'synthetic' "
+                f"rejection_sample_method only; got {spec.rejection_sample_method!r}."
+            )
+
     # Upstream would attach its online quantization methods (CUDA/Triton GEMMs)
     # to the layers the config names; RBLN implements none of them, so refuse
     # here instead of failing at compile time.
@@ -221,6 +275,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
         resolve_rbln_indexer_kv_dtype(
             vllm_config.cache_config.cache_dtype, vllm_config.attention_config
         )
+
+    # A watermark replaces the noise a token is drawn with, and the RBLN
+    # sampling ops draw with their own.
+    if rbln_config.use_custom_sampler and vllm_config.watermark_config is not None:
+        raise ValueError(
+            "watermark_config needs the eager sampler on RBLN. Pass "
+            "--no-rbln-use-custom-sampler."
+        )
+    # The fused graphs are the RBLN sampler's.
+    if rbln_config.use_fused_sampling and not rbln_config.use_custom_sampler:
+        raise ValueError("--rbln-use-fused-sampling needs --rbln-use-custom-sampler.")
 
     uses_gdn = _runs_gated_delta_net(vllm_config)
     if uses_gdn:
@@ -359,7 +424,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "supported on the RBLN vLLM path yet. Use the optimum path."
         )
     if (
-        getattr(text_config, "sparse_attention_config", None)
+        "minimax_m3_sparse" in getattr(text_config, "layer_types", ())
         and model_config.dtype != torch.bfloat16
     ):
         # The MSA indexer kernel is instantiated in one dtype for the index
@@ -428,8 +493,8 @@ def _validate(vllm_config: "VllmConfig") -> None:
 
     # REBEL CR13 stores a step longer than a block across blocks, except in its
     # sparse attention kernels (DeepSeek-V3.2, GLM-5.3, MiniMax-M3).
-    sparse = has_dsa_indexer(model_config) or getattr(
-        text_config, "sparse_attention_config", None
+    sparse = has_dsa_indexer(model_config) or "minimax_m3_sparse" in getattr(
+        text_config, "layer_types", ()
     )
     crosses = max_num_batched_tokens > block_size
     if (
@@ -501,14 +566,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 f"prefill_chunk_size={chunks} below {max_num_batched_tokens=} "
                 f"is not supported with {', '.join(unsupported)} on RBLN yet."
             )
-    # Resolved here so the scheduler and runner read one value, and compute_hash,
-    # which runs after this, keys "unset" and "set to the budget" alike.
+    # Resolved here so the scheduler and runner read one value, and
+    # compile_factors, which runs after this, keys "unset" and "set to the
+    # budget" alike.
     rbln_config.prefill_chunk_size = chunks
 
     cache_config = vllm_config.cache_config
     if cache_config.enable_prefix_caching and _keeps_recurrent_state(vllm_config):
+        # MambaModelConfig defaults it to the block size before this hook, so
+        # another value is the user's.
         if (
-            cache_config.user_specified_mamba_block_size
+            cache_config.mamba_block_size is not None
             and cache_config.mamba_block_size != block_size
         ):
             raise ValueError(
@@ -586,8 +654,8 @@ def _validate(vllm_config: "VllmConfig") -> None:
         and scheduler_config.max_num_scheduled_tokens
         != scheduler_config.max_num_batched_tokens
     ):
-        # DFlash reserves no slots (see patches/speculative_config.py),
-        # so the auto-computed budget is the whole of
+        # DFlash reserves no drafting slots (upstream's DFlash speculator
+        # config), so the auto-computed budget is the whole of
         # max_num_batched_tokens and any other value was set explicitly.
         raise ValueError(
             "DFlash needs max_num_scheduled_tokens left auto-computed "
@@ -623,50 +691,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
             max_num_seqs,
             max_num_seqs // pp_size,
         )
-
-        _validate_aux_hidden_states_pp_config(vllm_config)
-
-
-def _validate_aux_hidden_states_pp_config(vllm_config: "VllmConfig") -> None:
-    """Reject a target whose aux hidden states this plugin cannot carry.
-
-    Called only when `pipeline_parallel_size > 1`. A target outside
-    `AUX_PP_TARGET_ARCHS` either drops the capture on a non-last stage, or --
-    where upstream has converted it -- packs one handoff key per tensor while
-    this side carries them combined into one. Either way the drafter is reached
-    short: a shape mismatch mid-compile, or a silently worse draft where the
-    counts happen to line up.
-
-    TODO: delete once one side adopts the other's handoff layout. Upstream
-    converting more targets does not reach it on its own -- the two conventions
-    disagree on the key count, not on which layers are captured.
-    """
-    from vllm_rbln.v1.spec_decode.eagle3_pp import (
-        AUX_PP_TARGET_ARCHS,
-        aux_hidden_states_enabled,
-    )
-
-    # A draft that wants no aux states captures nothing, so upstream's forward
-    # is harmless and the split is fine.
-    if not aux_hidden_states_enabled(vllm_config.speculative_config):
-        return
-
-    architectures = vllm_config.model_config.hf_config.architectures or []
-    if set(architectures) & AUX_PP_TARGET_ARCHS:
-        return
-
-    raise ValueError(
-        f"A {vllm_config.speculative_config.method} draft consumes the target's "
-        "auxiliary hidden states, and collecting them across pipeline stages "
-        "needs the target's forward to hand them on as the one combined tensor "
-        "this plugin reads, which this target's forward does not do yet. "
-        "pipeline_parallel_size="
-        f"{vllm_config.parallel_config.pipeline_parallel_size} is supported on "
-        f"RBLN only for target architectures {sorted(AUX_PP_TARGET_ARCHS)}, but "
-        f"got {list(architectures)}. Run this target with "
-        "pipeline_parallel_size=1, or with a draft method that does not "
-        "consume the target's auxiliary hidden states."
-    )
 
 
 def _override(vllm_config: "VllmConfig") -> None:
@@ -780,8 +804,7 @@ def _override(vllm_config: "VllmConfig") -> None:
         # MambaModelConfig set these for prefix caching before this hook; back to
         # the values it uses without it.
         cache_config.mamba_cache_mode = "none"
-        if not cache_config.user_specified_mamba_block_size:
-            cache_config.mamba_block_size = model_config.max_model_len
+        cache_config.mamba_block_size = model_config.max_model_len
 
     spec = vllm_config.speculative_config
     if (
@@ -816,7 +839,7 @@ def _wire(vllm_config: "VllmConfig") -> None:
         )
 
     if parallel_config.worker_cls == "auto":
-        parallel_config.worker_cls = "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
+        parallel_config.worker_cls = "vllm_rbln.v1.worker.worker.RBLNWorker"
 
     # The async refusals have to precede the scheduler_cls assignment below,
     # which reads the flag they clear.

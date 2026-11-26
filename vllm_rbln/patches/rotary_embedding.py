@@ -27,9 +27,11 @@ original_rope_init = RotaryEmbedding.__init__
 @register_patch(
     target="vllm.model_executor.layers.rotary_embedding.base.RotaryEmbedding.__init__",
     reason=(
-        "The RBLN path needs rotate-half style RoPE caches because that "
-        "cache layout is more compatible with RBLN execution than the "
-        "upstream layout."
+        "register_oot replaces only the class it names, but every RoPE variant "
+        "(Llama3, YaRN, linear scaling, ...) subclasses RotaryEmbedding and runs "
+        "its __init__. Patching the base gives all of them the rotate-half cos "
+        "and sin caches the RBLN forward reads, built on the host because fp32 "
+        "on RBLN may run in reduced precision."
     ),
 )
 def patched_rope_init(
@@ -62,9 +64,11 @@ def patched_rope_init(
 @register_patch(
     target="vllm.model_executor.layers.rotary_embedding.base.RotaryEmbedding.forward_oot",
     reason=(
-        "The RBLN path needs a dedicated RoPE execution path that consumes "
-        "the rotate-half cache layout prepared at initialization and "
-        "applies rotary embeddings with RBLN-friendly tensor layouts."
+        "register_oot cannot reach the RoPE subclasses that inherit "
+        "RotaryEmbedding.forward_oot, and upstream's forward takes 1-D positions "
+        "over a flat token axis and one combined cos_sin cache. The RBLN forward "
+        "indexes the rotate-half caches by [batch, seq] positions and applies "
+        "them in the 3-D layout the compiled graph keeps."
     ),
 )
 def patched_rope_forward_oot(
@@ -72,7 +76,6 @@ def patched_rope_forward_oot(
     positions: torch.Tensor,
     query: torch.Tensor,
     key: torch.Tensor | None,
-    offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Args:
@@ -80,9 +83,6 @@ def patched_rope_forward_oot(
         query: [batch_size, seq_len, num_heads * head_size]
         key: [batch_size, seq_len, num_kv_heads * head_size]
     """
-    if offsets is not None:
-        positions = positions + offsets
-
     batch_size, seq_len = positions.shape[0], positions.shape[1]
     positions_flat = positions.flatten()
     cos = self.cos_cache.index_select(0, positions_flat).view(

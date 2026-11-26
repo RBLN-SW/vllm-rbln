@@ -27,6 +27,7 @@ import re
 from collections.abc import Mapping
 
 import vllm.envs as envs
+from vllm.config.utils import hash_config, hash_factors
 
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.utils import is_strict_kv_producer
@@ -93,6 +94,7 @@ _SAMPLING_DEFAULT_KEYS = frozenset(
         "top_p",
         "min_p",
         "max_new_tokens",
+        "skip_special_tokens",
     }
 )
 
@@ -124,13 +126,13 @@ def _draft_model_hash(draft) -> str | None:
     if draft is None:
         return None
     with _patched(draft, _REQUEST_LIMIT_FIELDS):
-        return draft.compute_hash()
+        return hash_config(draft)
 
 
 def _warmup_graph_set_factors(
     vllm_config, extra_hash_factors: Mapping[str, object] | None = None
 ) -> str:
-    """Hash of the graph-shaping config that compute_hash() leaves out.
+    """Hash of the graph-shaping config that hash_config() leaves out.
 
     Includes caller-supplied factors for resolved graph sets. Without them
     two runs can share a bundle that only partly hits.
@@ -160,7 +162,7 @@ def _warmup_graph_set_factors(
         "draft_tensor_parallel_size": normalize_value(
             getattr(spec, "draft_tensor_parallel_size", None)
         ),
-        # compute_hash() takes in the EC config but leaves its role out.
+        # hash_config() takes in the EC config but leaves its role out.
         "ec_role": ec.ec_role if ec is not None else None,
         # Not kv_role itself: only the strict producer builds a different set.
         "prefill_only": is_strict_kv_producer(vllm_config),
@@ -188,9 +190,11 @@ def _generation_config_factors(model_config) -> str:
 
 
 def _stable_compute_hash(vllm_config) -> str:
-    """compute_hash() with the per-launch ParallelConfig ports zeroed, the
-    request limits pinned, and the generation config reset;
-    _generation_config_factors() keys the latter."""
+    """hash_config() with the per-launch ParallelConfig ports zeroed, the
+    request limits pinned, the generation config reset, and the per-prompt
+    multimodal item limits dropped; _generation_config_factors() keys the
+    generation config, and the encoder buckets the limits resolve to key the
+    warm-up graph set."""
     pc = vllm_config.parallel_config
     ports = {f.name: 0 for f in dataclasses.fields(pc) if "port" in f.name.lower()}
     model_fields = {
@@ -203,7 +207,9 @@ def _stable_compute_hash(vllm_config) -> str:
         _patched(vllm_config.model_config, model_fields),
         _patched(_draft_model(vllm_config), _REQUEST_LIMIT_FIELDS),
     ):
-        return vllm_config.compute_hash()
+        factors = vllm_config.compile_factors()
+    factors["model"].pop("mm_limit_per_prompt", None)
+    return hash_factors(factors)
 
 
 def config_signature(
