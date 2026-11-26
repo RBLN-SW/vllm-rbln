@@ -18,6 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.models.utils import PPMissingLayer
 
 from vllm_rbln.utils import BufferedVisionEncoder
 
@@ -39,7 +40,7 @@ def vision_tower(tmp_path):
     )
 
     from tests.vllm.vllm_config import make_vllm_config
-    from vllm_rbln.model_executor.models.glm5_next import Glm5NextVisionTransformer
+    from vllm_rbln.models.glm5_next.modeling import Glm5NextVisionTransformer
 
     with set_current_vllm_config(make_vllm_config()):
         init_distributed_environment(
@@ -64,6 +65,7 @@ def vision_tower(tmp_path):
                 projection_intermediate_size=128,
                 swiglu_limit=7.0,
                 rms_norm_eps=1e-6,
+                max_position_embeddings=1024,
             )
             torch.manual_seed(0)
             tower = Glm5NextVisionTransformer(config, config).float().eval()
@@ -78,7 +80,7 @@ def vision_tower(tmp_path):
 
 def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
     from vllm_rbln.compilation.compiler import compile
-    from vllm_rbln.model_executor.models.glm5_next import _RBLNGlm5NextVisionEncoder
+    from vllm_rbln.models.glm5_next.modeling import _RBLNGlm5NextVisionEncoder
 
     tower = vision_tower
     original_keys = list(tower.state_dict())
@@ -114,7 +116,7 @@ def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
 def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
     vision_tower,
 ):
-    from vllm_rbln.model_executor.models.glm5_next import (
+    from vllm_rbln.models.glm5_next.modeling import (
         RBLNGlm5NextForConditionalGeneration,
     )
 
@@ -146,7 +148,7 @@ def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
 
 
 def test_load_time_transforms_run_once_after_every_weight(monkeypatch):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     calls: list[tuple[int, str]] = []
     layers = []
@@ -193,7 +195,7 @@ def test_load_time_transforms_run_once_after_every_weight(monkeypatch):
 
 
 def test_image_encoding_reuses_the_compiled_encoder(monkeypatch):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     cls = glm.RBLNGlm5NextForConditionalGeneration
     model = _bare(cls)
@@ -225,7 +227,7 @@ def test_image_encoding_reuses_the_compiled_encoder(monkeypatch):
 
 
 def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
     from vllm_rbln.config import RBLNConfig
 
     cls = glm.RBLNGlm5NextForConditionalGeneration
@@ -287,7 +289,7 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
 def test_encoder_buckets_are_initialized_and_warmed(
     monkeypatch, is_first_rank, limits, budgets, buckets
 ):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     model = _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank)
     encoder = Mock()
@@ -309,7 +311,7 @@ def test_encoder_buckets_are_initialized_and_warmed(
     build_encoder.assert_called_once_with(model.visual, torch.bfloat16)
     compile_fn.assert_called_once_with(encoder)
     assert encoder.call_count == len(buckets)
-    for call, bucket in zip(encoder.call_args_list, reversed(buckets), strict=True):
+    for call, bucket in zip(encoder.call_args_list, buckets, strict=True):
         for actual, expected in zip(
             call.args,
             (
@@ -331,7 +333,7 @@ def test_encoder_budgets_must_cover_the_processor_bound(monkeypatch, modality, l
 
 
 def test_vision_encoder_builds_its_inputs_from_upstream_rope(monkeypatch):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     visual = SimpleNamespace(
         dtype=torch.float32,
@@ -382,7 +384,7 @@ def _glm5_layers(monkeypatch):
     import vllm.distributed.parallel_state as parallel_state
     from vllm.config import set_current_vllm_config
 
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
     from tests.vllm.vllm_config import make_vllm_config
 
     config = make_vllm_config(block_size=128)
@@ -453,7 +455,7 @@ def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
 
 @pytest.mark.parametrize("video_first", [False, True])
 def test_video_frames_reuse_image_buckets_without_cross_frame_attention(video_first):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     model = _bare(glm.RBLNGlm5NextForConditionalGeneration)
     model.visual = SimpleNamespace(
@@ -521,14 +523,16 @@ def test_processor_keeps_checkpoint_limits_and_resolves_modality_overrides(
     kwargs, limits
 ):
     from PIL import Image
-    from vllm.config import MultiModalConfig
-    from vllm.multimodal.processing import InputProcessingContext
-    from vllm.transformers_utils.processors.glm5next import (
+    from transformers.models.glm5_next.image_processing_glm5_next import (
         Glm5NextImageProcessor,
+    )
+    from transformers.models.glm5_next.video_processing_glm5_next import (
         Glm5NextVideoProcessor,
     )
+    from vllm.config import MultiModalConfig
+    from vllm.multimodal.processing import InputProcessingContext
 
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    from vllm_rbln.models.glm5_next.model import Glm5NextProcessingInfo
 
     processor = SimpleNamespace(
         image_processor=Glm5NextImageProcessor(max_image_tokens=8000),
@@ -538,8 +542,8 @@ def test_processor_keeps_checkpoint_limits_and_resolves_modality_overrides(
     ctx = InputProcessingContext(
         SimpleNamespace(get_multimodal_config=lambda: mm_config), tokenizer=None
     )
-    info = glm.RBLNGlm5NextProcessingInfo(ctx)
-    info._glm5_hf_processor = processor
+    info = Glm5NextProcessingInfo(ctx)
+    info.get_hf_processor = lambda **kwargs: processor
 
     assert info.get_hf_processor() is processor
     assert processor.image_processor.max_image_tokens == 8000
@@ -556,10 +560,7 @@ def test_processor_keeps_checkpoint_limits_and_resolves_modality_overrides(
         else:
             data = torch.zeros(4, 3, 317, 517, dtype=torch.uint8)
             call_kwargs = {"do_sample_frames": False}
-        merged = ctx.get_merged_mm_kwargs({}, modality=modality)
-        if "max_image_tokens" in merged:
-            call_kwargs["max_image_tokens"] = merged["max_image_tokens"]
-        outputs = proc(data, **call_kwargs, return_tensors="pt")
+        outputs = proc(data, **call_kwargs, max_image_tokens=limit, return_tensors="pt")
         _, h, w = outputs[f"{modality}_grid_thw"][0].tolist()
         assert h * w // 4 <= limit
 
@@ -569,7 +570,7 @@ def test_processor_keeps_checkpoint_limits_and_resolves_modality_overrides(
 def test_request_frame_size_cannot_exceed_startup_bound(monkeypatch, modality, width):
     from transformers import BatchFeature
 
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     pixels = "pixel_values" if modality == "image" else "pixel_values_videos"
     frames = 1 if modality == "image" else 10
@@ -618,18 +619,21 @@ def test_video_placeholders_follow_processed_frames(
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import PretrainedConfig, PreTrainedTokenizerFast
+    from transformers.models.glm5_next.image_processing_glm5_next import (
+        Glm5NextImageProcessor,
+    )
+    from transformers.models.glm5_next.processing_glm5_next import Glm5NextProcessor
+    from transformers.models.glm5_next.video_processing_glm5_next import (
+        Glm5NextVideoProcessor,
+    )
     from vllm.config import MultiModalConfig
     from vllm.multimodal.cache import MultiModalProcessorOnlyCache
     from vllm.multimodal.processing import InputProcessingContext
     from vllm.multimodal.processing.context import TimingContext
     from vllm.multimodal.processing.inputs import ProcessorInputs
-    from vllm.transformers_utils.processors.glm5next import (
-        Glm5NextImageProcessor,
-        Glm5NextProcessor,
-        Glm5NextVideoProcessor,
-    )
 
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
+    from vllm_rbln.models.glm5_next.model import Glm5NextProcessingInfo
 
     tokens = [
         "[UNK]",
@@ -667,10 +671,11 @@ def test_video_placeholders_follow_processed_frames(
         ),
         tokenizer,
     )
-    info = glm.RBLNGlm5NextProcessingInfo(ctx)
-    info._glm5_hf_processor = Glm5NextProcessor(
+    info = Glm5NextProcessingInfo(ctx)
+    hf_processor = Glm5NextProcessor(
         Glm5NextImageProcessor(), tokenizer, Glm5NextVideoProcessor()
     )
+    info.get_hf_processor = lambda **kwargs: hf_processor
     processor = glm._RBLNGlm5NextMultiModalProcessor(
         info, glm.Glm4vDummyInputsBuilder(info)
     )
@@ -723,7 +728,7 @@ class _Norm:
 def _mhc_layer(hidden=64):
     """A decoder layer's mHC around token-local stand-in sublayers; the hc_* ops
     fix n at 4."""
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     torch.manual_seed(0)
     layer = _bare(glm.RBLNGlm5NextDecoderLayer)
@@ -777,7 +782,7 @@ def _mhc_kernels(monkeypatch):
 
 @pytest.mark.parametrize("prefill", [True, False])
 def test_every_step_runs_the_mhc_on_the_cut_kernels(monkeypatch, prefill):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     calls = _mhc_kernels(monkeypatch)
     layer = _mhc_layer()
@@ -792,7 +797,7 @@ def test_every_step_runs_the_mhc_on_the_cut_kernels(monkeypatch, prefill):
 def test_the_model_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
     monkeypatch,
 ):
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     _mhc_kernels(monkeypatch)
     monkeypatch.setattr(glm, "is_prefill_step", lambda: True)
@@ -817,7 +822,7 @@ def test_the_model_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
 def test_every_layer_gets_fp32_streams(monkeypatch, prefill, first_rank):
     from vllm.sequence import IntermediateTensors
 
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
 
     _mhc_kernels(monkeypatch)
     monkeypatch.setattr(glm, "is_prefill_step", lambda: prefill)
@@ -851,7 +856,7 @@ def test_only_decode_reads_the_final_norm_on_the_op(monkeypatch, prefill):
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
 
-    import vllm_rbln.model_executor.models.glm5_next as glm
+    import vllm_rbln.models.glm5_next.modeling as glm
     from tests.vllm.vllm_config import make_vllm_config
 
     torch.manual_seed(0)
@@ -883,3 +888,129 @@ def test_only_decode_reads_the_final_norm_on_the_op(monkeypatch, prefill):
 
     assert reads == ([] if prefill else [(8, 1, 64)])
     torch.testing.assert_close(out, model.norm(embeds))
+
+
+@pytest.mark.parametrize(
+    "pp, pool_start, same_phase_layers", [(4, 11, (12, 16)), (8, 10, (10, 14))]
+)
+@pytest.mark.parametrize("shards", [1, 2, 4])
+@pytest.mark.parametrize("mtp", [False, True])
+def test_short_pp_stages_align_kda_groups_and_cache_pools(
+    monkeypatch, pp, pool_start, same_phase_layers, shards, mtp
+):
+    from vllm.distributed.utils import get_pp_indices
+    from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+
+    from vllm_rbln import envs
+    from vllm_rbln.models.glm5_next.model import Glm5NextForConditionalGeneration
+    from vllm_rbln.v1.core.kv_cache_config_builder import RBLNKVCacheConfigBuilder
+    from vllm_rbln.v1.worker.utils import kv_cache_extents
+
+    monkeypatch.setattr(envs, "VLLM_RBLN_NUM_HIDDEN_LAYERS", 0)
+    layer_types = ["dsa" if i % 4 == 3 else "kda" for i in range(45)]
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="glm5_next_text", layer_types=layer_types
+            ),
+            get_total_num_hidden_layers=lambda: 45,
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=128, prefix_cache_retention_interval=None
+        ),
+    )
+    specs = {}
+    for layer in range(45 + int(mtp)):
+        prefix = f"model.layers.{layer}.self_attn.attn."
+        if layer % 4 == 3 or layer == 45:
+            for slot, head_size, tokens_per_state in ((0, 512, 1), (1, 128, 4)):
+                specs[prefix + str(slot)] = MLAAttentionSpec(
+                    block_size=1024,
+                    num_kv_heads=1,
+                    head_size=head_size,
+                    dtype=torch.uint8,
+                    tokens_per_state=tokens_per_state,
+                )
+        else:
+            for shard in range(shards):
+                specs[prefix + str(shard)] = MambaSpec(
+                    block_size=16384,
+                    shapes=((1024, 512),),
+                    dtypes=(torch.uint8,),
+                )
+
+    groups = Glm5NextForConditionalGeneration.get_kv_cache_groups(config, specs)
+    group_ids = {
+        name: i for i, group in enumerate(groups) for name in group.layer_names
+    }
+    assert sorted(name for group in groups for name in group.layer_names) == sorted(
+        specs
+    )
+    for shard in range(shards):
+        first = f"model.layers.{same_phase_layers[0]}.self_attn.attn.{shard}"
+        second = f"model.layers.{same_phase_layers[1]}.self_attn.attn.{shard}"
+        assert group_ids[first] == group_ids[second]
+
+    for rank in range(pp):
+        start, end = get_pp_indices(45, rank, pp)
+        if rank == pp - 1:
+            end += int(mtp)
+        worker = {n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end}
+        projected = _project_kv_cache_groups_to_worker(groups, worker)
+        capacity = sum(
+            isinstance(spec, MLAAttentionSpec) and spec.tokens_per_state == 1
+            for spec in worker.values()
+        )
+        assert all(
+            len(group.layer_names) <= capacity
+            for group in projected
+            if isinstance(group.kv_cache_spec, MambaSpec)
+        )
+        cache = RBLNKVCacheConfigBuilder().get_kv_cache_config_from_groups(
+            config, projected, 128
+        )
+        extents = kv_cache_extents(cache)
+        assert set(extents) == set(worker)
+        if start <= pool_start < end:
+            extent = extents[f"model.layers.{pool_start}.self_attn.attn.0"]
+            for layer in range(pool_start, pool_start + 4):
+                for shard in range(1 if layer % 4 == 3 else shards):
+                    assert (
+                        extents[f"model.layers.{layer}.self_attn.attn.{shard}"]
+                        == extent
+                    )
+
+
+def test_the_vision_tower_takes_its_trained_eps(monkeypatch):
+    from vllm_rbln.models.glm5_next import modeling as glm
+    from vllm_rbln.models.glm5_next.model import Glm5NextForConditionalGeneration
+
+    seen = []
+
+    def rbln_init(self, *, vllm_config, prefix=""):
+        seen.append(vllm_config.model_config.hf_config.vision_config.rms_norm_eps)
+        # A later pipeline stage, which builds no vision tower.
+        self.visual = PPMissingLayer()
+
+    monkeypatch.setattr(glm.RBLNGlm5NextForConditionalGeneration, "__init__", rbln_init)
+    text_config = SimpleNamespace(
+        hc_mult=4,
+        hc_sinkhorn_iters=20,
+        norm_topk_prob=True,
+        num_experts_per_tok=8,
+        layer_types=["indexed_attention"],
+    )
+    hf_config = SimpleNamespace(
+        text_config=text_config, vision_config=SimpleNamespace(rms_norm_eps=1e-5)
+    )
+    model_config = SimpleNamespace(hf_config=hf_config, hf_text_config=text_config)
+
+    _bare(Glm5NextForConditionalGeneration).__init__(
+        vllm_config=SimpleNamespace(model_config=model_config)
+    )
+
+    assert seen == [1e-6]

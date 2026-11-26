@@ -36,7 +36,9 @@ def _rotary_stub(**attrs) -> SimpleNamespace:
 
 @pytest.fixture
 def vision_tower(tmp_path):
-    from transformers import PretrainedConfig
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import (
+        MiniMaxM3VLVisionConfig,
+    )
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
         destroy_distributed_environment,
@@ -45,7 +47,7 @@ def vision_tower(tmp_path):
         init_distributed_environment,
     )
 
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
     from tests.vllm.vllm_config import make_vllm_config
 
     with set_current_vllm_config(make_vllm_config()):
@@ -58,7 +60,7 @@ def vision_tower(tmp_path):
         )
         ensure_model_parallel_initialized(1, 1)
         try:
-            config = PretrainedConfig(
+            config = MiniMaxM3VLVisionConfig(
                 num_hidden_layers=3,
                 hidden_size=128,
                 intermediate_size=256,
@@ -67,10 +69,8 @@ def vision_tower(tmp_path):
                 hidden_act="gelu",
                 patch_size=2,
                 num_channels=3,
-                img_token_compression_config={
-                    "spatial_merge_size": 2,
-                    "temporal_patch_size": 2,
-                },
+                spatial_merge_size=2,
+                temporal_patch_size=2,
                 vision_segment_max_frames=2,
             )
             torch.manual_seed(0)
@@ -91,7 +91,7 @@ def vision_tower(tmp_path):
 
 
 def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
     from vllm_rbln.compilation.compiler import compile
 
     tower = vision_tower
@@ -129,7 +129,7 @@ def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
 def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
     vision_tower,
 ):
-    from vllm_rbln.model_executor.models.minimax_m3 import (
+    from vllm_rbln.models.minimax_m3.modeling import (
         RBLNMiniMaxM3SparseForConditionalGeneration,
     )
 
@@ -165,7 +165,7 @@ def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
 
 @pytest.mark.parametrize("has_tower", [False, True])
 def test_minimax_m3_encoder_compile_requires_local_tower(monkeypatch, has_tower):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
         m3.RBLNMiniMaxM3SparseForConditionalGeneration
@@ -201,7 +201,7 @@ def test_minimax_m3_encoder_compile_requires_local_tower(monkeypatch, has_tower)
 
 @pytest.mark.parametrize("aux_layers", [(), (0, 2)])
 def test_minimax_m3_target_returns_requested_aux_states(monkeypatch, aux_layers):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     class Decoder(torch.nn.Module):
         def forward(self, positions, hidden_states, residual):
@@ -258,8 +258,9 @@ _M3_EMBEDDING_AUX = (0, 30, 57)
 
 
 def _m3_stage(rank, pp_size, monkeypatch):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
-    import vllm_rbln.v1.spec_decode.eagle3_pp as eagle3_pp
+    import vllm.distributed.parallel_state as parallel_state
+
+    import vllm_rbln.models.minimax_m3.model as m3
     from vllm_rbln.patches.distributed_utils import original_get_pp_indices
 
     class Stamp(torch.nn.Module):
@@ -285,23 +286,30 @@ def _m3_stage(rank, pp_size, monkeypatch):
     )
     model.embed_input_ids = lambda input_ids: torch.zeros(2, _M3_HIDDEN)
     model.norm = lambda hidden, residual: (hidden + residual, None)
-    group = SimpleNamespace(is_first_rank=rank == 0, is_last_rank=rank == pp_size - 1)
+    group = SimpleNamespace(
+        is_first_rank=rank == 0,
+        is_last_rank=rank == pp_size - 1,
+        rank_in_group=rank,
+        world_size=pp_size,
+    )
+    # The forward reads the group directly; upstream's slot helpers read the
+    # parallel state's.
     monkeypatch.setattr(m3, "get_pp_group", lambda: group)
-    monkeypatch.setattr(eagle3_pp, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
     return model
 
 
-def _m3_layers_in(aux):
-    if aux is None:
-        return []
-    return [
-        int(aux[..., block * _M3_HIDDEN].flatten()[0].item())
-        for block in range(aux.shape[-1] // _M3_HIDDEN)
-    ]
+def _m3_layers_sent(out):
+    from vllm_rbln.models.minimax_m3.model import RBLNMiniMaxM3Model
+
+    key = RBLNMiniMaxM3Model.AUX_HIDDEN_STATE_KEY
+    slots = sorted(int(k[len(key) :]) for k in out.tensors if k.startswith(key))
+    return [int(out.tensors[f"{key}{i}"].flatten()[0].item()) for i in slots]
 
 
 def _m3_pipeline(pp_size, aux_layers, monkeypatch):
-    import vllm_rbln.v1.spec_decode.eagle3_pp as eagle3_pp
+    from vllm.v1.worker.gpu.spec_decode.eagle import eagle3_utils
 
     carried, sent, keys = None, [], set()
     for rank in range(pp_size):
@@ -313,7 +321,13 @@ def _m3_pipeline(pp_size, aux_layers, monkeypatch):
             intermediate_tensors=carried,
         )
         if rank < pp_size - 1:
-            sent.append(_m3_layers_in(out.tensors.get(eagle3_pp.AUX_COMBINED)))
+            # A middle stage passes on what it received, as the runner does.
+            if carried is not None:
+                for key in eagle3_utils.aux_hidden_state_relay_keys(
+                    SimpleNamespace(model=model)
+                ):
+                    out[key] = carried[key]
+            sent.append(_m3_layers_sent(out))
             keys |= set(out.tensors)
             carried = out
     return out, sent, keys
@@ -329,7 +343,7 @@ def test_minimax_m3_last_stage_gets_every_aux_layer_once(
     out, _, _ = _m3_pipeline(pp_size, aux_layers, monkeypatch)
 
     _, aux = out
-    assert _m3_layers_in(torch.cat(aux, dim=-1)) == list(aux_layers)
+    assert [int(t.flatten()[0].item()) for t in aux] == list(aux_layers)
 
 
 @pytest.mark.parametrize(
@@ -343,13 +357,6 @@ def test_minimax_m3_stages_hand_on_what_they_received(monkeypatch, pp_size, expe
     assert sent == expected
 
 
-def test_minimax_m3_last_stage_refuses_a_layer_no_stage_holds(monkeypatch):
-    # No stage captures an index past the last layer, so without the check the
-    # drafter would read one aux state short.
-    with pytest.raises(AssertionError, match="expected 3 aux hidden states"):
-        _m3_pipeline(4, (2, 30, _M3_LAYERS + 1), monkeypatch)
-
-
 @pytest.mark.parametrize("pp_size", [2, 4])
 def test_minimax_m3_without_a_draft_sends_no_aux(monkeypatch, pp_size):
     # The receiving stage's placeholder has no aux slot then, and its receive
@@ -361,7 +368,7 @@ def test_minimax_m3_without_a_draft_sends_no_aux(monkeypatch, pp_size):
 
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
 def test_image_encoding_reuses_the_compiled_encoder(monkeypatch, out_dtype):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
         m3.RBLNMiniMaxM3SparseForConditionalGeneration
@@ -404,7 +411,7 @@ def test_image_encoding_reuses_the_compiled_encoder(monkeypatch, out_dtype):
 
 @pytest.mark.parametrize("ec_consumer", [False, True])
 def test_an_image_reaches_an_ec_consumer_as_its_grid(monkeypatch, ec_consumer):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     # The registered processing info, without a checkpoint behind it.
     info_cls = m3.RBLNMiniMaxM3SparseForConditionalGeneration._processor_factory.info
@@ -441,7 +448,7 @@ def test_an_image_reaches_an_ec_consumer_as_its_grid(monkeypatch, ec_consumer):
 
 
 def test_fp32_vision_encoder_hands_out_model_dtype_embeddings():
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     torch.manual_seed(0)
     patch_weight = torch.randn(4, 1, 2, 3)
@@ -484,7 +491,7 @@ def _image_info(video_kwargs=None, **kwargs):
         MiniMaxM3VLVideoProcessor,
     )
 
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     processor = SimpleNamespace(
         image_processor=MiniMaxM3VLImageProcessor(**kwargs),
@@ -507,11 +514,11 @@ def _build_with_token_budgets(
     segment_frames=4,
     is_first_rank=True,
 ):
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
     from vllm_rbln.config import RBLNConfig
 
     cls = m3.RBLNMiniMaxM3SparseForConditionalGeneration
-    info = info or _image_info(max_pixels=max_side**2)
+    info = info or _image_info(max_long_side_pixel=max_side)
     limits = limits or {"image": 1, "video": 0}
     monkeypatch.setattr(
         m3.MULTIMODAL_REGISTRY,
@@ -535,7 +542,7 @@ def _build_with_token_budgets(
     )
     monkeypatch.setattr(cls, "_mark_language_model", lambda self, c: nullcontext())
     config = SimpleNamespace(
-        vision_config={"vision_segment_max_frames": segment_frames},
+        vision_config=SimpleNamespace(vision_segment_max_frames=segment_frames),
         text_config=SimpleNamespace(hidden_size=8),
     )
     vllm_config = SimpleNamespace(
@@ -554,7 +561,7 @@ def _build_with_token_budgets(
 @pytest.mark.parametrize(
     ("configured", "merge_size", "buckets"),
     [
-        # Unset: one bucket, the processor's largest image (672 px: 48 x 48).
+        # Unset: one bucket, the largest image under a 672 px long side (48 x 48).
         ([], 2, [2304]),
         ([576, 256], 2, [1024, 2304]),
         ([256, 600], 2, [1024, 2400]),
@@ -564,7 +571,7 @@ def _build_with_token_budgets(
 def test_token_budgets_resolve_to_patch_buckets(
     monkeypatch, configured, merge_size, buckets
 ):
-    info = _image_info(merge_size=merge_size)
+    info = _image_info(merge_size=merge_size, max_long_side_pixel=672)
     model = _build_with_token_budgets(monkeypatch, configured, info=info)
 
     assert model.mm_encoder_patch_buckets == buckets
@@ -573,9 +580,10 @@ def test_token_budgets_resolve_to_patch_buckets(
 @pytest.mark.parametrize(
     ("limits", "buckets"),
     [
-        # A video segment: 4 temporal patches of a 602,112 px frame (3072 each).
-        ({"image": 0, "video": 1}, [12288]),
-        ({"image": 1, "video": 1}, [2304, 12288]),
+        # A video segment: 4 temporal patches of a frame under the video
+        # processor's 672 px long side (576 tokens each).
+        ({"image": 0, "video": 1}, [9216]),
+        ({"image": 1, "video": 1}, [2304, 9216]),
     ],
 )
 def test_default_buckets_cover_enabled_modalities(monkeypatch, limits, buckets):
@@ -585,7 +593,7 @@ def test_default_buckets_cover_enabled_modalities(monkeypatch, limits, buckets):
 
 
 def test_token_budgets_must_hold_a_video_segment(monkeypatch):
-    with pytest.raises(ValueError, match="must reach 3072 output tokens"):
+    with pytest.raises(ValueError, match="must reach 2304 output tokens"):
         _build_with_token_budgets(
             monkeypatch, [576, 768], limits={"image": 1, "video": 1}
         )
@@ -622,7 +630,7 @@ def test_images_and_video_segments_share_buckets(
 
 
 def test_default_buckets_deduplicate_equal_modality_bounds(monkeypatch):
-    info = _image_info()
+    info = _image_info(max_long_side_pixel=672)
     monkeypatch.setattr(info, "get_max_video_frame_tokens", lambda: 144)
     model = _build_with_token_budgets(
         monkeypatch, [], info=info, limits={"image": 1, "video": 1}
@@ -667,93 +675,6 @@ def test_a_rank_without_an_encoder_has_no_patch_buckets(
     assert model.mm_encoder_patch_buckets == []
 
 
-def test_video_budget_can_schedule_a_video_enlarged_by_min_pixels():
-    from vllm.config import SchedulerConfig
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
-    from vllm.sampling_params import SamplingParams
-    from vllm.v1.core.encoder_cache_manager import (
-        EncoderCacheManager,
-        compute_mm_encoder_budget,
-    )
-    from vllm.v1.request import Request
-
-    from vllm_rbln.v1.core.rbln_scheduler import RBLNScheduler
-
-    # 25 temporal patches of a frame enlarged to 1008 x 1008 (1296 tokens).
-    seq_len, num_embeds = 32768, 32400
-    info = _image_info(video_kwargs={"min_pixels": 1_000_000})
-    config = SchedulerConfig(
-        max_num_batched_tokens=2048,
-        max_num_seqs=1,
-        max_model_len=seq_len,
-        enable_chunked_prefill=True,
-        is_encoder_decoder=False,
-    )
-    budget, cache_size = compute_mm_encoder_budget(
-        config, {"video": info.get_max_video_tokens(seq_len, {"video": 1})}
-    )
-    request = Request(
-        "video",
-        [1] * num_embeds,
-        SamplingParams(max_tokens=1),
-        None,
-        mm_features=[
-            MultiModalFeatureSpec(
-                data=None,
-                modality="video",
-                identifier="video",
-                mm_position=PlaceholderRange(offset=0, length=num_embeds),
-            )
-        ],
-    )
-    scheduler = object.__new__(RBLNScheduler)
-    scheduler.__dict__.update(
-        is_encoder_decoder=False,
-        scheduler_config=config,
-        ec_connector=None,
-        encoder_cache_manager=EncoderCacheManager(cache_size),
-    )
-
-    inputs, num_tokens, remaining, _ = RBLNScheduler._try_schedule_encoder_inputs(
-        scheduler, request, 0, 2048, budget
-    )
-
-    assert inputs == [0]
-    assert num_tokens == 2048
-    assert remaining == budget - num_embeds
-
-
-@pytest.mark.parametrize(
-    ("seq_len", "batch_tokens", "disable_mm_chunking"),
-    [(4096, 2048, False), (4096, 3840, True), (1048576, 2048, False)],
-)
-def test_video_budget_preserves_upstream_estimate(
-    seq_len, batch_tokens, disable_mm_chunking
-):
-    from vllm.config import SchedulerConfig
-    from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
-
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
-
-    info = _image_info()
-    upstream = m3.MiniMaxM3VLProcessingInfo(info.ctx)
-    config = SchedulerConfig(
-        max_num_batched_tokens=batch_tokens,
-        max_num_seqs=1,
-        max_model_len=seq_len,
-        enable_chunked_prefill=True,
-        disable_chunked_mm_input=disable_mm_chunking,
-        is_encoder_decoder=False,
-    )
-    expected = compute_mm_encoder_budget(
-        config, {"video": upstream.get_max_video_tokens(seq_len, {"video": 1})}
-    )
-    actual = compute_mm_encoder_budget(
-        config, {"video": info.get_max_video_tokens(seq_len, {"video": 1})}
-    )
-    assert actual == expected
-
-
 def test_token_budgets_must_hold_an_image(monkeypatch):
     with pytest.raises(ValueError, match="must reach 576 output tokens"):
         _build_with_token_budgets(monkeypatch, [256])
@@ -761,7 +682,7 @@ def test_token_budgets_must_hold_an_image(monkeypatch):
 
 @pytest.fixture
 def vision_encoder_model():
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
         m3.RBLNMiniMaxM3SparseForConditionalGeneration
@@ -874,7 +795,7 @@ def test_shared_bucket_is_warmed_once(vision_encoder_model):
 
     model.warmup_mm_encoder()
 
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [128, 64, 16]
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [16, 64, 128]
 
 
 @pytest.mark.parametrize("video_first", [False, True])
@@ -990,7 +911,7 @@ def test_warmup_runs_every_patch_bucket(
     )
     model.warmup_mm_encoder()
 
-    assert warmed == buckets[::-1]
+    assert warmed == buckets
     # The non-square request must use an already warmed shape, even though the
     # upstream dummy builder clips its width from 700 to 672.
     outputs = model.embed_multimodal(
@@ -1018,9 +939,9 @@ def test_warmup_without_a_local_vision_tower(vision_encoder_model):
     [
         ("image", 1, 48, None),
         ("image", 1, 50, "2500 patches a frame, more than the 2304"),
-        # A video frame is bounded by the video processor's 602,112 px.
-        ("video", 6, 55, None),
-        ("video", 6, 56, "3136 patches a frame, more than the 3072"),
+        # A video frame is bounded by the video processor's 672 px long side.
+        ("video", 6, 48, None),
+        ("video", 6, 50, "2500 patches a frame, more than the 2304"),
     ],
 )
 def test_a_request_may_not_enlarge_a_frame_past_the_compiled_encoder(
@@ -1028,7 +949,7 @@ def test_a_request_may_not_enlarge_a_frame_past_the_compiled_encoder(
 ):
     from transformers import BatchFeature
 
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     grid = torch.tensor([[frames, 32, 32], [frames, side, side]])
     monkeypatch.setattr(
@@ -1039,11 +960,11 @@ def test_a_request_may_not_enlarge_a_frame_past_the_compiled_encoder(
     processor = m3._RBLNMiniMaxM3VLMultiModalProcessor.__new__(
         m3._RBLNMiniMaxM3VLMultiModalProcessor
     )
-    processor.info = _image_info(max_pixels=672**2)
+    processor.info = _image_info(max_long_side_pixel=672)
 
     if error:
         with pytest.raises(ValueError, match=error):
-            processor._call_hf_processor({}, {"max_pixels": 800 * 800})
+            processor._call_hf_processor({}, {"detail": "high"})
     else:
         outputs = processor._call_hf_processor({}, {})
         torch.testing.assert_close(outputs[f"{modality}_grid_thw"], grid)
@@ -1052,16 +973,17 @@ def test_a_request_may_not_enlarge_a_frame_past_the_compiled_encoder(
 @pytest.mark.parametrize(
     ("kwargs", "size"),
     [
-        ({"max_pixels": 640000}, (812, 784)),
+        ({}, (812, 784)),
         ({"max_long_side_pixel": 1000}, (1000, 1000)),
         ({"max_long_side_pixel": 1000}, (200, 1)),
-        ({"max_pixels": 3136}, (97, 1)),
+        ({"detail": "low"}, (3000, 2000)),
+        ({"detail": "high"}, (5000, 5000)),
     ],
 )
 def test_image_bound_covers_the_real_resize(monkeypatch, kwargs, size):
     from PIL import Image
 
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     info = _image_info(**kwargs)
     outputs = info.get_image_processor()(Image.new("RGB", size), return_tensors="pt")
@@ -1085,10 +1007,9 @@ def test_image_bound_covers_the_real_resize(monkeypatch, kwargs, size):
 @pytest.mark.parametrize(
     ("kwargs", "size"),
     [
-        ({"max_pixels": 640000}, (812, 784)),
+        ({}, (812, 784)),
         ({"max_long_side_pixel": 1000}, (200, 1)),
-        # The video processor enlarges to its own min_pixels, unlike images.
-        ({"min_pixels": 1_000_000}, (100, 100)),
+        ({"detail": "high"}, (2500, 2500)),
     ],
 )
 def test_video_bound_covers_the_real_resize(monkeypatch, kwargs, size):
@@ -1124,22 +1045,22 @@ def test_video_bound_covers_the_real_resize(monkeypatch, kwargs, size):
 def test_patch_bucket_accepts_a_non_square_image(monkeypatch):
     from PIL import Image
 
-    info = _image_info()
+    info = _image_info(max_long_side_pixel=784)
     outputs = info.get_image_processor()(
         Image.new("RGB", (784, 560)), return_tensors="pt"
     )
     assert int(outputs["image_grid_thw"].prod()) == 2240
-    model = _build_with_token_budgets(monkeypatch, [552, 560, 576], info=info)
-    assert model.mm_encoder_patch_buckets == [2208, 2240, 2304]
+    model = _build_with_token_budgets(monkeypatch, [552, 560, 784], info=info)
+    assert model.mm_encoder_patch_buckets == [2208, 2240, 3136]
 
 
 @pytest.mark.parametrize(
     ("modality", "kwargs"),
     [
-        ("image", {"max_pixels": 640000}),
-        ("image", {"images_kwargs": {"max_pixels": 640000}}),
+        ("image", {"max_long_side_pixel": 1000}),
         ("image", {"images_kwargs": {"max_long_side_pixel": 1000}}),
-        ("video", {"videos_kwargs": {"max_pixels": 640000}}),
+        ("video", {"max_long_side_pixel": 1000}),
+        ("video", {"videos_kwargs": {"max_long_side_pixel": 1000}}),
     ],
 )
 def test_startup_limits_match_the_full_processor(tmp_path, modality, kwargs):
@@ -1155,7 +1076,7 @@ def test_startup_limits_match_the_full_processor(tmp_path, modality, kwargs):
         MiniMaxM3VLVideoProcessor,
     )
 
-    import vllm_rbln.model_executor.models.minimax_m3 as m3
+    import vllm_rbln.models.minimax_m3.modeling as m3
 
     tokens = [
         "[UNK]",
@@ -1205,32 +1126,10 @@ def test_startup_limits_match_the_full_processor(tmp_path, modality, kwargs):
     assert max_frame_tokens() >= 812
 
 
-def test_text_config_loads_from_local_checkpoint(tmp_path):
-    from vllm.transformers_utils.config import get_config
-    from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
-
-    config = MiniMaxM3TextConfig(
-        architectures=["MiniMaxM3SparseForCausalLM"],
-        hidden_size=512,
-        num_hidden_layers=2,
-        vocab_size=256,
-        num_mtp_modules=0,
-    )
-    config.save_pretrained(tmp_path)
-
-    loaded = get_config(str(tmp_path), trust_remote_code=False)
-
-    assert isinstance(loaded, MiniMaxM3TextConfig)
-    assert loaded.hidden_size == 512
-    assert loaded.num_hidden_layers == 2
-    assert loaded.vocab_size == 256
-    assert loaded.architectures == ["MiniMaxM3SparseForCausalLM"]
-
-
 def test_minimax_m3_indexer_cache_registers_its_name():
     from vllm.config import AttentionConfig, CompilationConfig, set_current_vllm_config
 
-    from vllm_rbln.model_executor.models.minimax_m3 import RBLNMiniMaxM3IndexerCache
+    from vllm_rbln.models.minimax_m3.model import RBLNMiniMaxM3IndexerCache
 
     config = SimpleNamespace(
         compilation_config=CompilationConfig(), attention_config=AttentionConfig()

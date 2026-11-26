@@ -11,3 +11,45 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# ruff: noqa: E501 -- one architecture a line.
+
+# Architecture -> "<module>:<class>" of the RBLN model class that serves it.
+SUPPORTED_MODELS: dict[str, str] = {
+    "AXK2ForCausalLM": "vllm_rbln.models.axk2.model:AXK2ForCausalLM",
+    "AXK3ForCausalLM": "vllm_rbln.models.axk3.model:AXK3ForCausalLM",
+    "DeepSeekMTPModel": "vllm_rbln.models.deepseek_mtp.model:DeepSeekMTP",
+    # Upstream serves V3.2's MTP draft with DeepSeek's off CUDA and ROCm.
+    "DeepseekV32MTPModel": "vllm_rbln.models.deepseek_mtp.model:DeepSeekMTP",
+    "DeepseekV3ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
+    # Upstream serves V3.2 with the V3 class off CUDA and ROCm.
+    "DeepseekV32ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
+    "DFlashDraftModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
+    # Upstream's, unchanged: its one dense MLA layer is built through the RBLN
+    # MLA wrapper the plugin registers.
+    "Eagle3DeepseekV2ForCausalLM": "vllm.model_executor.models.deepseek_eagle3:Eagle3DeepseekV2ForCausalLM",
+    "Eagle3LlamaForCausalLM": "vllm_rbln.models.llama_eagle3.model:Eagle3LlamaForCausalLM",
+    # Upstream's other names for its EAGLE3 Llama head.
+    "Eagle3MiniMaxM2ForCausalLM": "vllm_rbln.models.llama_eagle3.model:Eagle3LlamaForCausalLM",
+    "LlamaForCausalLMEagle3": "vllm_rbln.models.llama_eagle3.model:Eagle3LlamaForCausalLM",
+    "EagleLlamaForCausalLM": "vllm_rbln.models.llama_eagle.model:EagleLlamaForCausalLM",
+    "Gemma3ForCausalLM": "vllm_rbln.models.gemma3.model:Gemma3ForCausalLM",
+    "Gemma4ForCausalLM": "vllm_rbln.models.gemma4.model:Gemma4ForCausalLM",
+    "Gemma4ForConditionalGeneration": "vllm_rbln.models.gemma4.model:Gemma4ForConditionalGeneration",
+    "Gemma4MTPModel": "vllm_rbln.models.gemma4.model:Gemma4MTP",
+    "Glm5NextForCausalLM": "vllm_rbln.models.glm5_next.model:Glm5NextForCausalLM",
+    "Glm5NextForConditionalGeneration": "vllm_rbln.models.glm5_next.model:Glm5NextForConditionalGeneration",
+    "Glm5NextMTPModel": "vllm_rbln.models.glm5_next.model:Glm5NextMTP",
+    "GptOssForCausalLM": "vllm_rbln.models.gpt_oss.model:GptOssForCausalLM",
+    "LlamaForCausalLM": "vllm_rbln.models.llama.model:LlamaForCausalLM",
+    "MiniMaxM2ForCausalLM": "vllm_rbln.models.minimax_m2.model:MiniMaxM2ForCausalLM",
+    "MiniMaxM3SparseForCausalLM": "vllm_rbln.models.minimax_m3.model:RBLNMiniMaxM3SparseForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration": "vllm_rbln.models.minimax_m3.model:MiniMaxM3SparseForConditionalGeneration",
+    "Qwen2ForCausalLM": "vllm_rbln.models.qwen2.model:Qwen2ForCausalLM",
+    "Qwen3ForCausalLM": "vllm_rbln.models.qwen3.model:Qwen3ForCausalLM",
+    "Qwen3MoeForCausalLM": "vllm_rbln.models.qwen3_moe.model:Qwen3MoeForCausalLM",
+    "Qwen3_5ForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MoeForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5MTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MTP",
+    "Qwen3_5MoeMTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeMTP",
+}

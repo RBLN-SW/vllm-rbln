@@ -31,11 +31,11 @@ from vllm_rbln.patches import register_patch
 @register_patch(
     target="vllm.model_executor.models.utils.AutoWeightsLoader._load_module",
     reason=(
-        "In RBLN tensor parallelism, tied word embeddings cannot alias weights "
-        "because token embeddings are replicated while ParallelLMHead is "
-        "vocab-sharded. Replay embed_tokens weights through the normal lm_head "
-        "loading path so ParallelLMHead.weight_loader can load each rank-local "
-        "vocab shard. (PR#81)"
+        "Upstream ties lm_head to embed_tokens by aliasing one Parameter and has "
+        "no loader hook for a tie that cannot alias. Under RBLN TP the embedding "
+        "is replicated and ParallelLMHead vocab-sharded, so embed_tokens' weights "
+        "are replayed through lm_head's weight_loader, which loads the rank-local "
+        "shard and reports lm_head as loaded. (PR#81)"
     ),
 )
 def patched_load_module(

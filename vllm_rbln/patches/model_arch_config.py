@@ -21,6 +21,11 @@ looked up by ``ModelConfig.get_model_arch_config``. A vendored model registers
 its convertor from its own registration, so no shared code has to name it.
 """
 
+# vllm/config/model.py imports the convertor module at module level, which
+# imports vllm.config back; only an import that starts from vllm.config
+# completes, and an unpickler can start from here.
+# TODO(vllm-rbln): delete once upstream breaks that cycle.
+import vllm.config  # noqa: F401
 from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     ModelArchConfigConvertorBase,

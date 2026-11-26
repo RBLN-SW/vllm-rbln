@@ -15,9 +15,15 @@
 import torch
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 
+from vllm_rbln.model_executor.layers.attention import RBLNMLAAttention
+
 
 class RBLNMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
     """Multi-head Latent Attention wrapper for RBLN."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.mla_attn.__class__ = RBLNMLAAttention
 
     def forward(
         self,
@@ -86,12 +92,6 @@ class RBLNMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if llama_4_scaling is not None:
             q *= llama_4_scaling
 
-        attn_out = self.mla_attn(
-            q,
-            kv_c_normed,
-            k_pe,
-            output_shape=(batch_size, seq_len, self.num_heads * self.v_head_dim),
-            topk_indices=topk_indices,
-        )
+        attn_out = self.mla_attn(q, kv_c_normed, k_pe, topk_indices=topk_indices)
 
         return self.o_proj(attn_out)[0]

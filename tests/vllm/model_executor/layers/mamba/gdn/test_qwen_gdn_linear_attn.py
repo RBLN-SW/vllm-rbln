@@ -32,6 +32,7 @@ from vllm.config import CompilationConfig, set_current_vllm_config
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.vllm.v1.attention.utils import build_metadata
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.forward_context import set_forward_context
@@ -39,7 +40,7 @@ from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
     RBLNQwenGatedDeltaNetAttention,
 )
-from vllm_rbln.model_executor.models.qwen3_5 import RBLNQwen3_5ForConditionalGeneration
+from vllm_rbln.models.qwen3_5.modeling import RBLNQwen3_5ForConditionalGeneration
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
 from vllm_rbln.v1.attention.backends.gdn_attn import (
     RBLNGDNAttentionMetadataBuilder,
@@ -179,7 +180,7 @@ def _run(
     shared_binding,
     **window,
 ):
-    metadata = builder.build(common, positions, pad, is_prefill, **window)
+    metadata = build_metadata(builder, common, positions, pad, is_prefill, **window)
     bases = [state] if shared_binding else []
     infos = (
         [KVCacheViewInfo(base_index=0, view_shape=tuple(state.shape))]
@@ -468,6 +469,7 @@ class TestStateSpec:
         layer = object.__new__(RBLNQwenGatedDeltaNetAttention)
         layer.num_k_heads = 16
         layer.tp_size = 1
+        layer._checkpoint_alignment = None
         layer.num_kv_heads = num_kv_heads
         layer.kv_head_size = 256
         layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
@@ -477,6 +479,7 @@ class TestStateSpec:
             mamba_page_size_padded=None,
             mamba_cache_mode="none",
             use_kda_recoverssm=False,
+            use_replayssm=False,
         )
         return layer
 
@@ -503,6 +506,7 @@ class TestStateSpec:
                 mamba_page_size_padded=None,
                 mamba_cache_mode="none",
                 use_kda_recoverssm=False,
+                use_replayssm=False,
             ),
             num_speculative_tokens=3,
             additional_config=RBLNConfig(),

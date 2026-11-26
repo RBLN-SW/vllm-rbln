@@ -67,6 +67,22 @@ def make_common_attn_metadata(
     )
 
 
+def build_metadata(
+    builder: Any,
+    common_attn_metadata: Any,
+    positions: torch.Tensor,
+    batch_pad: int,
+    is_prefill: bool,
+    **kwargs: Any,
+) -> Any:
+    """`builder.build` through upstream's signature, the positions carried in
+    the common metadata as the runner hands them."""
+    common = SimpleNamespace(**vars(common_attn_metadata), positions=positions)
+    return builder.build(
+        0, common, batch_pad=batch_pad, is_prefill=is_prefill, **kwargs
+    )
+
+
 def make_builder(
     vllm_config: Any,
     *,

@@ -14,84 +14,51 @@
 
 import math
 from collections.abc import Callable, Sequence
-from types import SimpleNamespace
 
+import numpy as np
 import torch
 from vllm.sampling_params import _SAMPLING_EPS, SamplingParams
-from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
+from tests.vllm.v1.worker.sample.test_sampler import _batch
+from vllm_rbln.v1.worker.input_batch import InputBatch
+from vllm_rbln.v1.worker.sample.sampler import Sampler
+from vllm_rbln.v1.worker.states import RequestState
 
 # A.X-K2's vocabulary, a production size.
 VOCAB_SIZE = 163840
 
 
-def create_allowed_token_ids(
-    batch_size: int,
-    vocab_size: int,
-    num_allowed_token_ids: int,
-    device: torch.device,
-) -> torch.Tensor | None:
-    mask: torch.Tensor | None = None
-    for i in range(batch_size):
-        if i % 2 == 1:
-            continue
-        if mask is None:
-            mask = torch.zeros(
-                (batch_size, vocab_size), dtype=torch.bool, device=device
-            )
-        start = min(i, vocab_size - 1)
-        end = min(i + num_allowed_token_ids, vocab_size - 1)
-        mask[i, start:end] = True
-    return mask
-
-
-def build_input_batch(
-    requests: Sequence[tuple[str, SamplingParams]],
+def make_sampler(
+    params: Sequence[SamplingParams],
     vocab_size: int = VOCAB_SIZE,
     device: torch.device | str = "cpu",
     *,
-    build: Callable[..., LogitsProcessors] = build_rbln_logitsprocs,
+    sampler_cls: Callable[..., Sampler] = Sampler,
     prompt_token_ids: Sequence[int] = (1, 2, 3),
     output_token_ids: Sequence[int] = (),
-) -> InputBatch:
-    """Feed real `SamplingParams` through an `InputBatch`, as the runner does.
-    Every request shares one prompt and one output so far."""
-    device = torch.device(device)
-    vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=len(requests)),
-        speculative_config=None,
+) -> Sampler:
+    """A sampler whose slot i holds params[i]. Every request shares one prompt
+    and one output so far."""
+    history = [*prompt_token_ids, *output_token_ids]
+    req_states = RequestState(len(params), max_model_len=64)
+    for i in range(len(params)):
+        req_states.all_token_ids[i, : len(history)] = history
+        req_states.prompt_len[i] = len(prompt_token_ids)
+        req_states.total_len[i] = len(history)
+    sampler = sampler_cls(len(params), vocab_size, device, req_states)
+    for i, p in enumerate(params):
+        sampler.add_request(i, p)
+    return sampler
+
+
+def decode_batch(sampler: Sampler) -> InputBatch:
+    """Every slot samples its next token, after its history."""
+    req_states = sampler.req_states
+    n = len(req_states.total_len)
+    return _batch(
+        (req_states.total_len - 1).tolist(), [1] * n, req_states.prompt_len.tolist()
     )
-    input_batch = InputBatch(
-        max_num_reqs=len(requests),
-        max_model_len=64,
-        max_num_batched_tokens=64,
-        device=device,
-        vocab_size=vocab_size,
-        block_sizes=[16],
-        kernel_block_sizes=[16],
-        max_num_blocks_per_req=[4],
-        logitsprocs=build(vllm_config, device, False, False),
-    )
-    for req_id, params in requests:
-        input_batch.add_request(
-            CachedRequestState(
-                req_id=req_id,
-                prompt_token_ids=list(prompt_token_ids),
-                mm_features=None,
-                sampling_params=params,
-                pooling_params=None,
-                generator=None,
-                block_ids=([0, 1],),
-                num_computed_tokens=0,
-                output_token_ids=list(output_token_ids),
-            )
-        )
-    input_batch.refresh_metadata()
-    return input_batch
 
 
 def evenly_spaced_token_ids(num_ids: int, vocab_size: int = VOCAB_SIZE) -> torch.Tensor:
@@ -131,31 +98,23 @@ def expected_probs(
     ] = apply_top_k_top_p_pytorch,
     **request_kwargs,
 ) -> torch.Tensor:
-    """The per-row distribution upstream's Sampler draws from, built from its own
-    steps in float32. A greedy row is one-hot. `top_k_top_p` replaces upstream's
+    """The per-row distribution the eager sampler draws from, built from its
+    own steps in float32. A greedy row is one-hot. `top_k_top_p` replaces the
     filter for a kernel that cuts differently."""
     logits = logits.to("cpu", torch.float32, copy=True)
-    metadata = build_input_batch(
-        requests=[(str(i), p) for i, p in enumerate(params)],
-        vocab_size=logits.shape[-1],
-        build=build_logitsprocs,
-        **request_kwargs,
-    ).sampling_metadata
-    logits = Sampler().apply_logits_processors(
-        logits, metadata, predict_bonus_token=False
-    )
+    sampler = make_sampler(params, logits.shape[-1], **request_kwargs)
+    idx_mapping = np.arange(len(params), dtype=np.int32)
+    pos = sampler.req_states.total_len - 1
+    logits = sampler.apply_sampling_params(logits, idx_mapping, pos)
     greedy = torch.nn.functional.one_hot(
         logits.argmax(dim=-1), logits.shape[-1]
     ).float()
-    if metadata.all_greedy:
-        return greedy
-    logits = Sampler.apply_temperature(
-        logits, metadata.temperature, metadata.all_random
+    top_k, top_p, _ = sampler.sampling_states.get_top_k_top_p(
+        idx_mapping, logits.shape[-1]
     )
-    for processor in metadata.logitsprocs.argmax_invariant:
-        logits = processor.apply(logits)
-    probs = top_k_top_p(logits, metadata.top_k, metadata.top_p).softmax(dim=-1)
-    is_greedy = (metadata.temperature < _SAMPLING_EPS).unsqueeze(dim=1)
+    probs = top_k_top_p(logits, top_k, top_p).softmax(dim=-1)
+    temperature = torch.from_numpy(sampler.sampling_states.temperature[idx_mapping])
+    is_greedy = (temperature < _SAMPLING_EPS).unsqueeze(dim=1)
     return torch.where(is_greedy, greedy, probs)
 
 

@@ -29,10 +29,10 @@ from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.model_executor.models.gemma4 import Gemma4Attention
 from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
-import vllm_rbln.model_executor.models.gemma4 as gemma4
+import vllm_rbln.models.gemma4.modeling as gemma4
 from vllm_rbln.compilation.compiler import compile, mark_decoder_regions
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.model_executor.models.gemma4 import RBLNGemma4ForConditionalGeneration
+from vllm_rbln.models.gemma4.modeling import RBLNGemma4ForConditionalGeneration
 from vllm_rbln.utils import BufferedVisionEncoder
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
 
@@ -303,7 +303,7 @@ def test_warm_up_runs_every_bucket_once_full():
 
     model.warmup_mm_encoder()
 
-    assert calls == [(90, 90), (45, 45), (18, 18)]
+    assert calls == [(18, 18), (45, 45), (90, 90)]
 
 
 def _vllm_config(
@@ -736,3 +736,203 @@ def test_prefix_mask_block_boundaries(start):
         keys[None, :] > (rows - 1024)[:, None]
     )
     torch.testing.assert_close(mask[0, 0], expected.to(mask.dtype), rtol=0, atol=0)
+
+
+def _upstream_language_model(monkeypatch, moe: bool) -> None:
+    """Build upstream's Gemma4ForCausalLM as two decoder layers, one with an
+    MLP and attention, without a checkpoint."""
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.models import gemma4 as upstream
+
+    def upstream_init(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        layers = []
+        for _ in range(2):
+            layer = upstream.Gemma4DecoderLayer.__new__(upstream.Gemma4DecoderLayer)
+            nn.Module.__init__(layer)
+            layer.enable_moe_block = moe
+            layer.mlp = upstream.Gemma4MLP.__new__(upstream.Gemma4MLP)
+            nn.Module.__init__(layer.mlp)
+            attn = nn.Module()
+            layer.self_attn = SimpleNamespace(attn=attn)
+            layers.append(layer)
+        self.model = SimpleNamespace(
+            layers=layers, start_layer=0, end_layer=2, norm=RMSNorm(8, eps=1e-6)
+        )
+
+    monkeypatch.setattr(upstream.Gemma4ForCausalLM, "__init__", upstream_init)
+
+
+@pytest.fixture
+def current_vllm_config():
+    from vllm.config import CompilationConfig, set_current_vllm_config
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+        compilation_config=CompilationConfig(custom_ops=["none"]),
+    )
+    with set_current_vllm_config(config):
+        yield config
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_the_language_model_takes_the_rbln_layers(
+    monkeypatch, current_vllm_config, moe
+):
+    from vllm_rbln.model_executor.layers.attention import RBLNAttention
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    _upstream_language_model(monkeypatch, moe)
+    model = rbln.Gemma4ForCausalLM(vllm_config=current_vllm_config)
+
+    for layer in model.model.layers:
+        assert type(layer) is rbln.Gemma4DecoderLayer
+        assert type(layer.mlp) is rbln.Gemma4MLP
+        assert type(layer.self_attn.attn) is RBLNAttention
+    # A dense layer leaves the decode residual cut, which the final norm reads.
+    assert (type(model.model.norm) is rbln.ResidualReadNorm) is not moe
+    assert model.model.norm.variance_epsilon == 1e-6
+
+
+@pytest.mark.parametrize("prefix, prepares", [("", True), ("language_model", False)])
+def test_only_a_top_level_language_model_prepares_its_weights(
+    monkeypatch, current_vllm_config, prefix, prepares
+):
+    # Inside the multimodal model the weights reach it in more than one call,
+    # so the multimodal model folds and splits them in one.
+    from vllm.model_executor.models import gemma4 as upstream
+
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    _upstream_language_model(monkeypatch, moe=False)
+    loaded: list[tuple[str, torch.Tensor]] = []
+
+    def upstream_load(self, weights):
+        loaded.extend(weights)
+        return set()
+
+    monkeypatch.setattr(upstream.Gemma4ForCausalLM, "load_weights", upstream_load)
+    monkeypatch.setattr(rbln, "split_gate_up_weights", lambda model: {"split"})
+    model = rbln.Gemma4ForCausalLM(vllm_config=current_vllm_config, prefix=prefix)
+
+    names = model.load_weights([("model.norm.weight", torch.ones(1))])
+
+    assert ("split" in names) is prepares
+    assert [name for name, _ in loaded] == ["model.norm.weight"]
+
+
+def test_the_mtp_assistant_reads_through_the_rbln_layers(monkeypatch):
+    from vllm.model_executor.models import gemma4_mtp
+
+    from vllm_rbln.model_executor.layers.attention import RBLNAttention
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    def upstream_init(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        layer = nn.Module()
+        layer.self_attn = SimpleNamespace(attn=nn.Module())
+        layer.mlp = nn.Module()
+        self.model = SimpleNamespace(layers=[layer])
+
+    monkeypatch.setattr(gemma4_mtp.Gemma4MTP, "__init__", upstream_init)
+    layer = rbln.Gemma4MTP(vllm_config=Mock()).model.layers[0]
+
+    assert type(layer.self_attn.attn) is RBLNAttention
+    assert type(layer.mlp) is rbln.Gemma4MLP
+
+
+def test_the_draft_attention_hands_the_kernel_no_key(monkeypatch):
+    # The assistant only queries; the kernel reads the target's KV and writes none.
+    import vllm_rbln.model_executor.layers.attention as attention
+
+    seen: dict[str, object] = {}
+
+    def kernel(layer, query, key, value, kv_cache, metadata, output):
+        seen.update(query=query.shape, key=key, value=value)
+        return output
+
+    layer = attention.RBLNAttention.__new__(attention.RBLNAttention)
+    nn.Module.__init__(layer)
+    layer.layer_name, layer.num_heads, layer.num_kv_heads, layer.head_size = (
+        "draft.0",
+        4,
+        2,
+        8,
+    )
+    layer.impl = SimpleNamespace(forward=kernel)
+    monkeypatch.setattr(
+        attention,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"draft.0": None}),
+    )
+    monkeypatch.setattr(attention, "resolve_kv_cache", lambda metadata, name: None)
+
+    out = layer(torch.zeros(3, 1, 32), None, None)
+
+    assert seen == {"query": (3, 4, 8), "key": None, "value": None}
+    assert out.shape == (3, 1, 32)
+
+
+def test_an_image_s_encoder_run_takes_its_patches_rescaled(current_vllm_config):
+    # Upstream's processor sends uint8 patches when the model normalizes them
+    # (mm_device_do_normalize); the compiled tower takes [0, 1]. A batch pads
+    # each image to its widest, at position -1, which the run leaves out.
+    from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    model = rbln.Gemma4ForConditionalGeneration.__new__(
+        rbln.Gemma4ForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    model.vision_tower = SimpleNamespace(config=SimpleNamespace(num_channels=3))
+    model.model_dtype = torch.bfloat16
+    model.vision_input_norm = FusedMMInputNorm(
+        image_mean=[0.0] * 3, image_std=[1.0] * 3, rescale_factor=1 / 255
+    )
+    positions = torch.tensor([[[0, 0], [1, 0], [-1, -1]]])
+
+    ((patches, run_positions, padding, key_bias),) = (
+        model.prepare_rbln_encoder_replay_buffers(
+            {
+                "pixel_values": torch.full((1, 3, 6), 255, dtype=torch.uint8),
+                "pixel_position_ids": positions,
+            }
+        )
+    )
+
+    assert patches.dtype == torch.bfloat16
+    assert torch.equal(patches, torch.ones(1, 2, 6, dtype=torch.bfloat16))
+    assert torch.equal(run_positions, positions[:, :2])
+    assert padding.shape == (1, 2) and not padding.any()
+    assert key_bias.shape == (1, 1, 2) and not key_bias.any()
+
+
+def test_an_image_counts_its_own_patches_not_the_batch_s_widest(current_vllm_config):
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    model = rbln.Gemma4ForConditionalGeneration.__new__(
+        rbln.Gemma4ForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(vision_config=SimpleNamespace(pooling_kernel_size=2))
+    model.vision_tower = SimpleNamespace(config=model.config.vision_config)
+    # The batch's widest image has 12 patches; the other 8, then 4 of padding.
+    positions = torch.zeros(2, 12, 2, dtype=torch.long)
+    positions[1, 8:] = -1
+    frames = torch.zeros(3, 12, 2, dtype=torch.long)
+    frames[:, 4:] = -1
+
+    images = model.get_encoder_cudagraph_item_specs(
+        {"pixel_values": torch.zeros(2, 12, 6), "pixel_position_ids": positions}
+    )
+    videos = model.get_encoder_cudagraph_item_specs(
+        {
+            "pixel_values_videos": torch.zeros(3, 12, 6),
+            "pixel_position_ids_videos": frames,
+            "video_frame_counts": torch.tensor([2, 1]),
+        }
+    )
+
+    assert [(s.input_size, s.output_tokens) for s in images] == [(12, 3), (8, 2)]
+    assert [(s.input_size, s.output_tokens) for s in videos] == [(8, 2), (4, 1)]

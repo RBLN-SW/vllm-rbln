@@ -24,10 +24,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.config import AttentionConfig
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    get_kv_cache_groups,
-)
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -153,7 +151,6 @@ class TestComputeDynamicKvNumBlocks:
             bindings[id(program.runtime)] = tuple(kv_cache_tensor_key(t) for t in bound)
         while len(caches) < num_caches:
             caches[f"missing.{len(caches)}"] = torch.empty(1, device="meta")
-        allocations = {kv_cache_tensor_key(t): name for name, t in caches.items()}
         sizer = SimpleNamespace(
             rank=0,
             device=torch.device("cpu"),
@@ -169,8 +166,9 @@ class TestComputeDynamicKvNumBlocks:
                     num_blocks=self.HINT,
                     kv_cache_tensors=_kv_cache_tensors(num_caches),
                 ),
-                kv_cache_allocations=allocations,
-                kv_caches=list(caches.values()),
+                kv_caches=SimpleNamespace(
+                    names=list(caches), caches=list(caches.values())
+                ),
             ),
             programs=list(programs),
             program_inputs=bindings,
@@ -527,7 +525,7 @@ class TestWarmupCapturesPrograms:
                 kv_cache_config=SimpleNamespace(
                     num_blocks=4, kv_cache_tensors=_kv_cache_tensors(1)
                 ),
-                kv_cache_allocations={kv_cache_tensor_key(cache): "state"},
+                kv_caches=SimpleNamespace(names=["state"], caches=[cache]),
             ),
         )
         with DynamicKvSizer.capture_programs(sizer) as programs:
@@ -760,10 +758,13 @@ class TestOnlyTheShrunkModeReplacesTheEstimate:
         Every other mode serves this estimate, so raising it resizes the pool."""
         spec = SimpleNamespace()
         monkeypatch.setattr(dks, "get_kv_cache_groups", lambda cfg, spec: ["g"])
+        monkeypatch.setattr(dks, "get_kv_cache_config_builder", lambda cfg: None)
         monkeypatch.setattr(
-            dks, "_max_memory_usage_bytes_from_groups", lambda cfg, groups: 8000
+            dks,
+            "_max_memory_usage_bytes_from_groups",
+            lambda builder, cfg, groups: 8000,
         )
-        monkeypatch.setattr(dks, "_pool_bytes_per_block", lambda groups: 100)
+        monkeypatch.setattr(dks, "_pool_bytes_per_block", lambda cfg, groups: 100)
         monkeypatch.setattr(dks, "estimate_available_memory", lambda **kw: 999)
 
         def sizer(mode):
@@ -825,7 +826,7 @@ class TestDynamicKvFailuresRaise:
                 kv_cache_config=SimpleNamespace(
                     num_blocks=211, kv_cache_tensors=_kv_cache_tensors(2)
                 ),
-                kv_cache_allocations={},
+                kv_caches=SimpleNamespace(names=[], caches=[]),
             ),
             programs=list(programs),
             program_inputs={},
@@ -1120,7 +1121,7 @@ class TestApplyResizesThenMaterializes:
         # the compile hint must not skip the realloc, or the first forward has
         # nothing bound.
         sizer, calls = self._sizer(before_shrink=4, current=4)
-        sizer.model_runner.kv_caches = []
+        sizer.model_runner.kv_caches = None
         assert DynamicKvSizer.apply_num_blocks(sizer, 4) == 4
         assert calls == [("realloc", 4), ("materialize",)]
 
@@ -1143,21 +1144,19 @@ class TestApplyResizesThenMaterializes:
 
 
 class TestReleaseKvCacheTensors:
-    def test_it_clears_every_piece_of_the_rebound_state(self, monkeypatch):
-        # The rebind reassigns these together from one ordered name list, so a
-        # piece left behind describes a cache that no longer exists.
+    def test_it_drops_every_reference_to_the_outgoing_cache(self, monkeypatch):
         layer = SimpleNamespace(kv_cache=torch.zeros(1))
+        # A block-aux cache, which the plan does not name.
         aux = SimpleNamespace(kv_cache=torch.zeros(1))
         model_runner = SimpleNamespace(
-            kv_caches=[torch.zeros(1)],
-            kv_cache_bases=[torch.zeros(1)],
-            kv_cache_names=["l0"],
-            kv_cache_block_axes={"l0": 1},
-            compilation_config=SimpleNamespace(
-                static_forward_context={"l0": layer, "aux": aux}
+            kv_caches=SimpleNamespace(
+                names=["l0", "l0.conv"], caches=[layer.kv_cache, aux.kv_cache]
             ),
-            aux_kv_cache_specs={"aux": object()},
-            kv_cache_allocations={kv_cache_tensor_key(layer.kv_cache): "l0"},
+            vllm_config=SimpleNamespace(
+                compilation_config=SimpleNamespace(
+                    static_forward_context={"l0": layer, "l0.conv": aux}
+                )
+            ),
         )
         sizer = SimpleNamespace(
             model_runner=model_runner,
@@ -1172,11 +1171,7 @@ class TestReleaseKvCacheTensors:
 
         DynamicKvSizer.release_kv_cache_tensors(sizer, old_cfg)
 
-        assert model_runner.kv_caches == []
-        assert model_runner.kv_cache_bases == []
-        assert model_runner.kv_cache_names == []
-        assert model_runner.kv_cache_block_axes == {}
-        assert model_runner.kv_cache_allocations == {}
+        assert model_runner.kv_caches is None
         assert sizer.program_inputs == {}
-        assert layer.kv_cache is None
-        assert aux.kv_cache is None
+        assert layer.kv_cache.numel() == 0
+        assert aux.kv_cache.numel() == 0

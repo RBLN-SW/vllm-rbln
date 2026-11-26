@@ -498,9 +498,32 @@ class TestGetComputedBlocksSubBlock:
         req0 = make_request("0", list(range(8)), 8)
         prefill_request(manager, req0)
         manager.free(req0)
-        req1 = make_request("1", list(range(4)) + [100] * 8, 8)
-        req1.skip_reading_prefix_cache = True
+        req1 = make_request(
+            "1", list(range(4)) + [100] * 8, 8, skip_reading_prefix_cache=True
+        )
         assert manager.get_computed_blocks_sub_block(req1, 0) is None
+
+    @pytest.mark.parametrize(("start", "matched"), [(3, None), (4, 4)])
+    def test_prompt_logprob_start_bounds_the_sub_block_match(self, start, matched):
+        # The first 4 tokens match a sub-block; the match may not reach past
+        # the first prompt row the request scores.
+        manager = make_manager(8, 4, 10)
+        req0 = make_request("0", list(range(8)), 8)
+        prefill_request(manager, req0)
+        manager.free(req0)
+        req1 = make_request(
+            "1",
+            list(range(4)) + [100] * 8,
+            8,
+            prompt_logprobs=1,
+            prompt_logprob_start=start,
+            # Without it a prompt-logprobs request reads no cache at all.
+            skip_reading_prefix_cache=False,
+        )
+        match = manager.get_computed_blocks_sub_block(req1, 0)
+        assert (match and match.num_tokens) == matched
+        if match is not None:
+            manager.release_sub_block_match(match)
 
     def test_prompt_logprobs_skips_sub_block_cache(self):
         # A prompt_logprobs request skips prefix-cache reads (both full and

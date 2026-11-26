@@ -428,7 +428,6 @@ class TestSubBlockIndexAfterSpecDecodeStop:
             out,
             ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index={r: i for i, r in enumerate(req_ids)},
                 sampled_token_ids=[list((sampled or {}).get(r, [])) for r in req_ids],
                 logprobs=None,
                 prompt_logprobs_dict={},
@@ -836,22 +835,6 @@ class TestScheduleNoMixedBatching:
         assert req_a.request_id not in out.num_scheduled_tokens
         assert req_b.request_id in out.num_scheduled_tokens
 
-    def test_decode_back_from_eviction_ships_no_token_copy(self):
-        # The evicted decode returns outside prev_step_scheduled_req_ids, where
-        # upstream attaches all of its tokens; the RBLN runner never reads them.
-        sched = create_rbln_scheduler(
-            max_num_batched_tokens=128, block_size=128, num_blocks=10000
-        )
-        req_a = create_requests(1, num_tokens=64, req_ids=["A"])[0]
-        advance_to_decode(sched, req_a)
-        req_b = create_requests(1, num_tokens=64, req_ids=["B"])[0]
-        sched.add_request(req_b)
-        out = sched.schedule()
-        sched.update_from_output(out, make_model_runner_output(out, 1))
-        out = sched.schedule()
-        assert req_a.request_id in out.scheduled_cached_reqs.req_ids
-        assert out.scheduled_cached_reqs.all_token_ids == {}
-
 
 class TestScheduleDecodeBatchLimit:
     def test_decode_batch_capped_by_pipeline_parallel(self):
@@ -1013,6 +996,7 @@ class TestMmPrefixChunks:
                 [],
                 new,
                 budget,
+                [],
                 [],
             ),
         )
@@ -2629,7 +2613,7 @@ class TestMultimodalDraftEncoderLookahead:
         self, monkeypatch, num_mtp_layers, draft_accepts_mm
     ):
         if not draft_accepts_mm:
-            from vllm_rbln.model_executor.models.glm5_next import RBLNGlm5NextMTP
+            from vllm_rbln.models.glm5_next.modeling import RBLNGlm5NextMTP
 
             monkeypatch.setattr(
                 rbln_scheduler,
@@ -2660,7 +2644,7 @@ class TestMultimodalDraftEncoderLookahead:
         draft_accepts_rbln_mm,
         with_text_prefix,
     ):
-        from vllm_rbln.model_executor.models.qwen3_5 import RBLNQwen3_5MTP
+        from vllm_rbln.models.qwen3_5.modeling import RBLNQwen3_5MTP
 
         monkeypatch.setattr(
             RBLNQwen3_5MTP, "supports_multimodal_embeddings", draft_accepts_mm
@@ -2985,7 +2969,6 @@ class TestFineGrainedPrefixHit:
             out,
             ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index={r: i for i, r in enumerate(req_ids)},
                 sampled_token_ids=[[7] if r in done else [] for r in req_ids],
                 logprobs=None,
                 prompt_logprobs_dict={},

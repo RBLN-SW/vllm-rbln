@@ -1,0 +1,52 @@
+# Copyright 2026 Rebellions Inc. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at:
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Vision helpers the RBLN multimodal models share."""
+
+import math
+from typing import Any, ClassVar
+
+import torch
+from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+
+class GridThwEncoderItems:
+    """Upstream's `SupportsEncoderCudaGraph` item methods for a vision tower fed
+    flattened patches with a `[t, h, w]` grid an item, as upstream's Qwen-VL
+    implements them, for models that do not inherit upstream's VL class. The
+    tower is the model's attribute `vision_tower_attr`."""
+
+    vision_tower_attr: ClassVar[str]
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        modality = "image" if "pixel_values" in mm_kwargs else "video"
+        merge = getattr(self, self.vision_tower_attr).spatial_merge_size
+        return [
+            EncoderItemSpec(input_size=t * h * w, output_tokens=t * h * w // merge**2)
+            for t, h, w in mm_kwargs[f"{modality}_grid_thw"].tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        key = "pixel_values" if "pixel_values" in mm_kwargs else "pixel_values_videos"
+        grid_key = "image_grid_thw" if key == "pixel_values" else "video_grid_thw"
+        grid_thw = mm_kwargs[grid_key]
+        items = mm_kwargs[key].split([math.prod(g) for g in grid_thw.tolist()])
+        return {
+            key: torch.cat([items[i] for i in indices]),
+            grid_key: grid_thw[indices],
+        }

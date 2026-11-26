@@ -36,13 +36,15 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.model_executor.models import qwen3_5
-from vllm_rbln.model_executor.models.qwen3_5 import (
+from vllm_rbln.models.qwen3_5 import modeling as qwen3_5
+from vllm_rbln.models.qwen3_5.model import Qwen3_5ForConditionalGeneration as RBLNModel
+from vllm_rbln.models.qwen3_5.modeling import (
     RBLNQwen3_5ForConditionalGeneration,
     RBLNQwen3_5MultiModalProcessor,
 )
 from vllm_rbln.utils import BufferedVisionEncoder
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
+from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
 PATCH, MERGE, TEMPORAL = 16, 2, 2
 
@@ -324,7 +326,7 @@ def test_warmup_runs_the_encoder_once_over_each_bucket(visual):
     assert encoder.call_count == 2
     # Warm-up compiles the shapes a request's image arrives in: the inputs it
     # builds match what _encoder_inputs returns for an image of that bucket.
-    for call, grid in zip(encoder.call_args_list, [[1, 8, 16], [1, 8, 8]]):
+    for call, grid in zip(encoder.call_args_list, [[1, 8, 8], [1, 8, 16]]):
         assert not call.args[4].any()
         pixels = torch.zeros(grid[1] * grid[2], 3 * TEMPORAL * PATCH * PATCH)
         request = model._encoder_inputs(model._mm_encoder, pixels, grid)
@@ -509,6 +511,87 @@ def test_video_frames_run_one_at_a_time_and_match_upstream(visual):
     assert len(embeds) == len(expected)
     for got, want in zip(embeds, expected):
         torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+
+
+def _encoder_graph_manager(visual, compile_fn=Mock):
+    """The proto model over `visual`, with patch buckets of 64 and 128, so
+    token budgets of 16 and 32, under its encoder graph manager."""
+    model = RBLNModel.__new__(RBLNModel)
+    torch.nn.Module.__init__(model)
+    model.visual = visual
+    model.has_vision = True
+    model.mm_encoder_patch_buckets = [64, 128]
+    manager = RBLNEncoderGraphManager(model, [16, 32], visual.device)
+    manager.compile(lambda encoder: compile_fn(wraps=encoder))
+    return manager
+
+
+def test_the_encoder_graph_manager_matches_upstream_for_images_and_video_frames(
+    visual,
+):
+    manager = _encoder_graph_manager(visual)
+    assert manager.token_budgets == [16, 32]
+    for key, grids in (
+        ("image", [[1, 8, 12], [1, 6, 4]]),
+        # Clips of three and two temporal patches, one encoder run each.
+        ("video", [[3, 6, 4], [2, 8, 12]]),
+    ):
+        sizes = [t * h * w for t, h, w in grids]
+        pixels = torch.randn(sum(sizes), 3 * TEMPORAL * PATCH * PATCH)
+        pixel_key = "pixel_values" if key == "image" else "pixel_values_videos"
+        with torch.inference_mode():
+            expected = visual(pixels, grid_thw=grids).split(
+                [n // (MERGE * MERGE) for n in sizes]
+            )
+            embeds = manager.execute(
+                {pixel_key: pixels, f"{key}_grid_thw": torch.tensor(grids)}
+            )
+
+        assert len(embeds) == len(expected)
+        for got, want in zip(embeds, expected):
+            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    # Each frame at the smallest bucket that holds it.
+    runs = [call.args[0].shape[0] for call in manager.encoder.call_args_list]
+    assert runs == [128, 64, 64, 64, 64, 128, 128]
+
+
+def test_the_key_mask_hides_the_rows_a_larger_frame_left(visual):
+    manager = _encoder_graph_manager(visual)
+    patch_dim = 3 * TEMPORAL * PATCH * PATCH
+    with torch.inference_mode():
+        for grid in ([1, 8, 8], [1, 6, 4]):
+            manager.execute(
+                {
+                    "pixel_values": torch.randn(grid[1] * grid[2], patch_dim),
+                    "image_grid_thw": torch.tensor([grid]),
+                }
+            )
+
+    large, small = (call.args for call in manager.encoder.call_args_list)
+    assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
+    # The key mask is staged in full; the other inputs keep the larger frame's
+    # rows past the smaller one, which the mask hides.
+    key_bias = small[-1]
+    assert (key_bias[..., :24] == 0).all() and (key_bias[..., 24:] == -30000).all()
+
+
+def test_a_frame_above_every_token_budget_is_refused(visual):
+    manager = _encoder_graph_manager(visual)
+    pixels = torch.zeros(8 * 24, 3 * TEMPORAL * PATCH * PATCH)
+
+    with pytest.raises(ValueError, match="48 output tokens exceeds .* budget, 32"):
+        manager.execute(
+            {"pixel_values": pixels, "image_grid_thw": torch.tensor([[1, 8, 24]])}
+        )
+
+
+def test_warm_up_runs_the_compiled_encoder_once_a_budget(visual):
+    manager = _encoder_graph_manager(visual)
+
+    manager.warmup()
+
+    shapes = [call.args[0].shape[0] for call in manager.encoder.call_args_list]
+    assert shapes == [64, 128]
 
 
 def test_vision_blocks_trace_as_regions_with_shared_weights(visual):

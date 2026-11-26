@@ -23,45 +23,27 @@ from vllm_rbln.patches.registry import (
     register_patch,
 )
 
+# TODO(vllm-rbln): the modules this list leaves out serve the upstream models
+# and runner features the model runner does not support yet; import each again
+# as its model or feature moves onto it.
 # ruff: noqa: F401
 from . import (
-    attention,
     axk2,
     axk3,
-    deepseek_mtp,
-    deepseek_v2,
     distributed_utils,
     dynamic_kv,
-    ec_connector_factory,
-    engine_core,
-    fp8_moe_method,
     gemma4,
     glm5_next,
-    gpt_oss,
     gpt_oss_mxfp4_config,
-    harmony,
-    kv_cache_ready,
     kv_connector_factory,
-    kv_connector_utils,
-    metrics,
-    minimax_m2,
-    minimax_m3,
-    minimax_m3_reasoning,
-    mla,
     model_arch_config,
     modelopt_mixed_config,
+    models,
     models_utils,
-    multi_connector,
     multiproc_executor,
-    muse_glimmer,
     nan_logprobs,
     oot,
-    qwen2_moe,
-    qwen3_moe,
-    qwen3_next,
     rotary_embedding,
-    sampler,
-    speculative_config,
 )
 
 __all__ = (

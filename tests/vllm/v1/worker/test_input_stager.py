@@ -22,7 +22,6 @@ from vllm.platforms import current_platform
 from vllm_rbln.v1.worker.input_stager import (
     InputLayout,
     InputStager,
-    StagedModelInputs,
 )
 
 
@@ -58,26 +57,6 @@ class TestInputLayout:
         assert layout.shape == (4, 8)
 
 
-class TestStagedModelInputs:
-    def test_as_kwargs_maps_all_fields(self):
-        a, b, c, d, e = (object() for _ in range(5))
-        staged = StagedModelInputs(
-            input_ids=a,
-            positions=b,
-            intermediate_tensors=c,
-            inputs_embeds=d,
-            token_indices=e,
-        )
-        assert staged.as_kwargs() == {
-            "input_ids": a,
-            "positions": b,
-            "intermediate_tensors": c,
-            "inputs_embeds": d,
-            "token_indices": e,
-        }
-
-
-@pytest.mark.use_device
 class TestStage:
     def test_copies_complete_pinned_host_buffers(self, monkeypatch):
         stager = _stager()
@@ -348,55 +327,3 @@ class TestHiddenStates:
         expected = torch.zeros(4, 8, 4)
         expected[:1, :2] = 9.0
         assert torch.equal(s2.hidden_states.cpu(), expected)
-
-
-@pytest.mark.use_device
-class TestMultimodalEmbeddings:
-    def test_writes_only_the_image_runs_and_pads_the_mask_as_text(self):
-        stager = _stager()
-        first = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4) + 1
-        second = torch.full((1, 4), 7.0, dtype=torch.bfloat16)
-        mask = torch.tensor([[[0], [1], [1]], [[1], [0], [0]]], dtype=torch.bfloat16)
-        staged, staged_mask = stager.stage_mm_embeds(
-            [(0, 1, first), (1, 0, second)], mask, 4, _layout()
-        )
-        expected = torch.zeros(4, 8, 4, dtype=torch.bfloat16)
-        expected[0, 1:3] = first
-        expected[1, 0] = second
-        expected_mask = torch.zeros(4, 8, 1, dtype=torch.bfloat16)
-        expected_mask[:2, :3] = mask
-        torch.testing.assert_close(staged.cpu(), expected)
-        torch.testing.assert_close(staged_mask.cpu(), expected_mask)
-
-        # A later step rewrites only its own runs; the mask hides the rest.
-        third = torch.full((1, 4), 9.0, dtype=torch.bfloat16)
-        next_embeds, next_mask = stager.stage_mm_embeds(
-            [(0, 0, third)],
-            torch.tensor([[[1], [0]]], dtype=torch.bfloat16),
-            4,
-            _layout(num_reqs=1, query_len=2),
-        )
-        assert next_embeds is staged
-        assert next_mask is staged_mask
-        expected[0, 0] = third
-        torch.testing.assert_close(next_embeds.cpu(), expected)
-        expected_mask.zero_()
-        expected_mask[0, 0] = 1
-        torch.testing.assert_close(next_mask.cpu(), expected_mask)
-
-
-@pytest.mark.use_device
-class TestPassthrough:
-    def test_intermediate_and_embeds_passed_through(self):
-        stager = _stager()
-        inter = object()
-        emb = object()
-        staged = stager.stage(
-            input_ids=_ids(2, 3),
-            positions=_ids(2, 3),
-            layout=_layout(),
-            intermediate_tensors=inter,
-            inputs_embeds=emb,
-        )
-        assert staged.intermediate_tensors is inter
-        assert staged.inputs_embeds is emb
