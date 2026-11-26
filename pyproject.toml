@@ -114,10 +114,10 @@ markers = [
 
 # FIXME(kblee): remove when axk2 support in upstream
 # `_skt_*.py` are byte-identical copies of SKT-AI/vllm's axk2 sources (see
-# vllm_rbln/patches/axk2/ORIGIN). Must stay above [tool.ruff.lint]: TOML cannot
+# vllm_rbln/models/axk2/ORIGIN). Must stay above [tool.ruff.lint]: TOML cannot
 # reopen [tool.ruff] once a subtable of it has been declared.
 [tool.ruff]
-extend-exclude = ["vllm_rbln/patches/axk2/_skt_*.py"]
+extend-exclude = ["vllm_rbln/models/axk2/_skt_*.py"]
 force-exclude = true
 
 [tool.ruff.lint]
@@ -163,12 +163,12 @@ follow_imports = "silent"
 
 # FIXME(kblee): remove when axk2 support in upstream
 # `_skt_*.py` are byte-identical copies of SKT-AI/vllm's axk2 sources (see
-# vllm_rbln/patches/axk2/ORIGIN); they are frozen, so exclude them from
+# vllm_rbln/models/axk2/ORIGIN); they are frozen, so exclude them from
 # type-checking, mirroring the [tool.ruff] extend-exclude above.
 [[tool.mypy.overrides]]
 module = [
-    "vllm_rbln.patches.axk2._skt_model",
-    "vllm_rbln.patches.axk2._skt_config",
+    "vllm_rbln.models.axk2._skt_model",
+    "vllm_rbln.models.axk2._skt_config",
 ]
 ignore_errors = true
 

@@ -16,19 +16,22 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AttentionConfig, CompilationConfig, set_current_vllm_config
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backends.mla.prefill.selector import get_mla_prefill_backend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.vllm.v1.attention.utils import make_mla_impl
 from tests.vllm.vllm_config import make_vllm_config
+from vllm_rbln.model_executor.layers.attention import RBLNMLAAttention
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadataBuilder,
 )
 from vllm_rbln.v1.attention.backends.mla.flashattn_mla import (
     RBLNFlashAttnMLABackend,
     RBLNFlashAttnMLAImpl,
+    RBLNMLAPrefillBackend,
 )
 from vllm_rbln.v1.attention.backends.mla.indexer import (
     RBLNDeepseekV32IndexerBackend,
@@ -94,6 +97,55 @@ class TestMlaBackendRegistration:
         assert (
             AttentionBackendEnum.FLASH_ATTN_MLA.get_class() is RBLNFlashAttnMLABackend
         )
+
+    def test_mla_layers_take_the_rbln_prefill_backend(self, cfg):
+        # MLAAttention builds a prefill backend whether or not it is used; the
+        # platform's default would pick a CUDA one.
+        assert get_mla_prefill_backend(cfg) is RBLNMLAPrefillBackend
+
+
+class TestRBLNMLAAttention:
+    @staticmethod
+    def _layer(kv_cache_dtype: str, use_sparse: bool) -> RBLNMLAAttention:
+        layer = RBLNMLAAttention.__new__(RBLNMLAAttention)
+        torch.nn.Module.__init__(layer)
+        layer.kv_cache_dtype = kv_cache_dtype
+        layer.use_sparse = use_sparse
+        layer.kv_lora_rank = 512
+        layer.qk_rope_head_dim = 64
+        layer.head_size = 576
+        layer.sliding_window = None
+        layer.topk_buffer_width = 2048 if use_sparse else None
+        layer.indexer = None
+        layer.non_causal_multi_token_decode = False
+        return layer
+
+    def test_an_fp8_sparse_latent_is_one_packed_uint8_row(self, cfg):
+        spec = self._layer("fp8", use_sparse=True).get_kv_cache_spec(cfg)
+        # 512 fp8 latent bytes, 128 scale bytes, 64 bf16 rope values.
+        assert (spec.head_size, spec.dtype) == (768, torch.uint8)
+        assert spec.page_size_bytes == 768 * cfg.cache_config.block_size
+        assert spec.topk_buffer_width == 2048
+
+    @pytest.mark.parametrize(
+        "kv_cache_dtype, use_sparse", [("auto", True), ("auto", False)]
+    )
+    def test_any_other_latent_keeps_upstreams_spec(
+        self, cfg, kv_cache_dtype, use_sparse
+    ):
+        spec = self._layer(kv_cache_dtype, use_sparse).get_kv_cache_spec(cfg)
+        assert (spec.head_size, spec.dtype) == (576, cfg.model_config.dtype)
+
+    def test_the_absorbed_projections_gain_a_batch_axis(self, monkeypatch):
+        def upstream(layer):
+            layer.W_UK_T = torch.nn.Parameter(torch.ones(4, 8, 16), requires_grad=False)
+            layer.W_UV = torch.nn.Parameter(torch.ones(4, 16, 8), requires_grad=False)
+
+        monkeypatch.setattr(MLAAttention, "process_weights_after_loading", upstream)
+        layer = self._layer("auto", use_sparse=True)
+        layer.process_weights_after_loading()
+        assert layer.W_UK_T.shape == (1, 4, 8, 16)
+        assert layer.W_UV.shape == (1, 4, 16, 8)
 
 
 class TestMlaVUpProj:
@@ -226,71 +278,6 @@ class TestIndexerCacheBackends:
 
     def test_scale_cache_head_size(self):
         assert RBLNDeepseekV32IndexerScaleBackend.get_supported_head_sizes() == [1]
-
-    @staticmethod
-    def _indexer_cache(model_dtype, kv_cache_dtype="fp8", indexer_kv_dtype="auto"):
-        from vllm_rbln.patches import deepseek_v2 as patch
-
-        vllm_config = SimpleNamespace(
-            attention_config=AttentionConfig(indexer_kv_dtype=indexer_kv_dtype),
-            model_config=SimpleNamespace(
-                dtype=model_dtype,
-                hf_text_config=SimpleNamespace(index_head_dim=128),
-            ),
-            cache_config=SimpleNamespace(cache_dtype=kv_cache_dtype),
-            compilation_config=CompilationConfig(),
-        )
-        with set_current_vllm_config(vllm_config):
-            cache = patch.DeepseekV32IndexerCache.__new__(patch.DeepseekV32IndexerCache)
-            patch.rbln_indexer_cache_init(
-                cache,
-                head_dim=128,
-                dtype=torch.bfloat16,
-                prefix="model.layers.0.self_attn.indexer.k_cache",
-                cache_config=vllm_config.cache_config,
-            )
-        return cache, vllm_config.compilation_config.static_forward_context
-
-    @pytest.mark.parametrize("model_dtype", [torch.bfloat16, torch.float16])
-    def test_fp8_scale_cache_is_registered_in_the_model_dtype(self, model_dtype):
-        cache, context = self._indexer_cache(model_dtype)
-        assert cache.dtype == torch.float8_e4m3fn
-        assert cache.scale_cache.dtype == model_dtype
-        assert context[cache.prefix] is cache
-        assert context[cache.scale_cache.prefix] is cache.scale_cache
-        assert (
-            cache.scale_cache.get_attn_backend() is RBLNDeepseekV32IndexerScaleBackend
-        )
-
-    def test_a_bf16_key_cache_has_no_scale_cache(self):
-        cache, _ = self._indexer_cache(torch.bfloat16, kv_cache_dtype="auto")
-        assert cache.dtype == torch.bfloat16
-        assert cache.scale_cache is None
-
-    def test_indexer_kv_dtype_fp8_under_a_bf16_kv_cache(self):
-        # The MLA latent cache stays bf16; only the indexer keys go fp8.
-        cache, context = self._indexer_cache(
-            torch.bfloat16, kv_cache_dtype="auto", indexer_kv_dtype="fp8"
-        )
-        assert cache.dtype == torch.float8_e4m3fn
-        assert cache.scale_cache.dtype == torch.bfloat16
-        assert context[cache.scale_cache.prefix] is cache.scale_cache
-
-    def test_indexer_kv_dtype_bf16_under_an_fp8_kv_cache(self):
-        cache, _ = self._indexer_cache(
-            torch.bfloat16, kv_cache_dtype="fp8", indexer_kv_dtype="bf16"
-        )
-        assert cache.dtype == torch.bfloat16
-        assert cache.scale_cache is None
-
-    @pytest.mark.parametrize("indexer_kv_dtype", ["mxfp4", "nvfp4"])
-    def test_an_indexer_kv_dtype_without_a_kernel_is_refused(self, indexer_kv_dtype):
-        with pytest.raises(ValueError, match="not supported on RBLN"):
-            self._indexer_cache(torch.bfloat16, indexer_kv_dtype=indexer_kv_dtype)
-
-    def test_a_model_dtype_without_an_indexer_kernel_is_refused(self):
-        with pytest.raises(ValueError, match="float16 or bfloat16"):
-            self._indexer_cache(torch.float32)
 
     @pytest.mark.parametrize(
         ("backend", "head_size"),

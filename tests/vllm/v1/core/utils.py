@@ -123,10 +123,8 @@ class MockKVConnector(KVConnectorBase_V1):
 
     def build_connector_meta(self, scheduler_output):
         meta = _MockKVConnectorMetadata()
-        cached = scheduler_output.scheduled_cached_reqs
-        meta.req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs] + [
-            req_id for req_id in cached.req_ids if req_id in cached.resumed_req_ids
-        ]
+        # A resumed request comes back among the new ones.
+        meta.req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs]
         return meta
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -362,7 +360,6 @@ def make_model_runner_output(
     req_ids = list(scheduler_output.num_scheduled_tokens.keys())
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[
             [sampled_token_id] if sampled_token_id is not None else [] for _ in req_ids
         ],
@@ -473,6 +470,8 @@ def make_request(
     cache_salt: str | None = None,
     lora_request: LoRARequest | None = None,
     prompt_logprobs: int | None = None,
+    prompt_logprob_start: int | None = None,
+    skip_reading_prefix_cache: bool | None = None,
     mm_features: Any = None,
     prompt_embeds: torch.Tensor | None = None,
 ) -> Request:
@@ -482,7 +481,10 @@ def make_request(
         prompt_token_ids=prompt_token_ids,
         mm_features=mm_features,
         sampling_params=SamplingParams(
-            max_tokens=max_tokens, prompt_logprobs=prompt_logprobs
+            max_tokens=max_tokens,
+            prompt_logprobs=prompt_logprobs,
+            prompt_logprob_start=prompt_logprob_start,
+            skip_reading_prefix_cache=skip_reading_prefix_cache,
         ),
         pooling_params=None,
         cache_salt=cache_salt,

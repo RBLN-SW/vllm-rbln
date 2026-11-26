@@ -17,42 +17,37 @@ from vllm_rbln.patches.registry import add_registration
 
 ARCH = "AXK2ForCausalLM"
 MODEL_TYPE = "axk2"
-MODEL_CLASS_PATH = "vllm_rbln.patches.axk2.model:AXK2ForCausalLM"
-
-
-def _upstream_has_axk2() -> bool:
-    """True once the installed vLLM ships axk2 itself."""
-    from vllm.model_executor.models import ModelRegistry
-
-    return ARCH in ModelRegistry.get_supported_archs()
 
 
 @add_registration(
     reason=(
-        "A.X K2 is vendored here until upstream vLLM ships it. Registering "
-        "through ModelRegistry keeps the architecture resolvable the way "
-        "upstream resolves every other one."
+        "A.X K2 is vendored here until upstream vLLM ships it. Registering its "
+        "config and MLA convertor through upstream's registries keeps the "
+        "architecture resolvable the way upstream resolves every other one."
     )
 )
 def register_axk2() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
-    from vllm_rbln.patches.axk2.config import AXK2Config
+    from vllm_rbln.models import SUPPORTED_MODELS
+    from vllm_rbln.models.axk2.config import AXK2Config
 
     # Once upstream registers the architecture our copy would shadow it, so fail
     # loudly to get this vendored path removed instead of silently overriding it.
-    if _upstream_has_axk2():
+    registered = ModelRegistry.models.get(ARCH)
+    if registered is not None and (
+        f"{registered.module_name}:{registered.class_name}" != SUPPORTED_MODELS[ARCH]
+    ):
         raise RuntimeError(
             "upstream vLLM now ships the axk2 architecture; delete "
-            "vllm_rbln/patches/axk2/ and this registration."
+            "vllm_rbln/models/axk2/ and this registration."
         )
 
     _CONFIG_REGISTRY[MODEL_TYPE] = AXK2Config
-    ModelRegistry.register_model(ARCH, MODEL_CLASS_PATH)
     # Upstream decides MLA-ness from a hardcoded model_type tuple; register the
     # convertor that answers for this model instead of patching the base one.
     register_mla_convertor(MODEL_TYPE)
 
 
-__all__ = ["ARCH", "MODEL_CLASS_PATH", "MODEL_TYPE"]
+__all__ = ["ARCH", "MODEL_TYPE"]
