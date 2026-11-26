@@ -16,7 +16,7 @@ A pure agent-authored change is not acceptable. Upstream vLLM states the same ru
 Run everything through `uv`. Never use the system `python3` or a bare `pip`.
 
 ```bash
-uv run --no-sync pytest tests/vllm/v1/worker/test_rbln_worker.py::<one test> -x
+uv run --no-sync pytest tests/vllm/v1/worker/test_worker.py::<one test> -x
 uvx pre-commit run --files <every file you changed>
 ```
 
@@ -50,7 +50,7 @@ Upstream's `--model-impl` selects the model path. `vllm` is the vllm model path,
 | Path         | Owns                                                                        |
 | ------------ | --------------------------------------------------------------------------- |
 | optimum      | `model_executor/models/optimum/`, `utils/optimum/`, `v1/worker/optimum_*.py`, `platform/optimum_impl.py` |
-| vllm         | `patches/`, `compilation/`, `v1/worker/rbln_*.py`, `platform/vllm_impl.py` |
+| vllm         | `models/`, `patches/`, `compilation/`, `v1/worker/` except `optimum_*`, `platform/vllm_impl.py` |
 | shared       | everything else, including `config.py`, which holds both paths' config classes |
 
 **`config.py` defines the selector; only `__init__.py` and `platform/__init__.py` branch on it.** Do not branch on the model path anywhere else. Path-specific code belongs in the module that path owns.
@@ -61,21 +61,42 @@ Upstream's `--model-impl` selects the model path. `vllm` is the vllm model path,
 - Suites carry the path: `tests/vllm/` adopts `vllm` in its conftest and scrubs `VLLM_RBLN_*`; `tests/optimum/` has no suite-level conftest, so the tests there that build an engine name `optimum` themselves. An exported `VLLM_RBLN_USE_VLLM_MODEL` therefore changes what the rest of `tests/optimum/` exercises without failing.
 - Do not select the model path inside a test to escape its suite.
 
+## The vllm model path: runner and models
+
+The model runner is shaped after upstream's Model Runner V2 (`vllm/v1/worker/gpu/`): the same module layout, class and method names, and call order. Keep it that way, so an upstream change maps onto ours by name.
+
+- Behavior that belongs to a kind of model goes in its `ModelState` (`v1/worker/model_states/`) or its speculator (`v1/worker/spec_decode/`), not in a branch of the runner.
+- A model lives in `vllm_rbln/models/<name>/model.py`: subclass upstream's class and swap in the RBLN layers after `super().__init__`. `vllm_rbln/models/` does not import `vllm_rbln/patches/`, and `model_executor/models/` holds the optimum path only.
+- Reuse upstream by inheriting from it or by borrowing its methods. When the upstream implementation is built around the GPU — CUDA graphs, device-side Triton kernels, a flat `[tokens, hidden]` layout, shapes that change every step, streams and events — write the RBLN implementation instead of bending upstream's or patching it, and keep upstream's names and interface so the two stay comparable.
+- A feature the runner does not support yet is refused in `refuse_unported`, one RBLN does not support at all in `platform/vllm_impl._validate`. Both fail at start-up with a clear error; neither silently ignores a setting.
+
+### Adding a model
+
+1. Write `vllm_rbln/models/<name>/model.py`. Subclass upstream's class and, after `super().__init__`, make the layers RBLN's. Where upstream builds a layer with no hook to swap it, reassign `__class__` to an RBLN subclass that replaces `forward` only. `models/qwen3/` swaps the attention; `models/qwen3_moe/` also swaps the MoE block. The module docstring says what is swapped and why.
+2. Add one line to `SUPPORTED_MODELS` in `vllm_rbln/models/__init__.py`. That line registers the class with upstream's `ModelRegistry` and admits the architecture in `_validate`, which refuses every architecture not listed. A draft model (MTP, EAGLE, DFlash) is listed the same way.
+3. Test it. Unit tests for what the model swaps go in `tests/vllm/models/test_<name>.py`. Add the model to `tests/vllm/compile/models.py` for the compile smoke, and to `tests/vllm/basic_correctness/` when its output is compared with HF. Both are `model_compile` lanes.
+
+Code that one model needs lives in its directory, beside `model.py`: its attention (`attention.py`), the HF config upstream does not ship yet (`config.py`), the config hook it registers in `MODELS_CONFIG_MAP`, and a `ModelState` when the default one does not fit, which the model returns from `get_model_state_cls()`. The shared directories hold what a kind of model shares, under upstream's names: `v1/worker/model_states/` (default, Mamba hybrid), `v1/attention/backends/` (flash, MLA, Mamba, GDN), and `v1/worker/spec_decode/<method>/`. A `patches/` module only registers these into upstream's registries, importing them from `models/<name>/`. A model-specific file joins a shared directory only when upstream keeps a same-named one there, as `spec_decode/gemma4/` does.
+
 ## Patching upstream vLLM
 
 `vllm_rbln/patches/` adapts upstream vLLM for RBLN. Both mechanisms live in `patches/registry.py`, both take a required `reason`, and only the vllm model path applies them. Registrations go first, then patches.
 
 Two places apply them, and each applies all of them. `register_ops()` covers every process that inherits a resolved model path. It runs before the arguments are parsed, so it cannot cover the process that resolves the path itself; `platform/vllm_impl.patch_upstream()` does, from the post-parse window of `pre_register_and_update()`.
 
-**Use upstream's own extension points first.** `@add_registration` wraps a callback that registers through a vLLM API: `base_cls.register_oot(...)`, a `PlatformEnum.OOT` entry in a kernel registry, and so on. `patches/oot.py` is the worked example. A registration survives an upstream refactor; a replaced symbol does not.
+**Avoid patches.** Most RBLN behavior now lives in code RBLN owns — the runner, the model states, the models — so most changes need no patch. Reach for the mechanisms in this order:
 
-**`@register_patch` overwrites an upstream symbol and is the last resort.** Use it only when no extension point exists, and make `reason` say what upstream cannot express — not what the replacement does. When you are unsure whether an extension point exists, ask instead of defaulting to a patch.
+1. An upstream extension point, through `@add_registration`: `base_cls.register_oot(...)`, a `PlatformEnum.OOT` entry in a kernel registry, an entry in `MODELS_CONFIG_MAP`, and so on. `patches/oot.py` is the worked example. A registration survives an upstream refactor; a replaced symbol does not.
+2. A subclass in `models/`, or an RBLN implementation in the runner (see the section above).
+3. **`@register_patch`, which overwrites an upstream symbol, as the last resort.** Make `reason` say what upstream cannot express — not what the replacement does. When you are unsure whether an extension point exists, ask instead of defaulting to a patch.
 
-These are the cases that legitimately reach a patch:
+Owning the code is the default, and a patch has to win on cost. A patch is legitimate when:
 
-- Upstream's shape cannot express an RBLN constraint, such as a KV cache that has to enter the compiled graph as an input, or a kernel RBLN does not provide.
-- An upstream module needs adapting to an RBLN interface, and replacing one method beats reimplementing the model.
+- The change is in upstream code RBLN does not own — the engine core, the scheduler base, config resolution — or needs a registration or class swap where upstream offers no hook.
+- Owning it would mean copying upstream. Reaching one inner piece means subclassing every class on the way down (the model builds the decoder layer, which builds the attention, which builds the one module to change), or the RBLN class would be an upstream copy with a few lines changed. A copy drifts from upstream without a signal; a patch replaces one symbol, and the registry raises when that symbol moves.
 - An upstream bug, or a fix that is not released yet. Cite the upstream issue and give the version that removes the need, such as `TODO(vllm>=0.26.0): delete`. A temporary patch with no removal condition becomes a permanent one.
+
+Judge the cost by the code you would write: if most of a subclass would be lines copied from upstream, patch the one symbol instead. Keep the patch to the smallest symbol that carries the change, not the class or module around it. When both routes are large, ask before writing either.
 
 The registry rules:
 
@@ -103,7 +124,6 @@ Upstream vLLM asks for eval results in the PR description. That convention does 
 ## Scope
 
 - Look for an existing utility or mechanism before writing a significant amount of new code.
-- Do not create a helper that is called once. Inline it.
 - Do not build an abstraction for a single use. Three similar lines beat a premature abstraction.
 - Do not create a module to hold a single function. A `patches/` module is the exception: it exists for its registrations, and being imported from `patches/__init__.py` is the whole contract.
 - Before adding a file, a class, or a layer of indirection, name the second caller. If there is none, put the code where the one caller already lives.

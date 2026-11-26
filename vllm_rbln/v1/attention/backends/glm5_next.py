@@ -89,27 +89,27 @@ class RBLNGlm5NextStateMetadata(RBLNFlashAttentionMetadata):
 class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
     def build(
         self,
+        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
+        fast_build: bool = False,
+        *,
         batch_pad: int,
         is_prefill: bool,
         skip_attn_masks: bool = False,
         back_pad: torch.Tensor | None = None,
-        is_prompt_sorted: bool = False,
         num_accepted: torch.Tensor | None = None,
         state_load_pos: torch.Tensor | None = None,
         mm_prefix_row_ends: torch.Tensor | None = None,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
         defer_staging: bool = False,
     ) -> RBLNFlashAttentionMetadata:
         metadata = super().build(
+            common_prefix_len,
             common_attn_metadata,
-            positions,
-            batch_pad,
-            is_prefill,
+            fast_build,
+            batch_pad=batch_pad,
+            is_prefill=is_prefill,
             skip_attn_masks=skip_attn_masks,
             back_pad=back_pad,
-            is_prompt_sorted=is_prompt_sorted,
             num_accepted=num_accepted,
             mm_prefix_row_ends=mm_prefix_row_ends,
             defer_staging=True,
@@ -130,7 +130,7 @@ class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         metadata.cache_offsets = seq_lens
         if not isinstance(self.kv_cache_spec, MambaSpec):
             if not defer_staging:
-                self.stage(metadata, group_shared)
+                self.stage(metadata)
             return metadata
         num_computed_tokens = num_computed_tokens[:num_reqs]
         seq_lens = seq_lens[:num_reqs]
@@ -155,15 +155,11 @@ class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
             store_blocks=store_blocks,
         )
         if not defer_staging:
-            self.stage(metadata, group_shared)
+            self.stage(metadata)
         return metadata
 
-    def stage(
-        self,
-        metadata: RBLNFlashAttentionMetadata,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
-        super().stage(metadata, group_shared)
+    def stage(self, metadata: RBLNFlashAttentionMetadata) -> None:
+        super().stage(metadata)
         if isinstance(metadata, RBLNGlm5NextStateMetadata):
             metadata.load_blocks = self._stage(metadata.load_blocks, "load_blocks")
             metadata.store_blocks = self._stage(metadata.store_blocks, "store_blocks")

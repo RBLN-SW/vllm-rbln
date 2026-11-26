@@ -61,11 +61,12 @@ def resolve_rank_num_blocks(num_blocks_per_rank: list[Any]) -> int | None:
 @register_patch(
     target="vllm.v1.engine.core.EngineCore._initialize_kv_caches",
     reason=(
-        "upstream offers no extension point between warm-up and Scheduler "
-        "construction, and the true block count exists only after warm-up, "
-        "when the compiled artifact reports its memory profile. Connectors "
-        "learn the cache is final only after that resize (backported "
-        "vllm-project/vllm#66574)."
+        "the true block count exists only after warm-up, when the compiled "
+        "artifact reports its memory profile. Upstream's extensible KV cache "
+        "resizes then, but `_resolve_extensible_kv_cache` turns it off on a "
+        "non-CUDA-alike platform after the platform hook, and it only "
+        "shrinks the pre-compile reservation. Connectors hear the cache is final "
+        "only after the resize (backport of vllm-project/vllm#66574)."
     ),
 )
 def patched_initialize_kv_caches(
@@ -90,6 +91,10 @@ def patched_initialize_kv_caches(
         )
     resize_to_dynamic_kv(self, vllm_config, kv_cache_config)
 
+    # TODO(vllm>0.34.0): vLLM main's `_initialize_kv_caches` notifies the
+    # connectors itself (vllm-project/vllm#66574), before this resize. On that
+    # upgrade drop upstream's call, not this one: a connector must hear it once,
+    # after the cache is final (kv_cache_ready.py refuses to import until then).
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
         self.model_executor.collective_rpc("notify_kv_cache_ready")

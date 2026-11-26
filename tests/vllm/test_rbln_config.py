@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from vllm.config.utils import hash_config
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -364,9 +365,9 @@ def test_the_model_path_keys_the_compile_cache():
     mega-cache bundle key is that each path hashes a class of its own. Handing a
     run the other path's artifact is what this prevents.
     """
-    assert RBLNConfig().compute_hash() != OptimumRBLNConfig().compute_hash()
-    optimum = OptimumRBLNConfig().compute_hash()
-    assert OptimumRBLNConfig(use_fused_sampling=True).compute_hash() == optimum
+    assert hash_config(RBLNConfig()) != hash_config(OptimumRBLNConfig())
+    optimum = hash_config(OptimumRBLNConfig())
+    assert hash_config(OptimumRBLNConfig(use_fused_sampling=True)) == optimum
 
 
 def test_only_compile_fields_change_the_hash():
@@ -375,22 +376,22 @@ def test_only_compile_fields_change_the_hash():
     A str and a list among the values, since they have to survive
     normalize_value() to reach the key at all.
     """
-    base = RBLNConfig().compute_hash()
-    assert RBLNConfig(use_custom_sampler=False).compute_hash() == base
-    assert RBLNConfig(use_fused_sampling=False).compute_hash() == base
-    assert RBLNConfig(enable_sub_block_cache=False).compute_hash() == base
-    assert RBLNConfig(sub_block_size=64).compute_hash() == base
+    base = hash_config(RBLNConfig())
+    assert hash_config(RBLNConfig(use_custom_sampler=False)) == base
+    assert hash_config(RBLNConfig(use_fused_sampling=False)) == base
+    assert hash_config(RBLNConfig(enable_sub_block_cache=False)) == base
+    assert hash_config(RBLNConfig(sub_block_size=64)) == base
     # mega_cache keys on the buckets the model resolves from this one.
     encoder_budgets = RBLNConfig(encoder_token_budgets=[256, 576])
-    assert encoder_budgets.compute_hash() == base
-    assert RBLNConfig(use_w8a8=True).compute_hash() != base
-    assert RBLNConfig(compile_dtype="float16").compute_hash() != base
-    assert RBLNConfig(decode_batch_bucket_strategy="linear").compute_hash() != base
+    assert hash_config(encoder_budgets) == base
+    assert hash_config(RBLNConfig(use_w8a8=True)) != base
+    assert hash_config(RBLNConfig(compile_dtype="float16")) != base
+    assert hash_config(RBLNConfig(decode_batch_bucket_strategy="linear")) != base
     buckets = RBLNConfig(decode_batch_bucket_manual_buckets=[1, 2, 4])
-    assert buckets.compute_hash() != base
+    assert hash_config(buckets) != base
     # Unset and True resolve to the same graph; False compiles a static one.
-    assert RBLNConfig(use_dynamic_kv_cache=True).compute_hash() == base
-    assert RBLNConfig(use_dynamic_kv_cache=False).compute_hash() != base
+    assert hash_config(RBLNConfig(use_dynamic_kv_cache=True)) == base
+    assert hash_config(RBLNConfig(use_dynamic_kv_cache=False)) != base
 
 
 # Resolving the vllm path reads the host's device now that RBLN-CA* refuses it,

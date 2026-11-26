@@ -22,9 +22,12 @@ import torch
 from vllm.config import set_current_vllm_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.worker.utils import select_common_block_size
 
 import vllm_rbln.v1.attention.backends.flash_attention as flash_attention
 from tests.vllm.v1.attention.utils import (
+    build_metadata,
     make_attention_spec,
     make_builder,
     make_common_attn_metadata,
@@ -37,6 +40,7 @@ from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
     RBLNFlashAttentionMetadataBuilder,
 )
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 
 # RBLN's flash-attention backend: the static contract, __post_init__ dtype
 # handling, registration, and the metadata builder. build() uses a small config
@@ -154,6 +158,44 @@ class TestFlashAttentionBackendStatic:
         )
 
 
+class TestKernelBlockSizes:
+    """The kernel block upstream's select_common_block_size picks from the
+    sizes the backend reports."""
+
+    @staticmethod
+    def _pick(spec) -> int:
+        return select_common_block_size(
+            spec.block_size, [RBLNFlashAttentionBackend], [spec]
+        )
+
+    @pytest.mark.parametrize("spec_cls", [SlidingWindowSpec, RBLNSlidingWindowSpec])
+    def test_a_window_that_divides_the_block_is_the_kernel_block(self, spec_cls):
+        spec = spec_cls(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float16,
+            sliding_window=16,
+        )
+        assert self._pick(spec) == 16
+
+    def test_a_window_that_does_not_divide_the_block_takes_the_block(self):
+        spec = SlidingWindowSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float16,
+            sliding_window=24,
+        )
+        assert self._pick(spec) == 32
+
+    def test_full_attention_takes_the_block(self):
+        spec = FullAttentionSpec(
+            block_size=32, num_kv_heads=1, head_size=8, dtype=torch.float16
+        )
+        assert self._pick(spec) == 32
+
+
 class TestBackendRegistration:
     def test_flash_attn_resolves_to_rbln_backend(self):
         # conformance: @register_backend wired RBLN's class into vLLM's registry
@@ -220,7 +262,8 @@ class TestBuildCommonIndices:
         # avoid a coincidental match with the indices.
         builder = make_builder(cfg)
         positions = torch.arange(20) * 10
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=2,
                 query_start_loc=[0, 3, 7],
@@ -239,10 +282,13 @@ class TestBuildCommonIndices:
         # graph the same seq_idx, but each keeps its own block table.
         group_shared: dict = {}
         builders = [make_builder(cfg), make_builder(cfg)]
+        for builder in builders:
+            builder.set_group_shared_staging(group_shared)
 
-        def step(positions, shared):
+        def step(builders, positions):
             return [
-                builder.build(
+                build_metadata(
+                    builder,
                     _cam(
                         num_reqs=2,
                         query_start_loc=[0, 1, 2],
@@ -252,24 +298,24 @@ class TestBuildCommonIndices:
                     torch.tensor(positions),
                     batch_pad=2,
                     is_prefill=False,
-                    group_shared=shared,
                 )
                 for builder, table in zip(builders, [[[1], [2]], [[3], [4]]])
             ]
 
-        mds = step([4, 7], group_shared)
+        mds = step(builders, [4, 7])
         assert mds[0].seq_lens is mds[1].seq_lens
         assert mds[0].block_tables is not mds[1].block_tables
         assert mds[1].block_tables.reshape(-1).tolist() == [3, 4]
 
         # The next step overwrites the same buffer rather than allocating one.
-        next_mds = step([5, 8], group_shared)
+        next_mds = step(builders, [5, 8])
         assert next_mds[0].seq_lens is mds[0].seq_lens
         assert mds[0].seq_lens.reshape(-1).tolist() == [5, 8]
 
-        # A caller without the dict, like a drafter, keeps its own buffer.
-        unshared = step([9, 9], None)
+        # A builder no runner attached the dict to keeps its own buffer.
+        unshared = step([make_builder(cfg), make_builder(cfg)], [9, 9])
         assert unshared[0].seq_lens is not mds[0].seq_lens
+        assert unshared[0].seq_lens is not unshared[1].seq_lens
         assert mds[0].seq_lens.reshape(-1).tolist() == [5, 8]
 
 
@@ -278,7 +324,8 @@ class TestBuildPrefillCausal:
         # Causal prefill: no attention mask is built, and block_tables is
         # flattened to 1D by taking row 0.
         builder = make_builder(cfg)  # is_causal True by default
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 4],
@@ -298,7 +345,8 @@ class TestBuildPrefillCausal:
 class TestBuildPrefillNonCausal:
     def _mask(self, config, *, positions):
         builder = make_builder(config)
-        return builder.build(
+        return build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 4],
@@ -346,7 +394,8 @@ class TestBuildDecodeCausal:
     def test_no_mask_and_padding(self, cfg):
         # Causal decode: no mask; seq_idx and block_tables padded to batch_pad.
         builder = make_builder(cfg)  # causal
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=2,
                 query_start_loc=[0, 1, 2],
@@ -368,7 +417,8 @@ class TestBuildDecodeNonCausal:
         # Decode mask: each batch row attends positions 0..seq_len; rows beyond
         # the request count stay zero.
         builder = make_builder(cfg_noncausal)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=2,
                 query_start_loc=[0, 1, 2],
@@ -398,7 +448,8 @@ class TestBuildSlidingWindowPrefill:
         # query_lens; local_block_tables is the first block; no SWA/attn mask.
         window = 4
         builder = make_builder(cfg, sliding_window=window, appends_kv=False)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 4],  # query_len 4 -> num_computed = seq_len - 4
@@ -418,7 +469,8 @@ class TestBuildSlidingWindowPrefill:
     def test_noncausal_still_sets_swa_fields(self, cfg_noncausal):
         # SWA block is independent of is_causal: chunked mask AND SWA fields set.
         builder = make_builder(cfg_noncausal, sliding_window=4, appends_kv=False)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(num_reqs=1, query_start_loc=[0, 4], seq_lens=[10], block_table=[[7]]),
             torch.arange(4),
             batch_pad=1,
@@ -431,7 +483,8 @@ class TestBuildSlidingWindowPrefill:
         # Only seq_lens[:num_reqs] feeds the SWA fields: req0 clamps to 1 while
         # req1 would clamp to 4, so the value identifies which was used.
         builder = make_builder(cfg, sliding_window=4, appends_kv=False)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 4, 6],  # query_seq_lens = [4, 2]
@@ -451,7 +504,8 @@ class TestBuildSlidingWindowDecode:
         # <= cache_seq_len, local_block_tables is the first block per row.
         window = 4
         builder = make_builder(cfg, sliding_window=window, appends_kv=False)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 1],  # query_len 1 -> num_computed = 3 - 1 = 2
@@ -484,7 +538,8 @@ class TestBuildSlidingWindowDecode:
         self, cfg, back_pad, exp_cache, exp_offset
     ):
         builder = make_builder(cfg, sliding_window=4, appends_kv=False)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 3],
@@ -508,10 +563,11 @@ class TestBuildSlidingWindowAppend:
         cam = _cam(
             num_reqs=1, query_start_loc=[0, 1], seq_lens=[7], block_table=[[5, 6]]
         )
-        args = (cam, torch.arange(10))
-        kwargs = dict(batch_pad=2, is_prefill=False)
-        swa = make_builder(cfg, sliding_window=4).build(*args, **kwargs)
-        full = make_builder(cfg).build(*args, **kwargs)
+        positions = torch.arange(10)
+        swa = build_metadata(
+            make_builder(cfg, sliding_window=4), cam, positions, 2, False
+        )
+        full = build_metadata(make_builder(cfg), cam, positions, 2, False)
 
         assert swa.swa_appends and not full.swa_appends
         for field in fields(RBLNFlashAttentionMetadata):
@@ -583,7 +639,8 @@ class TestBuildMmPrefixSlidingWindow:
 
     def test_only_row_ends_are_staged(self, cfg):
         row_ends = torch.tensor([0, 3, 3, 3, 4, 5, 6, 7])
-        md = self._builder(cfg).build(
+        md = build_metadata(
+            self._builder(cfg),
             _cam(num_reqs=1, query_start_loc=[0, 6], seq_lens=[6], block_table=[[1]]),
             torch.arange(6),
             batch_pad=1,
@@ -637,7 +694,7 @@ class TestBuildMmPrefixSlidingWindow:
         # The impl puts its scale on the configured device (the NPU in the
         # device-tensor lane); this test runs the op's CPU reference.
         impl.scale = impl.scale.cpu()
-        from vllm_rbln.model_executor.models.gemma4 import _build_mm_prefix_sliding_mask
+        from vllm_rbln.models.gemma4.model import _build_mm_prefix_sliding_mask
 
         layer = torch.nn.Module()
 
@@ -670,7 +727,8 @@ class TestBuildMmPrefixSlidingWindow:
                 pad = t.new_zeros(*t.shape[:-2], query_len - (e - s), self.DIM)
                 return torch.cat([t[..., s:e, :], pad], dim=-2)
 
-            md = builder.build(
+            md = build_metadata(
+                builder,
                 _cam(
                     num_reqs=1,
                     query_start_loc=[0, e - s],
@@ -750,7 +808,8 @@ class TestBuildMmPrefixSlidingWindow:
             assert torch.allclose(a, b, atol=1e-6)
 
     def test_a_full_attention_group_builds_no_mask(self, cfg):
-        md = make_builder(cfg).build(
+        md = build_metadata(
+            make_builder(cfg),
             _cam(num_reqs=1, query_start_loc=[0, 4], seq_lens=[4], block_table=[[1]]),
             torch.arange(4),
             batch_pad=1,
@@ -765,7 +824,8 @@ class TestBuildOutputAssembly:
     def test_is_prefill_reflected(self, cfg, is_prefill):
         # build() passes is_prefill straight through onto the metadata.
         builder = make_builder(cfg)
-        md = builder.build(
+        md = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, 1],
@@ -813,7 +873,8 @@ class TestStage:
         copy_tensor = Mock(wraps=builder._stage)
         monkeypatch.setattr(builder, "_stage", copy_tensor)
         query_len = 2 if is_prefill else 1
-        metadata = builder.build(
+        metadata = build_metadata(
+            builder,
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, query_len],
@@ -884,7 +945,8 @@ class TestStage:
         builder = make_builder(cfg)
 
         def run(offset):
-            return builder.build(
+            return build_metadata(
+                builder,
                 _cam(
                     num_reqs=1,
                     query_start_loc=[0, 4],
@@ -1140,7 +1202,7 @@ class TestForwardSlidingWindow:
             swa_appends=True,
             mm_prefix_row_ends=torch.tensor([0]),
         )
-        from vllm_rbln.model_executor.models.gemma4 import _build_mm_prefix_sliding_mask
+        from vllm_rbln.models.gemma4.model import _build_mm_prefix_sliding_mask
 
         model_mask = (
             _build_mm_prefix_sliding_mask(
@@ -1201,7 +1263,8 @@ class TestForwardFullAttention:
     def _forward(self, config, monkeypatch, ops, name, is_prefill):
         impl = make_impl(config)
         query_len = 2 if is_prefill else 1
-        md = make_builder(config).build(
+        md = build_metadata(
+            make_builder(config),
             _cam(
                 num_reqs=1,
                 query_start_loc=[0, query_len],
