@@ -133,8 +133,8 @@ set the router's token processing block size to the sub-block size:
    * `RBLNScheduler.update_from_output`: Calls `super().update_from_output()`
      (updates `num_computed_tokens`, `free()`s finished requests),
      then `do_pending_indexing` and releases source-block refs from copy ops.
-* `vllm_rbln.v1.worker.rbln_model_runner`
-   * `_process_kv_cache_copy_ops`: Copies KV data between blocks before the forward pass.
+* `vllm_rbln.v1.worker.model_runner`
+   * `RBLNModelRunner.update_requests`: Copies KV data between blocks before the forward pass.
 
 ## How it works
 

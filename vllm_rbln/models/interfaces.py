@@ -1,0 +1,88 @@
+# Copyright 2026 Rebellions Inc. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at:
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Model capabilities the RBLN vLLM path needs beyond upstream's interfaces."""
+
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
+
+import torch
+from torch import nn
+from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
+from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+from vllm_rbln.utils import EncoderInput
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+def supports_rbln_multimodal_embeddings(model: object) -> bool:
+    # Scheduling needs the same opt-in before the draft is instantiated.
+    model_cls = model if isinstance(model, type) else type(model)
+    opted_in = getattr(model_cls, "supports_rbln_multimodal_embeddings", False) is True
+    return opted_in and supports_multimodal_embeddings(model_cls)
+
+
+@runtime_checkable
+class SupportsRBLNEncoderGraph(Protocol):
+    """A vision encoder that `RBLNEncoderGraphManager` runs: compiled once per
+    token budget, one image or video frame a run, its inputs staged into the
+    padded buffers of the smallest budget that holds the frame.
+
+    The first two methods are upstream's `SupportsEncoderCudaGraph` ones, so a
+    model inherits upstream's. The others stand in for its capture and replay
+    methods: a CUDA graph packs several items a replay and falls back to eager,
+    neither of which a compiled RBLN encoder can do. The names differ from
+    upstream's, so an inherited CUDA method is never taken for an RBLN one.
+    """
+
+    supports_rbln_encoder_graph: ClassVar[Literal[True]] = True
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]: ...
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]: ...
+
+    @classmethod
+    def get_rbln_encoder_token_budgets(cls, vllm_config: "VllmConfig") -> list[int]:
+        """The output tokens of one encoder run the encoder compiles a graph
+        each for; empty when the model takes no image or video. A function of
+        config alone: the frontend bounds an mm prefix LM's ranges by the
+        largest."""
+        ...
+
+    def get_rbln_encoder_module(self) -> nn.Module:
+        """The encoder to compile, taking the input specs' tensors in order."""
+        ...
+
+    def get_rbln_encoder_input_specs(self, token_budget: int) -> list[EncoderInput]:
+        """The encoder's inputs at `token_budget`, each padded with its `pad`
+        past a frame's rows along its `axis`."""
+        ...
+
+    def prepare_rbln_encoder_replay_buffers(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[list[torch.Tensor]]:
+        """One item's encoder runs, in order: each the input specs' tensors at
+        the run's rows, which the first input carries along its spec's axis."""
+        ...
+
+
+__all__ = [
+    "SupportsRBLNEncoderGraph",
+    "supports_rbln_multimodal_embeddings",
+]
