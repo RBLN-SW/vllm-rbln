@@ -287,6 +287,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
             f"method={spec.method!r}, "
             f"num_speculative_tokens={spec.num_speculative_tokens}."
         )
+    if (
+        spec is not None
+        and getattr(model_config.hf_text_config, "model_type", None)
+        == "qwen3_5_moe_text"
+    ):
+        # The MTP verify step's first token parts from the plain decode on the
+        # MoE models (the dense ones agree); not validated yet.
+        raise ValueError(
+            "Speculative decoding on the Qwen3.5 MoE models is not supported on "
+            "the RBLN vLLM path yet; run them without --speculative-config."
+        )
 
     # Upstream turns chunked prefill off for an engine without a KV cache, such
     # as an encoder-only instance, then validates the config again in EngineCore.
