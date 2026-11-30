@@ -1556,14 +1556,14 @@ wheels = [
 
 [[package]]
 name = "nixl-rbln"
-version = "0.12.1.dev19+gc59a59dfe"
+version = "0.13.0.dev0"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "nixl" },
     { name = "rebel-compiler" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/nixl-rbln/0.12.1.dev19+gc59a59dfe/nixl_rbln-0.12.1.dev19+gc59a59dfe-py3-none-manylinux_2_34_x86_64.whl", hash = "md5:8d71ff20812dfa4e5e425a1e2bb82632" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/nixl-rbln/0.13.0.dev0/nixl_rbln-0.13.0.dev0-py3-none-manylinux_2_34_x86_64.whl", hash = "md5:95588400d11196195531af68fe643bed" },
 ]
 
 [[package]]
@@ -3266,7 +3266,7 @@ requires-dist = [
     { name = "fire", marker = "extra == 'dev'" },
     { name = "huggingface-hub", marker = "extra == 'dev'" },
     { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
-    { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1.dev19,<0.12.2" },
+    { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "numba", specifier = "==0.65.0" },
     { name = "optimum-rbln", specifier = ">=0.13.0.dev0,<0.13.1", index = "https://pypi.org/simple/" },
     { name = "packaging", marker = "extra == 'dev'" },

@@ -78,7 +78,7 @@ runtime = [
     "rebel-compiler>=0.12.1.dev1073,<0.12.2",
 ]
 kv_connectors = [
-    "nixl-rbln>=0.12.1.dev19,<0.12.2",
+    "nixl-rbln>=0.13.0.dev0,<0.13.1",
     "lmcache-rbln>=0.13.0.dev0,<0.13.1",
 ]
 
