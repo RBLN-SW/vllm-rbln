@@ -21,31 +21,20 @@ import pytest
 import torch
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector import (
-    _DTYPE_SIZES,
     ECNixlMetadata,
     RblnECNixlConnectorWorker,
-    _dtype_size,
+    _allocate_transfer_buffer,
 )
 
 
-def test_dtype_size_known_dtypes():
-    assert _dtype_size("torch.float16") == 2
-    assert _dtype_size("torch.bfloat16") == 2
-    assert _dtype_size("torch.float32") == 4
-    assert _dtype_size("torch.int64") == 8
-    assert _dtype_size("torch.int32") == 4
-
-
-def test_dtype_size_covers_registered_table():
-    # Keep _DTYPE_SIZES and _dtype_size in lockstep — if a new dtype is
-    # added to the table, this test forces the lookup to stay wired up.
-    for dtype_str, expected in _DTYPE_SIZES.items():
-        assert _dtype_size(dtype_str) == expected
-
-
-def test_dtype_size_unknown_raises():
+def test_allocate_transfer_buffer_rejects_unsupported_dtype():
     with pytest.raises(ValueError, match="Unsupported dtype"):
-        _dtype_size("torch.float64")
+        _allocate_transfer_buffer(8, "torch.float64")
+
+
+def test_allocate_transfer_buffer_rejects_partial_element():
+    with pytest.raises(ValueError, match="Invalid transfer size"):
+        _allocate_transfer_buffer(9, "torch.float32")
 
 
 class _FakeNixlAgent:
@@ -135,20 +124,31 @@ def _consumer(agent):
     return w
 
 
-def test_pull_delivers_the_cached_tensor_as_is():
+@pytest.mark.parametrize(
+    "dtype, values",
+    [
+        (torch.float16, [0.5, -0.0, 2.0, 3.0]),
+        (torch.bfloat16, [0.5, -0.0, 65536.0, 1e-8]),
+        (torch.float32, [0.5, -0.0, 65536.0, 1e-8]),
+        (torch.int32, [0, -1, 2**24 + 1, 3]),
+        (torch.int64, [0, -1, 2**53 + 1, 3]),
+    ],
+)
+def test_pull_delivers_the_cached_tensor_as_is(dtype, values):
     # The runner caches one tensor per mm_hash; the consumer must find the
     # same tensor (shape, dtype, values) in its encoder cache, not a wrapper.
     agent = _FakeNixlAgent()
     producer, consumer = _producer(agent), _consumer(agent)
-    embeds = torch.arange(12, dtype=torch.float16).reshape(3, 4)
+    embeds = torch.tensor(values, dtype=dtype).reshape(2, 2)
 
     producer.save_caches({"img": embeds}, "img")
 
     (pushed,) = producer._push_sock.messages
     meta = msgspec.msgpack.Decoder(ECNixlMetadata).decode(pushed)
     assert meta.mm_hash == "img"
-    assert meta.tensor.shape == [3, 4]
-    assert meta.tensor.dtype_str == "torch.float16"
+    assert meta.tensor.shape == [2, 2]
+    assert meta.tensor.dtype_str == str(dtype)
+    assert meta.tensor.nbytes == embeds.numel() * embeds.element_size()
 
     consumer._incoming_metadata.put(meta)
     assert consumer._process_pending_metadata() == {"img"}
@@ -157,4 +157,7 @@ def test_pull_delivers_the_cached_tensor_as_is():
     consumer._wait_for_pulls(encoder_cache)
 
     assert not consumer._pending_loads
-    assert torch.equal(encoder_cache["img"], embeds)
+    received = encoder_cache["img"]
+    assert received.dtype == embeds.dtype
+    assert received.shape == embeds.shape
+    assert torch.equal(received.view(torch.uint8), embeds.view(torch.uint8))
