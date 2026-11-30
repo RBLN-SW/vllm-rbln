@@ -106,10 +106,11 @@ class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         context_lens = seq_lens - valid_lens
         block_table = m.block_table_tensor[:num_reqs].long()
         block_size = self.kv_cache_spec.block_size
+        kernel_blocks = self.cache_config.block_size // block_size
 
         def block_of(num_tokens: torch.Tensor) -> torch.Tensor:
             column = ((num_tokens - 1).clamp(min=0) // block_size).long()
-            return block_table.gather(1, column[:, None])[:, 0]
+            return block_table.gather(1, column[:, None])[:, 0] // kernel_blocks
 
         batch = 1 if is_prefill else batch_pad
 

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import set_current_vllm_config
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.v1.attention.backends.inkling import (
@@ -35,6 +35,7 @@ BLOCK = 256
 @pytest.fixture
 def builder():
     vllm_config = make_vllm_config(
+        block_size=BLOCK,
         max_model_len=4 * BLOCK,
         max_num_batched_tokens=128,
         max_num_seqs=4,
@@ -121,3 +122,38 @@ def test_prefill_chunk_entering_a_block_loads_the_previous_one(builder):
     assert rows["conv_load_blocks"] == [6]
     assert rows["conv_store_blocks"] == [7]
     assert rows["has_initial_state"] == [1]
+
+
+def test_sliding_window_rings_sit_in_kv_cache_blocks():
+    # A sliding-window group reads its table in window-sized kernel blocks,
+    # two a KV cache block here, but a ring is one per KV cache block.
+    window = BLOCK // 2
+    vllm_config = make_vllm_config(
+        block_size=BLOCK,
+        max_model_len=4 * BLOCK,
+        max_num_batched_tokens=128,
+        max_num_seqs=4,
+        additional_config={"prefill_chunk_size": [128]},
+    )
+    spec = SlidingWindowSpec(
+        block_size=window,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=window,
+    )
+    with set_current_vllm_config(vllm_config):
+        swa = RBLNInklingAttentionMetadataBuilder(
+            spec, ["model.layers.0.attn"], vllm_config, torch.device("cpu")
+        )
+    # KV cache blocks 3 and 7 are kernel blocks 6, 7 and 14, 15. Row 0's token
+    # starts the second half of block 7; row 1's starts block 7.
+    md = swa.build(
+        _common([1, 1], [BLOCK + window + 1, BLOCK + 1], [[6, 7, 14, 15]] * 2),
+        torch.tensor([BLOCK + window, BLOCK]),
+        batch_pad=2,
+        is_prefill=False,
+    )
+    rows = _conv_rows(md)
+    assert rows["conv_load_blocks"] == [7, 3]
+    assert rows["conv_store_blocks"] == [7, 7]
