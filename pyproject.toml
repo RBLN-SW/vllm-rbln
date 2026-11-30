@@ -79,7 +79,7 @@ runtime = [
 ]
 kv_connectors = [
     "nixl-rbln>=0.12.1rc1,<0.12.2",
-    "lmcache-rbln>=0.12.1.dev44,<0.12.2",
+    "lmcache-rbln>=0.12.1rc1,<0.12.2",
 ]
 
 

@@ -1264,16 +1264,17 @@ wheels = [
 
 [[package]]
 name = "lmcache-rbln"
-version = "0.12.1.dev44+g7470739"
+version = "0.12.1rc1"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "lmcache" },
+    { name = "prometheus-client" },
     { name = "rebel-compiler" },
     { name = "torch" },
     { name = "torch-rbln" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/lmcache-rbln/0.12.1.dev44+g7470739/lmcache_rbln-0.12.1.dev44+g7470739-py3-none-any.whl", hash = "md5:3127cb9327e52892600808bcdd7f91d0" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/lmcache-rbln/0.12.1rc1/lmcache_rbln-0.12.1rc1-py3-none-any.whl", hash = "md5:5fccc075003091504a17a248310d32ab" },
 ]
 
 [[package]]
@@ -3264,7 +3265,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=4.0.0" },
     { name = "fire", marker = "extra == 'dev'" },
     { name = "huggingface-hub", marker = "extra == 'dev'" },
-    { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1.dev44,<0.12.2" },
+    { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1rc1,<0.12.2" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1rc1,<0.12.2" },
     { name = "numba", specifier = "==0.65.0" },
     { name = "optimum-rbln", specifier = ">=0.12.1rc1,<0.12.2", index = "https://pypi.org/simple/" },
