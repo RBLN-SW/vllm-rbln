@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import dataclasses
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
@@ -366,6 +367,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_allocations: dict[tuple, str] = {}
         # Layers a sub-block hit copies as whole blocks, not just the hit rows.
         self.kv_cache_whole_block_copy: set[str] = set()
+        # TEMP (head-inner experiment): layer -> RSD shards R of a cache whose
+        # blocks hold [2, R, S, H / R, D] bytes under the declared [2, H, 1, S, D].
+        self.kv_cache_head_inner: dict[str, int] = {}
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -3670,6 +3674,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             if drafter_shares_kv
             and info.view_shape != tuple(self.kv_cache_bases[info.base_index].shape)
         }
+        self.kv_cache_head_inner = self._kv_cache_head_inner_layers(kv_cache_config)
         if dynamic_kv_enabled(self.vllm_config) and self.kv_cache_bases:
             # With shared bases these are the graph inputs and the per-layer
             # views are built inside the graph.
@@ -4414,6 +4419,41 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 srcs.append(kv_cache.select(axis, block_copy.src_block_id))
         torch._foreach_copy_(dsts, srcs)
 
+    def _kv_cache_head_inner_layers(
+        self, kv_cache_config: KVCacheConfig
+    ) -> dict[str, int]:
+        """TEMP (head-inner experiment): the layers whose cache blocks
+        rebel-compiler keeps head-inner, each with its RSD shard count R.
+
+        With RBLN_TMP_SWA_HEAD_INNER=1 every head-TP sliding-window call keeps a
+        block of its cache as [2, R, S, H / R, D] (each node's H / R heads of a
+        token in one row) under the declared [2, H, 1, S, D]. A full-attention
+        layer with H == R holds the same bytes either way (one head per node),
+        so it is listed too; one with H > R stays head-outer. The runner reads
+        a block in that order wherever it touches rows (the sub-block copies).
+        """
+        if os.environ.get("RBLN_TMP_SWA_HEAD_INNER", "0") != "1":
+            return {}
+        shards = 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
+        layers: dict[str, int] = {}
+        for group in kv_cache_config.kv_cache_groups:
+            spec = group.kv_cache_spec
+            if not isinstance(spec, AttentionSpec) or self.model_config.use_mla:
+                continue
+            heads = spec.num_kv_heads
+            if heads % shards != 0:
+                continue
+            if isinstance(spec, SlidingWindowSpec) or heads == shards:
+                for name in group.layer_names:
+                    layers[name] = shards
+        if layers:
+            logger.info(
+                "[head-inner] %d KV cache layer(s) read as [2, R, S, H/R, D], R=%d",
+                len(layers),
+                shards,
+            )
+        return layers
+
     def _process_kv_cache_copy_ops(
         self,
         copy_ops: list[KVCacheCopyOp],
@@ -4464,6 +4504,20 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         if layer_name in self.kv_cache_whole_block_copy
                         else slice(nt)
                     )
+                    shards = self.kv_cache_head_inner.get(layer_name)
+                    if shards is not None and rows != slice(None):
+                        # The block's bytes are [2, R, S, H / R, D]: a token row
+                        # is each node's heads together, not one row per head.
+                        def rows_of(block: torch.Tensor) -> torch.Tensor:
+                            kv, heads, one, size, dim = block.shape
+                            assert one == 1 and block.is_contiguous(), block.shape
+                            return block.view(
+                                kv, shards, size, heads // shards, dim
+                            )[:, :, rows]
+
+                        dsts.append(rows_of(kv_cache.select(axis, dst)))
+                        srcs.append(rows_of(kv_cache.select(axis, src)))
+                        continue
                     dsts.append(kv_cache.select(axis, dst)[..., rows, :])
                     srcs.append(kv_cache.select(axis, src)[..., rows, :])
         torch._foreach_copy_(dsts, srcs)
