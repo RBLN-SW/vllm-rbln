@@ -1264,7 +1264,7 @@ wheels = [
 
 [[package]]
 name = "lmcache-rbln"
-version = "0.13.0.dev0"
+version = "0.13.0.dev1+gbaa4e5b"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "lmcache" },
@@ -1274,7 +1274,7 @@ dependencies = [
     { name = "torch-rbln" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/lmcache-rbln/0.13.0.dev0/lmcache_rbln-0.13.0.dev0-py3-none-any.whl", hash = "md5:fe71c908e5fbc2c3c33e7413a2f92f27" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/lmcache-rbln/0.13.0.dev1+gbaa4e5b/lmcache_rbln-0.13.0.dev1+gbaa4e5b-py3-none-any.whl", hash = "md5:d52dabda55daa3da73499376fa9f8ef8" },
 ]
 
 [[package]]
@@ -1556,14 +1556,14 @@ wheels = [
 
 [[package]]
 name = "nixl-rbln"
-version = "0.13.0.dev0"
+version = "0.13.0.dev1+g52dc93463"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "nixl" },
     { name = "rebel-compiler" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/nixl-rbln/0.13.0.dev0/nixl_rbln-0.13.0.dev0-py3-none-manylinux_2_34_x86_64.whl", hash = "md5:95588400d11196195531af68fe643bed" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/nixl-rbln/0.13.0.dev1+g52dc93463/nixl_rbln-0.13.0.dev1+g52dc93463-py3-none-manylinux_2_34_x86_64.whl", hash = "md5:ae11e67cfaa0c81774a85d4f8982215a" },
 ]
 
 [[package]]
@@ -2415,7 +2415,7 @@ wheels = [
 
 [[package]]
 name = "rebel-compiler"
-version = "0.12.1.dev1073+g927797c2.prod"
+version = "0.13.0.dev0"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "attrs" },
@@ -2434,10 +2434,10 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1073+g927797c2.prod/rebel_compiler-0.12.1.dev1073+g927797c2.prod-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:667d5be69fdd9242d59070b78136f9cf" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1073+g927797c2.prod/rebel_compiler-0.12.1.dev1073+g927797c2.prod-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:f3a550935fd46c868817e69f9e3d0ea9" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1073+g927797c2.prod/rebel_compiler-0.12.1.dev1073+g927797c2.prod-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:626ce7691d22485d9e82cd2b1d949372" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1073+g927797c2.prod/rebel_compiler-0.12.1.dev1073+g927797c2.prod-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:77b7016c6fef3ca03fffcedadee65166" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev0/rebel_compiler-0.13.0.dev0-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:a5c02103bbc54b7ff779af74533e72b9" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev0/rebel_compiler-0.13.0.dev0-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:5c40b23fcf9cda1d1a648742314667e0" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev0/rebel_compiler-0.13.0.dev0-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:1d595493eccfd410091e1e9cdcb25c16" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev0/rebel_compiler-0.13.0.dev0-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:b377b720dd7eb403eb258194e591de0f" },
 ]
 
 [[package]]
@@ -2908,16 +2908,16 @@ wheels = [
 
 [[package]]
 name = "torch-rbln"
-version = "0.12.1a2.dev16+gbe6227980"
+version = "0.13.0.dev2+gfb51ae07f"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "torch" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a2.dev16+gbe6227980/torch_rbln-0.12.1a2.dev16+gbe6227980-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:a41f04560b3d5432bc47f2bef2170704" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a2.dev16+gbe6227980/torch_rbln-0.12.1a2.dev16+gbe6227980-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:fa101e97a529a53f990d2c9b958a8880" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a2.dev16+gbe6227980/torch_rbln-0.12.1a2.dev16+gbe6227980-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:f2c1bebbddf80d822f5309900c1479d2" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a2.dev16+gbe6227980/torch_rbln-0.12.1a2.dev16+gbe6227980-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:2e16bf53ef18686272162d3a34c1c226" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.13.0.dev2+gfb51ae07f/torch_rbln-0.13.0.dev2+gfb51ae07f-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:ad3128021a94ed595b16fd96e0c1011d" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.13.0.dev2+gfb51ae07f/torch_rbln-0.13.0.dev2+gfb51ae07f-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:f92568b9c0687d855b41defd3abf690a" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.13.0.dev2+gfb51ae07f/torch_rbln-0.13.0.dev2+gfb51ae07f-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:0b948b6560785cdf64cd0e9392d79f1e" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.13.0.dev2+gfb51ae07f/torch_rbln-0.13.0.dev2+gfb51ae07f-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:abfbbb4fb3ff2250246f0d824c922d16" },
 ]
 
 [[package]]
@@ -3278,13 +3278,13 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'test'" },
     { name = "pyyaml" },
     { name = "qwen-vl-utils", marker = "extra == 'examples'" },
-    { name = "rebel-compiler", marker = "extra == 'runtime'", specifier = ">=0.12.1.dev1073,<0.12.2" },
+    { name = "rebel-compiler", marker = "extra == 'runtime'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "setuptools", specifier = ">=64" },
     { name = "setuptools-scm", specifier = ">=8" },
     { name = "setuptools-scm", marker = "extra == 'build'" },
     { name = "simphile", marker = "extra == 'dev'" },
     { name = "torch", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torch-rbln", marker = "platform_machine == 'x86_64'", specifier = ">=0.12.1a1,<0.12.2" },
+    { name = "torch-rbln", marker = "platform_machine == 'x86_64'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "torchaudio", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchcodec", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", index = "https://download.pytorch.org/whl/cpu" },
