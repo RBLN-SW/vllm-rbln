@@ -24,11 +24,15 @@ import types
 
 import torch
 
+from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
     MultimodalHybridAttentionStateManager,
 )
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
     RBLNOptimumGemma3ForConditionalGeneration as Gemma3,
+)
+from vllm_rbln.model_executor.models.optimum.gemma4 import (
+    RBLNOptimumGemma4ForConditionalGeneration as Gemma4,
 )
 
 
@@ -139,3 +143,72 @@ def test_forward_decode_wires_state_by_running_order():
     table = obj.attention_manager.table
     assert torch.equal(table["B"].attention_mask, torch.tensor([[1, 1, 1, 1, 0, 0]]))
     assert torch.equal(table["A"].attention_mask, torch.tensor([[1, 1, 0, 0, 1, 0]]))
+
+
+def test_gemma4_video_frames_and_image_reach_prefill_in_prompt_order():
+    obj = Gemma4.__new__(Gemma4)
+    obj.attention_manager = MultimodalHybridAttentionStateManager()
+    passed = {}
+
+    def encode(pixel_values, pixel_position_ids):
+        assert pixel_values.shape[1] == 4
+        valid = (pixel_position_ids != -1).any(dim=-1)
+        return pixel_values[valid]
+
+    def prefill(**kwargs):
+        passed.update(kwargs)
+        return types.SimpleNamespace(
+            logits=None, padded_cache_lengths=0, attention_mask=None
+        )
+
+    obj.model = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            image_token_id=6,
+            video_token_id=8,
+            vision_config=types.SimpleNamespace(pooling_kernel_size=1),
+        ),
+        rbln_config=types.SimpleNamespace(
+            vision_tower=types.SimpleNamespace(max_soft_tokens=[4])
+        ),
+        vocab_size=8,
+        get_input_embeddings=lambda: torch.nn.Embedding.from_pretrained(
+            torch.arange(8, dtype=torch.float32).unsqueeze(1)
+        ),
+        get_image_features=encode,
+        language_model=types.SimpleNamespace(prefill_decoder=prefill),
+    )
+    items = obj.embed_multimodal(
+        pixel_values_videos=torch.tensor(
+            [[[10.0], [11.0]], [[12.0], [99.0]], [[13.0], [14.0]]]
+        ),
+        pixel_position_ids_videos=torch.tensor(
+            [[[0, 0], [1, 0]], [[0, 0], [-1, -1]], [[0, 0], [1, 0]]]
+        ),
+        video_frame_counts=torch.tensor([2, 1]),
+        pixel_values=torch.tensor([[[15.0], [99.0], [99.0], [99.0]]]),
+        pixel_position_ids=torch.tensor([[[0, 0], [-1, -1], [-1, -1], [-1, -1]]]),
+    )
+    assert [item.squeeze(-1).tolist() for item in items] == [
+        [10, 11, 12],
+        [13, 14],
+        [15],
+    ]
+
+    tokens = torch.tensor([[1, 8, 8, 2, 8, 3, 8, 8, 4, 6, 5]])
+    model_input = ModelInputForRBLN(
+        input_tokens=tokens,
+        input_positions=torch.arange(tokens.shape[1], dtype=torch.int32).unsqueeze(0),
+        block_tables=torch.tensor([0], dtype=torch.int16),
+        running_requests_ids=["A"],
+        padded_batch_size=1,
+        batch_rows=slice(0, 1),
+        is_prompt=True,
+        mm_embeds=items,
+        is_mm_embed=(tokens == 8) | (tokens == 6),
+        cache_slot_ids=torch.tensor([0], dtype=torch.int16),
+    )
+    obj.forward(obj.build_prefill_forward_inputs(model_input))
+    assert passed["token_type_ids"].tolist() == [[0, 2, 2, 0, 2, 0, 2, 2, 0, 1, 0]]
+    assert passed["inputs_embeds"].squeeze(-1).tolist() == [
+        [1, 10, 11, 2, 12, 3, 13, 14, 4, 15, 5]
+    ]
