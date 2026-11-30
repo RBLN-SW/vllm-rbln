@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_rbln.v1.sample import rbln_rejection_sampler as module
 from vllm_rbln.v1.sample.ops.top_k_top_p import (
@@ -29,9 +32,12 @@ from vllm_rbln.v1.sample.ops.top_k_top_p import (
 from vllm_rbln.v1.sample.rbln_rejection_sampler import (
     GREEDY_TEMPERATURE,
     PLACEHOLDER_TOKEN_ID,
+    RBLNRejectionSampler,
     RBLNRejectionSamplerImpl,
 )
+from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 
+from .utils import VOCAB_SIZE as LARGE_VOCAB_SIZE
 from .utils import build_input_batch
 
 DEVICE = torch.device("cpu")
@@ -75,7 +81,7 @@ def make_sampling_metadata(
 def impl(monkeypatch, request) -> RBLNRejectionSamplerImpl:
     compiled = getattr(request, "param", False)
     if not compiled:
-        monkeypatch.setattr(module, "compile", lambda target, **kwargs: target)
+        monkeypatch.setattr(module, "compile_sampler", lambda target, _: target)
     return RBLNRejectionSamplerImpl(
         compile_context=None if compiled else Mock(),
         num_spec_tokens=NUM_SPEC_TOKENS,
@@ -354,6 +360,34 @@ def test_greedy_rejection_preserves_small_logit_differences(impl):
     assert output.cpu().tolist() == [[5, -1, -1], [3, 4, -1]]
 
 
+def test_greedy_rejection_uses_penalized_logits(impl, monkeypatch):
+    penalty = SimpleNamespace(cidx=torch.zeros(6, 1), lanes=torch.zeros(6, 1))
+    penalized = torch.zeros(6, 256, dtype=torch.bfloat16)
+    penalized[torch.arange(6), torch.tensor([5, 7, 3, 0, 2, 4])] = 1e-4
+    apply_penalty = Mock(return_value=penalized)
+    monkeypatch.setattr(module, "apply_fused_penalty", apply_penalty)
+
+    output = impl.rejection_sample(
+        draft_token_ids=torch.tensor([0, 7, 3], dtype=torch.int32),
+        num_draft_tokens=[2, 1],
+        max_spec_len=2,
+        cu_num_draft_tokens=torch.tensor([2, 3], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=torch.zeros(3, 256, dtype=torch.bfloat16),
+        bonus_token_ids=None,
+        bonus_logits=torch.zeros(2, 256, dtype=torch.bfloat16),
+        sampling_metadata=make_sampling_metadata(
+            temperature=None, all_greedy=True, all_random=False
+        ),
+        penalty=penalty,
+    )
+
+    apply_penalty.assert_called_once()
+    assert apply_penalty.call_args.args[1] is penalty.cidx
+    assert apply_penalty.call_args.args[2] is penalty.lanes
+    assert output.tolist() == [[5, -1, -1], [3, 4, -1]]
+
+
 def make_target_probs(argmax_token_ids: list[int]) -> torch.Tensor:
     """One row per draft position, peaked at the given token but far from
     one-hot: the argmax holds 0.4 of the mass and the rest is spread evenly."""
@@ -549,6 +583,69 @@ def test_random_step_draws_the_bonus_token_in_the_graph(impl):
     assert drawn == {2, 5}
 
 
+@pytest.mark.use_device
+@pytest.mark.parametrize(
+    "method",
+    [
+        {"rejection_sample_method": "standard"},
+        {
+            "rejection_sample_method": "synthetic",
+            "synthetic_acceptance_rates": [1.0] * NUM_SPEC_TOKENS,
+        },
+    ],
+    ids=["standard", "synthetic"],
+)
+# 0.01 is sharp enough that a random draw always lands on the argmax.
+@pytest.mark.parametrize("temperature", [0.0, 0.01], ids=["greedy", "random"])
+def test_fused_penalties_follow_the_drafts(method, temperature):
+    """The graph penalizes each row for the drafts it follows."""
+    device = current_platform.device_type
+    params = [
+        SamplingParams(temperature=temperature, repetition_penalty=1.3),
+        SamplingParams(temperature=temperature, frequency_penalty=2.0),
+    ]
+    batch = build_input_batch(
+        [(str(i), p) for i, p in enumerate(params)],
+        device=device,
+        prompt_token_ids=[11, 4000, 9000],
+        output_token_ids=[4000, 77],
+    )
+    drafts = [[555, 600], [800]]
+    for spec_token_ids, ids in zip(batch.spec_token_ids, drafts):
+        spec_token_ids.extend(ids)
+    # Per row: the argmax, then the token left once it is penalized.
+    rows = [(4000, 555), (555, 600), (4000, 800), (600, 700), (800, 900)]
+    logits = torch.full((len(rows), LARGE_VOCAB_SIZE), -2.0)
+    for row, (first, second) in enumerate(rows):
+        logits[row, first] = 5.0
+        logits[row, second] = 4.5
+    metadata = SpecDecodeMetadata.make_dummy(drafts, torch.device(device))
+    metadata.target_logits_indices = torch.arange(3, device=device)
+    metadata.bonus_logits_indices = torch.arange(3, 5, device=device)
+
+    sampler = RBLNRejectionSampler(
+        RBLNSampler(fused_sampling=True),
+        spec_config=SimpleNamespace(num_speculative_tokens=NUM_SPEC_TOKENS, **method),
+        use_rbln_sampler=True,
+    )
+    graph = Mock(wraps=sampler.impl._compiled_rejection_sample)
+    sampler.impl._compiled_rejection_sample = graph
+    output = sampler(
+        metadata,
+        None,
+        logits.to(device, torch.bfloat16),
+        batch.sampling_metadata,
+        input_batch=batch,
+    )
+
+    # Twelve op inputs, then the plan's cidx and lanes.
+    assert len(graph.call_args.args) == 14
+    assert output.sampled_token_ids.cpu().tolist() == [
+        [555, 600, 700],
+        [800, 900, PLACEHOLDER_TOKEN_ID],
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Synthetic acceptance (rejection_sample_method="synthetic")
 # ---------------------------------------------------------------------------
@@ -573,9 +670,7 @@ def run_synthetic(impl, rates: list[float]) -> torch.Tensor:
     )
 
 
-# The synthetic count decides how far the row runs; `recovered_token_ids` is
-# filled only where the op itself stopped, so the boundary token is always that
-# one and never a zeroed slot.
+# The synthetic count decides how far the row runs; the draft at the stop ends it.
 @pytest.mark.parametrize(
     "rates,expected,rule",
     [
@@ -586,13 +681,13 @@ def run_synthetic(impl, rates: list[float]) -> torch.Tensor:
         ),
         (
             [1.0, 0.0],
-            [[3, 6, PLACEHOLDER_TOKEN_ID]],
-            "stopping past the op's own stop still carries the op's token, 6, "
-            "rather than the zero sitting in position 1's slot",
+            [[3, 5, PLACEHOLDER_TOKEN_ID]],
+            "stopping past the op's own stop ends on position 1's draft, 5, "
+            "not on the 6 the op drew at position 0",
         ),
         (
             [0.0, 1.0],
-            [[6, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID]],
+            [[3, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID]],
             "a rejection ends the run, so position 1 cannot accept on its own",
         ),
     ],
@@ -602,20 +697,30 @@ def test_synthetic_rates_decide_the_row(impl, rates, expected, rule):
     assert run_synthetic(impl, rates).tolist() == expected, rule
 
 
-def test_synthetic_rejection_reuses_the_bonus_when_the_op_accepted_everything(impl):
-    """An op that accepted every draft recovered nothing, so the only token it
-    drew is its bonus; a synthetic rejection has to carry that one."""
-    output = run_rejection_sample(
-        impl,
-        draft_token_ids=SYNTHETIC_ARGMAX,
-        target_argmax_token_ids=SYNTHETIC_ARGMAX,
-        bonus_token_ids=[1],
-        metadata=make_sampling_metadata(
-            temperature=None, all_greedy=True, all_random=False
-        ),
-        synthetic_conditional_rates=torch.tensor([1.0, 0.0]),
-    )
-    assert output.tolist() == [[6, 1, PLACEHOLDER_TOKEN_ID]]
+def test_synthetic_row_ends_on_a_token_its_own_position_allows(impl):
+    """A token drawn under one row's mask can be forbidden at another row."""
+    allowed = [{3, 6}, {5, 7}, {1, 2}]
+    logits = torch.full((3, VOCAB_SIZE), float("-inf"))
+    for row, token_ids in enumerate(allowed):
+        logits[row, list(token_ids)] = 0.0
+
+    for _ in range(32):
+        output = impl.rejection_sample(
+            draft_token_ids=torch.tensor([3, 5], dtype=torch.int32),
+            num_draft_tokens=[2],
+            max_spec_len=NUM_SPEC_TOKENS,
+            cu_num_draft_tokens=torch.tensor([2], dtype=torch.int32),
+            draft_probs=None,
+            target_logits=logits[:2].clone(),
+            bonus_token_ids=None,
+            sampling_metadata=make_sampling_metadata(
+                temperature=torch.tensor([1.0]), all_greedy=False, all_random=True
+            ),
+            synthetic_mode=True,
+            synthetic_conditional_rates=torch.tensor([1.0, 0.0]),
+            bonus_logits=logits[2:].clone(),
+        )
+        assert output.tolist() == [[3, 5, PLACEHOLDER_TOKEN_ID]]
 
 
 def test_synthetic_acceptance_is_capped_by_the_drafted_count(impl):
@@ -639,12 +744,22 @@ def test_synthetic_acceptance_is_capped_by_the_drafted_count(impl):
     ]
 
 
-def test_synthetic_acceptance_stops_at_an_out_of_range_draft_id(impl):
-    """An id at or past the vocabulary counts as a rejection, as in the Torch
-    kernels: the row stops there and carries the op's token."""
+@pytest.mark.parametrize(
+    "draft_token_ids,expected",
+    [
+        ([3, VOCAB_SIZE], [[3, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID]]),
+        # `rbln::rejection_sample` stops at position 0 as well, so its 6 belongs there.
+        ([VOCAB_SIZE, 5], [[6, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID]]),
+    ],
+    ids=["second_draft", "first_draft"],
+)
+def test_synthetic_acceptance_stops_before_an_out_of_range_draft_id(
+    impl, draft_token_ids, expected
+):
+    """The row ends on a token of the position it stops at."""
     output = run_rejection_sample(
         impl,
-        draft_token_ids=[3, VOCAB_SIZE],
+        draft_token_ids=draft_token_ids,
         target_argmax_token_ids=SYNTHETIC_ARGMAX,
         bonus_token_ids=[1],
         metadata=make_sampling_metadata(
@@ -652,4 +767,4 @@ def test_synthetic_acceptance_stops_at_an_out_of_range_draft_id(impl):
         ),
         synthetic_conditional_rates=torch.ones(NUM_SPEC_TOKENS),
     )
-    assert output.tolist() == [[3, 6, PLACEHOLDER_TOKEN_ID]]
+    assert output.tolist() == expected

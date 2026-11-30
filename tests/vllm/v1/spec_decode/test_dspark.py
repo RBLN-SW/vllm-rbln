@@ -494,7 +494,6 @@ def test_minimax_main_and_indexer_share_kernel_geometry(block, prefix):
     sizes = prepare_kernel_block_sizes(
         KVCacheConfig(64, [], groups),
         attn_groups,
-        sub_block_size=block if prefix else None,
     )
     target_sizes = set()
     widths = set()
