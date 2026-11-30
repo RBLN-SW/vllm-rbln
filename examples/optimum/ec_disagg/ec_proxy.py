@@ -33,7 +33,7 @@ For multimodal input we:
        the encoder cache via NIXL and runs prefill + decode).
 
 Usage:
-  python client_ec_disaggregated.py \
+  python ec_proxy.py \
       --encode-servers-urls "http://127.0.0.1:8000,http://127.0.0.1:8001" \
       --decode-servers-urls "http://127.0.0.1:9000"
 
