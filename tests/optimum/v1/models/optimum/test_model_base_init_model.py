@@ -37,17 +37,14 @@ from vllm_rbln.config import (
     OptimumRBLNConfig,
     OptimumWeightsIdentity,
 )
-from vllm_rbln.model_executor.models.optimum import (
-    _RBLN_OPTIMUM_MULTIMODAL_MODELS,
-    ec_disaggregation,
-    model_base,
-)
+from vllm_rbln.model_executor.models.optimum import model_base
 from vllm_rbln.model_executor.models.optimum.gemma4 import (
     RBLNOptimumGemma4ForConditionalGeneration,
 )
 from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumModelBase
 from vllm_rbln.model_executor.models.optimum.qwen3_vl import (
     RBLNOptimumQwen3VLForConditionalGeneration,
+    RBLNOptimumQwen3VLMoeForConditionalGeneration,
 )
 from vllm_rbln.utils.optimum.configuration.rbln_config import get_field
 
@@ -320,16 +317,12 @@ def test_model_loading_preserves_the_sync_decision_and_source_id(
         assert passed["saved_to"] == str(tmp_path)
 
 
-@pytest.mark.parametrize("vision_submodule", ["visual", "vision_encoder"])
-def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
-    monkeypatch, tmp_path, vision_submodule
+def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
+    monkeypatch, tmp_path
 ):
     architecture = "Qwen3VLForConditionalGeneration"
     wrapper_cls = RBLNOptimumQwen3VLForConditionalGeneration
     model_cls = optimum.rbln.RBLNQwen3VLForConditionalGeneration
-    monkeypatch.setattr(
-        model_cls.get_rbln_config_class(), "submodules", [vision_submodule]
-    )
     obj = _build_model(
         tmp_path,
         ExternalConfig(architectures=[architecture]),
@@ -337,9 +330,9 @@ def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
         precompiled=True,
         wrapper_cls=wrapper_cls,
     )
-    overrides = {"device": [0, 1], vision_submodule: {"device": 1}}
+    overrides = {"device": [0, 1], "visual": {"device": 1}}
     obj.vllm_config.additional_config.optimum_overrides = overrides
-    path = tmp_path / vision_submodule
+    path = tmp_path / "visual"
     path.mkdir()
     optimum.rbln.RBLNQwen3VLVisionModelConfig(max_seq_len=256).save(path)
     PretrainedConfig(patch_size=16).save_pretrained(path)
@@ -359,7 +352,7 @@ def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
     load_encoder.assert_called_once_with(
         str(tmp_path),
         export=False,
-        subfolder=vision_submodule,
+        subfolder="visual",
         config=ANY,
         rbln_config={"device": 1},
     )
@@ -377,33 +370,21 @@ def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
         str(tmp_path),
         rbln_config={
             "device": [0, 1],
-            vision_submodule: {"device": 1, "create_runtimes": False},
+            "visual": {"device": 1, "create_runtimes": False},
         },
     )
-    assert overrides == {"device": [0, 1], vision_submodule: {"device": 1}}
+    assert overrides == {"device": [0, 1], "visual": {"device": 1}}
 
 
 @pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        "Qwen2VLForConditionalGeneration",
-        "Qwen2_5_VLForConditionalGeneration",
-        "Qwen3VLMoeForConditionalGeneration",
-        "Qwen3VLModel",
-        "Qwen3_5ForConditionalGeneration",
-        "Exaone4_5_ForConditionalGeneration",
-    ],
-)
-def test_disaggregation_rejects_other_multimodal_models(
-    tmp_path, architecture, producer_only
-):
+def test_disaggregation_rejects_qwen3_vl_moe(tmp_path, producer_only):
+    architecture = "Qwen3VLMoeForConditionalGeneration"
     obj = _build_model(
         tmp_path,
         ExternalConfig(architectures=[architecture]),
         model_cls=f"RBLN{architecture}",
         precompiled=True,
-        wrapper_cls=_RBLN_OPTIMUM_MULTIMODAL_MODELS[architecture],
+        wrapper_cls=RBLNOptimumQwen3VLMoeForConditionalGeneration,
     )
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=producer_only, is_ec_consumer=not producer_only
@@ -414,9 +395,8 @@ def test_disaggregation_rejects_other_multimodal_models(
 
 
 @pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])
-@pytest.mark.parametrize("text_submodule", ["language_model", "text_model"])
 def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
-    monkeypatch, tmp_path, producer_only, text_submodule
+    monkeypatch, tmp_path, producer_only
 ):
     model_cls = optimum.rbln.RBLNGemma4ForConditionalGeneration
     rbln_config_cls = model_cls.get_rbln_config_class()
@@ -435,21 +415,12 @@ def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=producer_only, is_ec_consumer=not producer_only
     )
-    overrides = {"vision_tower": {"device": 1}, text_submodule: {"device": 2}}
+    overrides = {"vision_tower": {"device": 1}, "language_model": {"device": 2}}
     obj.vllm_config.additional_config.optimum_overrides = overrides
 
     def load_model(path, *, rbln_config):
-        # Use Gemma 4's actual config to apply the runtime overrides in both cases.
-        rbln_config = dict(rbln_config)
-        rbln_config["language_model"] = rbln_config.pop(text_submodule)
         return Mock(rbln_config=rbln_config_cls.from_pretrained(path, rbln_config))
 
-    if text_submodule == "text_model":
-
-        class TextModelConfig(optimum.rbln.RBLNGemma4ForConditionalGenerationConfig):
-            submodules = ["vision_tower", "text_model"]
-
-        monkeypatch.setattr(model_cls, "get_rbln_config_class", lambda: TextModelConfig)
     monkeypatch.setattr(model_cls, "from_pretrained", load_model)
     if producer_only:
         wrapper_cls.__init__(obj, obj.vllm_config)
@@ -463,20 +434,4 @@ def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
     assert config.language_model.create_runtimes is not producer_only
     assert config.vision_tower.device == 1
     assert config.language_model.device == 2
-    assert overrides == {"vision_tower": {"device": 1}, text_submodule: {"device": 2}}
-
-
-@pytest.mark.parametrize(
-    ("base_config", "submodules"),
-    [
-        (ec_disaggregation.RBLNDecoderOnlyModelConfig, ["visual", "text_model"]),
-        (ec_disaggregation.RBLNModelConfig, ["vision_tower"]),
-    ],
-)
-def test_ec_submodules_reject_layouts_that_disagree_with_the_config_type(
-    base_config, submodules
-):
-    config_cls = type("InvalidLayoutConfig", (base_config,), {"submodules": submodules})
-
-    with pytest.raises(ValueError, match="Unsupported encoder disaggregation layout"):
-        ec_disaggregation._get_ec_submodules(config_cls)
+    assert overrides == {"vision_tower": {"device": 1}, "language_model": {"device": 2}}

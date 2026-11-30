@@ -30,8 +30,6 @@ if TYPE_CHECKING:
 # Either a plain dict (from rbln_config.json) or an RBLNModelConfig instance.
 RblnConfigLike = Union[dict, "RBLNModelConfig"]
 
-LANGUAGE_MODEL_SUBMODULES = ("language_model", "text_model")
-
 
 def load_compiled_rbln_config(model_path: str) -> dict | None:
     """Read rbln_config.json from the selected compiled model directory."""
@@ -60,7 +58,7 @@ def language_model_configs(cfg: RblnConfigLike) -> list[RblnConfigLike]:
     """Return language_model, text_model and root configs in precedence order."""
     return [
         sub_cfg
-        for name in LANGUAGE_MODEL_SUBMODULES
+        for name in ("language_model", "text_model")
         if (sub_cfg := get_submodule(cfg, name)) is not None
     ] + [cfg]
 
@@ -87,7 +85,7 @@ def _num_devices_of(cfg: RblnConfigLike) -> int | None:
 
 
 def read_num_devices(cfg: RblnConfigLike) -> int | None:
-    for submodule_name in LANGUAGE_MODEL_SUBMODULES:
+    for submodule_name in ("language_model", "text_model"):
         sub_cfg = get_submodule(cfg, submodule_name)
         if sub_cfg is None:
             continue

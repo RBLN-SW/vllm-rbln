@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +20,24 @@ from transformers import PretrainedConfig
 from vllm.config import VllmConfig
 
 from optimum.rbln import RBLNAutoConfig
-from optimum.rbln.configuration_utils import RBLNModelConfig
 from optimum.rbln.modeling_base import RBLNBaseModel
-from optimum.rbln.transformers.models.decoderonly.configuration_decoderonly import (
-    RBLNDecoderOnlyModelConfig,
-)
-from vllm_rbln.utils.optimum.configuration.rbln_config import LANGUAGE_MODEL_SUBMODULES
+from vllm_rbln.utils.optimum.configuration.compile_config import merge_overrides
+
+# Producer and consumer overrides. None selects the standalone visual loader.
+_EC_RUNTIME_OVERRIDES = {
+    "RBLNQwen3VLForConditionalGeneration": (
+        None,
+        {"visual": {"create_runtimes": False}},
+    ),
+    "RBLNGemma4ForConditionalGeneration": (
+        {"language_model": {"create_runtimes": False}},
+        {
+            "create_runtimes": False,
+            "vision_tower": {"create_runtimes": False},
+            "language_model": {"create_runtimes": True},
+        },
+    ),
+}
 
 
 def is_ec_producer_only(vllm_config: VllmConfig) -> bool:
@@ -46,24 +59,6 @@ class _ProducerOptimumModelProxy:
         return None
 
 
-def _get_ec_submodules(config_cls: type[RBLNModelConfig]) -> tuple[str, str | None]:
-    """Return the vision submodule and the text submodule, if the decoder is nested."""
-    submodules = config_cls.submodules
-    text_submodules = [name for name in submodules if name in LANGUAGE_MODEL_SUBMODULES]
-    vision_submodules = [
-        name for name in submodules if name not in LANGUAGE_MODEL_SUBMODULES
-    ]
-    expected_text_submodules = (
-        0 if issubclass(config_cls, RBLNDecoderOnlyModelConfig) else 1
-    )
-    if len(vision_submodules) != 1 or len(text_submodules) != expected_text_submodules:
-        raise ValueError(
-            f"Unsupported encoder disaggregation layout for "
-            f"{config_cls.__name__}: {submodules}."
-        )
-    return vision_submodules[0], text_submodules[0] if text_submodules else None
-
-
 def load_ec_model(
     model_cls: type[RBLNBaseModel],
     artifact_path: str,
@@ -71,44 +66,26 @@ def load_ec_model(
     *,
     producer_only: bool,
 ) -> RBLNBaseModel | _ProducerOptimumModelProxy:
-    if model_cls.__name__ not in (
-        "RBLNQwen3VLForConditionalGeneration",
-        "RBLNGemma4ForConditionalGeneration",
-    ):
+    if model_cls.__name__ not in _EC_RUNTIME_OVERRIDES:
         raise ValueError(
             f"Encoder disaggregation is not supported for {model_cls.__name__}."
         )
 
-    vision_submodule, text_submodule = _get_ec_submodules(
-        model_cls.get_rbln_config_class()
-    )
-    if producer_only and text_submodule is None:
-        visual_path = Path(artifact_path) / vision_submodule
+    producer_overrides, consumer_overrides = _EC_RUNTIME_OVERRIDES[model_cls.__name__]
+    runtime_overrides = producer_overrides if producer_only else consumer_overrides
+    if runtime_overrides is None:
+        visual_path = Path(artifact_path) / "visual"
         visual_config = RBLNAutoConfig.from_pretrained(visual_path)
         # Match optimum-rbln's submodule loader for vision-only HF configs.
         visual = visual_config.rbln_model_cls.from_pretrained(
             artifact_path,
             export=False,
-            subfolder=vision_submodule,
+            subfolder="visual",
             config=PretrainedConfig.from_json_file(visual_path / "config.json"),
-            rbln_config=optimum_overrides.get(vision_submodule, {}),
+            rbln_config=optimum_overrides.get("visual", {}),
         )
         return _ProducerOptimumModelProxy(visual, visual.rbln_config)
 
-    disabled_submodule = text_submodule if producer_only else vision_submodule
-    assert disabled_submodule is not None
-    rbln_config = {
-        **optimum_overrides,
-        disabled_submodule: {
-            **optimum_overrides.get(disabled_submodule, {}),
-            "create_runtimes": False,
-        },
-    }
-    if not producer_only and text_submodule is not None:
-        # Disabling the parent projector also disables its submodules by default.
-        rbln_config["create_runtimes"] = False
-        rbln_config[text_submodule] = {
-            **optimum_overrides.get(text_submodule, {}),
-            "create_runtimes": True,
-        }
+    rbln_config = deepcopy(optimum_overrides)
+    merge_overrides(rbln_config, deepcopy(runtime_overrides))
     return model_cls.from_pretrained(artifact_path, rbln_config=rbln_config)
