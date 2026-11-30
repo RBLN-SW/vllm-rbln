@@ -42,8 +42,8 @@ dependencies = [
     "torchvision",
     "torchaudio",
     "torchcodec",
-    "torch-rbln>=0.12.1a1,<0.12.2 ; platform_machine == 'x86_64'",
-    "optimum-rbln>=0.12.1a14,<0.12.2",
+    "torch-rbln>=0.12.1rc1,<0.12.2 ; platform_machine == 'x86_64'",
+    "optimum-rbln>=0.12.1rc1,<0.12.2",
     "numba==0.65.0",
 ]
 
@@ -75,11 +75,11 @@ dev = [
 ]
 
 runtime = [
-    "rebel-compiler>=0.12.1.dev931,<0.12.2",
+    "rebel-compiler>=0.12.1rc1,<0.12.2",
 ]
 kv_connectors = [
-    "nixl-rbln>=0.12.1.dev0,<0.12.2",
-    "lmcache-rbln>=0.12.1.dev44,<0.12.2",
+    "nixl-rbln>=0.12.1rc1,<0.12.2",
+    "lmcache-rbln>=0.12.1rc1,<0.12.2",
 ]
 
 
@@ -217,6 +217,7 @@ torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 torchcodec = { index = "pytorch-cpu" }
+torch-rbln = { index = "pypi" }
 optimum-rbln = { index = "pypi" }
 
 [tool.typos.default]
