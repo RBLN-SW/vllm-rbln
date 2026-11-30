@@ -251,18 +251,16 @@ def _validate(vllm_config: "VllmConfig") -> None:
             )
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
-        if kv_dtype != model_config.dtype:
-            # A bf16 view of an fp8 page reaches the op as fp8: functionalizing
-            # its in-place update rebuilds the view from the base without the
-            # dtype change. The Mamba-2 ops have to take the page as bytes.
+        if kv_dtype != model_config.dtype and get_dtype_size(kv_dtype) != 1:
+            # The ops take the KV page itself as the state: one in the activation
+            # dtype, or an fp8 page whose bytes they reinterpret as it.
             raise ValueError(
-                "A Mamba-2 state is declared in the activation dtype as a "
-                "full-attention KV block on RBLN, so the KV cache has to keep "
-                f"that dtype; got --kv-cache-dtype {cache_config.cache_dtype} "
-                f"for dtype {model_config.dtype}. Pass --kv-cache-dtype "
-                f"{str(model_config.dtype).removeprefix('torch.')}."
+                "A Mamba-2 state is kept in a full-attention KV block on RBLN, in "
+                "the activation dtype or as an fp8 page's bytes; got "
+                f"--kv-cache-dtype {cache_config.cache_dtype} for dtype "
+                f"{model_config.dtype}."
             )
-        hf_config = model_config.hf_config
+        hf_config = model_config.hf_text_config
         token_bytes = (
             2
             * model_config.get_num_kv_heads(parallel_config)

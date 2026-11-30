@@ -151,6 +151,9 @@ def _run(layer, vllm_config, builder, state, hidden, common, positions, prefill,
         return RBLNMambaMixer2.forward(layer, hidden)
 
 
+# The state is a KV block in the KV cache dtype: bf16, or an fp8 cache's uint8
+# container holding the bf16 state's bytes.
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.uint8])
 @pytest.mark.parametrize(
     "steps",
     [
@@ -159,7 +162,7 @@ def _run(layer, vllm_config, builder, state, hidden, common, positions, prefill,
         [(200, 256), (58, 128)],
     ],
 )
-def test_padded_prefill_then_decode_tracks_reference(steps):
+def test_padded_prefill_then_decode_tracks_reference(steps, kv_dtype):
     vllm_config = make_vllm_config(
         model="JackFram/llama-68m",
         max_model_len=2048,
@@ -170,7 +173,7 @@ def test_padded_prefill_then_decode_tracks_reference(steps):
     dtype = torch.bfloat16
     with set_current_vllm_config(vllm_config):
         kv_block = RBLNFlashAttentionBackend.get_kv_cache_shape(1, 256, 1, 128)[1:]
-    state = torch.zeros(NUM_BLOCKS, *kv_block, dtype=dtype)
+    state = torch.zeros(NUM_BLOCKS, *kv_block, dtype=kv_dtype)
     before = state.clone()
     ring_x = torch.zeros(NUM_BLOCKS, KERNEL - 1, 1, INNER // 64, 64, dtype=dtype)
     ring_bc = torch.zeros(
@@ -192,7 +195,7 @@ def test_padded_prefill_then_decode_tracks_reference(steps):
     spec = MambaSpec(
         block_size=vllm_config.model_config.max_model_len,
         shapes=(kv_block,),
-        dtypes=(dtype,),
+        dtypes=(kv_dtype,),
     )
     with set_current_vllm_config(vllm_config):
         builder = RBLNMamba2AttentionMetadataBuilder(

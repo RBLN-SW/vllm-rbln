@@ -21,6 +21,7 @@ from rebel.ops.torch_custom_ops.kda import CONV_LANES
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -102,11 +103,14 @@ class RBLNMambaMixer2(MambaMixer2):
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype]:
-        # The Mamba-2 kernels take the state in the activation dtype.
         # TODO(RBLN): support cache_config.mamba_ssm_cache_dtype (float32 in the
         # Nemotron-H HF configs).
-        assert self.model_config is not None
-        return (self.model_config.dtype,)
+        assert self.model_config is not None and self.cache_config is not None
+        return (
+            kv_cache_dtype_str_to_dtype(
+                self.cache_config.cache_dtype, self.model_config
+            ),
+        )
 
     def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
