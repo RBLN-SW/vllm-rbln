@@ -589,14 +589,24 @@ class RBLNDeepseekV4Attention(nn.Module):
                 )
         else:
             o = torch.ops.rbln_custom_ops.swa_mla_v1(*common)
-        # o [B, H, L, D]
-        if seq_len > 1:
-            o, _ = self.rope(positions, o, inverse=True, head_major=True)
-            o = o.transpose(1, 2)
-        else:
-            # Per-batch decode positions need token-major rotary lowering at L=1.
-            o, _ = self.rope(positions, o.transpose(1, 2), inverse=True)
-        o = o.reshape(batch, seq_len, self.n_local_groups, -1)
+        return self._project_out(positions, o)
+
+    def _project_out(self, positions: torch.Tensor, o: torch.Tensor) -> torch.Tensor:
+        """wo_b(wo_a per group) of the attention output o [B, H, L, D]."""
+        batch, n_heads, seq_len, dim = o.shape
+        g = self.n_local_groups
+        if seq_len == 1:
+            # Decode: head-major [1, H, B, D] keeps a chiplet's head share contiguous.
+            o = o.transpose(0, 1).reshape(1, n_heads, batch, dim)
+            o, _ = self.rope(
+                positions.reshape(1, batch), o, inverse=True, head_major=True
+            )
+            o = o.reshape(g, n_heads // g, batch, dim).transpose(1, 2)
+            o = torch.matmul(o.reshape(1, g, batch, -1), self.wo_a_t.to(o.dtype))
+            out, _ = self.wo_b(o.squeeze(0).transpose(0, 1).reshape(batch, 1, -1))
+            return out
+        o, _ = self.rope(positions, o, inverse=True, head_major=True)
+        o = o.transpose(1, 2).reshape(batch, seq_len, g, -1)
         o = torch.matmul(o.transpose(1, 2), self.wo_a_t.to(o.dtype))
         out, _ = self.wo_b(o.transpose(1, 2).flatten(2))
         return out

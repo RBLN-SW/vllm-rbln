@@ -736,3 +736,49 @@ def test_the_drafter_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
     out = layer.forward_mtp(positions, embeds, previous, torch.zeros_like(positions))
 
     assert out.dtype == torch.bfloat16
+
+
+class _InverseRope:
+    """Rotates the last 4 channels by position, with the layouts of the model's rope."""
+
+    def __call__(self, positions, x, inverse=False, head_major=False):
+        angle = positions.to(torch.float64)[..., None] * torch.arange(1, 3)
+        cos, sin = angle.cos().to(x.dtype), angle.sin().to(x.dtype)  # [B, L, 2]
+        if inverse:
+            sin = -sin
+        if head_major:  # x [B, H, L, D]
+            cos, sin = cos[:, None], sin[:, None]
+        else:  # x [B, L, H, D]
+            cos, sin = cos[:, :, None], sin[:, :, None]
+        nope, (a, b) = x[..., :-4], x[..., -4:].chunk(2, dim=-1)
+        rot = torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1)
+        return torch.cat((nope, rot), dim=-1), None
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("seq_len", [1, 5])
+def test_the_output_projection_matches_the_per_token_form(batch, seq_len):
+    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+
+    attn = object.__new__(dsv4.RBLNDeepseekV4Attention)
+    torch.nn.Module.__init__(attn)
+    heads, groups, dim, rank = 8, 2, 12, 5
+    attn.n_local_groups = groups
+    attn.rope = _InverseRope()
+    attn.wo_a_t = torch.randn(
+        1, groups, heads // groups * dim, rank, dtype=torch.float64
+    )
+    attn.wo_b = lambda x: (x, None)
+    positions = torch.randint(0, 1000, (batch, seq_len))
+    o = torch.randn(batch, heads, seq_len, dim, dtype=torch.float64)
+
+    rotated, _ = attn.rope(positions, o.transpose(1, 2), inverse=True)
+    expected = (
+        torch.matmul(
+            rotated.reshape(batch, seq_len, groups, -1).transpose(1, 2), attn.wo_a_t
+        )
+        .transpose(1, 2)
+        .flatten(2)
+    )
+
+    torch.testing.assert_close(attn._project_out(positions, o), expected)
