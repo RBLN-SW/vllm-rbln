@@ -79,6 +79,9 @@ from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.model_loader.rbln_model_loader import get_optimum_model
 from vllm_rbln.model_executor.models.optimum import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.ec_disaggregation import (
+    is_ec_producer_only,
+)
 from vllm_rbln.model_executor.models.optimum.model_base import (
     KVCacheCopyError,
     RBLNOptimumMultimodalMixin,
@@ -274,8 +277,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     @property
     def is_ec_producer_only(self) -> bool:
-        ec = getattr(self.vllm_config, "ec_transfer_config", None)
-        return ec is not None and ec.is_ec_producer and not ec.is_ec_consumer
+        return is_ec_producer_only(self.vllm_config)
 
     @staticmethod
     def _should_sort_batch_by_length(model: nn.Module) -> bool:
@@ -300,7 +302,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.available_blocks = torch.arange(
                 self.model.kv_block_adapter._estimated_num_blocks(), dtype=torch.int16
             )
-        assert self.model.dtype == self.dtype, (
+        assert self.is_ec_producer_only or self.model.dtype == self.dtype, (
             "Internal dtype mismatch: "
             f"runner dtype is {self.dtype!r}, but the compiled model dtype is "
             f"{self.model.dtype!r}. model_config.dtype may not have been synchronized "
