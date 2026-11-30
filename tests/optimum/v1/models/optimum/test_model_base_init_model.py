@@ -37,7 +37,7 @@ from vllm_rbln.config import (
     OptimumRBLNConfig,
     OptimumWeightsIdentity,
 )
-from vllm_rbln.model_executor.models.optimum import model_base
+from vllm_rbln.model_executor.models.optimum import ec_disaggregation, model_base
 from vllm_rbln.model_executor.models.optimum.exaone4_5 import (
     RBLNOptimumExaone4_5_ForConditionalGeneration,
 )
@@ -453,8 +453,8 @@ def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
 @pytest.mark.parametrize(
     ("base_config", "submodules"),
     [
-        (model_base.RBLNDecoderOnlyModelConfig, ["visual", "text_model"]),
-        (model_base.RBLNModelConfig, ["vision_tower"]),
+        (ec_disaggregation.RBLNDecoderOnlyModelConfig, ["visual", "text_model"]),
+        (ec_disaggregation.RBLNModelConfig, ["vision_tower"]),
     ],
 )
 def test_ec_submodules_reject_layouts_that_disagree_with_the_config_type(
@@ -463,4 +463,4 @@ def test_ec_submodules_reject_layouts_that_disagree_with_the_config_type(
     config_cls = type("InvalidLayoutConfig", (base_config,), {"submodules": submodules})
 
     with pytest.raises(ValueError, match="Unsupported encoder disaggregation layout"):
-        model_base._get_ec_submodules(config_cls)
+        ec_disaggregation._get_ec_submodules(config_cls)
