@@ -94,23 +94,28 @@ class RBLNMambaMixer2(MambaMixer2):
             dtype=model_config.dtype,
         )
 
+    def _kv_cache_dtype(self) -> torch.dtype:
+        assert self.model_config is not None and self.cache_config is not None
+        return kv_cache_dtype_str_to_dtype(
+            self.cache_config.cache_dtype, self.model_config
+        )
+
     def get_state_shape(self) -> tuple[tuple[int, ...]]:
         # A full-attention KV block, as RBLNQwenGatedDeltaNetAttention declares
         # its state: the kernels keep a rank's states at the start of the page.
+        # The Mamba-2 kernels take it as its bytes (get_state_dtype), so the
+        # last axis counts bytes: the same page whatever the KV cache dtype.
         assert self.cache_config is not None
-        return (
-            (2, self.num_kv_heads, 1, self.cache_config.block_size, self.kv_head_size),
-        )
+        head_bytes = self.kv_head_size * self._kv_cache_dtype().itemsize
+        return ((2, self.num_kv_heads, 1, self.cache_config.block_size, head_bytes),)
 
     def get_state_dtype(self) -> tuple[torch.dtype]:
+        # The kernels take the state as uint8, the bf16 states' bytes, and see it
+        # as the activation dtype inside (an aliasing reinterpret): one contract
+        # for a bf16 KV cache and an fp8 one's uint8 container.
         # TODO(RBLN): support cache_config.mamba_ssm_cache_dtype (float32 in the
         # Nemotron-H HF configs).
-        assert self.model_config is not None and self.cache_config is not None
-        return (
-            kv_cache_dtype_str_to_dtype(
-                self.cache_config.cache_dtype, self.model_config
-            ),
-        )
+        return (torch.uint8,)
 
     def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
