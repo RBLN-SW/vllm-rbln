@@ -32,7 +32,11 @@ from vllm_rbln.patches import register_patch
 from vllm_rbln.patches.registry import MIN_PATCH_PRIORITY
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNSingleBlockSlidingWindowSpec,
+    RBLNSlidingWindowSpec,
+    swa_single_block,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention import MLAAttention
@@ -198,6 +202,15 @@ def patched_get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         spec_cls = (
             SlidingWindowSpec if current_platform.is_cr13() else RBLNSlidingWindowSpec
         )
+        if current_platform.is_cr13() and swa_single_block():
+            # TEMP: the window kernel's single-block ring needs W + T - 1 rows for the
+            # widest step T it runs (a decode, an MTP verify, a prefill chunk).
+            spec_cls = RBLNSingleBlockSlidingWindowSpec
+            if block_size < self.sliding_window:
+                raise ValueError(
+                    f"RBLN_TMP_SWA_SINGLE_BLOCK needs block_size >= sliding_window, got "
+                    f"{block_size} < {self.sliding_window}"
+                )
         return spec_cls(
             block_size=block_size,
             num_kv_heads=self.num_kv_heads,

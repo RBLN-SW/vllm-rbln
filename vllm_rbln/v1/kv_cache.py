@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from math import prod
 from typing import Any
 
+import os
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -99,6 +100,24 @@ class RBLNSlidingWindowSpec(SlidingWindowSpec):
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         return self.page_size_bytes
+
+
+class RBLNSingleBlockSlidingWindowSpec(SlidingWindowSpec):
+    """TEMP (RBLN_TMP_SWA_SINGLE_BLOCK=1, REBEL CR13): one block per request.
+
+    sliding_window_attention_v1 keeps the window in the request's single block as a
+    ring, token p at row p % block_size, and reads the whole block with a mask built
+    from the positions. The block must hold sliding_window + T - 1 rows for the
+    widest T-token step, so a key a later query reaches is never overwritten.
+    """
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return self.page_size_bytes
+
+
+def swa_single_block() -> bool:
+    """TEMP: RBLN_TMP_SWA_SINGLE_BLOCK=1 gives every CR13 sliding layer one block."""
+    return os.environ.get("RBLN_TMP_SWA_SINGLE_BLOCK", "0") == "1"
 
 
 class RBLNSlidingWindowManager(SingleTypeKVCacheManager):
