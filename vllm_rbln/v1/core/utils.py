@@ -254,6 +254,12 @@ class DecodeBatchBudget:
         return self._count
 
 
+def has_dsa_indexer(model_config) -> bool:
+    return hasattr(model_config.hf_text_config, "index_topk") or hasattr(
+        model_config.hf_config, "index_topk"
+    )
+
+
 def sub_block_size_in_use(
     *,
     enable_prefix_caching: bool,
@@ -304,21 +310,25 @@ def sub_block_size_in_use(
     eligible = RBLNKVCacheManager.can_use_sub_block_caching(
         kv_cache_config, sub_block_size
     )
-    fits = block_size >= prefill_chunk_size >= sub_block_size
+    # A chunk may run past a block; the unit a hit is counted in may not.
+    fits = min(block_size, prefill_chunk_size) >= sub_block_size
     if not wanted:
         if not (eligible and fits):
             return None
     elif not fits:
         raise ValueError(
-            "sub-block prefix caching needs block_size >= prefill_chunk_size >= "
-            f"sub_block_size, got {block_size} >= {prefill_chunk_size} >= "
-            f"{sub_block_size}."
+            "sub-block prefix caching needs sub_block_size at most block_size "
+            f"and prefill_chunk_size, got {sub_block_size} with block_size="
+            f"{block_size}, prefill_chunk_size={prefill_chunk_size}."
         )
     elif not eligible:
         raise ValueError(
             f"sub_block_size={sub_block_size} is not one this KV cache can hold: "
-            "every group needs a spec that stores per-token KV, and a block_size "
-            f"larger than {sub_block_size} and a multiple of it."
+            "every group needs a spec that stores per-token KV in place (not the "
+            "shift-kernel sliding window), and a block_size "
+            f"larger than {sub_block_size} and a multiple of it; without device "
+            "tensors, no sliding-window group may hold a window smaller than "
+            "its block that divides it."
         )
     # Left until last: the equal case never asks, so a compile-only worker with
     # no NPU to name still starts on the default setting.
@@ -335,10 +345,7 @@ def sub_block_size_in_use(
     # cannot span blocks; apply this limit only after sub-blocks are in use.
     if (
         is_fp8_rbln_indexer(cache_dtype, attention_config)
-        and (
-            hasattr(model_config.hf_text_config, "index_topk")
-            or hasattr(model_config.hf_config, "index_topk")
-        )
+        and has_dsa_indexer(model_config)
         and sub_block_size < prefill_chunk_size
     ):
         raise ValueError(

@@ -118,6 +118,8 @@ class RBLNOptimumGemma3ForConditionalGeneration(
         vllm_config: VllmConfig,
     ) -> None:
         super().__init__(vllm_config=vllm_config)
+        if self._is_ec_producer_only():
+            return
         # NOTE:
         # model_config.vocab_size != tokenizer.vocab_size in Gemma3
         assert self.kv_block_adapter is not None
