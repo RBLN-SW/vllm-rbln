@@ -355,8 +355,16 @@ def test_qwen3_vl_disaggregation_compiles_on_cache_miss_only_for_consumer(
     )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "encoder_device"),
+    [
+        ({"device": [0, 1], "visual": {"device": 1}}, 1),
+        ({"device": [0, 1]}, [0, 1]),
+    ],
+    ids=["visual-device", "root-device"],
+)
 def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, overrides, encoder_device
 ):
     architecture = "Qwen3VLForConditionalGeneration"
     wrapper_cls = RBLNOptimumQwen3VLForConditionalGeneration
@@ -368,18 +376,20 @@ def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
         precompiled=True,
         wrapper_cls=wrapper_cls,
     )
-    overrides = {"device": [0, 1], "visual": {"device": 1}}
-    obj.vllm_config.additional_config.optimum_overrides = overrides
+    device_overrides = deepcopy(overrides)
+    obj.vllm_config.additional_config.optimum_overrides = device_overrides
     path = tmp_path / "visual"
     path.mkdir()
     optimum.rbln.RBLNQwen3VLVisionModelConfig(max_seq_len=256).save(path)
     PretrainedConfig(patch_size=16).save_pretrained(path)
     encoder = Mock()
     load_encoder = Mock(return_value=encoder)
+    load_visual_encoder = Mock(wraps=model_cls.load_visual_encoder)
     load_model = Mock()
     monkeypatch.setattr(
         optimum.rbln.RBLNQwen3VLVisionModel, "from_pretrained", load_encoder
     )
+    monkeypatch.setattr(model_cls, "load_visual_encoder", load_visual_encoder)
     monkeypatch.setattr(model_cls, "from_pretrained", load_model)
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=True, is_ec_consumer=False
@@ -392,8 +402,9 @@ def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
         export=False,
         subfolder="visual",
         config=ANY,
-        rbln_config={"device": 1},
+        rbln_config={"device": encoder_device},
     )
+    load_visual_encoder.assert_called_once()
     assert load_encoder.call_args.kwargs["config"].patch_size == 16
     load_model.assert_not_called()
     assert obj.model.visual is encoder
@@ -407,11 +418,11 @@ def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
     load_model.assert_called_once_with(
         str(tmp_path),
         rbln_config={
-            "device": [0, 1],
-            "visual": {"device": 1, "create_runtimes": False},
+            **overrides,
+            "visual": {**overrides.get("visual", {}), "create_runtimes": False},
         },
     )
-    assert overrides == {"device": [0, 1], "visual": {"device": 1}}
+    assert device_overrides == overrides
 
 
 @pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])

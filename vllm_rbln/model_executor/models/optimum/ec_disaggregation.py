@@ -14,29 +14,31 @@
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from transformers import PretrainedConfig
 from vllm.config import VllmConfig
 
-from optimum.rbln import RBLNAutoConfig
 from optimum.rbln.modeling_base import RBLNBaseModel
 from vllm_rbln.utils.optimum.configuration.compile_config import merge_overrides
 
-# Producer and consumer overrides. None selects the standalone visual loader.
-_EC_RUNTIME_OVERRIDES = {
-    "RBLNQwen3VLForConditionalGeneration": (
-        None,
-        {"visual": {"create_runtimes": False}},
-    ),
-    "RBLNGemma4ForConditionalGeneration": (
-        {"language_model": {"create_runtimes": False}},
-        {
+if TYPE_CHECKING:
+    from optimum.rbln import RBLNQwen3VLForConditionalGeneration
+
+_QWEN3_VL_MODEL = "RBLNQwen3VLForConditionalGeneration"
+
+_EC_RUNTIME_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
+    _QWEN3_VL_MODEL: {
+        "consumer": {"visual": {"create_runtimes": False}},
+    },
+    "RBLNGemma4ForConditionalGeneration": {
+        "producer": {"language_model": {"create_runtimes": False}},
+        "consumer": {
             "create_runtimes": False,
             "vision_tower": {"create_runtimes": False},
             "language_model": {"create_runtimes": True},
         },
-    ),
+    },
 }
 
 
@@ -66,26 +68,27 @@ def load_ec_model(
     *,
     producer_only: bool,
 ) -> RBLNBaseModel | _ProducerOptimumModelProxy:
-    if model_cls.__name__ not in _EC_RUNTIME_OVERRIDES:
-        raise ValueError(
-            f"Encoder disaggregation is not supported for {model_cls.__name__}."
-        )
+    model_name = model_cls.__name__
+    if model_name not in _EC_RUNTIME_OVERRIDES:
+        raise ValueError(f"Encoder disaggregation is not supported for {model_name}.")
 
-    producer_overrides, consumer_overrides = _EC_RUNTIME_OVERRIDES[model_cls.__name__]
-    runtime_overrides = producer_overrides if producer_only else consumer_overrides
-    if runtime_overrides is None:
+    if model_name == _QWEN3_VL_MODEL and producer_only:
+        qwen3_vl_cls = cast("type[RBLNQwen3VLForConditionalGeneration]", model_cls)
         visual_path = Path(artifact_path) / "visual"
-        visual_config = RBLNAutoConfig.from_pretrained(visual_path)
+        visual_overrides = dict(optimum_overrides.get("visual", {}))
+        if "device" in optimum_overrides:
+            visual_overrides.setdefault("device", optimum_overrides["device"])
         # Match optimum-rbln's submodule loader for vision-only HF configs.
-        visual = visual_config.rbln_model_cls.from_pretrained(
+        visual = qwen3_vl_cls.load_visual_encoder(
             artifact_path,
             export=False,
-            subfolder="visual",
             config=PretrainedConfig.from_json_file(visual_path / "config.json"),
-            rbln_config=optimum_overrides.get("visual", {}),
+            rbln_config=visual_overrides,
         )
         return _ProducerOptimumModelProxy(visual, visual.rbln_config)
 
+    role = "producer" if producer_only else "consumer"
+    runtime_overrides = _EC_RUNTIME_OVERRIDES[model_name][role]
     rbln_config = deepcopy(optimum_overrides)
     merge_overrides(rbln_config, deepcopy(runtime_overrides))
     return model_cls.from_pretrained(artifact_path, rbln_config=rbln_config)
