@@ -1795,7 +1795,7 @@ wheels = [
 
 [[package]]
 name = "optimum-rbln"
-version = "0.12.2.dev0"
+version = "0.13.0.dev0"
 source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "accelerate" },
@@ -1809,9 +1809,9 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/43/b5/9e405768cdc1d70b562282885919f63b6b24aac1aa24f9ca20c2d0d4db08/optimum_rbln-0.12.2.dev0.tar.gz", hash = "sha256:3880a1ea3633246e7d66d3a79f2d027f0f4e623d14e631698b33ce0961de182f", size = 712445, upload-time = "2026-11-30T04:48:25.671Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4c/e3/a9f928ef192550b02f159f96a5921bbc3e9e552405e6a12e29ce33c0ac7d/optimum_rbln-0.13.0.dev0.tar.gz", hash = "sha256:9c5ca7c0a9920b88004a8b048b056fee66a39fa72280ca91841d2308c3e861a2", size = 712408, upload-time = "2026-11-30T05:05:52.998Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f8/a2/182f6f46d5b4f04a31625ce93ad2e30ad90a9384103c557ab9f104212d50/optimum_rbln-0.12.2.dev0-py3-none-any.whl", hash = "sha256:dffbcfcd485937914b02707c2ff2835abdac6c41deeaf1c9396f39dff2bbdd51", size = 803425, upload-time = "2026-11-30T04:48:22.829Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/48/3409a0c5d02ab8b60fcc13e2571952d7b628eb80d802501c7b838aa136b5/optimum_rbln-0.13.0.dev0-py3-none-any.whl", hash = "sha256:1853b7efc283d9f49c6b9ddf03fe3f9b30f47013bd31e4ddff1db21943b93b57", size = 803424, upload-time = "2026-11-30T05:05:50.989Z" },
 ]
 
 [[package]]
@@ -3268,7 +3268,7 @@ requires-dist = [
     { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1.dev77,<0.12.2" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1.dev19,<0.12.2" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", specifier = ">=0.12.2.dev0,<0.12.3", index = "https://pypi.org/simple/" },
+    { name = "optimum-rbln", specifier = ">=0.13.0.dev0,<0.13.1", index = "https://pypi.org/simple/" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },
