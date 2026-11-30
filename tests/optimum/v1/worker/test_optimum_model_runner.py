@@ -333,14 +333,13 @@ def test_load_model_skips_decoder_checks_on_the_ec_producer(model_runner, monkey
 
 
 def test_load_multimodal_model_checks_the_decoder_dtype(model_runner, monkeypatch):
+    language_model = SimpleNamespace(rbln_config=SimpleNamespace(dtype=torch.bfloat16))
+
     class MultimodalModel(MockModelWrapper, RBLNOptimumMultimodalMixin):
         def get_language_model(self):
-            return self.model.language_model
+            return language_model
 
     model = MultimodalModel(max_num_seqs=model_runner.scheduler_config.max_num_seqs)
-    model.model.language_model = SimpleNamespace(
-        rbln_config=SimpleNamespace(dtype=torch.bfloat16)
-    )
     model.kv_block_adapter = SimpleNamespace(_estimated_num_blocks=lambda: NUM_BLOCKS)
     model_runner.dtype = torch.bfloat16
     monkeypatch.setattr(runner_module, "get_optimum_model", lambda vllm_config: model)
