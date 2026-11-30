@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import functools
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
@@ -4469,9 +4470,37 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         rows = slice(None)
                     else:
                         rows = slice(op.start, op.start + nt)
-                    dsts.append(kv_cache.select(axis, dst)[..., rows, :])
-                    srcs.append(kv_cache.select(axis, src)[..., rows, :])
+                    dst_block = kv_cache.select(axis, dst)
+                    src_block = kv_cache.select(axis, src)
+                    shards = self._kv_head_inner_shards
+                    if shards and rows != slice(None):
+                        # EXPERIMENT: a head-inner kernel stores each chiplet's
+                        # heads of a block as [S, H/shards, D], not [H/shards, S, D].
+                        two, heads, one, size, dim = dst_block.shape
+                        assert one == 1 and heads % shards == 0, dst_block.shape
+                        shape = (two, shards, size, heads // shards, dim)
+                        dsts.append(dst_block.view(shape)[:, :, rows])
+                        srcs.append(src_block.view(shape)[:, :, rows])
+                        continue
+                    dsts.append(dst_block[..., rows, :])
+                    srcs.append(src_block[..., rows, :])
         torch._foreach_copy_(dsts, srcs)
+
+    @functools.cached_property
+    def _kv_head_inner_shards(self) -> int:
+        """EXPERIMENT: chiplet shards of the head-inner KV layout of
+        rebel_compiler mgkang/swa-v1-head-inner, or 0 when it is off."""
+        import os
+
+        if os.environ.get("RBLN_TMP_KV_HEAD_INNER", "1") == "0":
+            return 0
+        try:
+            from rebel.core.custom_converter import _pt_packed_kv_attention as conv
+        except ImportError:
+            return 0
+        if not hasattr(conv, "KV_HEAD_INNER_CALLS"):
+            return 0
+        return 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
 
 
 def _dummy_tensor_view(
