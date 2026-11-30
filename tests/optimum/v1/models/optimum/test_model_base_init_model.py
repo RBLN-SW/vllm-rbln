@@ -37,16 +37,17 @@ from vllm_rbln.config import (
     OptimumRBLNConfig,
     OptimumWeightsIdentity,
 )
-from vllm_rbln.model_executor.models.optimum import ec_disaggregation, model_base
-from vllm_rbln.model_executor.models.optimum.exaone4_5 import (
-    RBLNOptimumExaone4_5_ForConditionalGeneration,
+from vllm_rbln.model_executor.models.optimum import (
+    _RBLN_OPTIMUM_MULTIMODAL_MODELS,
+    ec_disaggregation,
+    model_base,
 )
 from vllm_rbln.model_executor.models.optimum.gemma4 import (
     RBLNOptimumGemma4ForConditionalGeneration,
 )
 from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumModelBase
 from vllm_rbln.model_executor.models.optimum.qwen3_vl import (
-    RBLNOptimumQwen3VLMoeForConditionalGeneration,
+    RBLNOptimumQwen3VLForConditionalGeneration,
 )
 from vllm_rbln.utils.optimum.configuration.rbln_config import get_field
 
@@ -319,34 +320,20 @@ def test_model_loading_preserves_the_sync_decision_and_source_id(
         assert passed["saved_to"] == str(tmp_path)
 
 
-@pytest.mark.parametrize(
-    ("wrapper_cls", "architecture", "visual_cls_name"),
-    [
-        (
-            RBLNOptimumQwen3VLMoeForConditionalGeneration,
-            "Qwen3VLMoeForConditionalGeneration",
-            "RBLNQwen3VLMoeVisionModel",
-        ),
-        (
-            RBLNOptimumExaone4_5_ForConditionalGeneration,
-            "Exaone4_5_ForConditionalGeneration",
-            "RBLNExaone4_5_VisionModel",
-        ),
-    ],
-)
 @pytest.mark.parametrize("vision_submodule", ["visual", "vision_encoder"])
 def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
-    monkeypatch, tmp_path, wrapper_cls, architecture, visual_cls_name, vision_submodule
+    monkeypatch, tmp_path, vision_submodule
 ):
-    model_cls_name = f"RBLN{architecture}"
-    model_cls = getattr(optimum.rbln, model_cls_name)
+    architecture = "Qwen3VLForConditionalGeneration"
+    wrapper_cls = RBLNOptimumQwen3VLForConditionalGeneration
+    model_cls = optimum.rbln.RBLNQwen3VLForConditionalGeneration
     monkeypatch.setattr(
         model_cls.get_rbln_config_class(), "submodules", [vision_submodule]
     )
     obj = _build_model(
         tmp_path,
         ExternalConfig(architectures=[architecture]),
-        model_cls=model_cls_name,
+        model_cls=model_cls.__name__,
         precompiled=True,
         wrapper_cls=wrapper_cls,
     )
@@ -354,14 +341,13 @@ def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
     obj.vllm_config.additional_config.optimum_overrides = overrides
     path = tmp_path / vision_submodule
     path.mkdir()
-    visual_config_cls = getattr(optimum.rbln, f"{visual_cls_name}Config")
-    visual_config_cls(max_seq_len=256).save(path)
+    optimum.rbln.RBLNQwen3VLVisionModelConfig(max_seq_len=256).save(path)
     PretrainedConfig(patch_size=16).save_pretrained(path)
     encoder = Mock()
     load_encoder = Mock(return_value=encoder)
     load_model = Mock()
     monkeypatch.setattr(
-        getattr(optimum.rbln, visual_cls_name), "from_pretrained", load_encoder
+        optimum.rbln.RBLNQwen3VLVisionModel, "from_pretrained", load_encoder
     )
     monkeypatch.setattr(model_cls, "from_pretrained", load_model)
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
@@ -395,6 +381,36 @@ def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
         },
     )
     assert overrides == {"device": [0, 1], vision_submodule: {"device": 1}}
+
+
+@pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen2VLForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+        "Qwen3VLModel",
+        "Qwen3_5ForConditionalGeneration",
+        "Exaone4_5_ForConditionalGeneration",
+    ],
+)
+def test_disaggregation_rejects_other_multimodal_models(
+    tmp_path, architecture, producer_only
+):
+    obj = _build_model(
+        tmp_path,
+        ExternalConfig(architectures=[architecture]),
+        model_cls=f"RBLN{architecture}",
+        precompiled=True,
+        wrapper_cls=_RBLN_OPTIMUM_MULTIMODAL_MODELS[architecture],
+    )
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=producer_only, is_ec_consumer=not producer_only
+    )
+
+    with pytest.raises(ValueError, match="Encoder disaggregation is not supported"):
+        obj.init_model()
 
 
 @pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])

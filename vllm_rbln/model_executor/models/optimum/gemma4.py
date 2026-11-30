@@ -30,8 +30,6 @@ logger = init_logger(__name__)
 class RBLNOptimumGemma4ForConditionalGeneration(
     RBLNOptimumGemma3ForConditionalGeneration
 ):
-    supports_visual_disaggregation = True
-
     def _image_token_id(self) -> int:
         # Gemma4Config names the image placeholder `image_token_id`
         # (Gemma3Config uses `image_token_index`, the base-class default).

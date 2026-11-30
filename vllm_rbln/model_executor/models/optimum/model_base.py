@@ -122,7 +122,6 @@ class KVCacheBlockAdapter:
 
 
 class RBLNOptimumModelBase(nn.Module):
-    supports_visual_disaggregation = False
     model: Any
     rbln_model_config: Any
     attn_impl: str | None
@@ -172,16 +171,8 @@ class RBLNOptimumModelBase(nn.Module):
 
         producer_only = self._is_ec_producer_only()
         disaggregated = producer_only or self._is_ec_consumer_only()
-        if disaggregated:
-            if not self.supports_visual_disaggregation:
-                raise ValueError(
-                    f"Encoder disaggregation is not supported for "
-                    f"{type(self).__name__}."
-                )
-            if not additional_config.precompiled:
-                raise ValueError(
-                    "Encoder disaggregation requires a pre-compiled model."
-                )
+        if disaggregated and not additional_config.precompiled:
+            raise ValueError("Encoder disaggregation requires a pre-compiled model.")
 
         if additional_config.precompiled:
             assert artifact_path is not None

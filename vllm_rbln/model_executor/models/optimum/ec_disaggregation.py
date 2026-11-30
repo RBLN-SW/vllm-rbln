@@ -71,6 +71,14 @@ def load_ec_model(
     *,
     producer_only: bool,
 ) -> RBLNBaseModel | _ProducerOptimumModelProxy:
+    if model_cls.__name__ not in (
+        "RBLNQwen3VLForConditionalGeneration",
+        "RBLNGemma4ForConditionalGeneration",
+    ):
+        raise ValueError(
+            f"Encoder disaggregation is not supported for {model_cls.__name__}."
+        )
+
     vision_submodule, text_submodule = _get_ec_submodules(
         model_cls.get_rbln_config_class()
     )
