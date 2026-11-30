@@ -306,3 +306,29 @@ def test_model_loading_preserves_the_sync_decision_and_source_id(
     assert passed["model"] == (str(tmp_path) if precompiled else "compile-source")
     if not precompiled:
         assert passed["saved_to"] == str(tmp_path)
+
+
+def test_ec_consumer_disables_only_the_visual_runtime(monkeypatch, tmp_path):
+    hf_config = ExternalConfig(architectures=["Qwen3VLForConditionalGeneration"])
+    model_cls = "RBLNQwen3VLForConditionalGeneration"
+    obj = _build_model(tmp_path, hf_config, model_cls=model_cls, precompiled=True)
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_consumer=True, is_ec_producer=False
+    )
+    config = obj.vllm_config.additional_config
+    config.optimum_overrides = {"device": [0], "visual": {"device": [1]}}
+    load = Mock(return_value=types.SimpleNamespace(rbln_config=types.SimpleNamespace()))
+    monkeypatch.setattr(
+        model_base.optimum.rbln, model_cls, types.SimpleNamespace(from_pretrained=load)
+    )
+
+    obj.init_model()
+
+    load.assert_called_once_with(
+        str(tmp_path),
+        rbln_config={
+            "device": [0],
+            "visual": {"device": [1], "create_runtimes": False},
+        },
+    )
+    assert config.optimum_overrides == {"device": [0], "visual": {"device": [1]}}

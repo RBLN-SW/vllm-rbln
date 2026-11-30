@@ -207,7 +207,10 @@ class RBLNOptimumModelBase(nn.Module):
                         raise ValueError(
                             "Disaggregation is not supported for this model."
                         )
-                    optimum_overrides["_load_visual_runtime"] = False
+                    optimum_overrides["visual"] = {
+                        **optimum_overrides.get("visual", {}),
+                        "create_runtimes": False,
+                    }
                 model = model_cls.from_pretrained(
                     artifact_path,
                     rbln_config=optimum_overrides,
