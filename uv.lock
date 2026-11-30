@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -1794,7 +1794,7 @@ wheels = [
 
 [[package]]
 name = "optimum-rbln"
-version = "0.12.1a14"
+version = "0.12.1rc1"
 source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "accelerate" },
@@ -1808,9 +1808,9 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/15/a4/1de99b16bfdb3cd5291bbfa2f4decfa429dcd0a397641a9a0e789cd10dfd/optimum_rbln-0.12.1a14.tar.gz", hash = "sha256:f93ad926346d5e2f35b569165ae4cb0fc33468752949e0f5795bb21628529686", size = 732579, upload-time = "2026-11-25T11:30:29.113Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/46/a2e33413dbb93a36c2c7d89e7cae283d0f65ca1895456cbf37942c9bda5b/optimum_rbln-0.12.1rc1.tar.gz", hash = "sha256:466250677c5b22857fb4496e73158491eeae4b4a2150a62572c4a615d4a6c4e9", size = 711957, upload-time = "2026-11-30T04:45:23.063Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/7e/5e12544bafa3a140b7a8b0ece5fb03c0a37ca6e3777251a22b19a430a325/optimum_rbln-0.12.1a14-py3-none-any.whl", hash = "sha256:4998e8a6a4bb619ff273c2aec0db8da682274b19d275a4088413e55283377b80", size = 803439, upload-time = "2026-11-25T11:30:26.775Z" },
+    { url = "https://files.pythonhosted.org/packages/79/63/1e04b65d39f164420fd5c479e9286f3394eef61e538e0392017f4c7f2a9a/optimum_rbln-0.12.1rc1-py3-none-any.whl", hash = "sha256:98df45c1f989b9c747b5577064b6f40c062517272d6a29824488a28b9ad99655", size = 803402, upload-time = "2026-11-30T04:45:20.792Z" },
 ]
 
 [[package]]
@@ -3267,7 +3267,7 @@ requires-dist = [
     { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1.dev44,<0.12.2" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.12.1.dev0,<0.12.2" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", specifier = ">=0.12.1a14,<0.12.2", index = "https://pypi.org/simple/" },
+    { name = "optimum-rbln", specifier = ">=0.12.1rc1,<0.12.2", index = "https://pypi.org/simple/" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },
