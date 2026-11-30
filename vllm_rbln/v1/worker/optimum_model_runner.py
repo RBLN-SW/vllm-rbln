@@ -79,6 +79,9 @@ from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.model_loader.rbln_model_loader import get_optimum_model
 from vllm_rbln.model_executor.models.optimum import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.ec_disaggregation import (
+    is_ec_producer_only,
+)
 from vllm_rbln.model_executor.models.optimum.model_base import (
     KVCacheCopyError,
     RBLNOptimumMultimodalMixin,
@@ -274,8 +277,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     @property
     def is_ec_producer_only(self) -> bool:
-        ec = getattr(self.vllm_config, "ec_transfer_config", None)
-        return ec is not None and ec.is_ec_producer and not ec.is_ec_consumer
+        return is_ec_producer_only(self.vllm_config)
 
     @staticmethod
     def _should_sort_batch_by_length(model: nn.Module) -> bool:
@@ -300,16 +302,17 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.available_blocks = torch.arange(
                 self.model.kv_block_adapter._estimated_num_blocks(), dtype=torch.int16
             )
-        compiled_dtype = (
-            self.model.get_language_model().rbln_config.dtype
-            if isinstance(self.model, RBLNOptimumMultimodalMixin)
-            else self.model.dtype
-        )
-        assert compiled_dtype == self.dtype, (
-            "Internal dtype mismatch: "
-            f"runner dtype is {self.dtype!r}, but the compiled runtime dtype is "
-            f"{compiled_dtype!r}. Check model_config.dtype synchronization."
-        )
+        if not self.is_ec_producer_only:
+            compiled_dtype = (
+                self.model.get_language_model().rbln_config.dtype
+                if isinstance(self.model, RBLNOptimumMultimodalMixin)
+                else self.model.dtype
+            )
+            assert compiled_dtype == self.dtype, (
+                "Internal dtype mismatch: "
+                f"runner dtype is {self.dtype!r}, but the compiled runtime dtype is "
+                f"{compiled_dtype!r}. Check model_config.dtype synchronization."
+            )
         self.use_optimum_lora = getattr(self.model.model.rbln_config, "use_lora", None)
         self.sort_batch_by_length = self._should_sort_batch_by_length(self.model)
         if self.lora_config and not self.use_optimum_lora:
