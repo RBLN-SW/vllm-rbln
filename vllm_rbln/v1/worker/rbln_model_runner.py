@@ -99,6 +99,9 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    get_eagle3_aux_layers_from_config,
+)
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.kv_connector_model_runner_mixin import (
     KVConnectorModelRunnerMixin,
@@ -2785,38 +2788,19 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 )
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
-        """Extract Eagle3 auxiliary layer indices from speculative config.
-
-        These indices specify which hidden states from the base model should
-        be used as auxiliary inputs for the Eagle3 drafter model during
-        speculative decoding.
-
-        Returns:
-            Tuple of layer indices if found in draft model config,
-            None otherwise.
-        """
+        """Resolve target capture indices using upstream's DSpark/EAGLE formats."""
         if not (self.speculative_config and self.speculative_config.draft_model_config):
             return None
-
+        layer_ids = get_eagle3_aux_layers_from_config(self.speculative_config)
+        if layer_ids is not None:
+            return layer_ids
+        # Older EAGLE checkpoints store capture indices under this key.
         hf_config = self.speculative_config.draft_model_config.hf_config
-
-        layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
-        if not layer_ids:
-            dflash_config = getattr(hf_config, "dflash_config", None)
-            eagle_config = getattr(hf_config, "eagle_config", None)
-
-            if dflash_config and isinstance(dflash_config, dict):
-                # Add 1 to convert DFlash's aux layer id semantics
-                layer_ids = [
-                    i + 1 for i in (dflash_config.get("target_layer_ids") or [])
-                ]
-
-            if eagle_config and isinstance(eagle_config, dict):
-                layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
-
-        if layer_ids and isinstance(layer_ids, (list, tuple)):
-            return tuple(layer_ids)
-
+        eagle_config = getattr(hf_config, "eagle_config", None)
+        if isinstance(eagle_config, dict):
+            layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
+            if layer_ids and isinstance(layer_ids, (list, tuple)):
+                return tuple(layer_ids)
         return None
 
     def _get_prompt_logprobs_dict(

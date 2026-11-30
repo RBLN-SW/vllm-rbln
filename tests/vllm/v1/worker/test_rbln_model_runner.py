@@ -3090,3 +3090,31 @@ class TestDecodeGraphShapes:
         assert mr.RBLNModelRunner.decode_graph_shapes(runner) == []
         calls = self._dummies(runner)
         assert [args for args, _ in calls] == [(1, 128, True), (1, 256, True)]
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ({"target_layer_ids": [1, 5, 9]}, (2, 6, 10)),
+        ({"dspark_target_layer_ids": [1, 5, 9]}, (2, 6, 10)),
+        (
+            {"model_type": "deepseek_v41", "dspark_target_layer_ids": [1, 5, 9]},
+            (1, 5, 9),
+        ),
+        ({"dflash_config": {"layer_ids": [1, 5, 9]}}, (1, 5, 9)),
+        (
+            {
+                "dflash_config": {"target_layer_ids": [1, 5, 9]},
+                "eagle_config": {"use_aux_hidden_state": True},
+            },
+            (2, 6, 10),
+        ),
+    ],
+)
+def test_dspark_aux_layer_config_formats(config, expected):
+    runner = _make_runner_stub(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(**config))
+        )
+    )
+    assert runner._get_eagle3_aux_layers_from_config() == expected

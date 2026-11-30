@@ -250,15 +250,13 @@ class TorchRejectionSamplerImpl(RejectionSamplerImpl):
             cu_num_draft_tokens,
             sampling_metadata,
         )
-        target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
-
         return torch_rejection_sample(
             draft_token_ids,
             num_draft_tokens,
             max_spec_len,
             cu_num_draft_tokens,
             draft_probs,
-            target_probs,
+            target_logits,
             bonus_token_ids,
             sampling_metadata,
             synthetic_mode=synthetic_mode,
@@ -546,6 +544,7 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
             bonus_logits,
             bonus_temperature,
             synthetic_num_accepted,
+            all_greedy=sampling_metadata.all_greedy,
         )
 
     def apply_sampling_constraints(
@@ -577,6 +576,7 @@ def rbln_rejection_sample(
     bonus_logits: torch.Tensor | None = None,
     bonus_temperature: torch.Tensor | None = None,
     synthetic_num_accepted: torch.Tensor | None = None,
+    all_greedy: bool = False,
 ) -> torch.Tensor:
     """Sample, then build the output token ids.
 
@@ -603,13 +603,21 @@ def rbln_rejection_sample(
             measured -- and only its count is replaced. The boundary token stays
             the one it drew, so it is real but drawn for its own position.
             Shape is [B], int32.
+        all_greedy: Verify directly against the logit argmax.
 
     Returns:
         The sampled token ids, `PLACEHOLDER_TOKEN_ID` in unfilled slots. Shape
         is [B, K+1], int32.
     """
-    target_logits = target_logits / temperature.unsqueeze(-1)
-    target_probs = target_logits.softmax(dim=-1)
+    if all_greedy:
+        # Softmax can round distinct logits to equal probabilities. The op
+        # accepts probabilities, so encode the logit argmax as a point mass.
+        target_ids = torch.ops.rbln.argmax(target_logits)
+        vocab = torch.arange(target_logits.shape[-1], device=target_logits.device)
+        target_probs = (vocab == target_ids.unsqueeze(-1)).to(target_logits.dtype)
+    else:
+        target_logits = target_logits / temperature.unsqueeze(-1)
+        target_probs = target_logits.softmax(dim=-1)
 
     # ------------------------------------------------------------------
     # rbln::rejection_sample Returns:
@@ -708,7 +716,7 @@ def torch_rejection_sample(
     # [num_tokens, vocab_size]
     draft_probs: torch.Tensor | None,
     # [num_tokens, vocab_size]
-    target_probs: torch.Tensor,
+    target_logits: torch.Tensor,
     # [batch_size, 1]
     bonus_token_ids: torch.Tensor,
     sampling_metadata: SamplingMetadata,
@@ -718,17 +726,17 @@ def torch_rejection_sample(
     assert draft_token_ids.ndim == 1
     assert draft_probs is None or draft_probs.ndim == 2
     assert cu_num_draft_tokens.ndim == 1
-    assert target_probs.ndim == 2
+    assert target_logits.ndim == 2
 
     batch_size = len(num_draft_tokens)
     num_tokens = draft_token_ids.shape[0]
-    vocab_size = target_probs.shape[-1]
-    device = target_probs.device
+    vocab_size = target_logits.shape[-1]
+    device = target_logits.device
     assert draft_token_ids.is_contiguous()
     assert draft_probs is None or draft_probs.is_contiguous()
-    assert target_probs.is_contiguous()
+    assert target_logits.is_contiguous()
     assert bonus_token_ids.is_contiguous()
-    assert target_probs.shape == (num_tokens, vocab_size)
+    assert target_logits.shape == (num_tokens, vocab_size)
 
     # Create output buffer.
     output_token_ids = torch.full(
@@ -757,7 +765,7 @@ def torch_rejection_sample(
 
     if not sampling_metadata.all_random:
         # Rejection sampling for greedy sampling requests.
-        target_argmax = target_probs.argmax(dim=-1)
+        target_argmax = target_logits.argmax(dim=-1)
 
         # NOTE(RBLN): Call torch_rejection_greedy_sample_kernel instead of
         # rejection_greedy_sample_kernel
@@ -770,7 +778,7 @@ def torch_rejection_sample(
             is_greedy,
             batch_size,
             device,
-            target_probs.shape[-1],
+            vocab_size,
             uniform_probs=uniform_probs,
             synthetic_conditional_rates=synthetic_conditional_rates,
             synthetic_mode=synthetic_mode,
@@ -778,6 +786,7 @@ def torch_rejection_sample(
         if sampling_metadata.all_greedy:
             return output_token_ids
 
+    target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
     # Sample recovered tokens for each position.
     # [num_tokens]
     recovered_token_ids = sample_recovered_tokens(

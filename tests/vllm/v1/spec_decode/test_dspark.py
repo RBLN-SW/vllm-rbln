@@ -36,6 +36,176 @@ from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.v1.spec_decode.dspark import RBLNDSparkProposer
 
 
+@pytest.mark.model_compile(npu_count=1)
+@pytest.mark.parametrize("family", ["axk2", "minimax_m3"])
+def test_small_dspark_matches_target_across_window(vllm_runner, tmp_path, family):
+    from transformers import AXK2Config, Qwen3Config
+    from vllm import SamplingParams
+    from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
+
+    from tests.vllm.utils import check_outputs_almost_equal
+
+    if family == "axk2":
+        target_config = AXK2Config(
+            architectures=["AXK2ForCausalLM"],
+            vocab_size=256,
+            hidden_size=512,
+            intermediate_size=512,
+            moe_intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=64,
+            num_key_value_heads=64,
+            kv_lora_rank=512,
+            q_lora_rank=1536,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            index_n_heads=64,
+            n_routed_experts=8,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            n_group=1,
+            topk_group=1,
+            first_k_dense_replace=1,
+            attention_output_gate=True,
+            attn_gate_fused=True,
+            gated_norm=True,
+            max_position_embeddings=16384,
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+            quantization_config={
+                "activation_scheme": "dynamic",
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+                "modules_to_not_convert": ["lm_head", "W_up", "W_down", "weights_proj"],
+            },
+        )
+        heads, kv_heads, head_dim, draft_layers, window, drafts = 64, 64, 112, 3, 128, 5
+    else:
+        target_config = MiniMaxM3TextConfig(
+            architectures=["MiniMaxM3SparseForCausalLM"],
+            vocab_size=256,
+            hidden_size=512,
+            intermediate_size=256,
+            dense_intermediate_size=512,
+            shared_intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=64,
+            num_key_value_heads=4,
+            head_dim=128,
+            num_local_experts=8,
+            num_experts_per_tok=2,
+            max_position_embeddings=16384,
+            num_mtp_modules=0,
+            moe_layer_freq=[0, 1],
+            quantization_config={
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.1.block_sparse_moe.experts": {
+                        "quant_algo": "NVFP4",
+                        "group_size": 16,
+                    },
+                },
+            },
+        )
+        target_config.sparse_attention_config.update(
+            sparse_num_index_heads=4,
+            sparse_attention_freq=[0, 1],
+            sparse_disable_index_value=[0, 1],
+        )
+        heads, kv_heads, head_dim, draft_layers, window, drafts = 32, 8, 128, 1, 1024, 8
+    target, draft = tmp_path / "target", tmp_path / "draft"
+    target_config.save_pretrained(target)
+    Qwen3Config(
+        architectures=["Qwen3DSparkModel"],
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=512,
+        num_hidden_layers=draft_layers,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        head_dim=head_dim,
+        max_position_embeddings=16384,
+        rms_norm_eps=1e-6,
+        rope_theta=1000000 if family == "axk2" else 5000000,
+        tie_word_embeddings=False,
+        layer_types=["sliding_attention"] * draft_layers,
+        markov_rank=32,
+        markov_head_type="vanilla",
+        num_target_layers=2,
+        block_size=drafts,
+        dflash_config={
+            "mask_token_id": 255,
+            "target_layer_ids": [0, 1],
+            "use_swa": True,
+            "swa_window_size": window,
+            "causal": family == "axk2",
+            "projector_type": "dspark",
+            "shift_label": True,
+            "markov_rank": 32,
+            "markov_head_type": "vanilla",
+        },
+    ).save_pretrained(draft)
+    kwargs = dict(
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=16384,
+        max_num_batched_tokens=128,
+        max_num_seqs=2,
+        block_size=1024,
+        num_gpu_blocks_override=64,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        additional_config={
+            "use_dynamic_kv_cache": False,
+            "prefill_chunk_size": [128],
+            "decode_batch_bucket_limit": 2,
+        },
+    )
+    prompts = [{"prompt_token_ids": [100] * 4094}, {"prompt_token_ids": [101] * 17}]
+    params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True, logprobs=5)
+    with vllm_runner(str(target), **kwargs) as model:
+        reference = model.llm.generate(prompts, params)
+    with vllm_runner(
+        str(target),
+        **kwargs,
+        speculative_config={
+            "method": "dspark",
+            "model": str(draft),
+            "num_speculative_tokens": drafts,
+            "draft_sample_method": "greedy",
+        },
+    ) as model:
+        speculative = model.llm.generate(prompts, params)
+        repeated = model.llm.generate(prompts, params)
+    outputs = [
+        [
+            (
+                list(o.outputs[0].token_ids),
+                o.outputs[0].text,
+                [
+                    {token: value.logprob for token, value in row.items()}
+                    for row in o.outputs[0].logprobs
+                ],
+            )
+            for o in batch
+        ]
+        for batch in (reference, speculative, repeated)
+    ]
+    assert all(len(row[0]) == 16 for batch in outputs for row in batch)
+    for actual in outputs[1:]:
+        check_outputs_almost_equal(
+            outputs_0_lst=outputs[0],
+            outputs_1_lst=actual,
+            name_0="target",
+            name_1="dspark",
+        )
+
+
 @pytest.mark.parametrize("anchor", [True, False])
 def test_anchor_layout_and_rejected_context(monkeypatch, anchor):
     hf = SimpleNamespace(
@@ -46,6 +216,7 @@ def test_anchor_layout_and_rejected_context(monkeypatch, anchor):
     )
     spec = SimpleNamespace(
         method="dspark",
+        draft_sample_method="greedy",
         enforce_eager=False,
         draft_model_config=SimpleNamespace(hf_config=hf),
     )
@@ -87,6 +258,27 @@ def test_anchor_layout_and_rejected_context(monkeypatch, anchor):
         else [list(range(1, 6)), list(range(7, 12))]
     )
     assert proposer._sample_indices(2, q).view(2, 5).tolist() == expected
+
+
+def test_probabilistic_drafting_is_rejected(monkeypatch):
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_sample_method="probabilistic",
+            enforce_eager=False,
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(num_hidden_layers=1)
+            ),
+        )
+    )
+
+    def init_base(self, **kwargs):
+        self.num_speculative_tokens = 1
+        self.arange = torch.arange(2)
+
+    monkeypatch.setattr(DFlashProposer, "__init__", init_base)
+    with pytest.raises(NotImplementedError, match="greedy"):
+        RBLNDSparkProposer(cfg, torch.device("cpu"))
 
 
 def test_markov_sampling_uses_remapped_previous_tokens(monkeypatch):

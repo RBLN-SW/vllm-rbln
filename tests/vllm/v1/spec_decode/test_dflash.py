@@ -53,6 +53,52 @@ QUERY_LEN = 1 + NUM_SPEC
 MAX_SEQ = 8192
 
 
+@pytest.mark.parametrize(
+    "has_value_scale,value_scale", [(False, None), (True, None), (True, 2.0)]
+)
+def test_context_projection_applies_attention_value_scale(
+    monkeypatch, has_value_scale, value_scale
+):
+    attn = torch.nn.Module()
+    attn.qkv_proj = torch.nn.Linear(2, 6, bias=False)
+    attn.qkv_proj.weight.data.copy_(
+        torch.tensor([[1, 0], [0, 1], [1, 0], [0, 1], [1, 1], [2, -1]])
+    )
+    attn.q_size = attn.kv_size = attn.head_dim = 2
+    attn.k_norm = torch.nn.Identity()
+    attn.rotary_emb = lambda positions, query, key: (query, key)
+    if has_value_scale:
+        attn.v_scale = value_scale
+    layer = torch.nn.Module()
+    layer.self_attn = attn
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([layer])
+    model.model.hidden_norm = torch.nn.Identity()
+    proposer = RBLNDFlashProposer.__new__(RBLNDFlashProposer)
+    proposer.model = model
+    proposer.num_speculative_tokens = 1
+    proposer.max_num_tokens = 4
+    proposer.hidden_size = 2
+    proposer.device = torch.device("cpu")
+    proposer.vllm_config = SimpleNamespace(additional_config=RBLNConfig())
+    proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
+    monkeypatch.setattr(DFlashProposer, "load_model", lambda *args: None)
+    monkeypatch.setattr(proposer, "_check_rope_style", lambda target: None)
+    monkeypatch.setattr(dflash_module, "compile", lambda fn, **kwargs: fn)
+    monkeypatch.setattr(dflash_module, "build_process_group_dict", lambda: {})
+
+    proposer.load_model(None)
+    states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    keys, values = proposer._project_context_kv(states, torch.tensor([[0, 1]]))
+
+    torch.testing.assert_close(keys, states[None, None])
+    expected = torch.tensor([[3.0, 0.0], [7.0, 2.0]])
+    if value_scale is not None:
+        expected *= value_scale
+    torch.testing.assert_close(values, expected[None, None])
+
+
 def _mask_self(sliding_window=WINDOW):
     """The attributes `_draft_block_mask` reads, and nothing else."""
     return SimpleNamespace(

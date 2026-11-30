@@ -72,10 +72,12 @@ def make_sampling_metadata(
 
 
 @pytest.fixture
-def impl(monkeypatch) -> RBLNRejectionSamplerImpl:
-    monkeypatch.setattr(module, "compile", lambda target, **kwargs: target)
+def impl(monkeypatch, request) -> RBLNRejectionSamplerImpl:
+    compiled = getattr(request, "param", False)
+    if not compiled:
+        monkeypatch.setattr(module, "compile", lambda target, **kwargs: target)
     return RBLNRejectionSamplerImpl(
-        compile_context=Mock(),
+        compile_context=None if compiled else Mock(),
         num_spec_tokens=NUM_SPEC_TOKENS,
     )
 
@@ -325,6 +327,33 @@ def test_apply_sampling_constraints_leaves_mixed_batch_logits_untouched(impl):
 
 
 ########################### rejection_sample ###########################
+@pytest.mark.parametrize(
+    "impl",
+    [False, pytest.param(True, marks=pytest.mark.use_device)],
+    indirect=True,
+    ids=["cpu", "device"],
+)
+def test_greedy_rejection_preserves_small_logit_differences(impl):
+    logits = torch.zeros(3, 256, dtype=torch.bfloat16)
+    logits[0, 5] = 1e-4
+    logits[1, 7] = 1e-4
+    logits[2, 3] = 1e-4
+    assert logits.softmax(-1).argmax(-1).tolist() == [0, 0, 0]
+    output = impl.rejection_sample(
+        draft_token_ids=torch.tensor([0, 7, 3], dtype=torch.int32),
+        num_draft_tokens=[2, 1],
+        max_spec_len=2,
+        cu_num_draft_tokens=torch.tensor([2, 3], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=logits,
+        bonus_token_ids=torch.tensor([[2], [4]], dtype=torch.int32),
+        sampling_metadata=make_sampling_metadata(
+            temperature=None, all_greedy=True, all_random=False
+        ),
+    )
+    assert output.cpu().tolist() == [[5, -1, -1], [3, 4, -1]]
+
+
 def make_target_probs(argmax_token_ids: list[int]) -> torch.Tensor:
     """One row per draft position, peaked at the given token but far from
     one-hot: the argmax holds 0.4 of the mass and the rest is spread evenly."""

@@ -27,6 +27,10 @@ class RBLNDSparkProposer(RBLNDFlashProposer):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device, runner=None):
         speculative_config = vllm_config.speculative_config
+        if speculative_config.draft_sample_method != "greedy":
+            raise NotImplementedError(
+                "DSpark on RBLN supports only draft_sample_method='greedy'."
+            )
         hf_config = speculative_config.draft_model_config.hf_config
         if getattr(hf_config, "dspark_draft_topk", None) is not None:
             raise NotImplementedError(

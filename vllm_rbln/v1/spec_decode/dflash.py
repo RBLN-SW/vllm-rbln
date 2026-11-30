@@ -297,6 +297,8 @@ class RBLNDFlashProposer(DFlashProposer):
                 ).view(k_shape)
                 flat = key.view(1, num_tokens, -1)
                 key, _ = self_attn.rotary_emb(positions, flat, flat)
+                if (v_scale := getattr(self_attn, "v_scale", None)) is not None:
+                    value = value * v_scale
                 # Head-major: the cache write below is a copy per layer and
                 # head, and only that slice is contiguous on both sides.
                 keys.append(key.view(num_tokens, -1, head_dim).transpose(0, 1))
