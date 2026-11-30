@@ -170,15 +170,14 @@ class RBLNOptimumModelBase(nn.Module):
         optimum_overrides = additional_config.optimum_overrides
 
         producer_only = self._is_ec_producer_only()
-        disaggregated = producer_only or self._is_ec_consumer_only()
-        if disaggregated and not additional_config.precompiled:
+        if producer_only and not additional_config.precompiled:
             raise ValueError("Encoder disaggregation requires a pre-compiled model.")
 
         if additional_config.precompiled:
             assert artifact_path is not None
             _, model_cls_name = get_rbln_model_info(self.model_config.hf_config)
             model_cls = getattr(optimum.rbln, model_cls_name)
-            if disaggregated:
+            if producer_only or self._is_ec_consumer_only():
                 model = load_ec_model(
                     model_cls,
                     artifact_path,

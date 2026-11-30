@@ -30,7 +30,13 @@ from optimum.rbln import modeling_base as optimum_modeling_base
 from optimum.rbln.transformers.models.gpt_oss import modeling_gpt_oss
 from optimum.rbln.transformers.utils import rbln_quantization
 from safetensors.torch import save_file
-from transformers import Gemma4Config, GptOssConfig, LlamaConfig, PretrainedConfig
+from transformers import (
+    Gemma4Config,
+    GptOssConfig,
+    LlamaConfig,
+    PretrainedConfig,
+    Qwen3VLConfig,
+)
 
 from vllm_rbln.config import (
     OptimumRBLNCompileConfig,
@@ -315,6 +321,38 @@ def test_model_loading_preserves_the_sync_decision_and_source_id(
     assert passed["model"] == (str(tmp_path) if precompiled else "compile-source")
     if not precompiled:
         assert passed["saved_to"] == str(tmp_path)
+
+
+def test_qwen3_vl_disaggregation_compiles_on_cache_miss_only_for_consumer(
+    monkeypatch, tmp_path
+):
+    model_cls = optimum.rbln.RBLNQwen3VLForConditionalGeneration
+    obj = _build_model(
+        tmp_path,
+        Qwen3VLConfig(architectures=["Qwen3VLForConditionalGeneration"]),
+        model_cls=model_cls.__name__,
+        wrapper_cls=RBLNOptimumQwen3VLForConditionalGeneration,
+    )
+    model = Mock()
+    load_model = Mock(return_value=model)
+    monkeypatch.setattr(model_cls, "from_pretrained", load_model)
+    ec_config = types.SimpleNamespace(is_ec_producer=False, is_ec_consumer=True)
+    obj.vllm_config.ec_transfer_config = ec_config
+
+    obj.init_model()
+
+    assert obj.model is model
+    model.save_pretrained.assert_called_once_with(str(tmp_path))
+    ec_config.is_ec_producer = True
+    ec_config.is_ec_consumer = False
+    with pytest.raises(ValueError, match="requires a pre-compiled model"):
+        obj.init_model()
+    load_model.assert_called_once_with(
+        "compile-source",
+        rbln_config={"prefill_chunk_size": 256},
+        dtype=torch.bfloat16,
+        config=ANY,
+    )
 
 
 def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
