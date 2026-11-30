@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
@@ -358,6 +359,33 @@ def test_paged_block_size_follows_the_cache_shard_contract(block_size, ratio, ex
 
     config = SimpleNamespace(cache_config=SimpleNamespace(block_size=block_size))
     assert _paged_block_size(config, ratio) == expected
+
+
+@pytest.mark.parametrize("block_size", [2048, 4096])
+@pytest.mark.parametrize("executor", ["uni", "mp"])
+def test_indexer_cache_specs_survive_engine_block_size_update(block_size, executor):
+    from vllm.config import set_current_vllm_config
+
+    from tests.vllm.vllm_config import make_vllm_config
+    from vllm_rbln.model_executor.models.deepseek_v4 import (
+        RBLNDeepseekV4AuxCache,
+        RBLNDeepseekV4PagedCache,
+    )
+
+    config = make_vllm_config(block_size=block_size)
+    engine_cache_config = (
+        config.cache_config if executor == "uni" else copy(config.cache_config)
+    )
+    with set_current_vllm_config(config):
+        key = RBLNDeepseekV4PagedCache("indexer.key", 4, 128, torch.float8_e4m3fn)
+        scale = RBLNDeepseekV4AuxCache("indexer.scale", key, torch.float16)
+    key_spec = key.get_kv_cache_spec(config)
+    # EngineCore picks the smallest prefix-cacheable group before allocation.
+    engine_cache_config.block_size = 64
+    scale_spec = scale.get_aux_cache_spec(config)
+
+    assert scale_spec.block_shape == (key_spec.block_size // key_spec.tokens_per_state,)
+    assert key.get_kv_cache_spec(config) == key_spec
 
 
 def test_cache_inputs_use_names_in_the_rank_local_cache_order():

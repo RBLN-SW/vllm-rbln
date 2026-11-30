@@ -202,11 +202,11 @@ class RBLNDeepseekV4PagedCache(_RBLNDeepseekV4Cache):
         self.compress_ratio = compress_ratio
         self.width = width
         self.dtype = dtype
+        self.block_size = _paged_block_size(get_current_vllm_config(), compress_ratio)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        block_size = _paged_block_size(vllm_config, self.compress_ratio)
         return MLAAttentionSpec(
-            block_size=block_size,
+            block_size=self.block_size,
             num_kv_heads=1,
             head_size=self.width,
             dtype=self.dtype,
@@ -229,14 +229,14 @@ class RBLNDeepseekV4AuxCache(_RBLNDeepseekV4Cache):
         super().__init__(prefix)
         self.owner_prefix = owner.prefix
         self.owner_ratio = owner.compress_ratio
+        self.block_shape = (owner.block_size // owner.compress_ratio,)
         self.dtype = dtype
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
         return None
 
     def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
-        rows = _paged_block_size(vllm_config, self.owner_ratio) // self.owner_ratio
-        return RBLNBlockAuxSpec(self.owner_prefix, (rows,), self.dtype)
+        return RBLNBlockAuxSpec(self.owner_prefix, self.block_shape, self.dtype)
 
     def get_attn_backend(self):
         return dsv4_paged_backend(self.owner_ratio)
