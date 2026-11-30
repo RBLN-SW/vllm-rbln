@@ -300,7 +300,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.available_blocks = torch.arange(
                 self.model.kv_block_adapter._estimated_num_blocks(), dtype=torch.int16
             )
-        assert self.model.dtype == self.dtype, (
+        assert self.is_ec_producer_only or self.model.dtype == self.dtype, (
             "Internal dtype mismatch: "
             f"runner dtype is {self.dtype!r}, but the compiled model dtype is "
             f"{self.model.dtype!r}. model_config.dtype may not have been synchronized "

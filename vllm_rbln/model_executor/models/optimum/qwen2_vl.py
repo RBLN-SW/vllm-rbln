@@ -68,6 +68,8 @@ class RBLNOptimumQwenVLForConditionalGeneration(
     Automatically detects model type based on the model configuration.
     """
 
+    supports_visual_disaggregation = True
+
     # FIXME(transformers): Use its rope index after it matches vLLM for
     # fractional video seconds (fixed in 5.18.0) and post-video text
     # placement (still differs in 5.20.1).

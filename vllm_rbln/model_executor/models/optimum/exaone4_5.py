@@ -38,6 +38,8 @@ logger = init_logger(__name__)
 class RBLNOptimumExaone4_5_ForConditionalGeneration(
     RBLNOptimumModelBase, RBLNOptimumMultimodalMixin, RBLNOptimumDecoderMixin
 ):
+    supports_visual_disaggregation = True
+
     # EXAONE-4.5 reuses the Qwen2.5-VL multimodal placeholders.
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -53,6 +55,8 @@ class RBLNOptimumExaone4_5_ForConditionalGeneration(
         vllm_config: VllmConfig,
     ) -> None:
         super().__init__(vllm_config=vllm_config)
+        if self._is_ec_producer_only():
+            return
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,

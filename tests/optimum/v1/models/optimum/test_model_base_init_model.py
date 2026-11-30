@@ -21,8 +21,9 @@ NPU-dependent operations are replaced with test doubles.
 
 import types
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
+import optimum.rbln
 import pytest
 import torch
 from optimum.rbln import modeling_base as optimum_modeling_base
@@ -37,7 +38,16 @@ from vllm_rbln.config import (
     OptimumWeightsIdentity,
 )
 from vllm_rbln.model_executor.models.optimum import model_base
+from vllm_rbln.model_executor.models.optimum.exaone4_5 import (
+    RBLNOptimumExaone4_5_ForConditionalGeneration,
+)
+from vllm_rbln.model_executor.models.optimum.gemma4 import (
+    RBLNOptimumGemma4ForConditionalGeneration,
+)
 from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumModelBase
+from vllm_rbln.model_executor.models.optimum.qwen3_vl import (
+    RBLNOptimumQwen3VLMoeForConditionalGeneration,
+)
 from vllm_rbln.utils.optimum.configuration.rbln_config import get_field
 
 
@@ -53,8 +63,9 @@ def _build_model(
     precompiled=False,
     hf_snapshot=None,
     weights_identity=None,
+    wrapper_cls=RBLNOptimumModelBase,
 ):
-    obj = RBLNOptimumModelBase.__new__(RBLNOptimumModelBase)
+    obj = wrapper_cls.__new__(wrapper_cls)
     obj.model_config = types.SimpleNamespace(
         hf_config=hf_config,
         model="repo",
@@ -306,3 +317,150 @@ def test_model_loading_preserves_the_sync_decision_and_source_id(
     assert passed["model"] == (str(tmp_path) if precompiled else "compile-source")
     if not precompiled:
         assert passed["saved_to"] == str(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("wrapper_cls", "architecture", "visual_cls_name"),
+    [
+        (
+            RBLNOptimumQwen3VLMoeForConditionalGeneration,
+            "Qwen3VLMoeForConditionalGeneration",
+            "RBLNQwen3VLMoeVisionModel",
+        ),
+        (
+            RBLNOptimumExaone4_5_ForConditionalGeneration,
+            "Exaone4_5_ForConditionalGeneration",
+            "RBLNExaone4_5_VisionModel",
+        ),
+    ],
+)
+@pytest.mark.parametrize("vision_submodule", ["visual", "vision_encoder"])
+def test_visual_disaggregation_loads_only_the_runtime_for_each_role(
+    monkeypatch, tmp_path, wrapper_cls, architecture, visual_cls_name, vision_submodule
+):
+    model_cls_name = f"RBLN{architecture}"
+    model_cls = getattr(optimum.rbln, model_cls_name)
+    monkeypatch.setattr(
+        model_cls.get_rbln_config_class(), "submodules", [vision_submodule]
+    )
+    obj = _build_model(
+        tmp_path,
+        ExternalConfig(architectures=[architecture]),
+        model_cls=model_cls_name,
+        precompiled=True,
+        wrapper_cls=wrapper_cls,
+    )
+    overrides = {"device": [0, 1], vision_submodule: {"device": 1}}
+    obj.vllm_config.additional_config.optimum_overrides = overrides
+    path = tmp_path / vision_submodule
+    path.mkdir()
+    visual_config_cls = getattr(optimum.rbln, f"{visual_cls_name}Config")
+    visual_config_cls(max_seq_len=256).save(path)
+    PretrainedConfig(patch_size=16).save_pretrained(path)
+    encoder = Mock()
+    load_encoder = Mock(return_value=encoder)
+    load_model = Mock()
+    monkeypatch.setattr(
+        getattr(optimum.rbln, visual_cls_name), "from_pretrained", load_encoder
+    )
+    monkeypatch.setattr(model_cls, "from_pretrained", load_model)
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=True, is_ec_consumer=False
+    )
+
+    wrapper_cls.__init__(obj, obj.vllm_config)
+
+    load_encoder.assert_called_once_with(
+        str(tmp_path),
+        export=False,
+        subfolder=vision_submodule,
+        config=ANY,
+        rbln_config={"device": 1},
+    )
+    assert load_encoder.call_args.kwargs["config"].patch_size == 16
+    load_model.assert_not_called()
+    assert obj.model.visual is encoder
+    assert obj.kv_block_adapter is None
+
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=False, is_ec_consumer=True
+    )
+    obj.init_model()
+
+    load_model.assert_called_once_with(
+        str(tmp_path),
+        rbln_config={
+            "device": [0, 1],
+            vision_submodule: {"device": 1, "create_runtimes": False},
+        },
+    )
+    assert overrides == {"device": [0, 1], vision_submodule: {"device": 1}}
+
+
+@pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])
+@pytest.mark.parametrize("text_submodule", ["language_model", "text_model"])
+def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
+    monkeypatch, tmp_path, producer_only, text_submodule
+):
+    model_cls = optimum.rbln.RBLNGemma4ForConditionalGeneration
+    rbln_config_cls = model_cls.get_rbln_config_class()
+    rbln_config_cls(
+        vision_tower=optimum.rbln.RBLNGemma4VisionModelConfig(),
+        language_model=optimum.rbln.RBLNGemma4ForCausalLMConfig(use_inputs_embeds=True),
+    ).save(tmp_path)
+    wrapper_cls = RBLNOptimumGemma4ForConditionalGeneration
+    obj = _build_model(
+        tmp_path,
+        Gemma4Config(architectures=["Gemma4ForConditionalGeneration"]),
+        model_cls=model_cls.__name__,
+        precompiled=True,
+        wrapper_cls=wrapper_cls,
+    )
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=producer_only, is_ec_consumer=not producer_only
+    )
+    overrides = {"vision_tower": {"device": 1}, text_submodule: {"device": 2}}
+    obj.vllm_config.additional_config.optimum_overrides = overrides
+
+    def load_model(path, *, rbln_config):
+        # Use Gemma 4's actual config to apply the runtime overrides in both cases.
+        rbln_config = dict(rbln_config)
+        rbln_config["language_model"] = rbln_config.pop(text_submodule)
+        return Mock(rbln_config=rbln_config_cls.from_pretrained(path, rbln_config))
+
+    if text_submodule == "text_model":
+
+        class TextModelConfig(optimum.rbln.RBLNGemma4ForConditionalGenerationConfig):
+            submodules = ["vision_tower", "text_model"]
+
+        monkeypatch.setattr(model_cls, "get_rbln_config_class", lambda: TextModelConfig)
+    monkeypatch.setattr(model_cls, "from_pretrained", load_model)
+    if producer_only:
+        wrapper_cls.__init__(obj, obj.vllm_config)
+        assert obj.kv_block_adapter is None
+    else:
+        obj.init_model()
+
+    config = obj.model.rbln_config
+    assert config.create_runtimes is producer_only  # embed_vision projector
+    assert config.vision_tower.create_runtimes is producer_only
+    assert config.language_model.create_runtimes is not producer_only
+    assert config.vision_tower.device == 1
+    assert config.language_model.device == 2
+    assert overrides == {"vision_tower": {"device": 1}, text_submodule: {"device": 2}}
+
+
+@pytest.mark.parametrize(
+    ("base_config", "submodules"),
+    [
+        (model_base.RBLNDecoderOnlyModelConfig, ["visual", "text_model"]),
+        (model_base.RBLNModelConfig, ["vision_tower"]),
+    ],
+)
+def test_ec_submodules_reject_layouts_that_disagree_with_the_config_type(
+    base_config, submodules
+):
+    config_cls = type("InvalidLayoutConfig", (base_config,), {"submodules": submodules})
+
+    with pytest.raises(ValueError, match="Unsupported encoder disaggregation layout"):
+        model_base._get_ec_submodules(config_cls)
