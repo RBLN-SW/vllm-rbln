@@ -2414,7 +2414,7 @@ wheels = [
 
 [[package]]
 name = "rebel-compiler"
-version = "0.12.1.dev1063+gccd54701.prod"
+version = "0.12.1rc1"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "attrs" },
@@ -2433,10 +2433,10 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1063+gccd54701.prod/rebel_compiler-0.12.1.dev1063+gccd54701.prod-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:fbd598f7abe8dc8e2dd2da7c2a002acd" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1063+gccd54701.prod/rebel_compiler-0.12.1.dev1063+gccd54701.prod-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:dcf22a5a55834c9bbdf383fd3cdf672e" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1063+gccd54701.prod/rebel_compiler-0.12.1.dev1063+gccd54701.prod-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:edf947b87727f4781d862ae0c8eadeb8" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1.dev1063+gccd54701.prod/rebel_compiler-0.12.1.dev1063+gccd54701.prod-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:3c0cea042144dd2b4fa895125dd9563b" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1rc1/rebel_compiler-0.12.1rc1-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:cb9b7980ba303345c78c5c9060e08160" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1rc1/rebel_compiler-0.12.1rc1-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:ef58a0f4f3d4ec21a4139ceb2b54ff90" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1rc1/rebel_compiler-0.12.1rc1-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:037d8671c11118a0e1dfb1c504ebb993" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.12.1rc1/rebel_compiler-0.12.1rc1-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:487a806bd5e126013092fcc519f69ff6" },
 ]
 
 [[package]]
@@ -3277,7 +3277,7 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'test'" },
     { name = "pyyaml" },
     { name = "qwen-vl-utils", marker = "extra == 'examples'" },
-    { name = "rebel-compiler", marker = "extra == 'runtime'", specifier = ">=0.12.1.dev931,<0.12.2" },
+    { name = "rebel-compiler", marker = "extra == 'runtime'", specifier = ">=0.12.1rc1,<0.12.2" },
     { name = "setuptools", specifier = ">=64" },
     { name = "setuptools-scm", specifier = ">=8" },
     { name = "setuptools-scm", marker = "extra == 'build'" },
