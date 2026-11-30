@@ -2907,16 +2907,16 @@ wheels = [
 
 [[package]]
 name = "torch-rbln"
-version = "0.12.1a1"
-source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
+version = "0.12.1rc1"
+source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "torch" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a1/torch_rbln-0.12.1a1-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:97fbe318aaeaa29abddcea8f176aa051" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a1/torch_rbln-0.12.1a1-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:793a51177826a2ac2157d76aa762158d" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a1/torch_rbln-0.12.1a1-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:130b65a97cd565000765f27fbea9c536" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/torch-rbln/0.12.1a1/torch_rbln-0.12.1a1-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:5fd6a680928176b61f02b4b4b92b4c98" },
+    { url = "https://files.pythonhosted.org/packages/6a/6d/a0fa09162a83ab3536dd4ce09aaaf9f6327bca346b8e525a371667337488/torch_rbln-0.12.1rc1-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "sha256:7b78a965c160be301af9643376a9719279a62c5d37e0f2a6fe49b4d21b4ca7d6", size = 1506249, upload-time = "2026-11-30T06:14:38.615Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/8d/711eed9a05613f8b51c14fa3586a58b3dc1a4bb9480bea9349c8b88d2467/torch_rbln-0.12.1rc1-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:c8b98937aa987864708c6bd84d6ded75a02e9e9a2fdbf62629d66daaca3cc56d", size = 1508311, upload-time = "2026-11-30T06:14:40.202Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/92/f2148d8cf5eadc1baff47916b747088d43f0291b63d0e4b509a4dbb6a43b/torch_rbln-0.12.1rc1-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:71b8a2860563f9be04f0ae71a302db6ab29ecd1cefe9917600f4de43d33c0bfb", size = 1508180, upload-time = "2026-11-30T06:14:41.849Z" },
+    { url = "https://files.pythonhosted.org/packages/50/ee/e2f6f4b405e4ea7942de13723c4b5999a04c1f5008c0bdd79c7501fd2581/torch_rbln-0.12.1rc1-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:461562dda818558f915382d399d227838d0742d54aef1f002ce1e43575f1655d", size = 1508513, upload-time = "2026-11-30T06:14:43.583Z" },
 ]
 
 [[package]]
@@ -3283,7 +3283,7 @@ requires-dist = [
     { name = "setuptools-scm", marker = "extra == 'build'" },
     { name = "simphile", marker = "extra == 'dev'" },
     { name = "torch", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torch-rbln", marker = "platform_machine == 'x86_64'", specifier = ">=0.12.1a1,<0.12.2" },
+    { name = "torch-rbln", marker = "platform_machine == 'x86_64'", specifier = ">=0.12.1rc1,<0.12.2", index = "https://pypi.org/simple/" },
     { name = "torchaudio", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchcodec", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", index = "https://download.pytorch.org/whl/cpu" },
