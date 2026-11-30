@@ -75,7 +75,7 @@ dev = [
 ]
 
 runtime = [
-    "rebel-compiler>=0.12.1.dev1073,<0.12.2",
+    "rebel-compiler>=0.13.0.dev0,<0.13.1",
 ]
 kv_connectors = [
     "nixl-rbln>=0.13.0.dev0,<0.13.1",
