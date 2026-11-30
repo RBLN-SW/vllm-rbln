@@ -460,9 +460,7 @@ class RBLNOptimumMultimodalMixin(SupportsMultiModal):
         if is_multimodal is None:
             is_multimodal = input_ids == self._image_token_id()
 
-        inputs_embeds = self._embed_text_tokens(input_ids, is_multimodal).to(
-            self.get_language_model().rbln_config.dtype
-        )
+        inputs_embeds = self._embed_text_tokens(input_ids, is_multimodal)
 
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             return inputs_embeds

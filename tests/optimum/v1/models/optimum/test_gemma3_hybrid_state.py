@@ -24,15 +24,11 @@ import types
 
 import torch
 
-from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
     MultimodalHybridAttentionStateManager,
 )
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
     RBLNOptimumGemma3ForConditionalGeneration as Gemma3,
-)
-from vllm_rbln.model_executor.models.optimum.gemma4 import (
-    RBLNOptimumGemma4ForConditionalGeneration as Gemma4,
 )
 
 
@@ -45,40 +41,6 @@ def _bare_gemma3(max_batch_size: int) -> Gemma3:
     obj.attention_manager = MultimodalHybridAttentionStateManager()
     obj._image_token_id = lambda: 999
     return obj
-
-
-def test_gemma4_prefill_merges_embeddings_in_the_compiled_decoder_dtype():
-    obj = Gemma4.__new__(Gemma4)
-    obj.model = types.SimpleNamespace(
-        config=types.SimpleNamespace(image_token_id=9),
-        vocab_size=10,
-        rbln_config=types.SimpleNamespace(dtype=torch.float16),
-        language_model=types.SimpleNamespace(
-            rbln_config=types.SimpleNamespace(dtype=torch.bfloat16)
-        ),
-        get_input_embeddings=lambda: lambda ids: ids.unsqueeze(-1).to(torch.float16),
-    )
-    image_token = torch.tensor([[1e-8]], dtype=torch.float32)
-    model_input = ModelInputForRBLN(
-        input_tokens=torch.tensor([[1, 9]]),
-        input_positions=torch.tensor([[0, 1]], dtype=torch.int32),
-        block_tables=torch.tensor([0], dtype=torch.int16),
-        running_requests_ids=["A"],
-        padded_batch_size=1,
-        batch_rows=slice(0, 1),
-        is_prompt=True,
-        mm_embeds=[image_token],
-        is_mm_embed=torch.tensor([[False, True]]),
-    )
-
-    out = obj.build_prefill_forward_inputs(model_input)
-
-    torch.testing.assert_close(
-        out.inputs_embeds,
-        torch.tensor([[[1.0], [1e-8]]], dtype=torch.bfloat16),
-        rtol=0,
-        atol=0,
-    )
 
 
 def test_forward_prefill_passes_slot_and_records_graph_state():

@@ -92,7 +92,6 @@ def prepare_runtime_config(
         )
     image_prefill_chunk_size = None
     prefill_chunk_size: int | None
-    dtype = get_field(rbln_config, "dtype")
     if is_enc_dec_arch(hf_config):
         batch_size = get_field(rbln_config, "batch_size")
         max_seq_len = get_field(rbln_config, "dec_max_seq_len")
@@ -106,14 +105,12 @@ def prepare_runtime_config(
             "prefill_chunk_size",
             "kvcache_block_size",
             "image_prefill_chunk_size",
-            "dtype",
         )
         batch_size = values.get("batch_size")
         max_seq_len = values.get("max_seq_len")
         kvcache_block_size = values.get("kvcache_block_size")
         prefill_chunk_size = values.get("prefill_chunk_size")
         image_prefill_chunk_size = values.get("image_prefill_chunk_size")
-        dtype = values.get("dtype")
     else:
         batch_size = get_field(rbln_config, "batch_size")
         max_seq_len = get_field(rbln_config, "max_seq_len")
@@ -126,6 +123,7 @@ def prepare_runtime_config(
             prefill_chunk_size = get_field(rbln_config, "prefill_chunk_size")
     num_blocks = get_runtime_num_blocks(hf_config, rbln_config)
     num_devices = read_num_devices(rbln_config)
+    dtype = get_field(rbln_config, "dtype")
     compiled_dtype = dtype if precompiled else None
     if isinstance(compiled_dtype, str):
         compiled_dtype = getattr(torch, compiled_dtype)
