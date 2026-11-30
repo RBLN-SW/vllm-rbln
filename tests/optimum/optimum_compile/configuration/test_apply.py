@@ -383,9 +383,19 @@ class TestCompiledDtype:
         cfg = apply_config(compiled, precompiled=True)
         assert cfg.model_config.dtype == (torch.bfloat16 if dtype else torch.float32)
 
-    @pytest.mark.parametrize("submodule", ["language_model", "text_model"])
+    @pytest.mark.parametrize(
+        ("arch", "submodule"),
+        [
+            pytest.param(
+                "Gemma4ForConditionalGeneration", "language_model", id="gemma4"
+            ),
+            pytest.param(
+                "Idefics3ForConditionalGeneration", "text_model", id="idefics3"
+            ),
+        ],
+    )
     def test_multimodal_runner_uses_compiled_decoder_dtype(
-        self, apply_config, submodule
+        self, apply_config, arch, submodule
     ):
         compiled = {
             "num_devices": 1,
@@ -399,9 +409,7 @@ class TestCompiledDtype:
                 "kvcache_num_blocks": 2,
             },
         }
-        cfg = apply_config(
-            compiled, precompiled=True, arch="Gemma4ForConditionalGeneration"
-        )
+        cfg = apply_config(compiled, precompiled=True, arch=arch)
         assert cfg.model_config.dtype == torch.bfloat16
 
 
