@@ -33,8 +33,8 @@ import vllm_rbln.model_executor.models.gemma4 as gemma4
 from vllm_rbln.compilation.compiler import compile, mark_decoder_regions
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.model_executor.models.gemma4 import RBLNGemma4ForConditionalGeneration
-from vllm_rbln.utils import BufferedVisionEncoder
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
+from vllm_rbln.v1.worker.encoder_graph import EncoderGraphManager
 
 POOL = 3
 
@@ -50,7 +50,6 @@ def _bare_model(**attrs) -> RBLNGemma4ForConditionalGeneration:
     )
     nn.Module.__init__(model)
     model.mm_prefix_attn_layers = []
-    model._mm_encoder = None
     for key, value in attrs.items():
         setattr(model, key, value)
     return model
@@ -104,67 +103,48 @@ def _model_with_vision_encoder(tower):
         model_dtype=torch.float32,
         mm_encoder_patch_buckets=[90],
     )
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         gemma4._RBLNGemma4VisionEncoder(tower, model.embed_vision).eval(),
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
         },
         device="cpu",
         dtype=model.model_dtype,
+        output_has_batch_dim=True,
     )
-    return model
+    return model, encoder_graph_manager
 
 
 @pytest.mark.parametrize("valid_rows", [[0, 1, 2], [0, 2, 5]])
-def test_vision_encoder_stages_valid_patches_in_order(monkeypatch, valid_rows):
+def test_vision_encoder_prepares_valid_patches_in_order(valid_rows):
     pixels = torch.arange(18, dtype=torch.bfloat16).view(6, 3)
     positions = torch.full((6, 2), -1)
     positions[valid_rows] = torch.tensor([[2, 0], [1, 0], [0, 0]])
-    expected = pixels[valid_rows]
-    stage = Mock(side_effect=lambda bucket, inputs, num_valid: inputs)
-
-    encoder = BufferedVisionEncoder(
-        lambda patches, *_: (patches[0].clone(),),
-        specs_by_bucket={
-            6: [
-                gemma4.rbln_utils.EncoderInput(
-                    "pixel_values",
-                    (1, 6, 3),
-                    axis=1,
-                    pad=0.0,
-                    dtype=torch.float32,
-                    use_registered_host_buffer=True,
-                )
-            ]
-        },
-        device="cpu",
-        dtype=pixels.dtype,
-    )
-    monkeypatch.setattr(encoder.input_buffers, "stage", stage)
     model = _bare_model(
         vision_tower=SimpleNamespace(config=SimpleNamespace(pooling_kernel_size=1)),
         model_dtype=pixels.dtype,
         mm_encoder_patch_buckets=[6],
-        _mm_encoder=encoder,
     )
 
-    torch.testing.assert_close(model._encode_vision(pixels, positions), expected)
-    bucket, inputs, num_valid = stage.call_args.args
-    assert bucket == 6 and num_valid == len(valid_rows)
-    patches, staged_positions, *_ = inputs
+    prepared = model._encoder_inputs(pixels, positions)
+    assert prepared.bucket_size == 6 and prepared.num_patches == len(valid_rows)
+    patches, staged_positions, *_ = prepared.tensors
+    torch.testing.assert_close(patches[0], pixels[valid_rows])
     assert (patches.data_ptr() == pixels.data_ptr()) == (valid_rows == [0, 1, 2])
-    torch.testing.assert_close(staged_positions[0, :num_valid], positions[valid_rows])
+    torch.testing.assert_close(
+        staged_positions[0, : prepared.num_patches], positions[valid_rows]
+    )
 
 
 def test_the_vision_encoder_matches_hfs():
     # The encoder pads every image to its bucket and masks the padding keys;
     # what comes back must be HF's soft tokens for the image alone.
     tower = _vision_tower()
-    model = _model_with_vision_encoder(tower)
+    model, encoder_graph_manager = _model_with_vision_encoder(tower)
     pixels, positions = _image(9, 9, num_patches=81)
 
     with torch.no_grad():
-        got = model._encode_vision(pixels, positions)
+        got = encoder_graph_manager.encode(model._encoder_inputs(pixels, positions))
         expected = tower(
             pixel_values=pixels[None], pixel_position_ids=positions[None]
         ).last_hidden_state
@@ -175,15 +155,19 @@ def test_the_vision_encoder_matches_hfs():
 
 def test_a_smaller_image_matches_upstream_when_reusing_vision_buffers(monkeypatch):
     tower = _vision_tower()
-    model = _model_with_vision_encoder(tower)
+    model, encoder_graph_manager = _model_with_vision_encoder(tower)
     encode = Mock(wraps=gemma4.rbln_utils.run_mm_encoder)
     monkeypatch.setattr(gemma4.rbln_utils, "run_mm_encoder", encode)
     large_pixels, large_positions = _image(9, 9, num_patches=90)
     small_pixels, small_positions = _image(6, 3, num_patches=90)
 
     with torch.inference_mode():
-        model._encode_vision(large_pixels, large_positions)
-        actual = model._encode_vision(small_pixels, small_positions)
+        encoder_graph_manager.encode(
+            model._encoder_inputs(large_pixels, large_positions)
+        )
+        actual = encoder_graph_manager.encode(
+            model._encoder_inputs(small_pixels, small_positions)
+        )
         expected = tower(
             pixel_values=small_pixels[None], pixel_position_ids=small_positions[None]
         ).last_hidden_state
@@ -199,10 +183,10 @@ def test_the_rotary_tables_are_built_once_not_per_image(monkeypatch):
     # The encoder looks up HF's cos and sin for each patch in the graph, so the
     # host computes none per image and the soft tokens stay HF's.
     tower = _vision_tower()
-    model = _model_with_vision_encoder(tower)
+    model, encoder_graph_manager = _model_with_vision_encoder(tower)
     first, second = _image(6, 3, num_patches=81), _image(3, 9, num_patches=81)
     with torch.no_grad():
-        model._encode_vision(*first)
+        encoder_graph_manager.encode(model._encoder_inputs(*first))
         expected = tower(
             pixel_values=second[0][None], pixel_position_ids=second[1][None]
         ).last_hidden_state
@@ -212,7 +196,7 @@ def test_the_rotary_tables_are_built_once_not_per_image(monkeypatch):
             Mock(side_effect=AssertionError("rotary computed per image")),
         )
 
-        got = model._encode_vision(*second)
+        got = encoder_graph_manager.encode(model._encoder_inputs(*second))
 
     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4)
 
@@ -255,23 +239,25 @@ def _recording_model(buckets):
         mm_encoder_patch_buckets=buckets,
         config=SimpleNamespace(vision_config=tower.config),
     )
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encoder,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
         },
         device="cpu",
         dtype=model.model_dtype,
+        output_has_batch_dim=True,
+        warmup_input=model._warmup_encoder_input,
     )
-    return model, calls
+    return model, encoder_graph_manager, calls
 
 
 @pytest.mark.parametrize("width, height, bucket", [(6, 3, 18), (9, 3, 45)])
 def test_an_image_takes_the_smallest_bucket_holding_it(width, height, bucket):
-    model, calls = _recording_model([18, 45, 90])
+    model, encoder_graph_manager, calls = _recording_model([18, 45, 90])
     pixels, positions = _image(width, height, num_patches=90)
 
-    model._encode_vision(pixels, positions)
+    encoder_graph_manager.encode(model._encoder_inputs(pixels, positions))
 
     assert calls == [(bucket, width * height)]
 
@@ -281,7 +267,7 @@ def test_an_image_is_encoded_through_the_shared_metrics_hook(monkeypatch):
     missing from the per-bucket report."""
     import vllm_rbln.utils as rbln_utils
 
-    model, _ = _recording_model([18, 45, 90])
+    model, encoder_graph_manager, _ = _recording_model([18, 45, 90])
     pixels, positions = _image(9, 3, num_patches=90)
     run_mm_encoder = rbln_utils.run_mm_encoder
     shapes = []
@@ -292,16 +278,16 @@ def test_an_image_is_encoded_through_the_shared_metrics_hook(monkeypatch):
 
     monkeypatch.setattr(rbln_utils, "run_mm_encoder", recording)
 
-    embeds = model._encode_vision(pixels, positions)
+    embeds = encoder_graph_manager.encode(model._encoder_inputs(pixels, positions))
 
     assert shapes == [(1, 45, pixels.shape[-1])]
     assert embeds.shape == (9 * 3 // POOL**2, 32)
 
 
 def test_warm_up_runs_every_bucket_once_full():
-    model, calls = _recording_model([18, 45, 90])
+    _, encoder_graph_manager, calls = _recording_model([18, 45, 90])
 
-    model.warmup_mm_encoder()
+    encoder_graph_manager.warmup()
 
     assert calls == [(18, 18), (45, 45), (90, 90)]
 
@@ -523,19 +509,17 @@ def test_construction_builds_the_hf_processor_of_every_budget(monkeypatch):
 def test_video_frames_are_regrouped_per_video(monkeypatch):
     model = _bare_model()
     monkeypatch.setattr(
-        model, "_encode_vision", lambda pixels, positions: pixels[:1].clone()
+        model, "_encoder_inputs", lambda pixels, positions: float(pixels[0, 0])
     )
     frames = torch.arange(5.0).view(5, 1, 1).expand(5, 2, 1)
 
-    videos = model._process_video_input(
-        {
-            "pixel_values_videos": frames,
-            "pixel_position_ids_videos": torch.zeros(5, 2, 2),
-            "video_frame_counts": torch.tensor([2, 3]),
-        }
+    videos = model.prepare_mm_encoder_inputs(
+        pixel_values_videos=frames,
+        pixel_position_ids_videos=torch.zeros(5, 2, 2, dtype=torch.long),
+        video_frame_counts=torch.tensor([2, 3]),
     )
 
-    assert [v.flatten().tolist() for v in videos] == [[0.0, 1.0], [2.0, 3.0, 4.0]]
+    assert [list(frames) for frames in videos] == [[0.0, 1.0], [2.0, 3.0, 4.0]]
 
 
 @pytest.mark.parametrize(
@@ -547,7 +531,7 @@ def test_video_frames_are_regrouped_per_video(monkeypatch):
         (False, {"image": 1, "video": 1}, False),
     ],
 )
-def test_the_encoder_compiles_only_where_the_tower_lives(
+def test_the_encoder_spec_exists_only_where_the_tower_lives(
     monkeypatch, first_rank, limits, has_encoder
 ):
     monkeypatch.setattr(
@@ -567,18 +551,15 @@ def test_the_encoder_compiles_only_where_the_tower_lives(
             get_limit_per_prompt=lambda modality: limits.get(modality, 0)
         ),
     )
-    runtime = Mock()
-    compile_fn = Mock(return_value=runtime)
-
-    model.compile_mm_encoder(compile_fn)
+    spec = model.get_mm_encoder_spec()
 
     if has_encoder:
-        compile_fn.assert_called_once_with(built)
-        assert model._mm_encoder.encoder is runtime
+        assert spec is not None
+        assert spec.encoder is built
+        assert spec.device == model.vision_tower.weight.device
+        assert spec.dtype == model.model_dtype
     else:
-        model.warmup_mm_encoder()
-        compile_fn.assert_not_called()
-        assert model._mm_encoder is None
+        assert spec is None
 
 
 def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch):

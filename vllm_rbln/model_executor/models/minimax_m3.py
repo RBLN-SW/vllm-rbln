@@ -61,7 +61,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
-    MultiModalEmbeddings,
     SupportsEagle3,
     SupportsMultiModal,
     SupportsPP,
@@ -1281,8 +1280,6 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
                 )
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
 
-        self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
-
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
@@ -1305,20 +1302,6 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
     @property
     def logits_processor(self) -> nn.Module:
         return self.language_model.logits_processor
-
-    def warmup_mm_encoder(self) -> None:
-        tower = self.vision_tower
-        if tower is None:
-            return
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
-        with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
-                # Every entry valid: the warm-up never masks a key.
-                inputs = buffered_encoder.input_buffers.warmup_inputs(
-                    bucket_size, fill_overrides={"key_bias": 0.0}
-                )
-                buffered_encoder.encoder(*inputs)
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         tower = self.vision_tower
@@ -1345,32 +1328,26 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
             ),
         ]
 
-    def compile_mm_encoder(self, compile_fn) -> None:
+    def get_mm_encoder_spec(self) -> rbln_utils.VisionEncoderSpec | None:
         # Non-first PP ranks and zero image/video limits own no vision tower.
-        if self.vision_tower is None:
-            return
-        encoder = _RBLNVisionEncoder(self.vision_tower, self.mm_embeds_dtype).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
-            specs_by_bucket={
-                size: self._mm_input_specs(size)
-                for size in self.mm_encoder_patch_buckets
-            },
-            device=next(self.vision_tower.parameters()).device,
-            dtype=self.vision_tower.dtype,
+        tower = self.vision_tower
+        if tower is None:
+            return None
+        return rbln_utils.VisionEncoderSpec(
+            encoder=_RBLNVisionEncoder(tower, self.mm_embeds_dtype),
+            bucket_sizes=self.mm_encoder_patch_buckets,
+            input_specs=self._mm_input_specs,
+            device=next(tower.parameters()).device,
+            dtype=tower.dtype,
+            output_dtype=self.mm_embeds_dtype,
         )
 
     def _encoder_inputs(
         self,
-        buffered_encoder: rbln_utils.BufferedVisionEncoder,
         pixel_values: torch.Tensor,
         grid_thw: list[int],
         modality: str,
-    ) -> list[torch.Tensor]:
-        """Stage patches and host-built attention inputs for one image or segment.
-
-        See EncoderInputBuffers for the lifetime of the returned tensors.
-        """
+    ) -> rbln_utils.VisionEncoderInput:
         tower = self.vision_tower
         assert tower is not None
         vm = tower.vision_model
@@ -1410,63 +1387,50 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         sin[:, :half] = sin[:, half : 2 * half] = freqs.sin()
         key_bias = torch.zeros(1, 1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
-        return buffered_encoder.input_buffers.stage(
+        return rbln_utils.VisionEncoderInput(
             bucket_size,
             [pixel_values, cos, sin, key_bias],
             num_patches,
+            num_patches // merge**2,
         )
 
-    def _encode_item(
+    def _segment_inputs(
         self, pixel_values: torch.Tensor, grid_thw: list[int], modality: str
-    ) -> torch.Tensor:
+    ) -> Iterable[rbln_utils.VisionEncoderInput]:
         tower = self.vision_tower
         assert tower is not None
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
         t, h, w = grid_thw
         frames = tower.vision_model.vision_segment_max_frames
         if frames is None:
             frames = t
-        merge = tower.spatial_merge_size
-        segments = []
         for start in range(0, t, frames):
             seg_t = min(frames, t - start)
             seg_pixels = pixel_values[start * h * w : (start + seg_t) * h * w]
-            segments.append(
-                rbln_utils.run_mm_encoder(
-                    buffered_encoder.encoder,
-                    self._encoder_inputs(
-                        buffered_encoder, seg_pixels, [seg_t, h, w], modality
-                    ),
-                    seg_t * h * w // (merge * merge),
-                    dtype=self.mm_embeds_dtype,
-                )
-            )
-        return segments[0] if len(segments) == 1 else torch.cat(segments)
+            yield self._encoder_inputs(seg_pixels, [seg_t, h, w], modality)
 
-    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
-        outputs: list[torch.Tensor] = []
-        with torch.inference_mode():
-            for key in kwargs:
-                if key == "pixel_values":
-                    modality = "image"
-                elif key == "pixel_values_videos":
-                    modality = "video"
-                else:
-                    continue
-                pixel_values = kwargs[key]
-                if pixel_values is None:
-                    continue
-                grid_thw = kwargs[f"{modality}_grid_thw"]
-                assert isinstance(pixel_values, torch.Tensor)
-                assert isinstance(grid_thw, torch.Tensor)
-                grids = grid_thw.tolist()
-                sizes = [math.prod(g) for g in grids]
-                outputs.extend(
-                    self._encode_item(pv, g, modality)
-                    for pv, g in zip(pixel_values.split(sizes), grids)
-                )
-        return tuple(outputs)
+    def prepare_mm_encoder_inputs(
+        self, **kwargs: object
+    ) -> Iterable[Iterable[rbln_utils.VisionEncoderInput]] | None:
+        items: list[Iterable[rbln_utils.VisionEncoderInput]] = []
+        for key, pixels in kwargs.items():
+            if key == "pixel_values":
+                modality = "image"
+            elif key == "pixel_values_videos":
+                modality = "video"
+            else:
+                continue
+            if pixels is None:
+                continue
+            grid_thw = kwargs[f"{modality}_grid_thw"]
+            assert isinstance(pixels, torch.Tensor)
+            assert isinstance(grid_thw, torch.Tensor)
+            grids = grid_thw.tolist()
+            sizes = [math.prod(grid) for grid in grids]
+            items.extend(
+                self._segment_inputs(item, grid, modality)
+                for item, grid in zip(pixels.split(sizes), grids)
+            )
+        return items or None
 
     def forward(
         self,

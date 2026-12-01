@@ -65,6 +65,7 @@ from tests.vllm.v1.worker.utils import (
     schedule_new,
 )
 from vllm_rbln.config import RBLNConfig
+from vllm_rbln.utils import EncoderInput, VisionEncoderInput, VisionEncoderSpec
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 from vllm_rbln.v1.spec_decode.eagle import RBLNEagleProposer
 from vllm_rbln.v1.spec_decode.utils import eagle_prepare_inputs_padded
@@ -77,6 +78,7 @@ from vllm_rbln.v1.worker.dp_utils import (
     DPStatus,
     ShapeConfig,
 )
+from vllm_rbln.v1.worker.encoder_graph import EncoderGraphManager
 from vllm_rbln.v1.worker.input_stager import InputStager
 from vllm_rbln.v1.worker.rbln_model_runner import (
     ExecuteModelState,
@@ -112,6 +114,7 @@ def _make_runner_stub(**attrs):
     runner.dp_status = None
     runner.is_strict_kv_producer = False
     runner.supports_mm_inputs = False
+    runner.encoder_graph_manager = None
     runner.model_config = SimpleNamespace(is_mm_prefix_lm=False)
     runner.mrope_positions = None
     runner.use_async_scheduling = False
@@ -512,7 +515,8 @@ class TestEncoderOnly:
         assert output.sampled_token_ids == [[], []]
         assert runner.execute_model_state is None
 
-    def test_each_encoded_item_reaches_the_ec_connector(self, monkeypatch):
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_each_encoded_item_reaches_the_ec_connector(self, monkeypatch, compiled):
         published: list[str] = []
         monkeypatch.setattr(
             ec_state,
@@ -527,13 +531,28 @@ class TestEncoderOnly:
             lambda mm_kwargs, device: [("image", len(mm_kwargs), {})],
         )
         embeds = (torch.ones(2, 4), torch.zeros(3, 4))
+        embed_multimodal = Mock(return_value=embeds)
+        prepared_items = [[VisionEncoderInput(3, [x], len(x), len(x))] for x in embeds]
+        model = SimpleNamespace(
+            prepare_mm_encoder_inputs=Mock(
+                return_value=prepared_items if compiled else None
+            ),
+            embed_multimodal=embed_multimodal,
+        )
+        encoder = EncoderGraphManager(
+            lambda patches: patches.clone(),
+            specs_by_bucket={3: [EncoderInput("patches", (3, 4), axis=0, pad=0.0)]},
+            device="cpu",
+            dtype=torch.float32,
+        )
         features = [
             SimpleNamespace(data=object(), identifier=f"h{i}", modality="image")
             for i in range(2)
         ]
         runner = _make_runner_stub(
             requests={"r0": SimpleNamespace(mm_features=features)},
-            model=SimpleNamespace(embed_multimodal=lambda **kw: embeds),
+            model=model,
+            encoder_graph_manager=encoder,
             encoder_cache={},
         )
 
@@ -542,7 +561,12 @@ class TestEncoderOnly:
         )
 
         assert published == ["h0", "h1"]
-        assert runner.encoder_cache["h1"] is embeds[1]
+        if compiled:
+            embed_multimodal.assert_not_called()
+        else:
+            embed_multimodal.assert_called_once_with()
+        for i, expected in enumerate(embeds):
+            torch.testing.assert_close(runner.encoder_cache[f"h{i}"], expected)
 
     @pytest.mark.parametrize("num_scheduled_tokens", [{"r0": 3}, {}])
     def test_the_step_reports_finished_sends(self, monkeypatch, num_scheduled_tokens):
@@ -781,19 +805,36 @@ class TestEcConsumer:
         assert runner.ec_connector_output is None
 
     @pytest.mark.parametrize(
-        ("ec_role", "compiled"),
-        [(None, True), ("ec_consumer", False), ("ec_both", True)],
+        ("ec_role", "has_encoder", "compiled"),
+        [
+            (None, True, True),
+            (None, False, False),
+            ("ec_producer", True, True),
+            ("ec_consumer", True, False),
+            ("ec_both", True, True),
+        ],
     )
     def test_the_encoder_is_compiled_only_where_it_runs(
-        self, monkeypatch, ec_role, compiled
+        self, monkeypatch, ec_role, has_encoder, compiled
     ):
-        compile_calls = []
+        encoder = torch.nn.Identity()
+        executable = Mock()
 
         class _Model(torch.nn.Module):
             logits_processor = None
 
-            def compile_mm_encoder(self, compile_fn):
-                compile_calls.append(compile_fn)
+            def get_mm_encoder_spec(self):
+                if not has_encoder:
+                    return None
+                return VisionEncoderSpec(
+                    encoder=encoder,
+                    bucket_sizes=[4],
+                    input_specs=lambda size: [
+                        EncoderInput("patches", (size, 2), axis=0, pad=0.0)
+                    ],
+                    device="cpu",
+                    dtype=torch.float32,
+                )
 
         model = _Model()
         monkeypatch.setattr(
@@ -802,7 +843,10 @@ class TestEcConsumer:
             lambda load_config: SimpleNamespace(load_model=lambda **kw: model),
         )
         monkeypatch.setattr(mr, "build_process_group_dict", lambda: {})
-        monkeypatch.setattr(mr, "compile", lambda fn, **kw: fn)
+        compile_fn = Mock(
+            side_effect=lambda fn, **kw: executable if fn is encoder else fn
+        )
+        monkeypatch.setattr(mr, "compile", compile_fn)
         ec_config = (
             None
             if ec_role is None
@@ -824,7 +868,19 @@ class TestEcConsumer:
 
         runner.load_model()
 
-        assert bool(compile_calls) is compiled
+        assert not hasattr(model, "encoder_graph_manager")
+        if compiled:
+            assert compile_fn.call_count == 2
+            assert compile_fn.call_args.args == (encoder,)
+            assert not encoder.training
+            assert runner.encoder_graph_manager is not None
+            assert runner.encoder_graph_manager.encoder is executable
+            runner.encoder_graph_manager.warmup()
+            (patches,) = executable.call_args.args
+            torch.testing.assert_close(patches, torch.zeros(4, 2))
+        else:
+            assert compile_fn.call_count == 1
+            assert runner.encoder_graph_manager is None
 
 
 @pytest.mark.parametrize(

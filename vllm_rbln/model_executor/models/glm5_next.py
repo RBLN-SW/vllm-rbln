@@ -15,7 +15,7 @@
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from itertools import islice
+from itertools import islice, repeat
 
 import torch
 import torch.nn.functional as F
@@ -61,7 +61,6 @@ from vllm.model_executor.models.glm4_1v import (
     Glm4vForConditionalGeneration,
 )
 from vllm.model_executor.models.interfaces import (
-    MultiModalEmbeddings,
     SupportsMultiModal,
     SupportsPP,
 )
@@ -1400,29 +1399,22 @@ class RBLNGlm5NextForConditionalGeneration(
         else:
             self.visual = PPMissingLayer()
         self.config.image_token_index = hf_config.image_token_id
-        self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
 
     def get_language_model(self) -> nn.Module:
         return self
 
-    def compile_mm_encoder(self, compile_fn) -> None:
+    def get_mm_encoder_spec(self) -> rbln_utils.VisionEncoderSpec | None:
         visual = self.visual
         if isinstance(visual, PPMissingLayer):
-            return
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder.compile(
-            _RBLNGlm5NextVisionEncoder(visual, self.mm_embeds_dtype),
-            compile_fn,
+            return None
+        return rbln_utils.VisionEncoderSpec(
+            encoder=_RBLNGlm5NextVisionEncoder(visual, self.mm_embeds_dtype),
             bucket_sizes=self.mm_encoder_patch_buckets,
             input_specs=self._mm_input_specs,
             device=visual.device,
             dtype=visual.dtype,
+            output_dtype=self.mm_embeds_dtype,
         )
-
-    def warmup_mm_encoder(self) -> None:
-        if isinstance(self.visual, PPMissingLayer):
-            return
-        assert self._mm_encoder is not None
-        self._mm_encoder.warmup(fill_overrides={"key_bias": 0.0})
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         visual = self.visual
@@ -1449,14 +1441,9 @@ class RBLNGlm5NextForConditionalGeneration(
 
     def _encoder_inputs(
         self,
-        buffered_encoder: rbln_utils.BufferedVisionEncoder,
         pixel_values: torch.Tensor,
         grid_thw: list[int],
-    ) -> list[torch.Tensor]:
-        """Stage one frame's patches and host-built attention inputs.
-
-        See EncoderInputBuffers for the lifetime of the returned tensors.
-        """
+    ) -> rbln_utils.VisionEncoderInput:
         visual = self.visual
         num_patches = math.prod(grid_thw)
         fits = [b for b in self.mm_encoder_patch_buckets if b >= num_patches]
@@ -1480,47 +1467,37 @@ class RBLNGlm5NextForConditionalGeneration(
         angles = torch.cat([freqs_h, freqs_w, freqs_h, freqs_w], dim=-1)
         key_bias = torch.zeros(1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
-        return buffered_encoder.input_buffers.stage(
+        return rbln_utils.VisionEncoderInput(
             bucket_size,
             [pixel_values, angles.cos(), angles.sin(), key_bias],
             num_patches,
+            num_patches // self.visual.spatial_merge_size**2,
         )
 
-    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
-        outputs: list[torch.Tensor] = []
-        with torch.inference_mode():
-            for key in kwargs:
-                if key == "pixel_values":
-                    modality = "image"
-                elif key == "pixel_values_videos":
-                    modality = "video"
-                else:
-                    continue
-                pixel_values = kwargs[key]
-                if pixel_values is None:
-                    continue
-                buffered_encoder = self._mm_encoder
-                assert buffered_encoder is not None
-                grid_thw = kwargs[f"{modality}_grid_thw"]
-                assert isinstance(pixel_values, torch.Tensor)
-                assert isinstance(grid_thw, torch.Tensor)
-                grids = grid_thw.tolist()
-                sizes = [math.prod(g) for g in grids]
-                merge2 = self.visual.spatial_merge_size**2
-                for pixels, (_, h, w) in zip(pixel_values.split(sizes), grids):
-                    # Upstream cu_seqlens splits attention at every temporal
-                    # patch. Encoding these independently preserves that mask.
-                    frames = [
-                        rbln_utils.run_mm_encoder(
-                            buffered_encoder.encoder,
-                            self._encoder_inputs(buffered_encoder, frame, [1, h, w]),
-                            h * w // merge2,
-                            dtype=self.mm_embeds_dtype,
-                        )
-                        for frame in pixels.split(h * w)
-                    ]
-                    outputs.append(frames[0] if len(frames) == 1 else torch.cat(frames))
-        return tuple(outputs)
+    def prepare_mm_encoder_inputs(
+        self, **kwargs: object
+    ) -> Iterable[Iterable[rbln_utils.VisionEncoderInput]] | None:
+        items: list[Iterable[rbln_utils.VisionEncoderInput]] = []
+        for key, pixels in kwargs.items():
+            if key == "pixel_values":
+                grid_key = "image_grid_thw"
+            elif key == "pixel_values_videos":
+                grid_key = "video_grid_thw"
+            else:
+                continue
+            if pixels is None:
+                continue
+            grid_thw = kwargs[grid_key]
+            assert isinstance(pixels, torch.Tensor)
+            assert isinstance(grid_thw, torch.Tensor)
+            grids = grid_thw.tolist()
+            sizes = [math.prod(grid) for grid in grids]
+            # Each temporal patch has its own attention span.
+            items.extend(
+                map(self._encoder_inputs, item.split(h * w), repeat([1, h, w]))
+                for item, (_, h, w) in zip(pixels.split(sizes), grids)
+            )
+        return items or None
 
     def forward(
         self,

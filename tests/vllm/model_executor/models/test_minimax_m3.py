@@ -21,7 +21,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_rbln.utils import BufferedVisionEncoder
+from vllm_rbln.utils import VisionEncoderInput
+from vllm_rbln.v1.worker.encoder_graph import EncoderGraphManager
 
 
 @pytest.fixture
@@ -130,20 +131,32 @@ def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
     model.vision_tower = vision_tower
     model.mm_embeds_dtype = torch.float32
     model.mm_encoder_patch_buckets = [16]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(
+        spec, Mock(wraps=spec.encoder.eval())
+    )
+    encoder = encoder_graph_manager.encoder
     large_pixels = torch.randn(16, 24)
     small_image = {
         "pixel_values": torch.randn(8, 24),
         "image_grid_thw": torch.tensor([[1, 2, 4]]),
     }
 
-    model.embed_multimodal(
-        pixel_values=large_pixels, image_grid_thw=torch.tensor([[1, 4, 4]])
+    encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(
+            pixel_values=large_pixels, image_grid_thw=torch.tensor([[1, 4, 4]])
+        )
     )
-    (actual,) = model.embed_multimodal(**small_image)
-    model.compile_mm_encoder(lambda _: encoder)
-    (expected,) = model.embed_multimodal(**small_image)
+    (actual,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(**small_image)
+    )
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(spec, encoder)
+    (expected,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(**small_image)
+    )
 
     large, small, fresh = (call.args for call in encoder.call_args_list)
     assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
@@ -154,7 +167,7 @@ def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
 
 
 @pytest.mark.parametrize("has_tower", [False, True])
-def test_minimax_m3_encoder_compile_requires_local_tower(monkeypatch, has_tower):
+def test_minimax_m3_encoder_spec_requires_local_tower(monkeypatch, has_tower):
     import vllm_rbln.model_executor.models.minimax_m3 as m3
 
     model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
@@ -169,23 +182,20 @@ def test_minimax_m3_encoder_compile_requires_local_tower(monkeypatch, has_tower)
     encoder = torch.nn.Identity()
     build_encoder = Mock(return_value=encoder)
     monkeypatch.setattr(m3, "_RBLNVisionEncoder", build_encoder)
-    runtime = Mock()
-    compile_fn = Mock(return_value=runtime)
-    model._mm_encoder = None
     model.mm_embeds_dtype = torch.bfloat16
     model.mm_encoder_patch_buckets = []
 
-    model.compile_mm_encoder(compile_fn)
+    spec = model.get_mm_encoder_spec()
 
     if has_tower:
         build_encoder.assert_called_once_with(model.vision_tower, torch.bfloat16)
-        compile_fn.assert_called_once_with(encoder)
-        assert model._mm_encoder is not None
-        assert model._mm_encoder.encoder is runtime
+        assert spec is not None
+        assert spec.encoder is encoder
+        assert spec.device == tower.weight.device
+        assert spec.dtype == tower.dtype
     else:
         build_encoder.assert_not_called()
-        compile_fn.assert_not_called()
-        assert model._mm_encoder is None
+        assert spec is None
 
 
 @pytest.mark.parametrize("aux_layers", [(), (0, 2)])
@@ -365,15 +375,24 @@ def test_image_encoding_reuses_the_compiled_encoder(monkeypatch, out_dtype):
     encoder = torch.nn.Sequential(model.vision_tower)
     build_encoder = Mock(return_value=encoder)
     monkeypatch.setattr(m3, "_RBLNVisionEncoder", build_encoder)
-    model.compile_mm_encoder(lambda module: module)
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(spec, spec.encoder.eval())
     model._encoder_inputs = Mock(
-        side_effect=lambda encoder, pixels, grid, modality: [pixels]
+        side_effect=lambda pixels, grid, modality: VisionEncoderInput(
+            0, [pixels], 0, len(pixels)
+        )
+    )
+    encoder_graph_manager.input_buffers.stage = Mock(
+        side_effect=lambda _, tensors, __: tensors
     )
     pixels = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
     grids = torch.tensor([[1, 1, 1], [1, 1, 2]])
 
     for _ in range(2):
-        outputs = model.embed_multimodal(pixel_values=pixels, image_grid_thw=grids)
+        outputs = encoder_graph_manager.execute(
+            model.prepare_mm_encoder_inputs(pixel_values=pixels, image_grid_thw=grids)
+        )
         assert len(outputs) == 2
         torch.testing.assert_close(
             outputs[0], model.vision_tower(pixels[:1]).to(out_dtype)
@@ -385,9 +404,8 @@ def test_image_encoding_reuses_the_compiled_encoder(monkeypatch, out_dtype):
 
     build_encoder.assert_called_once_with(model.vision_tower, out_dtype)
     assert not encoder.training
-    assert model._mm_encoder is not None
-    assert model._mm_encoder.encoder is encoder
-    assert "_mm_encoder" not in model._modules
+    assert encoder_graph_manager.encoder is encoder
+    assert not hasattr(model, "encoder_graph_manager")
     assert list(model.state_dict()) == ["vision_tower.weight"]
 
 
@@ -592,8 +610,9 @@ def test_images_and_video_segments_share_buckets(
         [256, 576, 3072],
         limits={"image": 1, "video": 1},
     )
-    model.vision_tower = vision_encoder_model.vision_tower
-    buffered_encoder = BufferedVisionEncoder(
+    vision_model, _ = vision_encoder_model
+    model.vision_tower = vision_model.vision_tower
+    encoder_graph_manager = EncoderGraphManager(
         Mock(),
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -603,8 +622,10 @@ def test_images_and_video_segments_share_buckets(
     )
     pixels = torch.ones(math.prod(grid), 6)
 
-    image, *_ = model._encoder_inputs(buffered_encoder, pixels, grid, "image")
-    video, *_ = model._encoder_inputs(buffered_encoder, pixels, grid, "video")
+    image_input = model._encoder_inputs(pixels, grid, "image")
+    video_input = model._encoder_inputs(pixels, grid, "video")
+    image, *_ = encoder_graph_manager.input_buffers.stage(*image_input[:3])
+    video, *_ = encoder_graph_manager.input_buffers.stage(*video_input[:3])
 
     assert image.shape[0] == video.shape[0] == expected_bucket
 
@@ -773,7 +794,7 @@ def vision_encoder_model():
     )
     model.vision_tower = tower
     model.mm_encoder_patch_buckets = [16, 64]
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         Mock(),
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -782,11 +803,11 @@ def vision_encoder_model():
         dtype=tower.dtype,
     )
     model.mm_embeds_dtype = torch.float32
-    return model
+    return model, encoder_graph_manager
 
 
 def test_a_video_is_encoded_in_segments_of_temporal_patches(vision_encoder_model):
-    model = vision_encoder_model
+    model, encoder_graph_manager = vision_encoder_model
     calls = []
 
     def encode(pixels, cos, sin, bias):
@@ -796,7 +817,7 @@ def test_a_video_is_encoded_in_segments_of_temporal_patches(vision_encoder_model
         # One token per 2 x 2 merge: the patch index of its first patch.
         return pixels[::4, :1].clone()
 
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encode,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -806,8 +827,10 @@ def test_a_video_is_encoded_in_segments_of_temporal_patches(vision_encoder_model
     )
     pixels = torch.arange(20.0).unsqueeze(1).expand(-1, 6)
 
-    (embeds,) = model.embed_multimodal(
-        pixel_values_videos=pixels, video_grid_thw=torch.tensor([[5, 2, 2]])
+    (embeds,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(
+            pixel_values_videos=pixels, video_grid_thw=torch.tensor([[5, 2, 2]])
+        )
     )
 
     torch.testing.assert_close(embeds, torch.arange(0.0, 20.0, 4).unsqueeze(1))
@@ -820,7 +843,7 @@ def test_a_video_is_encoded_in_segments_of_temporal_patches(vision_encoder_model
 
 
 def test_no_frame_limit_keeps_image_output_storage(vision_encoder_model):
-    model = vision_encoder_model
+    model, encoder_graph_manager = vision_encoder_model
     model.vision_tower.vision_model.vision_segment_max_frames = None
     outputs = []
 
@@ -828,7 +851,7 @@ def test_no_frame_limit_keeps_image_output_storage(vision_encoder_model):
         outputs.append(pixels[::4, :1])
         return outputs[-1]
 
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encode,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -837,8 +860,10 @@ def test_no_frame_limit_keeps_image_output_storage(vision_encoder_model):
         dtype=model.vision_tower.dtype,
     )
     pixels = torch.arange(4.0).unsqueeze(1).expand(-1, 6)
-    (embeds,) = model.embed_multimodal(
-        pixel_values=pixels, image_grid_thw=torch.tensor([[1, 2, 2]])
+    (embeds,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(
+            pixel_values=pixels, image_grid_thw=torch.tensor([[1, 2, 2]])
+        )
     )
 
     assert len(outputs) == 1
@@ -847,10 +872,10 @@ def test_no_frame_limit_keeps_image_output_storage(vision_encoder_model):
 
 
 def test_shared_bucket_is_warmed_once(vision_encoder_model):
-    model = vision_encoder_model
+    model, encoder_graph_manager = vision_encoder_model
     model.mm_encoder_patch_buckets = [16, 64, 128]
     encoder = Mock()
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encoder,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -859,16 +884,16 @@ def test_shared_bucket_is_warmed_once(vision_encoder_model):
         dtype=model.vision_tower.dtype,
     )
 
-    model.warmup_mm_encoder()
+    encoder_graph_manager.warmup()
 
     assert [call.args[0].shape[0] for call in encoder.call_args_list] == [16, 64, 128]
 
 
 @pytest.mark.parametrize("video_first", [False, True])
 def test_mixed_modalities_preserve_input_order(vision_encoder_model, video_first):
-    model = vision_encoder_model
+    model, encoder_graph_manager = vision_encoder_model
     # A copy: the inputs are staging buffers the next item rewrites.
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         lambda pixels, *args: pixels[::4, :1].clone(),
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -886,7 +911,7 @@ def test_mixed_modalities_preserve_input_order(vision_encoder_model, video_first
     }
     inputs = {**video, **image} if video_first else {**image, **video}
 
-    outputs = model.embed_multimodal(**inputs)
+    outputs = encoder_graph_manager.execute(model.prepare_mm_encoder_inputs(**inputs))
 
     expected = [torch.full((1, 1), 3.0), torch.full((3, 1), 7.0)]
     if video_first:
@@ -897,13 +922,14 @@ def test_mixed_modalities_preserve_input_order(vision_encoder_model, video_first
 
 
 def test_an_image_runs_in_the_smallest_bucket_that_holds_it(vision_encoder_model):
-    model = vision_encoder_model
+    model, encoder_graph_manager = vision_encoder_model
 
     for grid, bucket in (([1, 4, 4], 16), ([1, 4, 6], 64)):
         pixels = torch.ones(math.prod(grid), 6)
 
-        padded, cos, sin, key_bias = model._encoder_inputs(
-            model._mm_encoder, pixels, grid, "image"
+        prepared = model._encoder_inputs(pixels, grid, "image")
+        padded, cos, sin, key_bias = encoder_graph_manager.input_buffers.stage(
+            *prepared[:3]
         )
 
         assert padded.shape == (bucket, 6)
@@ -915,13 +941,12 @@ def test_an_image_runs_in_the_smallest_bucket_that_holds_it(vision_encoder_model
 def test_a_bucket_reuses_its_input_buffers_and_masks_the_padding(
     vision_encoder_model,
 ):
-    model = vision_encoder_model
-    large = model._encoder_inputs(
-        model._mm_encoder, torch.full((16, 6), 5.0), [1, 4, 4], "image"
-    )
-    small = model._encoder_inputs(
-        model._mm_encoder, torch.full((4, 6), 3.0), [1, 2, 2], "image"
-    )
+    model, encoder_graph_manager = vision_encoder_model
+    large = model._encoder_inputs(torch.full((16, 6), 5.0), [1, 4, 4], "image")
+    small = model._encoder_inputs(torch.full((4, 6), 3.0), [1, 2, 2], "image")
+
+    large = encoder_graph_manager.input_buffers.stage(*large[:3])
+    small = encoder_graph_manager.input_buffers.stage(*small[:3])
 
     # Same bucket, same device tensors: no allocation and no padded host copy.
     assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
@@ -953,7 +978,8 @@ def test_warmup_runs_every_patch_bucket(
         max_side=max_side,
         limits={"image": 1, "video": video_limit},
     )
-    model.vision_tower = vision_encoder_model.vision_tower
+    vision_model, _ = vision_encoder_model
+    model.vision_tower = vision_model.vision_tower
     warmed = []
 
     def encode(pixels, cos, sin, bias):
@@ -966,7 +992,7 @@ def test_warmup_runs_every_patch_bucket(
         warmed.append(n)
         return torch.zeros(n // 4, 8)
 
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encode,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -974,29 +1000,18 @@ def test_warmup_runs_every_patch_bucket(
         device="cpu",
         dtype=model.vision_tower.dtype,
     )
-    model.warmup_mm_encoder()
+    encoder_graph_manager.warmup()
 
     assert warmed == buckets
     # The non-square request must use an already warmed shape, even though the
     # upstream dummy builder clips its width from 700 to 672.
-    outputs = model.embed_multimodal(
-        pixel_values=torch.ones(2300, 6), image_grid_thw=torch.tensor([[1, 46, 50]])
+    outputs = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(
+            pixel_values=torch.ones(2300, 6), image_grid_thw=torch.tensor([[1, 46, 50]])
+        )
     )
     assert warmed[-1] in warmed[:-1]
     assert outputs[0].shape == (575, 8)
-
-
-def test_warmup_without_a_local_vision_tower(vision_encoder_model):
-    model = vision_encoder_model
-    model.vision_tower = None
-    encoder = Mock()
-    model._mm_encoder = BufferedVisionEncoder(
-        encoder, specs_by_bucket={}, device="cpu", dtype=torch.float32
-    )
-
-    model.warmup_mm_encoder()
-
-    encoder.assert_not_called()
 
 
 @pytest.mark.parametrize(

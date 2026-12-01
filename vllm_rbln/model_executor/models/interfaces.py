@@ -14,15 +14,17 @@
 
 """Model capabilities the RBLN vLLM path needs beyond upstream's interfaces."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
 
-from torch import nn
 from typing_extensions import TypeIs
 from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from vllm.config import VllmConfig
+
+    from vllm_rbln.utils import VisionEncoderInput, VisionEncoderSpec
 
 
 @runtime_checkable
@@ -46,13 +48,14 @@ class SupportsRBLNMultiModal(Protocol):
     mm_encoder_patch_buckets: list[int]
     """Resolved, sorted, unique patch counts used by encoder warmup."""
 
-    def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
-        """Compile the multimodal encoder with the runner's compile wrapper. A
-        rank that owns no encoder returns without calling ``compile_fn``."""
+    def get_mm_encoder_spec(self) -> "VisionEncoderSpec | None":
+        """Describe the vision encoder on this rank, if present."""
         ...
 
-    def warmup_mm_encoder(self) -> None:
-        """Run every encoder graph once; return if this rank owns no encoder."""
+    def prepare_mm_encoder_inputs(
+        self, **kwargs: object
+    ) -> "Iterable[Iterable[VisionEncoderInput]] | None":
+        """Yield each item's graph inputs in order, or None for embed_multimodal."""
         ...
 
 

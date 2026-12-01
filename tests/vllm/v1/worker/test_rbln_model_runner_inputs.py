@@ -557,7 +557,7 @@ class TestGatherMultimodalEmbeddings:
 
 class TestWarmupMultimodalEncoder:
     @pytest.mark.parametrize("limits", [{"image": 1, "video": 0}, {"image": 0}])
-    def test_warms_the_models_encoder_graphs(
+    def test_warms_the_workers_encoder_graphs(
         self, make_model_runner, monkeypatch, limits
     ):
         monkeypatch.setattr(
@@ -569,7 +569,7 @@ class TestWarmupMultimodalEncoder:
             limit_per_prompt=limits
         )
         warmup = Mock()
-        runner.model = SimpleNamespace(warmup_mm_encoder=warmup)
+        runner.encoder_graph_manager = SimpleNamespace(warmup=warmup)
 
         runner._warmup_mm_encoder()
 
@@ -577,7 +577,13 @@ class TestWarmupMultimodalEncoder:
 
     @pytest.mark.parametrize(
         "reason",
-        ["text_only_model", "other_pp_rank", "no_image_or_video", "ec_consumer"],
+        [
+            "text_only_model",
+            "other_pp_rank",
+            "no_image_or_video",
+            "ec_consumer",
+            "no_encoder",
+        ],
     )
     def test_skips_when_nothing_can_reach_the_encoder(
         self, make_model_runner, monkeypatch, reason
@@ -602,7 +608,8 @@ class TestWarmupMultimodalEncoder:
             limit_per_prompt={"image": limit, "video": limit}
         )
         warmup = Mock()
-        runner.model = SimpleNamespace(warmup_mm_encoder=warmup)
+        if reason != "no_encoder":
+            runner.encoder_graph_manager = SimpleNamespace(warmup=warmup)
 
         runner._warmup_mm_encoder()
 

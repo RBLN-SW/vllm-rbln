@@ -19,7 +19,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_rbln.utils import BufferedVisionEncoder
+from vllm_rbln.utils import VisionEncoderInput
+from vllm_rbln.v1.worker.encoder_graph import EncoderGraphManager
 
 
 def _bare(cls):
@@ -122,20 +123,32 @@ def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
     model.visual = vision_tower
     model.mm_embeds_dtype = torch.float32
     model.mm_encoder_patch_buckets = [16]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(
+        spec, Mock(wraps=spec.encoder.eval())
+    )
+    encoder = encoder_graph_manager.encoder
     large_pixels = torch.randn(16, 24)
     small_image = {
         "pixel_values": torch.randn(8, 24),
         "image_grid_thw": torch.tensor([[1, 2, 4]]),
     }
 
-    model.embed_multimodal(
-        pixel_values=large_pixels, image_grid_thw=torch.tensor([[1, 4, 4]])
+    encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(
+            pixel_values=large_pixels, image_grid_thw=torch.tensor([[1, 4, 4]])
+        )
     )
-    (actual,) = model.embed_multimodal(**small_image)
-    model.compile_mm_encoder(lambda _: encoder)
-    (expected,) = model.embed_multimodal(**small_image)
+    (actual,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(**small_image)
+    )
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(spec, encoder)
+    (expected,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(**small_image)
+    )
 
     large, small, fresh = (call.args for call in encoder.call_args_list)
     assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
@@ -205,22 +218,30 @@ def test_image_encoding_reuses_the_compiled_encoder(monkeypatch):
     encoder = torch.nn.Sequential(model.visual)
     build_encoder = Mock(return_value=encoder)
     monkeypatch.setattr(glm, "_RBLNGlm5NextVisionEncoder", build_encoder)
-    model.compile_mm_encoder(lambda module: module)
-    model._encoder_inputs = Mock(side_effect=lambda encoder, pixels, grid: [pixels])
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(spec, spec.encoder.eval())
+    model._encoder_inputs = Mock(
+        side_effect=lambda pixels, grid: VisionEncoderInput(0, [pixels], 0, len(pixels))
+    )
+    encoder_graph_manager.input_buffers.stage = Mock(
+        side_effect=lambda _, tensors, __: tensors
+    )
     pixels = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
     grids = torch.tensor([[1, 1, 1], [1, 1, 2]])
 
     for _ in range(2):
-        outputs = model.embed_multimodal(pixel_values=pixels, image_grid_thw=grids)
+        outputs = encoder_graph_manager.execute(
+            model.prepare_mm_encoder_inputs(pixel_values=pixels, image_grid_thw=grids)
+        )
         assert len(outputs) == 2
         torch.testing.assert_close(outputs[0], model.visual(pixels[:1]))
         torch.testing.assert_close(outputs[1], model.visual(pixels[1:]))
 
     build_encoder.assert_called_once_with(model.visual, torch.float32)
     assert not encoder.training
-    assert model._mm_encoder is not None
-    assert model._mm_encoder.encoder is encoder
-    assert "_mm_encoder" not in model._modules
+    assert encoder_graph_manager.encoder is encoder
+    assert not hasattr(model, "encoder_graph_manager")
 
 
 def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
@@ -293,17 +314,22 @@ def test_encoder_buckets_are_initialized_and_warmed(
     build_encoder = Mock(return_value=encoder)
     monkeypatch.setattr(glm, "_RBLNGlm5NextVisionEncoder", build_encoder)
     compile_fn = Mock(side_effect=lambda module: module)
-    model.compile_mm_encoder(compile_fn)
-
-    model.warmup_mm_encoder()
+    spec = model.get_mm_encoder_spec()
+    if spec is not None:
+        encoder_graph_manager = EncoderGraphManager.from_spec(
+            spec, compile_fn(spec.encoder.eval())
+        )
+        encoder_graph_manager.warmup()
 
     if not is_first_rank or not buckets:
         assert model.mm_encoder_patch_buckets == []
+        assert spec is None
         build_encoder.assert_not_called()
         compile_fn.assert_not_called()
         encoder.assert_not_called()
         return
     assert model.mm_encoder_patch_buckets == buckets
+    assert spec is not None
     build_encoder.assert_called_once_with(model.visual, torch.bfloat16)
     compile_fn.assert_called_once_with(encoder)
     assert encoder.call_count == len(buckets)
@@ -344,7 +370,7 @@ def test_vision_encoder_builds_its_inputs_from_upstream_rope(monkeypatch):
     model = _bare(glm.RBLNGlm5NextForConditionalGeneration)
     model.visual = visual
     model.mm_encoder_patch_buckets = [16]
-    buffered_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         Mock(),
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -352,8 +378,9 @@ def test_vision_encoder_builds_its_inputs_from_upstream_rope(monkeypatch):
         device=visual.device,
         dtype=visual.dtype,
     )
-    padded, cos, sin, key_bias = model._encoder_inputs(
-        buffered_encoder, pixels, [1, 2, 4]
+    prepared = model._encoder_inputs(pixels, [1, 2, 4])
+    padded, cos, sin, key_bias = encoder_graph_manager.input_buffers.stage(
+        *prepared[:3]
     )
 
     torch.testing.assert_close(padded[:8], pixels)
@@ -470,13 +497,14 @@ def test_video_frames_reuse_image_buckets_without_cross_frame_attention(video_fi
         weights = (pixels @ pixels.T + bias).softmax(-1)
         return (weights @ pixels).squeeze(0)
 
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encoder,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
         },
         device=model.visual.device,
         dtype=model.visual.dtype,
+        output_dtype=model.mm_embeds_dtype,
     )
     image = torch.arange(8, dtype=torch.float32).reshape(2, 4) / 10
     video = torch.arange(40, dtype=torch.float32).reshape(10, 4) / 10
@@ -486,7 +514,7 @@ def test_video_frames_reuse_image_buckets_without_cross_frame_attention(video_fi
     )
     inputs = video_inputs | image_inputs if video_first else image_inputs | video_inputs
 
-    outputs = model.embed_multimodal(**inputs)
+    outputs = encoder_graph_manager.execute(model.prepare_mm_encoder_inputs(**inputs))
 
     def reference(pixels):
         return ((pixels @ pixels.T).softmax(-1) @ pixels).to(torch.bfloat16)
