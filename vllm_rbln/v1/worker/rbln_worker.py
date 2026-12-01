@@ -18,7 +18,6 @@ import time
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 
-import numba
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -86,6 +85,7 @@ from vllm_rbln.v1.worker.utils import (
     rescale_kv_cache_config,
     set_cpu_affinity,
     set_omp_num_threads,
+    sync_numba_threads,
     worker_fail_fast,
 )
 
@@ -806,20 +806,7 @@ class RBLNWorker(WorkerBase):
             self.local_rank,
             num_threads,
         )
-
-        # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
-        # however accessing numba thread settings somewhat affects torch
-        # thread settings and cause global state change leading to recompilation.
-        # Thus the only solution for now is to set both thread settings to identical
-        # value in correct order like below
-
-        # Code below sets numba num thread to torch num thread and
-        # potentially change torch num thread to other value
-        numba.set_num_threads(torch.get_num_threads())
-
-        # Code below restores torch num thread to its original value
-        # before numba.set_num_threads
-        torch.set_num_threads(numba.get_num_threads())
+        sync_numba_threads()
 
         self._rbln_host_threads_before_compile_ready = True
 

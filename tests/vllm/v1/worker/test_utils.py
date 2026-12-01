@@ -1167,6 +1167,65 @@ class TestSetOmpNumThreads:
         assert torch.get_num_threads() == 16
 
 
+class TestSyncNumbaThreads:
+    @pytest.mark.parametrize("max_active_levels", [None, "0"])
+    def test_keeps_thread_count_and_nesting_state(self, max_active_levels):
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "NUMBA_THREADING_LAYER": "omp",
+        }
+        env.pop("OMP_MAX_ACTIVE_LEVELS", None)
+        if max_active_levels is not None:
+            env["OMP_MAX_ACTIVE_LEVELS"] = max_active_levels
+        # numba's threading layer is launched only once per process,
+        # so launch it in a child process
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent("""
+                    import ctypes
+
+                    import numba
+                    import torch
+
+                    from vllm_rbln.v1.worker.utils import sync_numba_threads
+
+                    omp = ctypes.CDLL(None)
+
+                    def nesting():
+                        return omp.omp_get_nested(), omp.omp_get_max_active_levels()
+
+                    torch.set_num_threads(1)
+                    before = nesting()
+                    sync_numba_threads()
+                    print(
+                        "numba-state",
+                        numba.threading_layer(),
+                        torch.get_num_threads(),
+                        numba.get_num_threads(),
+                        *before,
+                        *nesting(),
+                    )
+                """),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        states = [
+            line.split()[1:]
+            for line in result.stdout.splitlines()
+            if line.startswith("numba-state ")
+        ]
+        assert len(states) == 1, result.stdout + result.stderr
+        layer, torch_threads, numba_threads, *nesting = states[0]
+        assert (layer, torch_threads, numba_threads) == ("omp", "1", "1")
+        assert nesting[2:] == nesting[:2], "nesting state changed: " + " ".join(nesting)
+
+
 # ---------------------------------------------------------------------------
 # chiplet replication factor
 # ---------------------------------------------------------------------------

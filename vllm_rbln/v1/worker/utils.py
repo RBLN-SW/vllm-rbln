@@ -14,6 +14,7 @@
 """Utilities for RBLN worker. (CPU affinity, batch reorder, ...)"""
 
 import contextlib
+import ctypes
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar
 
+import numba
 import numpy as np
 import torch
 from rebel import profiler as rbln_profiler
@@ -1108,6 +1110,38 @@ def set_omp_num_threads(
         rank,
         local_rank,
     )
+
+
+def sync_numba_threads() -> None:
+    """Launch numba's threading layer on this thread, keeping torch's OpenMP state."""
+    # NOTE(RBLN): launching numba's threading layer also turns on OpenMP nested
+    # parallelism, which makes torch CPU ops spawn extra threads on every call.
+    # Save the nesting state of the OpenMP runtime torch uses here, and restore
+    # it after numba.set_num_threads below
+    omp = ctypes.CDLL(None)
+    max_active_levels = omp.omp_get_max_active_levels()
+    nested = omp.omp_get_nested()
+
+    # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
+    # however accessing numba thread settings somewhat affects torch
+    # thread settings and cause global state change leading to recompilation.
+    # Thus the only solution for now is to set both thread settings to identical
+    # value in correct order like below
+
+    # Code below sets numba num thread to torch num thread and
+    # potentially change torch num thread to other value
+    numba.set_num_threads(torch.get_num_threads())
+
+    # Code below restores torch num thread to its original value
+    # before numba.set_num_threads
+    torch.set_num_threads(numba.get_num_threads())
+
+    # Code below restores OpenMP nesting state changed by numba.set_num_threads.
+    # Which of the two values changes depends on the OpenMP runtime
+    if omp.omp_get_max_active_levels() != max_active_levels:
+        omp.omp_set_max_active_levels(max_active_levels)
+    if omp.omp_get_nested() != nested:
+        omp.omp_set_nested(nested)
 
 
 def prepare_kernel_block_sizes(
