@@ -361,7 +361,7 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         super().__init__()
         self.num_spec_tokens = num_spec_tokens or self.max_spec_len
 
-        self._compiled_rejection_sample = compile_sampler(rbln_rejection_sample, None)
+        self._compiled_rejection_sample = compile_sampler(rbln_rejection_sample)
         # The graph's small inputs, one set per shape. The same tensors every
         # step keep the runtime's bindings; a fresh address is re-bound.
         self._graph_input_buffers: dict[tuple, dict[str, torch.Tensor]] = {}

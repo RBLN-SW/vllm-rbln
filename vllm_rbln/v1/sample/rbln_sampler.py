@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterable
 from types import FunctionType
 from typing import Any, Literal
 
-import rebel
 import torch
 import torch.nn as nn
 from vllm.config.model import LogprobsMode
@@ -28,7 +27,7 @@ from vllm.v1.sample.sampler import Sampler as VLLMSampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 import vllm_rbln.envs as envs
-from vllm_rbln.compilation import compile, create_compile_context
+from vllm_rbln.compilation import compile
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.sample.ops.fused_penalty import (
     FusedPenaltyPlan,
@@ -118,27 +117,15 @@ def _fused_graph_fn(
 
 def compile_sampler(
     op: Callable[..., torch.Tensor],
-    compile_context: rebel.CompileContext | None,
 ) -> Callable[..., torch.Tensor]:
     device_tensor = current_platform.device_type == "rbln"
-    compile_context = (
-        compile_context
-        or create_compile_context(
-            use_global_ctx=True,
-        )
-        if not device_tensor
-        else None
-    )
     return compile(
         op,
         dynamic=False,
         fullgraph=True,
-        compile_context=compile_context,
         num_devices=1 if device_tensor else None,
         model_trace_method="export" if device_tensor else "",
         mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
-        use_global_ctx=True if not device_tensor else None,
-        global_device_id=0 if not device_tensor else None,
         # FIXME: Currently, sampler ops do not support caching.
         # Reusing seed buffer is not supported when the compiled sampler is loaded.
         use_cache=False,
@@ -152,10 +139,7 @@ class RBLNTopKTopPSampler(nn.Module):
     def __init__(
         self,
         logprobs_mode: LogprobsMode = "raw_logprobs",
-        compile_context: rebel.CompileContext | None = None,
     ):
-        # TODO(rbln): Merge more ops to rbln context.
-        #       Currently, we only have softmax in rbln context.
         super().__init__()
         self.logprobs_mode = logprobs_mode
 
@@ -163,9 +147,7 @@ class RBLNTopKTopPSampler(nn.Module):
             "RBLN Sampling does not support returning logits/logprobs"
         )
 
-        self._compiled_rbln_topk_topp_sampler = compile_sampler(
-            rbln_top_k_top_p_sample, compile_context
-        )
+        self._compiled_rbln_topk_topp_sampler = compile_sampler(rbln_top_k_top_p_sample)
 
     def forward(
         self,
@@ -194,34 +176,20 @@ class RBLNSampler(VLLMSampler):
         self,
         logprobs_mode: LogprobsMode = "raw_logprobs",
         use_fp64_gumbel: bool = False,
-        compile_context: rebel.CompileContext | None = None,
         fused_sampling: bool = True,
     ):
         super().__init__(logprobs_mode=logprobs_mode, use_fp64_gumbel=use_fp64_gumbel)
 
-        compile_context = (
-            compile_context
-            or create_compile_context(
-                use_global_ctx=True,
-            )
-            if current_platform.device_type == "cpu"
-            else None
-        )
         if logprobs_mode in ("raw_logprobs", "raw_logits"):
-            self.topk_topp_sampler = RBLNTopKTopPSampler(
-                logprobs_mode=logprobs_mode, compile_context=compile_context
-            )
+            self.topk_topp_sampler = RBLNTopKTopPSampler(logprobs_mode=logprobs_mode)
         else:
             logger.warning_once(
                 f"RBLN Sampling does not support logprobs_mode: {logprobs_mode}. "
                 "Using the upstream sampler instead."
             )
 
-        self._compiled_greedy_sample = compile_sampler(
-            rbln_greedy_sample, compile_context
-        )
+        self._compiled_greedy_sample = compile_sampler(rbln_greedy_sample)
 
-        self._compile_context = compile_context
         self._penalty_state = (
             FusedPenaltyState()
             if fused_sampling and logprobs_mode in ("raw_logprobs", "raw_logits")
@@ -232,7 +200,7 @@ class RBLNSampler(VLLMSampler):
             tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
         self._compiled_min_p_sample = (
-            compile_sampler(rbln_min_p_sample, compile_context)
+            compile_sampler(rbln_min_p_sample)
             if self._penalty_state is not None
             else None
         )
@@ -264,9 +232,7 @@ class RBLNSampler(VLLMSampler):
         key = (kind, plan.rows, plan.row_vocab, plan.k)
         fn = self._fused_graphs.get(key)
         if fn is None:
-            fn = self._fused_graphs[key] = compile_sampler(
-                _fused_graph_fn(*key), self._compile_context
-            )
+            fn = self._fused_graphs[key] = compile_sampler(_fused_graph_fn(*key))
         return fn
 
     def forget_requests(self, req_ids: Iterable[str]) -> None:
