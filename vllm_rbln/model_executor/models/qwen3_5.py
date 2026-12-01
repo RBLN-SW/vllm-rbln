@@ -24,7 +24,8 @@ compiled graph.
 """
 
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from itertools import repeat
 from typing import ClassVar
 
 import torch
@@ -186,7 +187,6 @@ class RBLNQwen3_5ForConditionalGeneration(
                 "--video-pruning-rate unset."
             )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         # Upstream builds no vision tower when images and video are off (a
         # placeholder stands in for it).
         modalities = [
@@ -269,32 +269,16 @@ class RBLNQwen3_5ForConditionalGeneration(
             ),
         )
 
-    def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
+    def get_mm_encoder_spec(self) -> rbln_utils.VisionEncoderSpec | None:
         if not self.has_vision:
-            return
-        encoder = _RBLNQwen3VisionEncoder(self.visual).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
-            specs_by_bucket={
-                size: self._mm_input_specs(size)
-                for size in self.mm_encoder_patch_buckets
-            },
+            return None
+        return rbln_utils.VisionEncoderSpec(
+            encoder=_RBLNQwen3VisionEncoder(self.visual),
+            bucket_sizes=self.mm_encoder_patch_buckets,
+            input_specs=self._mm_input_specs,
             device=self.visual.device,
             dtype=self.visual.dtype,
         )
-
-    def warmup_mm_encoder(self) -> None:
-        if not self.has_vision:
-            return
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
-        with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
-                # Every entry valid: the warm-up never masks a key.
-                inputs = buffered_encoder.input_buffers.warmup_inputs(
-                    bucket_size, fill_overrides={"key_bias": 0.0}
-                )
-                buffered_encoder.encoder(*inputs)
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         visual = self.visual
@@ -327,14 +311,9 @@ class RBLNQwen3_5ForConditionalGeneration(
 
     def _encoder_inputs(
         self,
-        buffered_encoder: rbln_utils.BufferedVisionEncoder,
         pixel_values: torch.Tensor,
         grid_thw: list[int],
-    ) -> list[torch.Tensor]:
-        """Stage one frame's patches and host-built position and mask tensors.
-
-        See EncoderInputBuffers for the lifetime of the returned tensors.
-        """
+    ) -> rbln_utils.VisionEncoderInput:
         visual = self.visual
         num_patches = math.prod(grid_thw)
         fits = [b for b in self.mm_encoder_patch_buckets if b >= num_patches]
@@ -359,48 +338,35 @@ class RBLNQwen3_5ForConditionalGeneration(
         sin = sin_table.cpu()[pos_ids].flatten(1)
         key_bias = torch.zeros(1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
-        return buffered_encoder.input_buffers.stage(
+        return rbln_utils.VisionEncoderInput(
             bucket_size,
             [pixel_values, pos_embeds, cos, sin, key_bias],
             num_patches,
+            num_patches // self.visual.spatial_merge_size**2,
         )
 
-    def _encode(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
-    ) -> tuple[torch.Tensor, ...]:
-        """Encode each temporal patch independently to preserve attention boundaries."""
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
-        grids = grid_thw.tolist()
-        sizes = [math.prod(g) for g in grids]
-        tokens = [h * w // self.visual.spatial_merge_size**2 for _, h, w in grids]
-        embeds = []
-        with torch.inference_mode():
-            # TODO: a video's temporal patches share h and w, so their position
-            # embeddings and key mask could be built once per video.
-            for pixels, (_, h, w), n in zip(pixel_values.split(sizes), grids, tokens):
-                frames = [
-                    rbln_utils.run_mm_encoder(
-                        buffered_encoder.encoder,
-                        self._encoder_inputs(buffered_encoder, frame, [1, h, w]),
-                        n,
-                    )
-                    for frame in pixels.split(h * w)
-                ]
-                embeds.append(torch.cat(frames))
-        return tuple(embeds)
+    def prepare_mm_encoder_inputs(
+        self, **kwargs: object
+    ) -> Iterable[Iterable[rbln_utils.VisionEncoderInput]] | None:
+        if (
+            kwargs.get("pixel_values") is None
+            and kwargs.get("pixel_values_videos") is None
+        ):
+            return None
 
-    def _process_image_input(self, image_input) -> tuple[torch.Tensor, ...]:
-        if image_input["type"] == "image_embeds":
-            return super()._process_image_input(image_input)
-        return self._encode(image_input["pixel_values"], image_input["image_grid_thw"])
-
-    def _process_video_input(self, video_input) -> tuple[torch.Tensor, ...]:
-        if video_input["type"] == "video_embeds":
-            return super()._process_video_input(video_input)
-        return self._encode(
-            video_input["pixel_values_videos"], video_input["video_grid_thw"]
-        )
+        pixels = self._get_pixel_values_by_modality(kwargs)
+        grids = self._get_grid_thw_by_modality(kwargs)
+        # The item-spec hook also reads the grid. Reuse the normalized host list.
+        kwargs[f"{self.get_input_modality(kwargs)}_grid_thw"] = grids
+        sizes = [
+            item.input_size for item in self.get_encoder_cudagraph_item_specs(kwargs)
+        ]
+        # Each temporal patch has its own attention span.
+        items = [
+            map(self._encoder_inputs, item.split(h * w), repeat([1, h, w]))
+            for item, (_, h, w) in zip(pixels.split(sizes), grids)
+        ]
+        return items or None
 
     def forward(
         self,

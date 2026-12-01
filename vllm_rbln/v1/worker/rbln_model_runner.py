@@ -189,6 +189,7 @@ from vllm_rbln.v1.worker.dp_utils import (
     coordinate_batch_across_dp,
     determine_batch_execution_and_padding,
 )
+from vllm_rbln.v1.worker.encoder_graph import EncoderGraphManager
 from vllm_rbln.v1.worker.input_stager import InputLayout, InputStager, StagedModelInputs
 from vllm_rbln.v1.worker.utils import (
     canonical_kv_layers,
@@ -317,6 +318,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.mrope_positions: torch.Tensor | None = None
 
         self.encoder_cache: dict[str, torch.Tensor] = {}
+        self.encoder_graph_manager: EncoderGraphManager | None = None
 
         # NOTE(RBLN): Compilation context for marking the KV cache address as static.
         self.compile_context = (
@@ -1644,12 +1646,24 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             return
 
         model = cast(SupportsMultiModal, self.model)
+        encoder_graph_manager = self.encoder_graph_manager
         encoder_outputs: list[torch.Tensor] = []
 
         for _modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
             mm_kwargs, device="cpu"
         ):
-            outputs = model.embed_multimodal(**mm_kwargs_batch)
+            if (
+                encoder_graph_manager is not None
+                and (
+                    encoder_inputs := cast(
+                        SupportsRBLNMultiModal, model
+                    ).prepare_mm_encoder_inputs(**mm_kwargs_batch)
+                )
+                is not None
+            ):
+                outputs = encoder_graph_manager.execute(encoder_inputs)
+            else:
+                outputs = model.embed_multimodal(**mm_kwargs_batch)
             sanity_check_mm_encoder_outputs(outputs, expected_num_items=num_items)
             encoder_outputs.extend(outputs)
 
@@ -1735,8 +1749,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         assert mm_config is not None
         if all(mm_config.get_limit_per_prompt(m) <= 0 for m in ("image", "video")):
             return
-        with torch.inference_mode():
-            cast(SupportsRBLNMultiModal, self.model).warmup_mm_encoder()
+        if self.encoder_graph_manager is not None:
+            self.encoder_graph_manager.warmup()
 
     def _sample(
         self,
@@ -2763,10 +2777,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             use_direct_dispatch=True,
             dtype=self.rbln_config.compile_dtype,
         )
+        self.encoder_graph_manager = None
         if self.supports_mm_inputs and not self.is_ec_consumer_only:
-            cast(SupportsRBLNMultiModal, self.model).compile_mm_encoder(
-                lambda encoder: compile(
-                    encoder,
+            mm_model = cast(SupportsRBLNMultiModal, self.model)
+            encoder_spec = mm_model.get_mm_encoder_spec()
+            if encoder_spec is not None:
+                encoder = compile(
+                    encoder_spec.encoder.eval(),
                     dynamic=False,
                     fullgraph=True,
                     compile_context=self.compile_context,
@@ -2778,7 +2795,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
                     use_static_output=True,
                 )
-            )
+                self.encoder_graph_manager = EncoderGraphManager.from_spec(
+                    encoder_spec, encoder
+                )
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
         """Extract Eagle3 auxiliary layer indices from speculative config.

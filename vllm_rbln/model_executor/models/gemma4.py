@@ -30,10 +30,8 @@ from vllm.model_executor.models.gemma4_mm import (
     _SUPPORTED_SOFT_TOKENS,
     Gemma4DummyInputsBuilder,
     Gemma4ForConditionalGeneration,
-    Gemma4ImageInputs,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
-    Gemma4VideoInputs,
     _get_max_soft_tokens,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -321,7 +319,6 @@ class RBLNGemma4ForConditionalGeneration(
                 and module.attn.use_mm_prefix
             ):
                 self.mm_prefix_attn_layers.append(module.attn)
-        self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self.mm_encoder_patch_buckets: list[int] = []
         mm_config = vllm_config.model_config.get_multimodal_config()
         # Upstream builds no vision tower when images and video are off.
@@ -377,7 +374,7 @@ class RBLNGemma4ForConditionalGeneration(
 
         return super().load_weights(fold(weights)) | split_gate_up_weights(self)
 
-    def compile_mm_encoder(self, compile_fn) -> None:
+    def get_mm_encoder_spec(self) -> rbln_utils.VisionEncoderSpec | None:
         # Without an image or video limit, or off the first PP rank, upstream
         # leaves the vision tower out.
         if not (
@@ -387,47 +384,36 @@ class RBLNGemma4ForConditionalGeneration(
                 for m in ("image", "video")
             )
         ):
-            return
-        encoder = _RBLNGemma4VisionEncoder(self.vision_tower, self.embed_vision)
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder.eval()),
-            specs_by_bucket={
-                size: self._mm_input_specs(size)
-                for size in self.mm_encoder_patch_buckets
-            },
+            return None
+        return rbln_utils.VisionEncoderSpec(
+            encoder=_RBLNGemma4VisionEncoder(self.vision_tower, self.embed_vision),
+            bucket_sizes=self.mm_encoder_patch_buckets,
+            input_specs=self._mm_input_specs,
             device=next(self.vision_tower.parameters()).device,
             dtype=self.model_dtype,
+            output_has_batch_dim=True,
+            warmup_input=self._warmup_encoder_input,
         )
 
-    def warmup_mm_encoder(self) -> None:
-        if self._mm_encoder is None:
-            return
+    def _warmup_encoder_input(self, bucket_size: int) -> rbln_utils.VisionEncoderInput:
         vision_config = self.config.vision_config
         pool = vision_config.pooling_kernel_size
         patch_pixels = 3 * vision_config.patch_size**2
-        with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
-                # A full grid whose sides are multiples of the pooling kernel.
-                cells = bucket_size // pool**2
-                rows = max(d for d in range(1, math.isqrt(cells) + 1) if cells % d == 0)
-                ys, xs = torch.meshgrid(
-                    torch.arange(rows * pool),
-                    torch.arange(cells // rows * pool),
-                    indexing="ij",
-                )
-                positions = torch.stack([xs, ys], dim=-1).reshape(-1, 2)
-                pixels = torch.zeros(bucket_size, patch_pixels, dtype=_PATCH_DTYPE)
-                self._encode_vision(pixels, positions)
+        cells = bucket_size // pool**2
+        rows = max(d for d in range(1, math.isqrt(cells) + 1) if cells % d == 0)
+        ys, xs = torch.meshgrid(
+            torch.arange(rows * pool),
+            torch.arange(cells // rows * pool),
+            indexing="ij",
+        )
+        positions = torch.stack([xs, ys], dim=-1).reshape(-1, 2)
+        pixels = torch.zeros(bucket_size, patch_pixels, dtype=_PATCH_DTYPE)
+        return self._encoder_inputs(pixels, positions)
 
-    def _encode_vision(
+    def _encoder_inputs(
         self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor
-    ) -> torch.Tensor:
-        """Encode one frame with (-1, -1) marking padded patch positions.
-
-        See EncoderInputBuffers for the lifetime of the encoder inputs.
-        """
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
+    ) -> rbln_utils.VisionEncoderInput:
+        """Prepare one frame with (-1, -1) marking padded patch positions."""
         tower = self.vision_tower
         valid = (pixel_position_ids >= 0).all(dim=-1)
         num_patches = int(valid.sum())
@@ -446,18 +432,12 @@ class RBLNGemma4ForConditionalGeneration(
             :, None, :
         ]
         patches = pixel_values[valid_rows]
-        inputs = buffered_encoder.input_buffers.stage(
+        # A complete pooling grid writes the soft tokens in leading cells.
+        return rbln_utils.VisionEncoderInput(
             bucket_size,
             [patches.unsqueeze(0), positions, padding, key_bias],
             num_patches,
-        )
-        # The patches of a grid whose sides are multiples of the pooling kernel
-        # pool into the leading cells, in order.
-        num_soft_tokens = num_patches // tower.config.pooling_kernel_size**2
-        return rbln_utils.run_mm_encoder(
-            lambda *inputs: buffered_encoder.encoder(*inputs)[0],
-            inputs,
-            num_soft_tokens,
+            num_patches // tower.config.pooling_kernel_size**2,
         )
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
@@ -497,35 +477,32 @@ class RBLNGemma4ForConditionalGeneration(
             ),
         ]
 
-    def _process_image_input(
-        self, image_input: Gemma4ImageInputs
-    ) -> list[torch.Tensor]:
-        pixel_values = image_input["pixel_values"]
-        pixel_position_ids = image_input["pixel_position_ids"]
-        with torch.inference_mode():
-            return [
-                self._encode_vision(pixel_values[i], pixel_position_ids[i])
-                for i in range(len(pixel_values))
-            ]
+    def prepare_mm_encoder_inputs(
+        self, **kwargs: object
+    ) -> Iterable[Iterable[rbln_utils.VisionEncoderInput]] | None:
+        # The runner batches each modality independently.
+        image = self._parse_and_validate_image_input(**kwargs)
+        if image is not None:
+            return (
+                (self._encoder_inputs(pixels, positions),)
+                for pixels, positions in zip(
+                    image["pixel_values"], image["pixel_position_ids"]
+                )
+            )
 
-    def _process_video_input(
-        self, video_input: Gemma4VideoInputs
-    ) -> list[torch.Tensor]:
-        pixel_values = video_input["pixel_values_videos"]
-        pixel_position_ids = video_input["pixel_position_ids_videos"]
-        with torch.inference_mode():
-            frames = [
-                self._encode_vision(pixel_values[i], pixel_position_ids[i])
-                for i in range(pixel_values.shape[0])
-            ]
-        frame_counts = video_input["video_frame_counts"]
+        video = self._parse_and_validate_video_input(**kwargs)
+        if video is None:
+            return None
+        frame_counts = video["video_frame_counts"]
         if isinstance(frame_counts, torch.Tensor):
             frame_counts = frame_counts.tolist()
-        videos = []
-        for count in frame_counts:
-            videos.append(torch.cat(frames[:count]))
-            frames = frames[count:]
-        return videos
+        return (
+            map(self._encoder_inputs, pixels, positions)
+            for pixels, positions in zip(
+                video["pixel_values_videos"].split(frame_counts),
+                video["pixel_position_ids_videos"].split(frame_counts),
+            )
+        )
 
     def forward(
         self,

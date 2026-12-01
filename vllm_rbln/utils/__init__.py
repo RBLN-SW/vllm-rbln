@@ -198,21 +198,26 @@ class EncoderInputBuffers:
         return buffers
 
 
-class BufferedVisionEncoder:
-    """Keep a compiled encoder callable with its input staging buffers."""
+class VisionEncoderInput(NamedTuple):
+    """Host inputs for one invocation of a vision encoder graph."""
 
-    def __init__(
-        self,
-        encoder: Callable[..., torch.Tensor],
-        *,
-        specs_by_bucket: Mapping[int, Sequence[EncoderInput]],
-        device: torch.device | str,
-        dtype: torch.dtype,
-    ) -> None:
-        self.encoder = encoder
-        self.input_buffers = EncoderInputBuffers(
-            device, dtype, specs_by_bucket=specs_by_bucket
-        )
+    bucket_size: int
+    tensors: Sequence[torch.Tensor]
+    num_patches: int
+    num_embeddings: int
+
+
+class VisionEncoderSpec(NamedTuple):
+    """The module and input layouts needed to prepare a vision encoder."""
+
+    encoder: torch.nn.Module
+    bucket_sizes: Sequence[int]
+    input_specs: Callable[[int], Sequence[EncoderInput]]
+    device: torch.device | str
+    dtype: torch.dtype
+    output_dtype: torch.dtype | None = None
+    output_has_batch_dim: bool = False
+    warmup_input: Callable[[int], VisionEncoderInput] | None = None
 
 
 def pad(

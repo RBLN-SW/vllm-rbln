@@ -40,7 +40,7 @@ from vllm_rbln.model_executor.models.qwen3_5 import (
     RBLNQwen3_5ForConditionalGeneration,
     RBLNQwen3_5MultiModalProcessor,
 )
-from vllm_rbln.utils import BufferedVisionEncoder
+from vllm_rbln.v1.worker.encoder_graph import EncoderGraphManager
 
 PATCH, MERGE, TEMPORAL = 16, 2, 2
 
@@ -262,7 +262,7 @@ def test_warmup_runs_the_encoder_once_over_each_bucket(visual):
     model.has_vision = True
     model.mm_encoder_patch_buckets = [64, 128]
     encoder = Mock(return_value=torch.zeros(1, 32))
-    model._mm_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         encoder,
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -271,7 +271,7 @@ def test_warmup_runs_the_encoder_once_over_each_bucket(visual):
         dtype=visual.dtype,
     )
 
-    model.warmup_mm_encoder()
+    encoder_graph_manager.warmup()
 
     assert encoder.call_count == 2
     # Warm-up compiles the shapes a request's image arrives in: the inputs it
@@ -279,14 +279,11 @@ def test_warmup_runs_the_encoder_once_over_each_bucket(visual):
     for call, grid in zip(encoder.call_args_list, [[1, 8, 8], [1, 8, 16]]):
         assert not call.args[4].any()
         pixels = torch.zeros(grid[1] * grid[2], 3 * TEMPORAL * PATCH * PATCH)
-        request = model._encoder_inputs(model._mm_encoder, pixels, grid)
+        prepared = model._encoder_inputs(pixels, grid)
+        request = encoder_graph_manager.input_buffers.stage(*prepared[:3])
         assert [(x.shape, x.dtype, x.device) for x in call.args] == [
             (x.shape, x.dtype, x.device) for x in request
         ]
-
-    model.has_vision = False
-    model.warmup_mm_encoder()
-    assert encoder.call_count == 2
 
 
 def test_a_bucket_reuses_its_input_buffers_and_masks_the_padding(visual):
@@ -299,20 +296,26 @@ def test_a_bucket_reuses_its_input_buffers_and_masks_the_padding(visual):
     input_specs = Mock(wraps=model._mm_input_specs)
     model._mm_input_specs = input_specs
     model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(
+        spec, Mock(wraps=spec.encoder.eval())
+    )
     assert [spec_call.args for spec_call in input_specs.call_args_list] == [
         (64,),
         (128,),
     ]
-    encoder = model._mm_encoder.encoder
+    encoder = encoder_graph_manager.encoder
     patch_dim = 3 * TEMPORAL * PATCH * PATCH
     large_pixels = torch.randn(64, patch_dim)
     small_pixels = torch.randn(24, patch_dim)
     small_grid = [1, 6, 4]
 
     with torch.inference_mode():
-        model._encode(large_pixels, torch.tensor([[1, 8, 8]]))
-        (actual,) = model._encode(small_pixels, torch.tensor([small_grid]))
+        encoder_graph_manager.encode(model._encoder_inputs(large_pixels, [1, 8, 8]))
+        actual = encoder_graph_manager.encode(
+            model._encoder_inputs(small_pixels, small_grid)
+        )
         expected = visual(small_pixels, grid_thw=[small_grid])
 
     large, small = (call.args for call in encoder.call_args_list)
@@ -336,7 +339,7 @@ def test_an_image_takes_the_smallest_bucket_that_holds_it(visual, grid, bucket):
     torch.nn.Module.__init__(model)
     model.visual = visual
     model.mm_encoder_patch_buckets = [64, 128]
-    buffered_encoder = BufferedVisionEncoder(
+    encoder_graph_manager = EncoderGraphManager(
         Mock(),
         specs_by_bucket={
             size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
@@ -347,7 +350,10 @@ def test_an_image_takes_the_smallest_bucket_that_holds_it(visual, grid, bucket):
     num_patches = grid[0] * grid[1] * grid[2]
     pixels = torch.zeros(num_patches, 3 * TEMPORAL * PATCH * PATCH)
 
-    patches, _, _, _, key_bias = model._encoder_inputs(buffered_encoder, pixels, grid)
+    prepared = model._encoder_inputs(pixels, grid)
+    patches, _, _, _, key_bias = encoder_graph_manager.input_buffers.stage(
+        *prepared[:3]
+    )
 
     assert patches.shape[0] == bucket
     assert int((key_bias == 0).sum()) == num_patches
@@ -367,23 +373,43 @@ def test_image_embeddings_match_upstream(visual):
     model.visual = visual
     model.has_vision = True
     model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: encoder)
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(spec, spec.encoder.eval())
 
     with torch.inference_mode():
         expected = visual(pixels, grid_thw=grids).split(
             [n // (MERGE * MERGE) for n in sizes]
         )
-        embeds = model._process_image_input(
-            {
-                "type": "pixel_values",
-                "pixel_values": pixels,
-                "image_grid_thw": torch.tensor(grids),
-            }
+        embeds = encoder_graph_manager.execute(
+            model.prepare_mm_encoder_inputs(
+                pixel_values=pixels, image_grid_thw=torch.tensor(grids)
+            )
         )
 
     assert len(embeds) == len(expected)
     for got, want in zip(embeds, expected):
         torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_precomputed_embeddings_use_upstream_embed_multimodal(visual, modality):
+    model = RBLNQwen3_5ForConditionalGeneration.__new__(
+        RBLNQwen3_5ForConditionalGeneration
+    )
+    torch.nn.Module.__init__(model)
+    model.visual = visual
+    model.is_multimodal_pruning_enabled = False
+    embeds = torch.arange(96.0).view(3, 32)
+    kwargs = {
+        f"{modality}_embeds": embeds,
+        f"{modality}_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 4]]),
+    }
+
+    assert model.prepare_mm_encoder_inputs(**kwargs) is None
+    first, second = model.embed_multimodal(**kwargs)
+    torch.testing.assert_close(first, embeds[:1])
+    torch.testing.assert_close(second, embeds[1:])
 
 
 def test_an_image_is_encoded_through_the_shared_metrics_hook(visual, monkeypatch):
@@ -400,7 +426,9 @@ def test_an_image_is_encoded_through_the_shared_metrics_hook(visual, monkeypatch
     model.visual = visual
     model.has_vision = True
     model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: encoder)
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(spec, spec.encoder.eval())
     run_mm_encoder = rbln_utils.run_mm_encoder
     shapes = []
 
@@ -410,12 +438,10 @@ def test_an_image_is_encoded_through_the_shared_metrics_hook(visual, monkeypatch
 
     monkeypatch.setattr(rbln_utils, "run_mm_encoder", recording)
 
-    (embeds,) = model._process_image_input(
-        {
-            "type": "pixel_values",
-            "pixel_values": pixels,
-            "image_grid_thw": torch.tensor([grid]),
-        }
+    (embeds,) = encoder_graph_manager.execute(
+        model.prepare_mm_encoder_inputs(
+            pixel_values=pixels, image_grid_thw=torch.tensor([grid])
+        )
     )
 
     assert shapes == [(128, pixels.shape[-1])]
@@ -436,19 +462,21 @@ def test_video_frames_run_one_at_a_time_and_match_upstream(visual):
     model.visual = visual
     model.has_vision = True
     model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
+    spec = model.get_mm_encoder_spec()
+    assert spec is not None
+    encoder_graph_manager = EncoderGraphManager.from_spec(
+        spec, Mock(wraps=spec.encoder.eval())
+    )
+    encoder = encoder_graph_manager.encoder
 
     with torch.inference_mode():
         expected = visual(pixels, grid_thw=grids).split(
             [n // (MERGE * MERGE) for n in sizes]
         )
-        embeds = model._process_video_input(
-            {
-                "type": "pixel_values_videos",
-                "pixel_values_videos": pixels,
-                "video_grid_thw": torch.tensor(grids),
-            }
+        embeds = encoder_graph_manager.execute(
+            model.prepare_mm_encoder_inputs(
+                pixel_values_videos=pixels, video_grid_thw=torch.tensor(grids)
+            )
         )
 
     assert [call.args[0].shape[0] for call in encoder.call_args_list] == [
