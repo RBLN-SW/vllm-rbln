@@ -1972,6 +1972,7 @@ class TestUpdateStates:
             prompt_token_arrays={},
             num_accepted_tokens_by_req={},
             state_pos_by_req={},
+            _draft_token_ids_by_req={},
             is_pooling_model=False,
             sort_batch_by_length=False,
             kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
