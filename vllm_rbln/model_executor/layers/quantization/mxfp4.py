@@ -136,7 +136,7 @@ class RBLNGptOssMxfp4MoEMethod(GptOssMxfp4MoEMethod):
         hidden_states = x.reshape(num_tokens, -1)
         masked_routing_weights = router_logits
 
-        if envs.VLLM_RBLN_USE_NESTED_COMPILE_REGION:
+        if envs.VLLM_RBLN_USE_NESTED_COMPILE_REGION is not False:
             # Pass each shared base into the region once; form its views inside.
             act = layer.activation
             gate_blocks, up_blocks = split_gate_up(layer.w13_weight, act)
