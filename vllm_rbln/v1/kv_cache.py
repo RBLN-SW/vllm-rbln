@@ -101,6 +101,20 @@ class RBLNSlidingWindowSpec(SlidingWindowSpec):
         return self.page_size_bytes
 
 
+@dataclass(frozen=True)
+class RBLNSingleBlockSlidingWindowSpec(SlidingWindowSpec):
+    """One block per request on REBEL CR13: sliding_window_attention_v1 keeps
+    the window in it as a ring, token p at row p % block_size, on a prefill
+    and a decode alike, and takes the ring from a one-column block table.
+
+    The block holds sliding_window + k rows, k the speculative tokens of a
+    step, so a verify's rejected drafts overwrite no key a later window reads.
+    """
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return self.page_size_bytes
+
+
 class RBLNSlidingWindowManager(SingleTypeKVCacheManager):
     """
     The RBLN SWA kernel uses a single block and slides the contents in-place.

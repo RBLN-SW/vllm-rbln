@@ -719,6 +719,68 @@ def test_prefix_mask_is_restored_when_forward_raises(monkeypatch):
     assert metadata.swa_attn_masks is None
 
 
+@pytest.mark.parametrize("single_block", [False, True])
+def test_prefix_mask_takes_the_rings_width_on_a_single_block(monkeypatch, single_block):
+    seen = {}
+
+    def upstream_forward(self, *args, **kwargs):
+        seen["mask"] = get_forward_context().attn_metadata["layer.0"].swa_attn_masks
+
+    monkeypatch.setattr(Gemma4ForConditionalGeneration, "forward", upstream_forward)
+    attn = SimpleNamespace(layer_name="layer.0", sliding_window=4)
+    model = _bare_model(model_dtype=torch.float32)
+    model.mm_prefix_attn_layers = [attn]
+    metadata = RBLNFlashAttentionMetadata(
+        seq_lens=torch.tensor([[0]]),
+        block_tables=torch.tensor([[1]]) if single_block else torch.arange(4),
+        is_prefill=True,
+        swa_appends=True,
+        swa_single_block=single_block,
+        mm_prefix_row_ends=torch.tensor([0, 3, 3, 3]),
+        kv_caches=[torch.zeros(4, 2, 1, 1, 4, 32)],
+        kv_cache_positions={"layer.0": 0},
+    )
+    context = SimpleNamespace(
+        attn_metadata={"layer.0": metadata}, additional_kwargs={}, dp_metadata=None
+    )
+
+    with override_forward_context(context):
+        model.forward(None, torch.zeros(4))
+
+    # The strip holds the three 4-row blocks the window touches; the ring holds
+    # W + T - 1 keys.
+    assert seen["mask"].shape == (1, 1, 4, 7 if single_block else 12)
+
+
+@pytest.mark.parametrize("start", [0, 1023, 1024, 1025, 262144, 264192])
+def test_prefix_ring_mask_starts_at_the_window(start):
+    row_ends = torch.tensor([0, 3, 3, 3])
+    mask = gemma4._build_mm_prefix_ring_mask(
+        row_ends, torch.tensor([[start]]), 1024, torch.bfloat16
+    )
+    assert mask.shape == (1, 1, 4, 1024 + 4 - 1)
+    keys = torch.arange(mask.size(-1), dtype=torch.int64) + max(start - 1024 + 1, 0)
+    rows = torch.arange(4, dtype=torch.int64) + start
+    expected = (keys[None, :] <= (row_ends + start)[:, None]) & (
+        keys[None, :] > (rows - 1024)[:, None]
+    )
+    torch.testing.assert_close(mask[0, 0], expected.to(mask.dtype), rtol=0, atol=0)
+
+
+def test_prefix_ring_mask_by_hand():
+    # A chunk at position 5 under a window of 4: the columns are the keys at
+    # 2..7. Row 0 is text at 5; rows 1 and 2 are one image range ending at 7,
+    # and each sees up to 7 within its own window.
+    mask = gemma4._build_mm_prefix_ring_mask(
+        torch.tensor([0, 2, 2]), torch.tensor([[5]]), 4, torch.float32
+    )
+    assert mask[0, 0].tolist() == [
+        [1, 1, 1, 1, 0, 0],
+        [0, 1, 1, 1, 1, 1],
+        [0, 0, 1, 1, 1, 1],
+    ]
+
+
 @pytest.mark.parametrize("start", [0, 1023, 1024, 1025, 262144, 264192])
 def test_prefix_mask_block_boundaries(start):
     row_ends = torch.tensor([0, 3, 3, 3])

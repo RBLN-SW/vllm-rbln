@@ -399,6 +399,9 @@ def _validate(vllm_config: "VllmConfig") -> None:
     # which runs after this, keys "unset" and "set to the budget" alike.
     rbln_config.prefill_chunk_size = chunks
 
+    if rbln_config.use_swa_ring:
+        _validate_swa_ring(vllm_config)
+
     cache_config = vllm_config.cache_config
     if cache_config.enable_prefix_caching and _keeps_recurrent_state(vllm_config):
         if (
@@ -508,6 +511,88 @@ def _validate(vllm_config: "VllmConfig") -> None:
         )
 
         _validate_aux_hidden_states_pp_config(vllm_config)
+
+
+def _validate_swa_ring(vllm_config: "VllmConfig") -> None:
+    """use_swa_ring: one KV block per request on every sliding-window layer,
+    which REBEL CR13's sliding_window_attention_v1 keeps as a ring when its
+    block table has one column."""
+    from vllm.platforms import current_platform
+
+    from vllm_rbln.platform import use_device_tensor
+
+    if not current_platform.is_cr13():
+        raise ValueError(
+            "use_swa_ring runs on REBEL CR13 only: its sliding_window_attention_v1 "
+            f"keeps the ring; got {current_platform.get_device_name()}."
+        )
+    if not use_device_tensor():
+        raise ValueError("use_swa_ring needs device tensors.")
+    if vllm_config.kv_transfer_config is not None:
+        raise ValueError(
+            "use_swa_ring supports no KV connector; got kv_connector="
+            f"{vllm_config.kv_transfer_config.kv_connector}."
+        )
+    if vllm_config.cache_config.enable_prefix_caching:
+        raise ValueError(
+            "use_swa_ring keeps one block per request, which no prefix hit can "
+            "share; pass --no-enable-prefix-caching."
+        )
+    if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+        # Without it upstream promotes every sliding-window spec to full
+        # attention, and the ring's spec never reaches the builder.
+        raise ValueError(
+            "use_swa_ring keeps its sliding-window spec only under the hybrid "
+            "KV cache manager; drop --disable-hybrid-kv-cache-manager."
+        )
+    kv_dtype = kv_cache_dtype_str_to_dtype(
+        vllm_config.cache_config.cache_dtype, vllm_config.model_config
+    )
+    if kv_dtype not in (torch.float16, torch.bfloat16):
+        # The kernel takes a one-column table as the ring on a bf16 / fp16
+        # cache only; any other dtype silently runs the N-block body.
+        raise ValueError(
+            "use_swa_ring keeps the ring in a bf16 or fp16 KV cache; got "
+            f"kv_cache_dtype={vllm_config.cache_config.cache_dtype!r} for "
+            f"dtype {vllm_config.model_config.dtype}."
+        )
+    window = vllm_config.model_config.get_sliding_window()
+    if not window:
+        raise ValueError(
+            "use_swa_ring needs a model with sliding-window layers; "
+            f"{vllm_config.model_config.model} declares no sliding_window."
+        )
+    spec = vllm_config.speculative_config
+    num_drafts = 0
+    if spec is not None:
+        # The Gemma4 MTP drafter reads the target's KV and writes none; another
+        # drafter's own KV would need the ring's guarantees as well.
+        if not spec.use_gemma4_mtp():
+            raise ValueError(
+                "use_swa_ring speculates with the Gemma4 MTP drafter only; got "
+                f"method={spec.method!r}."
+            )
+        num_drafts = spec.num_speculative_tokens
+    block_size = vllm_config.cache_config.block_size
+    if block_size < window + num_drafts:
+        raise ValueError(
+            "use_swa_ring needs block_size >= sliding_window + "
+            "num_speculative_tokens, so a verify's rejected drafts overwrite no "
+            f"key a later window reads; got block_size={block_size}, "
+            f"sliding_window={window}, num_speculative_tokens={num_drafts}."
+        )
+    if block_size % 64:
+        raise ValueError(
+            f"use_swa_ring needs a block_size that is a multiple of 64; got "
+            f"block_size={block_size}."
+        )
+    if block_size % window == 0:
+        raise ValueError(
+            "use_swa_ring needs a block_size the sliding window does not divide: "
+            "a window that divides the block makes the kernel block the window "
+            f"and the table two columns; got block_size={block_size}, "
+            f"sliding_window={window}."
+        )
 
 
 def _validate_aux_hidden_states_pp_config(vllm_config: "VllmConfig") -> None:

@@ -44,7 +44,10 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
     attention_block_axis,
 )
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNSingleBlockSlidingWindowSpec,
+    RBLNSlidingWindowSpec,
+)
 
 from ..ops.attention_naive import (
     attention_naive_decode,
@@ -167,6 +170,11 @@ class RBLNFlashAttentionMetadata:
     # so sliding layers never read `attn_masks`; a sliding group then has to
     # skip the non-causal full-width mask it builds today.
     swa_attn_masks: torch.Tensor | None = None
+    # One block per request (RBLNSingleBlockSlidingWindowSpec): the group's
+    # `block_tables` is that one column, and a prefill stages its chunk's
+    # valid token count, [1, 1], as the kernel's query_lens.
+    swa_single_block: bool = False
+    swa_query_lens: torch.Tensor | None = None
 
     use_custom_kernel: bool = False
     is_prompt_sorted: bool = False
@@ -226,6 +234,9 @@ class RBLNFlashAttentionMetadataBuilder(
         self.swa_appends = isinstance(
             kv_cache_spec, SlidingWindowSpec
         ) and not isinstance(kv_cache_spec, RBLNSlidingWindowSpec)
+        self.swa_single_block = isinstance(
+            kv_cache_spec, RBLNSingleBlockSlidingWindowSpec
+        )
         if self.swa_appends and self.use_custom_kernel:
             raise NotImplementedError(
                 "Sliding window attention on REBEL CR13 is not supported with "
@@ -292,6 +303,7 @@ class RBLNFlashAttentionMetadataBuilder(
             metadata.local_block_tables, "local_block_tables"
         )
         metadata.swa_attn_masks = self._stage(metadata.swa_attn_masks, "swa_attn_masks")
+        metadata.swa_query_lens = self._stage(metadata.swa_query_lens, "swa_query_lens")
         metadata.num_accepted = self._stage(
             metadata.num_accepted, "num_accepted", group_shared
         )
@@ -376,6 +388,21 @@ class RBLNFlashAttentionMetadataBuilder(
                     decode_attention_mask[batch_index, :, :, :, : batch_step + 1] = 1
                 attn_masks = decode_attention_mask
 
+        swa_query_lens = None
+        if self.swa_single_block:
+            # The request's ring block is the table's first column: [1, 1] on a
+            # prefill, [B, 1] on a decode. `seq_lens` stays the absolute start
+            # position. A decode's pad rows keep block 0 (vLLM's null block) at
+            # position 0, which the kernel reads as a live ring; a pad of -L
+            # would mask them out.
+            block_tables_tensor = block_tables_tensor.reshape(
+                -1, block_tables_tensor.shape[-1]
+            )[:, :1].contiguous()
+            if is_prefill:
+                # The ring stores the chunk's valid tokens only: a padded tail
+                # would overwrite keys the next chunk still reads.
+                swa_query_lens = query_seq_lens_cpu[:1].reshape(1, 1).to(torch.int32)
+
         cache_seq_lens = None
         cache_offsets = None
         local_block_tables = None
@@ -416,6 +443,8 @@ class RBLNFlashAttentionMetadataBuilder(
             cache_offsets=cache_offsets,
             local_block_tables=local_block_tables,
             swa_attn_masks=swa_attn_masks,
+            swa_single_block=self.swa_single_block,
+            swa_query_lens=swa_query_lens,
             use_custom_kernel=self.use_custom_kernel,
             is_prompt_sorted=is_prompt_sorted,
             num_accepted=(
@@ -658,7 +687,17 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
             if attn_metadata.swa_appends:
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
-                # whole table.
+                # whole table, or takes a one-column table as the ring. A
+                # KV-shared layer stores nothing, so it has no valid tokens.
+                if (
+                    attn_metadata.swa_single_block
+                    and attn_metadata.swa_attn_masks is not None
+                ):
+                    # The ring's mask spans W + L - 1 keys; any other width
+                    # silently takes the kernel's N-block body.
+                    assert attn_metadata.swa_attn_masks.size(-1) == (
+                        self.sliding_window + query.size(-2) - 1
+                    ), attn_metadata.swa_attn_masks.shape
                 attn_output = sliding_window_attention_v1(
                     query,
                     key,
@@ -671,6 +710,9 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     self.sinks,
                     attn_mask=attn_metadata.swa_attn_masks,
                     is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                    query_lens=None
+                    if reads_shared_kv
+                    else attn_metadata.swa_query_lens,
                 )
             else:
                 assert self.sliding_window == kv_cache.size(-2), (

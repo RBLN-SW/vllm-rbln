@@ -535,6 +535,73 @@ class TestBuildSlidingWindowAppend:
             make_builder(cfg_custom_kernel, sliding_window=4)
 
 
+class TestBuildSingleBlockSlidingWindow:
+    """One ring block per request (use_swa_ring): the kernel takes the table's
+    one column and the absolute start positions, and on a prefill the chunk's
+    valid token count, so a padded tail is not stored into the ring."""
+
+    def _builder(self, cfg):
+        from vllm_rbln.v1.kv_cache import RBLNSingleBlockSlidingWindowSpec
+
+        spec = RBLNSingleBlockSlidingWindowSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=64,
+            dtype=torch.float16,
+            sliding_window=12,
+        )
+        return make_builder(cfg, spec=spec)
+
+    def test_decode_cuts_the_table_to_one_column(self, cfg):
+        md = self._builder(cfg).build(
+            _cam(
+                num_reqs=2,
+                query_start_loc=[0, 1, 2],
+                seq_lens=[21, 6],
+                block_table=[[5, 6, 0], [8, 0, 0]],
+            ),
+            torch.tensor([20, 5]),
+            batch_pad=4,
+            is_prefill=False,
+        )
+        assert md.swa_appends and md.swa_single_block
+        # Pad rows keep block 0, the null block, at position 0.
+        assert md.block_tables.tolist() == [[5], [8], [0], [0]]
+        assert md.seq_lens.tolist() == [[20], [5], [0], [0]]
+        assert md.swa_query_lens is None
+
+    def test_prefill_cuts_the_table_and_stages_the_valid_tokens(self, cfg, monkeypatch):
+        builder = self._builder(cfg)
+        stage = Mock(wraps=builder._stage)
+        monkeypatch.setattr(builder, "_stage", stage)
+        md = builder.build(
+            _cam(num_reqs=1, query_start_loc=[0, 6], seq_lens=[26], block_table=[[5]]),
+            torch.arange(20, 26),
+            batch_pad=1,
+            is_prefill=True,
+        )
+        assert md.block_tables.tolist() == [[5]]
+        assert md.seq_lens.tolist() == [[20]]  # the chunk's absolute start
+        assert md.swa_query_lens.dtype == torch.int32
+        assert md.swa_query_lens.tolist() == [[6]]
+        staged = {call.args[1]: call.args[0] for call in stage.call_args_list}
+        assert staged["swa_query_lens"].tolist() == [[6]]
+
+    def test_the_append_spec_keeps_the_whole_table(self, cfg):
+        # The N-block kernel resolves the window's blocks from the whole table.
+        md = make_builder(cfg, sliding_window=12).build(
+            _cam(
+                num_reqs=1, query_start_loc=[0, 6], seq_lens=[26], block_table=[[5, 6]]
+            ),
+            torch.arange(20, 26),
+            batch_pad=1,
+            is_prefill=True,
+        )
+        assert not md.swa_single_block
+        assert md.block_tables.tolist() == [5, 6]
+        assert md.swa_query_lens is None
+
+
 class TestMmPrefixOnTheShiftKernel:
     """The shift kernel takes no mask, so an mm prefix LM that may receive
     multimodal ranges cannot run its sliding layers there."""
@@ -1112,6 +1179,61 @@ class TestForwardSlidingWindow:
         assert tables.tolist() == [7, 8, 9]
         assert window == self.WINDOW
 
+    def test_single_block_prefill_forwards_the_valid_tokens(self, cfg, monkeypatch):
+        # The ring (use_swa_ring) stores a prefill's valid tokens only, the
+        # padded tail is not stored.
+        md = RBLNFlashAttentionMetadata(
+            seq_lens=torch.tensor([[6]]),
+            block_tables=torch.tensor([[7]]),
+            is_prefill=True,
+            swa_appends=True,
+            swa_single_block=True,
+            swa_query_lens=torch.tensor([[1]], dtype=torch.int32),
+        )
+        kwargs: dict[str, object] = {}
+        *_, tables, _window, _sinks = self._forward(
+            cfg, monkeypatch, "sliding_window_attention_v1", md, kwargs
+        )
+        assert tables is md.block_tables
+        assert kwargs["query_lens"] is md.swa_query_lens
+        assert "null_block_id" not in kwargs
+
+    @pytest.mark.parametrize("width, accepted", [(4, True), (8, False)])
+    def test_single_block_mask_has_the_rings_width(
+        self, cfg, monkeypatch, width, accepted
+    ):
+        # W + L - 1 keys with L = 1 here; a strip width would silently take
+        # the kernel's N-block body.
+        md = RBLNFlashAttentionMetadata(
+            seq_lens=torch.tensor([[6]]),
+            block_tables=torch.tensor([[7]]),
+            is_prefill=True,
+            swa_appends=True,
+            swa_single_block=True,
+        )
+        mask = torch.ones(1, 1, 1, width)
+        kwargs: dict[str, object] = {}
+        if not accepted:
+            with pytest.raises(AssertionError):
+                self._forward(
+                    cfg,
+                    monkeypatch,
+                    "sliding_window_attention_v1",
+                    md,
+                    kwargs,
+                    mm_prefix_mask=mask,
+                )
+            return
+        self._forward(
+            cfg,
+            monkeypatch,
+            "sliding_window_attention_v1",
+            md,
+            kwargs,
+            mm_prefix_mask=mask,
+        )
+        assert kwargs["attn_mask"] is mask
+
     @pytest.mark.parametrize("use_mm_prefix", [False, True])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
     def test_model_mask_is_forwarded(self, cfg, monkeypatch, use_mm_prefix, dtype):
@@ -1236,11 +1358,15 @@ class TestForwardSharedKV:
             record if target == "gqa" else _unexpected("gqa"),
             raising=False,
         )
+        # A one-column table is the ring (use_swa_ring); a KV-shared layer
+        # stores nothing, so it must not receive the target's query_lens.
         md = RBLNFlashAttentionMetadata(
             seq_lens=torch.tensor([[6], [0]]),
             block_tables=torch.tensor([[7, 8, 9], [0, 0, 0]])[:, :num_blocks],
             is_prefill=False,
             swa_appends=sliding_window is not None,
+            swa_single_block=sliding_window is not None and num_blocks == 1,
+            swa_query_lens=torch.tensor([[1]], dtype=torch.int32),
         )
         impl.forward(
             None,
@@ -1260,3 +1386,5 @@ class TestForwardSharedKV:
         else:
             assert kwargs["attn_mask"] is None
             assert args[7] == sliding_window
+            assert kwargs["query_lens"] is None
+            assert "null_block_id" not in kwargs

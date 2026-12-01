@@ -428,6 +428,7 @@ class RblnPlatform(Platform):
         from vllm_rbln.v1.kv_cache import (
             RBLNMambaManager,
             RBLNMambaSpec,
+            RBLNSingleBlockSlidingWindowSpec,
             RBLNSlidingWindowManager,
             RBLNSlidingWindowSpec,
         )
@@ -436,6 +437,11 @@ class RblnPlatform(Platform):
             RBLNSlidingWindowSpec,
             RBLNSlidingWindowManager,
             uniform_type_base_spec=RBLNSlidingWindowSpec,
+        )
+        KVCacheSpecRegistry.register(
+            RBLNSingleBlockSlidingWindowSpec,
+            RBLNSlidingWindowManager,
+            uniform_type_base_spec=RBLNSingleBlockSlidingWindowSpec,
         )
         KVCacheSpecRegistry.register(
             RBLNMambaSpec, RBLNMambaManager, uniform_type_base_spec=MambaSpec

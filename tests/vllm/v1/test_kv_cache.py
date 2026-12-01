@@ -31,6 +31,7 @@ from vllm_rbln.v1.kv_cache import (
     UNTRUNCATED_PROMPT_LENGTH,
     RBLNMambaManager,
     RBLNMambaSpec,
+    RBLNSingleBlockSlidingWindowSpec,
     RBLNSlidingWindowManager,
     RBLNSlidingWindowSpec,
 )
@@ -84,6 +85,32 @@ class TestRBLNSlidingWindowSpec:
         # The base would dereference vllm_config; the RBLN override pins one
         # physical block and ignores it, so None is safe.
         spec = _spec()
+        assert spec.max_memory_usage_bytes(None) == spec.page_size_bytes
+
+
+class TestRBLNSingleBlockSlidingWindowSpec:
+    """CR13's ring: one block per request that the window does not divide."""
+
+    @staticmethod
+    def _spec():
+        return RBLNSingleBlockSlidingWindowSpec(
+            block_size=1088,
+            num_kv_heads=2,
+            head_size=8,
+            dtype=torch.float16,
+            sliding_window=1024,
+        )
+
+    def test_the_window_need_not_divide_the_block(self):
+        # The shift spec asserts divisibility; the ring refuses it instead,
+        # since a window that divides the block splits it into kernel blocks.
+        spec = self._spec()
+        assert spec.head_size_v == spec.head_size
+        assert not kv_cache.window_splits_block(spec)
+
+    def test_max_memory_usage_bytes_is_one_page(self):
+        # The request's whole life fits its one block, whatever max_model_len.
+        spec = self._spec()
         assert spec.max_memory_usage_bytes(None) == spec.page_size_bytes
 
 
@@ -172,6 +199,15 @@ class TestRegistration:
         assert (
             KVCacheSpecRegistry.get_manager_class(_spec()) is RBLNSlidingWindowManager
         )
+
+    def test_the_single_block_spec_takes_the_one_block_manager(self):
+        # The ring allocates like the shift kernel: one block per request, no
+        # prefix hit, nothing freed behind the window.
+        from vllm_rbln.platform import RblnPlatform
+
+        RblnPlatform.register_custom_kv_cache_specs(None)
+        spec = TestRBLNSingleBlockSlidingWindowSpec._spec()
+        assert KVCacheSpecRegistry.get_manager_class(spec) is RBLNSlidingWindowManager
 
 
 class TestCoordinatorExternalTokens:

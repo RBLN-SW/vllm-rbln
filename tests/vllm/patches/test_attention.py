@@ -27,7 +27,10 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm_rbln.patches import attention
 from vllm_rbln.patches.attention import patched_get_kv_cache_spec
 from vllm_rbln.v1.attention import kv_cache_bindings
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNSingleBlockSlidingWindowSpec,
+    RBLNSlidingWindowSpec,
+)
 
 
 def _layer(sliding_window):
@@ -41,10 +44,11 @@ def _layer(sliding_window):
     )
 
 
-def _config(use_mla=False):
+def _config(use_mla=False, use_swa_ring=False):
     return SimpleNamespace(
         cache_config=SimpleNamespace(block_size=32),
         model_config=SimpleNamespace(use_mla=use_mla),
+        additional_config=SimpleNamespace(use_swa_ring=use_swa_ring),
     )
 
 
@@ -63,6 +67,14 @@ class TestSlidingWindowSpec:
         cr13(True)
         spec = patched_get_kv_cache_spec(_layer(16), _config())
         assert type(spec) is SlidingWindowSpec
+
+    def test_cr13_with_use_swa_ring_declares_the_single_block_spec(self, cr13):
+        # The ring keeps the window in one block per request for the whole
+        # run, which the single-block spec and the one-block manager allocate.
+        cr13(True)
+        spec = patched_get_kv_cache_spec(_layer(16), _config(use_swa_ring=True))
+        assert type(spec) is RBLNSingleBlockSlidingWindowSpec
+        assert (spec.block_size, spec.sliding_window) == (32, 16)
 
     def test_otherwise_the_rbln_spec(self, cr13):
         # The shift kernel holds the window in one block, which only

@@ -90,6 +90,37 @@ def _build_mm_prefix_sliding_mask(
     return (within_prefix & within_window).to(dtype).view(1, 1, query_length, -1)
 
 
+def _build_mm_prefix_ring_mask(
+    row_end_offsets: torch.Tensor,
+    chunk_start_position: torch.Tensor,
+    sliding_window: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """The same rule over the single-block ring's keys (use_swa_ring).
+
+    The ring call's mask is [1, 1, T, W + T - 1]: column j is the key at
+    absolute position max(0, p - W + 1) + j, p the chunk start.
+    """
+    query_length = row_end_offsets.numel()
+    chunk_start_position = chunk_start_position.to(torch.int32).reshape(1, 1)
+    first_key_position = torch.clamp(chunk_start_position - sliding_window + 1, min=0)
+    query_offsets = torch.arange(
+        query_length, device=row_end_offsets.device, dtype=torch.int32
+    ).view(-1, 1)
+    key_offsets = (
+        first_key_position
+        - chunk_start_position
+        + torch.arange(
+            sliding_window + query_length - 1,
+            device=row_end_offsets.device,
+            dtype=torch.int32,
+        )
+    )
+    within_prefix = key_offsets <= row_end_offsets.to(torch.int32).view(-1, 1)
+    within_window = key_offsets > query_offsets - sliding_window
+    return (within_prefix & within_window).to(dtype).view(1, 1, query_length, -1)
+
+
 class _RBLNGemma4VisionEncoder(nn.Module):
     """Run Gemma4's vision tower and text projection in one static graph."""
 
@@ -544,13 +575,21 @@ class RBLNGemma4ForConditionalGeneration(
             metadata = attn_metadata[layer.layer_name]
             if metadata.mm_prefix_row_ends is not None:
                 assert metadata.is_prefill and metadata.swa_appends
-                mask = _build_mm_prefix_sliding_mask(
-                    metadata.mm_prefix_row_ends,
-                    metadata.seq_lens,
-                    layer.sliding_window,
-                    resolve_kv_cache(metadata, layer.layer_name).size(-2),
-                    self.model_dtype,
-                )
+                if metadata.swa_single_block:
+                    mask = _build_mm_prefix_ring_mask(
+                        metadata.mm_prefix_row_ends,
+                        metadata.seq_lens,
+                        layer.sliding_window,
+                        self.model_dtype,
+                    )
+                else:
+                    mask = _build_mm_prefix_sliding_mask(
+                        metadata.mm_prefix_row_ends,
+                        metadata.seq_lens,
+                        layer.sliding_window,
+                        resolve_kv_cache(metadata, layer.layer_name).size(-2),
+                        self.model_dtype,
+                    )
                 # Workaround: borrow metadata without mutating Attention modules.
                 saved_masks = [
                     (
