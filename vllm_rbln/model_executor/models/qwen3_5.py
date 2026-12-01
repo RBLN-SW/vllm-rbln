@@ -348,26 +348,24 @@ class RBLNQwen3_5ForConditionalGeneration(
     def prepare_mm_encoder_inputs(
         self, **kwargs: object
     ) -> Iterable[Iterable[rbln_utils.VisionEncoderInput]] | None:
-        items: list[Iterable[rbln_utils.VisionEncoderInput]] = []
-        for key, pixels in kwargs.items():
-            if key == "pixel_values":
-                grid_key = "image_grid_thw"
-            elif key == "pixel_values_videos":
-                grid_key = "video_grid_thw"
-            else:
-                continue
-            if pixels is None:
-                continue
-            grid_thw = kwargs[grid_key]
-            assert isinstance(pixels, torch.Tensor)
-            assert isinstance(grid_thw, torch.Tensor)
-            grids = grid_thw.tolist()
-            sizes = [math.prod(grid) for grid in grids]
-            # Each temporal patch has its own attention span.
-            items.extend(
-                map(self._encoder_inputs, item.split(h * w), repeat([1, h, w]))
-                for item, (_, h, w) in zip(pixels.split(sizes), grids)
-            )
+        if (
+            kwargs.get("pixel_values") is None
+            and kwargs.get("pixel_values_videos") is None
+        ):
+            return None
+
+        pixels = self._get_pixel_values_by_modality(kwargs)
+        grids = self._get_grid_thw_by_modality(kwargs)
+        # The item-spec hook also reads the grid. Reuse the normalized host list.
+        kwargs[f"{self.get_input_modality(kwargs)}_grid_thw"] = grids
+        sizes = [
+            item.input_size for item in self.get_encoder_cudagraph_item_specs(kwargs)
+        ]
+        # Each temporal patch has its own attention span.
+        items = [
+            map(self._encoder_inputs, item.split(h * w), repeat([1, h, w]))
+            for item, (_, h, w) in zip(pixels.split(sizes), grids)
+        ]
         return items or None
 
     def forward(
