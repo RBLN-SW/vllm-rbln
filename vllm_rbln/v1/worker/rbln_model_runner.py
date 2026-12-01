@@ -496,6 +496,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # means this layer will perform attention using the keys and values
         # from the KV cache of `shared_kv_cache_layers[layer_name]`.
         self.shared_kv_cache_layers: dict[str, str] = {}
+        # Whether every attention layer of the drafter reads the target's KV, so
+        # the drafter writes no KV of its own (Gemma4's MTP assistant does this).
+        # Resolved with the KV cache, once the shared layers are known.
+        self.drafter_keeps_no_kv = False
         self.kv_sharing_fast_prefill_eligible_layers: set[str] = set()
 
         self.kv_sharing_fast_prefill_logits_indices = None
@@ -2375,9 +2379,18 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 spec_decode_common_attn_metadata.max_seq_len + self.num_spec_tokens
                 <= self.effective_drafter_max_model_len
             )
+            skip_prefill_draft = False
             # TODO(RBLN): supports mtp and extract hidden states
             if spec_config.use_eagle():
-                if input_fits_in_drafter:
+                # A drafter that keeps no KV of its own (every layer reads the
+                # target's, as Gemma4's assistant does) gains nothing from a
+                # prefill step's draft but the first decode's seed, at the price
+                # of a drafter pass padded to the decode batch bucket. Skip it;
+                # that decode verifies no drafts.
+                skip_prefill_draft = self.is_prefill and self.drafter_keeps_no_kv
+                if skip_prefill_draft:
+                    self._draft_token_ids = [[] for _ in self.input_batch.req_ids]
+                elif input_fits_in_drafter:
                     propose_draft_token_ids(sampler_output.sampled_token_ids)
             elif not self.is_strict_kv_producer:
                 # The proposers here hold no KV of their own, so on a producer
@@ -2386,7 +2399,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 # write the KV the consumer's drafter reads.
                 propose_drafts_after_bookkeeping = input_fits_in_drafter
 
-            if not input_fits_in_drafter:
+            if not input_fits_in_drafter and not skip_prefill_draft:
                 # Zero out draft tokens so the scheduler does not schedule
                 # stale drafts from the previous step. Matches upstream's
                 # `gpu_model_runner`, which is why `take_draft_token_ids`
@@ -3653,6 +3666,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         ) and not self.drafter._draft_attn_layer_names.isdisjoint(
             self.shared_kv_cache_layers
         )
+        self.drafter_keeps_no_kv = drafter_shares_kv and set(
+            self.drafter._draft_attn_layer_names
+        ) <= self.shared_kv_cache_layers.keys()
         bound = (
             self._select_canonical_kv_layers_per_pool(
                 kv_cache_config, prefer=SlidingWindowSpec
