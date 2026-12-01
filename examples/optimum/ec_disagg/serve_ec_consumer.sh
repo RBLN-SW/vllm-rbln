@@ -15,11 +15,13 @@ if [[ $# -gt 0 && $1 != -* ]]; then
 fi
 PULL_HOST="${PULL_HOST:-0.0.0.0}"
 PULL_PORT="${PULL_PORT:-16100}"
+MM_PROCESSOR_KWARGS=${MM_PROCESSOR_KWARGS:-'{"max_pixels": 802816}'}
 
 : "${RBLN_VISIBLE_DEVICES:?Set RBLN_VISIBLE_DEVICES for the consumer}"
 exec vllm serve "$MODEL" \
     --port "$PORT" \
     --model-impl optimum \
+    --mm-processor-kwargs "$MM_PROCESSOR_KWARGS" \
     --ec-transfer-config "{
         \"ec_connector\": \"RblnECNixlConnector\",
         \"ec_role\": \"ec_consumer\",
