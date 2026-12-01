@@ -1380,6 +1380,9 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
     ) -> list[torch.Tensor]:
         """Stage patches and host-built attention inputs for one image or segment.
 
+        The 3D RoPE layout is `[t, h, w, t, h, w]` in the rotary prefix
+        of each head. Time positions start at zero within each segment.
+
         See EncoderInputBuffers for the lifetime of the returned tensors.
         """
         tower = self.vision_tower
@@ -1405,9 +1408,10 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         t_ids = torch.arange(t).unsqueeze(1).expand(-1, h * w).flatten()
         h_ids = spatial_ids(torch.arange(h).unsqueeze(1).expand(-1, w))
         w_ids = spatial_ids(torch.arange(w).unsqueeze(0).expand(h, -1))
-        # The angles of each axis, indexed out of the prebuilt tables.
         tables = self._rotary_tables
-        assert tables is not None, "compile_mm_encoder runs before encoding"
+        assert tables is not None, (
+            "Vision RoPE tables are uninitialized. Call compile_mm_encoder() first."
+        )
         time_table, height_table, width_table = tables
         time_cos, time_sin = time_table.rows(t)
         height_cos, height_sin = height_table.rows(h)
@@ -1418,12 +1422,14 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         sin_half = torch.cat(
             [time_sin[t_ids], height_sin[h_ids], width_sin[w_ids]], dim=-1
         )
-        half = cos_half.shape[-1]
+        rotary_half_dim = cos_half.shape[-1]
+        rotary_dim = 2 * rotary_half_dim
         head_dim = vm.encoder.layers[0].self_attn.head_dim
+        # An identity rotation preserves the remaining head channels.
         cos = torch.ones(num_patches, head_dim)
         sin = torch.zeros(num_patches, head_dim)
-        cos[:, :half] = cos[:, half : 2 * half] = cos_half
-        sin[:, :half] = sin[:, half : 2 * half] = sin_half
+        cos[:, :rotary_half_dim] = cos[:, rotary_half_dim:rotary_dim] = cos_half
+        sin[:, :rotary_half_dim] = sin[:, rotary_half_dim:rotary_dim] = sin_half
         key_bias = torch.zeros(1, 1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
         return buffered_encoder.input_buffers.stage(

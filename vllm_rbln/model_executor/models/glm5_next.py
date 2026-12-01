@@ -1474,6 +1474,9 @@ class RBLNGlm5NextForConditionalGeneration(
     ) -> list[torch.Tensor]:
         """Stage one frame's patches and host-built attention inputs.
 
+        The 2D RoPE layout is `[h, w, h, w]` across each head. Both
+        spatial axes share a table and every frame uses the same positions.
+
         See EncoderInputBuffers for the lifetime of the returned tensors.
         """
         visual = self.visual
@@ -1484,18 +1487,19 @@ class RBLNGlm5NextForConditionalGeneration(
 
         t, h, w = grid_thw
         merge = visual.spatial_merge_size
-        order = (
+        spatial_order = (
             torch.arange(h * w)
             .view(h // merge, merge, w // merge, merge)
             .permute(0, 2, 1, 3)
             .flatten()
             .repeat(t)
         )
-        # The angles of the rows and columns, indexed out of the prebuilt table.
-        table = self._rotary_table
-        assert table is not None, "compile_mm_encoder runs before encoding"
-        cos_rows, sin_rows = table.rows(max(h, w))
-        h_ids, w_ids = order // w, order % w
+        spatial_table = self._rotary_table
+        assert spatial_table is not None, (
+            "Vision RoPE table is uninitialized. Call compile_mm_encoder() first."
+        )
+        cos_rows, sin_rows = spatial_table.rows(max(h, w))
+        h_ids, w_ids = spatial_order // w, spatial_order % w
         cos_h, cos_w = cos_rows[h_ids], cos_rows[w_ids]
         sin_h, sin_w = sin_rows[h_ids], sin_rows[w_ids]
         cos = torch.cat([cos_h, cos_w, cos_h, cos_w], dim=-1)
