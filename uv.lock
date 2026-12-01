@@ -1795,7 +1795,7 @@ wheels = [
 
 [[package]]
 name = "optimum-rbln"
-version = "0.13.0.dev0"
+version = "0.13.0a0"
 source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "accelerate" },
@@ -1809,9 +1809,9 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4c/e3/a9f928ef192550b02f159f96a5921bbc3e9e552405e6a12e29ce33c0ac7d/optimum_rbln-0.13.0.dev0.tar.gz", hash = "sha256:9c5ca7c0a9920b88004a8b048b056fee66a39fa72280ca91841d2308c3e861a2", size = 712408, upload-time = "2026-11-30T05:05:52.998Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/54/5e637a314586926ac503f0f035ad784130c760f75963f503704146790cbc/optimum_rbln-0.13.0a0.tar.gz", hash = "sha256:d786669a5c97dcbeb04886c72990b5adc9aa065387bf1c48da17b9581fac196d", size = 706329, upload-time = "2026-12-01T07:25:46.891Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e8/48/3409a0c5d02ab8b60fcc13e2571952d7b628eb80d802501c7b838aa136b5/optimum_rbln-0.13.0.dev0-py3-none-any.whl", hash = "sha256:1853b7efc283d9f49c6b9ddf03fe3f9b30f47013bd31e4ddff1db21943b93b57", size = 803424, upload-time = "2026-11-30T05:05:50.989Z" },
+    { url = "https://files.pythonhosted.org/packages/22/d6/6870983179782cda8bdfa050a0e4875fc14d804dce6be0176de19235782c/optimum_rbln-0.13.0a0-py3-none-any.whl", hash = "sha256:d33e2c5b84bf1c073d6689593975a3eb48c49c259fc552bcf537b486e2b62d24", size = 799206, upload-time = "2026-12-01T07:25:45.017Z" },
 ]
 
 [[package]]
@@ -3268,7 +3268,7 @@ requires-dist = [
     { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", specifier = ">=0.13.0.dev0,<0.13.1", index = "https://pypi.org/simple/" },
+    { name = "optimum-rbln", specifier = ">=0.13.0a0,<0.13.1", index = "https://pypi.org/simple/" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },
