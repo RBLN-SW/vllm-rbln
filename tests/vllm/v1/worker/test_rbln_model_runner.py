@@ -1975,6 +1975,7 @@ class TestUpdateStates:
             state_pos_by_req={},
             _evicted_rows={},
             use_async_scheduling=False,
+            _draft_token_ids_by_req={},
             is_pooling_model=False,
             sort_batch_by_length=False,
             kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
