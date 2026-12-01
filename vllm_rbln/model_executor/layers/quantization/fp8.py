@@ -323,6 +323,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "RBLN fp8 block MoE takes gate/up stacked in w13; "
                 f"{layer.activation} interleaves them"
             )
+        if not layer.activation.is_gated:
+            # create_weights always sizes w13 as gate + up.
+            raise NotImplementedError(
+                f"RBLN fp8 block MoE takes gated experts only; got {layer.activation}"
+            )
 
         # w13_weight: merged gate(up) weights, w2_weight: down weights
         gate_proj_weight = layer.w13_weight[:, :intermediate_size, :]

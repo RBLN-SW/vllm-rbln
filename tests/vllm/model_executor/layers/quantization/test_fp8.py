@@ -52,7 +52,7 @@ def _layer(swiglu_limit, activation="silu"):
         w2_weight=fp8(EXPERTS, HIDDEN, INTER),
         w13_weight_scale_inv=scale(EXPERTS, 2 * INTER // BLOCK, HIDDEN // BLOCK),
         w2_weight_scale_inv=scale(EXPERTS, HIDDEN // BLOCK, INTER // BLOCK),
-        activation=SimpleNamespace(value=activation),
+        activation=MoEActivation(activation),
         expert_map=None,
         swiglu_alpha=None,
         swiglu_limit=swiglu_limit,
@@ -134,4 +134,13 @@ def test_apply_refuses_an_interleaved_w13():
     x = torch.randn(TOKENS, HIDDEN)
     routing = torch.softmax(torch.randn(EXPERTS, TOKENS), dim=0)
     with pytest.raises(NotImplementedError, match="interleaves"):
+        _method(layer).apply(layer, x, routing)
+
+
+def test_apply_refuses_a_non_gated_expert():
+    layer = _layer(None)
+    layer.activation = MoEActivation.RELU2_NO_MUL
+    x = torch.randn(TOKENS, HIDDEN)
+    routing = torch.softmax(torch.randn(EXPERTS, TOKENS), dim=0)
+    with pytest.raises(NotImplementedError, match="gated experts only"):
         _method(layer).apply(layer, x, routing)

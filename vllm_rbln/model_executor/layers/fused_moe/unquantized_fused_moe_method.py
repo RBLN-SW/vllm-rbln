@@ -16,7 +16,10 @@ import torch
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-from vllm_rbln.model_executor.layers.fused_moe.utils import split_gate_up
+from vllm_rbln.model_executor.layers.fused_moe.utils import (
+    custom_moe_act,
+    split_gate_up,
+)
 
 
 class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -39,6 +42,10 @@ class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         assert isinstance(w13 := layer.w13_weight, torch.Tensor)
         assert isinstance(w2 := layer.w2_weight, torch.Tensor)
 
+        if self.moe.has_bias:
+            # custom_moe's W16A16 kernel takes no expert biases (gpt-oss has them).
+            raise NotImplementedError("RBLN unquantized MoE takes no expert biases")
+
         gate_proj_weight, up_proj_weight = split_gate_up(w13, layer.activation)
         down_proj_weight = w2
 
@@ -53,7 +60,7 @@ class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             up_proj_weight,
             down_proj_weight,
             masked_routing_weights,
-            layer.activation.value,
+            custom_moe_act(layer.activation),
             expert_map=layer.expert_map,
             swiglu_alpha=layer.swiglu_alpha,
             # 0 is upstream's "no clamp"; custom_moe clamps whenever a limit is given.

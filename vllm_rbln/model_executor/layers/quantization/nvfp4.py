@@ -24,7 +24,10 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4FusedMoE,
 )
 
-from vllm_rbln.model_executor.layers.fused_moe.utils import split_gate_up
+from vllm_rbln.model_executor.layers.fused_moe.utils import (
+    custom_moe_act,
+    split_gate_up,
+)
 
 _PACKED_FP4_WEIGHT_DTYPE = "float4_e2m1fn"
 
@@ -86,6 +89,10 @@ class RBLNModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         act = layer.activation
         gate_proj_weight, up_proj_weight = split_gate_up(layer.w13_weight, act)
         gate_proj_scale, up_proj_scale = split_gate_up(layer.w13_weight_scale, act)
+        # w13_weight_scale_2: [E, 2] (gate, up), or [E, 1] (up) when non-gated.
+        gate_proj_scale_2 = (
+            layer.w13_weight_scale_2[:, 0].contiguous() if act.is_gated else None
+        )
 
         out = torch.ops.rbln_custom_ops.custom_moe(
             hidden_states,
@@ -93,14 +100,14 @@ class RBLNModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
             up_proj_weight,
             layer.w2_weight,
             masked_routing_weights,
-            layer.activation.value,
+            custom_moe_act(layer.activation),
             gate_proj_scale=gate_proj_scale,
             up_proj_scale=up_proj_scale,
             down_proj_scale=layer.w2_weight_scale,
             group_size=self.quant_config.group_size,
             expert_map=layer.expert_map,
-            gate_proj_scale_2=layer.w13_weight_scale_2[:, 0].contiguous(),
-            up_proj_scale_2=layer.w13_weight_scale_2[:, 1].contiguous(),
+            gate_proj_scale_2=gate_proj_scale_2,
+            up_proj_scale_2=layer.w13_weight_scale_2[:, -1].contiguous(),
             down_proj_scale_2=layer.w2_weight_scale_2,
             weight_dtype=_PACKED_FP4_WEIGHT_DTYPE,
             swiglu_alpha=layer.swiglu_alpha,

@@ -28,7 +28,10 @@ from vllm.model_executor.layers.quantization.mxfp4 import (
 
 from vllm_rbln import envs
 from vllm_rbln.logger import init_logger
-from vllm_rbln.model_executor.layers.fused_moe.utils import split_gate_up
+from vllm_rbln.model_executor.layers.fused_moe.utils import (
+    custom_moe_act,
+    split_gate_up,
+)
 
 logger = init_logger(__name__)
 
@@ -153,7 +156,7 @@ class RBLNGptOssMxfp4MoEMethod(GptOssMxfp4MoEMethod):
             up_blocks,
             layer.down_proj_blocks,
             masked_routing_weights,
-            layer.activation.value,
+            custom_moe_act(layer.activation),
             gate_proj_scale=gate_scales,
             up_proj_scale=up_scales,
             down_proj_scale=layer.down_proj_scales,
