@@ -2375,9 +2375,19 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 spec_decode_common_attn_metadata.max_seq_len + self.num_spec_tokens
                 <= self.effective_drafter_max_model_len
             )
+            skip_prefill_draft = False
             # TODO(RBLN): supports mtp and extract hidden states
             if spec_config.use_eagle():
-                if input_fits_in_drafter:
+                # Gemma4's assistant keeps no KV of its own, so a prefill step's
+                # draft only seeds the first decode, at the price of a drafter
+                # pass padded to the decode batch bucket. That decode verifies
+                # no drafts.
+                skip_prefill_draft = self.is_prefill and isinstance(
+                    self.drafter, RBLNGemma4Proposer
+                )
+                if skip_prefill_draft:
+                    self._draft_token_ids = [[] for _ in self.input_batch.req_ids]
+                elif input_fits_in_drafter:
                     propose_draft_token_ids(sampler_output.sampled_token_ids)
             elif not self.is_strict_kv_producer:
                 # The proposers here hold no KV of their own, so on a producer
@@ -2386,7 +2396,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 # write the KV the consumer's drafter reads.
                 propose_drafts_after_bookkeeping = input_fits_in_drafter
 
-            if not input_fits_in_drafter:
+            if not input_fits_in_drafter and not skip_prefill_draft:
                 # Zero out draft tokens so the scheduler does not schedule
                 # stale drafts from the previous step. Matches upstream's
                 # `gpu_model_runner`, which is why `take_draft_token_ids`
