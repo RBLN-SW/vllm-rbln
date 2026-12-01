@@ -115,7 +115,8 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         )
         # HF's rope slices a head into its x and y halves and joins them back,
         # which round-trips DRAM on a large image. rotate_half on each half is
-        # a block of one signed channel permutation, so the rope is a matmul.
+        # a block of one signed channel permutation, so the rope is a matmul,
+        # batched over the heads in forward.
         half = vision_tower.config.head_dim // 4
         rot = torch.zeros(2 * half, 2 * half)
         for j in range(half):
@@ -150,8 +151,9 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         )
         rope = F.embedding(pixel_position_ids.clamp(min=0), self.rope_table)
         half = rope.shape[-1] // 2
-        cos = rope[..., :half].flatten(-2).unsqueeze(2)
-        sin = rope[..., half:].flatten(-2).unsqueeze(2)
+        # [patches, head_dim], shared by the heads of the one image
+        cos = rope[0, :, :, :half].flatten(-2)
+        sin = rope[0, :, :, half:].flatten(-2)
         for layer in tower.encoder.layers:
             residual = hidden_states
             hidden_states = layer.input_layernorm(hidden_states)
@@ -160,12 +162,16 @@ class _RBLNGemma4VisionEncoder(nn.Module):
             q = attn.q_norm(attn.q_proj(hidden_states).view(shape))
             k = attn.k_norm(attn.k_proj(hidden_states).view(shape))
             v = attn.v_norm(attn.v_proj(hidden_states).view(shape))
-            q = q * cos + torch.matmul(q, self.rope_rot) * sin
-            k = k * cos + torch.matmul(k, self.rope_rot) * sin
             # [heads, patches, head_dim] of the one image: 3D matmuls lower to
             # batched matmuls; the 4D form, which SDPA also falls back to for an
             # off-64 head_dim, does not and runs slower.
             q, k, v = q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1)
+            # The rope in the same layout, one rotation per head: a [patches,
+            # head_dim] matmul would move the heads into the rows and back.
+            rot = self.rope_rot.expand(q.shape[0], -1, -1)
+            q = q * cos + torch.matmul(q, rot) * sin
+            rot = self.rope_rot.expand(k.shape[0], -1, -1)
+            k = k * cos + torch.matmul(k, rot) * sin
             k = k.repeat_interleave(attn.num_key_value_groups, dim=0)
             v = v.repeat_interleave(attn.num_key_value_groups, dim=0)
             scores = torch.matmul(q, k.transpose(1, 2)) * attn.scaling + key_bias
