@@ -17,6 +17,7 @@ compiled and its image embeddings merged inside the compiled graph."""
 
 import math
 from collections.abc import Iterable
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -323,6 +324,7 @@ class RBLNGemma4ForConditionalGeneration(
                 self.mm_prefix_attn_layers.append(module.attn)
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self.mm_encoder_patch_buckets: list[int] = []
+        self.mm_encoder_output_bucket_rows = 0
         mm_config = vllm_config.model_config.get_multimodal_config()
         # Upstream builds no vision tower when images and video are off.
         if not any(mm_config.get_limit_per_prompt(m) > 0 for m in ("image", "video")):
@@ -343,6 +345,7 @@ class RBLNGemma4ForConditionalGeneration(
                 )
         pool = self.config.vision_config.pooling_kernel_size
         self.mm_encoder_patch_buckets = [budget * pool**2 for budget in budgets]
+        self.mm_encoder_output_bucket_rows = budgets[-1]
 
     @property
     def logits_processor(self) -> nn.Module:
@@ -420,7 +423,11 @@ class RBLNGemma4ForConditionalGeneration(
                 self._encode_vision(pixels, positions)
 
     def _encode_vision(
-        self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor
+        self,
+        pixel_values: torch.Tensor,
+        pixel_position_ids: torch.Tensor,
+        *,
+        allocate_output: rbln_utils.EncoderOutputAllocator | None = None,
     ) -> torch.Tensor:
         """Encode one frame with (-1, -1) marking padded patch positions.
 
@@ -453,13 +460,33 @@ class RBLNGemma4ForConditionalGeneration(
         )
         # The patches of a grid whose sides are multiples of the pooling kernel
         # pool into the leading cells, in order.
-        num_soft_tokens = num_patches // tower.config.pooling_kernel_size**2
-        return rbln_utils.run_mm_encoder(
-            lambda *inputs: buffered_encoder.encoder(*inputs)[0],
-            inputs,
-            num_soft_tokens,
-            device=buffered_encoder.input_buffers.device,
-        )
+        pool_area = tower.config.pooling_kernel_size**2
+        num_soft_tokens = num_patches // pool_area
+        device = buffered_encoder.input_buffers.device
+        target = None
+        if allocate_output is not None:
+            output_rows = bucket_size // pool_area
+            target = allocate_output(
+                (output_rows, self.embed_vision.text_hidden_size),
+                self.model_dtype,
+                device,
+                num_soft_tokens,
+            )
+        binding = nullcontext()
+        if target is not None:
+            bind_output = rbln_utils.use_dynamo_output_buffers
+            assert bind_output is not None
+            binding = bind_output([target.unsqueeze(0)])
+        with binding:
+            embeds = rbln_utils.run_mm_encoder(
+                lambda *inputs: buffered_encoder.encoder(*inputs)[0],
+                inputs,
+                num_soft_tokens,
+                device=device,
+            )
+        if target is not None:
+            assert embeds.data_ptr() == target.data_ptr()
+        return embeds
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         """Use fixed input dtypes so warmup and serving share compiled graphs."""
@@ -504,12 +531,29 @@ class RBLNGemma4ForConditionalGeneration(
         pixel_values = image_input["pixel_values"]
         pixel_position_ids = image_input["pixel_position_ids"]
         outputs = []
+        allocate = rbln_utils.mm_encoder_direct_output_allocator.get()
         with torch.inference_mode():
             for pixels, positions in zip(pixel_values, pixel_position_ids, strict=True):
-                embeds = self._encode_vision(pixels, positions)
-                outputs.append(
-                    rbln_utils.collect_mm_encoder_outputs((embeds,), embeds.shape[0])
+                # The runner records the tensors it binds to the encoder outputs.
+                # Copy through the regular pool when direct allocation is unavailable.
+                bound: torch.Tensor | None = None
+
+                def allocate_output(shape, dtype, device, valid_rows):
+                    nonlocal bound
+                    assert allocate is not None
+                    bound = allocate(shape, dtype, device, valid_rows)
+                    return bound
+
+                embeds = self._encode_vision(
+                    pixels,
+                    positions,
+                    allocate_output=allocate_output if allocate is not None else None,
                 )
+                if bound is None:
+                    embeds = rbln_utils.collect_mm_encoder_outputs(
+                        (embeds,), embeds.shape[0]
+                    )
+                outputs.append(embeds)
         return outputs
 
     def _process_video_input(

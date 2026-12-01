@@ -143,6 +143,7 @@ from vllm_rbln.model_executor.models.interfaces import (
     supports_rbln_multimodal,
 )
 from vllm_rbln.platform import use_device_tensor
+from vllm_rbln.utils import use_dynamo_output_buffers, use_mm_encoder_output_allocator
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
     RBLNFlashAttentionMetadataBuilder,
@@ -198,6 +199,7 @@ from vllm_rbln.v1.worker.dp_utils import (
     coordinate_batch_across_dp,
     determine_batch_execution_and_padding,
 )
+from vllm_rbln.v1.worker.encoder_output_pool import EncoderOutputBufferPool
 from vllm_rbln.v1.worker.input_stager import InputLayout, InputStager, StagedModelInputs
 from vllm_rbln.v1.worker.kv_placement import allocation_size
 from vllm_rbln.v1.worker.utils import (
@@ -671,7 +673,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.state_pos_by_req.pop(req_id, None)
 
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
-            self.encoder_cache.pop(mm_hash, None)
+            output = self.encoder_cache.pop(mm_hash, None)
+            if output is not None and self._encoder_output_pool is not None:
+                self._encoder_output_pool.release(output)
 
         # Remove the finished requests from the persistent batch.
         for req_id in scheduler_output.finished_req_ids:
@@ -1635,8 +1639,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         return True
 
     @cached_property
-    def encoder_cache_reserve_bytes(self) -> int:
-        """Per-chiplet device memory kept out of the KV budget for MM outputs."""
+    def _encoder_cache_capacity_bytes(self) -> int:
         if (
             not self.supports_mm_inputs
             or self.device.type == "cpu"
@@ -1664,13 +1667,48 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             budget.encoder_cache_size,
             mm_prefill_lookahead=mm_prefill_lookahead(self.vllm_config),
         )
-        # Conservatively reserve that full capacity on each chiplet rather than
-        # assuming the KV cache's sharding also applies here.
-        return allocation_size(
+        return (
             num_embedding_rows
             * self.model_config.get_hidden_size()
             * get_dtype_size(self.dtype)
         )
+
+    @cached_property
+    def encoder_cache_reserve_bytes(self) -> int:
+        """Per-chiplet device memory kept out of the KV budget for MM outputs."""
+        # Do not assume the KV cache's sharding applies to encoder outputs.
+        return allocation_size(
+            self._encoder_cache_capacity_bytes + self._encoder_output_padding_bytes
+        )
+
+    @cached_property
+    def _encoder_output_padding_bytes(self) -> int:
+        rows = getattr(getattr(self, "model", None), "mm_encoder_output_bucket_rows", 0)
+        if not rows or use_dynamo_output_buffers is None:
+            return 0
+        mm_config = self.model_config.multimodal_config
+        if (
+            self.device.type != "rbln"
+            or self.vllm_config.ec_transfer_config is not None
+            or self.model_config.enforce_eager
+            or mm_config.enable_mm_embeds
+            or mm_config.get_limit_per_prompt("image") == 0
+        ):
+            return 0
+        return rows * self.model_config.get_hidden_size() * get_dtype_size(self.dtype)
+
+    @cached_property
+    def _encoder_output_pool(self) -> EncoderOutputBufferPool | None:
+        if not self._encoder_output_padding_bytes:
+            return None
+        return EncoderOutputBufferPool(
+            self._encoder_cache_capacity_bytes, self._encoder_output_padding_bytes
+        )
+
+    def reset_encoder_cache(self) -> None:
+        self.encoder_cache.clear()
+        if self._encoder_output_pool is not None:
+            self._encoder_output_pool.clear()
 
     def _execute_mm_encoder(self, scheduler_output: RBLNSchedulerOutput) -> None:
         """Cache this step's scheduled multimodal encoder outputs."""
@@ -1693,15 +1731,39 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         model = cast(SupportsMultiModal, self.model)
         encoder_outputs: list[torch.Tensor] = []
 
-        for _modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            mm_kwargs, device="cpu"
+        pool = self._encoder_output_pool
+        direct_outputs: dict[int, torch.Tensor] = {}
+
+        def allocate_direct(shape, dtype, device, valid_rows):
+            assert pool is not None
+            if (
+                output := pool.acquire_direct(shape, dtype, device, valid_rows)
+            ) is not None:
+                direct_outputs[output.data_ptr()] = output
+            return output
+
+        with use_mm_encoder_output_allocator(
+            pool.acquire if pool is not None else None,
+            allocate_direct
+            if pool is not None and envs.VLLM_RBLN_MM_ENCODER_DIRECT_OUTPUT
+            else None,
         ):
-            outputs = model.embed_multimodal(**mm_kwargs_batch)
-            sanity_check_mm_encoder_outputs(outputs, expected_num_items=num_items)
-            encoder_outputs.extend(outputs)
+            for _modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+                mm_kwargs, device="cpu"
+            ):
+                outputs = model.embed_multimodal(**mm_kwargs_batch)
+                sanity_check_mm_encoder_outputs(outputs, expected_num_items=num_items)
+                encoder_outputs.extend(outputs)
 
         for mm_hash, output in zip(mm_hashes, encoder_outputs):
-            self.encoder_cache[mm_hash] = output.to(self.device)
+            # Keep the full storage alive for reuse; gather slices only valid rows.
+            cached = direct_outputs.get(output.data_ptr()) if direct_outputs else None
+            if cached is None:
+                cached = output.to(self.device)
+            previous = self.encoder_cache.get(mm_hash)
+            self.encoder_cache[mm_hash] = cached
+            if pool is not None and previous is not None and previous is not cached:
+                pool.release(previous)
             self.maybe_save_ec_to_connector(self.encoder_cache, mm_hash)
 
     def _gather_mm_embeddings(
