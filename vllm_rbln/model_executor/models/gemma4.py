@@ -45,6 +45,7 @@ from vllm_rbln.model_executor.models.interfaces import (
     SupportsRBLNMultiModal,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
+from vllm_rbln.v1.kv_cache import swa_single_block
 
 # fp32 like upstream: the patch embedder scales by 2 * (x - 0.5) before
 # casting to the weight dtype, which keeps precision near mid-gray.
@@ -81,6 +82,37 @@ def _build_mm_prefix_sliding_mask(
         - chunk_start_position
         + torch.arange(
             num_key_blocks * block_size,
+            device=row_end_offsets.device,
+            dtype=torch.int32,
+        )
+    )
+    within_prefix = key_offsets <= row_end_offsets.to(torch.int32).view(-1, 1)
+    within_window = key_offsets > query_offsets - sliding_window
+    return (within_prefix & within_window).to(dtype).view(1, 1, query_length, -1)
+
+
+def _build_mm_prefix_ring_mask(
+    row_end_offsets: torch.Tensor,
+    chunk_start_position: torch.Tensor,
+    sliding_window: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """TEMP (RBLN_TMP_SWA_SINGLE_BLOCK): the same rule over the ring call's keys.
+
+    The ring call's mask is [1, 1, T, W + T - 1]: column j is the key at absolute
+    position max(0, p - W + 1) + j, p the chunk start.
+    """
+    query_length = row_end_offsets.numel()
+    chunk_start_position = chunk_start_position.to(torch.int32).reshape(1, 1)
+    first_key_position = torch.clamp(chunk_start_position - sliding_window + 1, min=0)
+    query_offsets = torch.arange(
+        query_length, device=row_end_offsets.device, dtype=torch.int32
+    ).view(-1, 1)
+    key_offsets = (
+        first_key_position
+        - chunk_start_position
+        + torch.arange(
+            sliding_window + query_length - 1,
             device=row_end_offsets.device,
             dtype=torch.int32,
         )
@@ -544,13 +576,21 @@ class RBLNGemma4ForConditionalGeneration(
             metadata = attn_metadata[layer.layer_name]
             if metadata.mm_prefix_row_ends is not None:
                 assert metadata.is_prefill and metadata.swa_appends
-                mask = _build_mm_prefix_sliding_mask(
-                    metadata.mm_prefix_row_ends,
-                    metadata.seq_lens,
-                    layer.sliding_window,
-                    resolve_kv_cache(metadata, layer.layer_name).size(-2),
-                    self.model_dtype,
-                )
+                if swa_single_block():
+                    mask = _build_mm_prefix_ring_mask(
+                        metadata.mm_prefix_row_ends,
+                        metadata.seq_lens,
+                        layer.sliding_window,
+                        self.model_dtype,
+                    )
+                else:
+                    mask = _build_mm_prefix_sliding_mask(
+                        metadata.mm_prefix_row_ends,
+                        metadata.seq_lens,
+                        layer.sliding_window,
+                        resolve_kv_cache(metadata, layer.layer_name).size(-2),
+                        self.model_dtype,
+                    )
                 # Workaround: borrow metadata without mutating Attention modules.
                 saved_masks = [
                     (

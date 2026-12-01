@@ -44,7 +44,10 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
     attention_block_axis,
 )
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNSingleBlockSlidingWindowSpec,
+    RBLNSlidingWindowSpec,
+)
 
 from ..ops.attention_naive import (
     attention_naive_decode,
@@ -376,6 +379,13 @@ class RBLNFlashAttentionMetadataBuilder(
                     decode_attention_mask[batch_index, :, :, :, : batch_step + 1] = 1
                 attn_masks = decode_attention_mask
 
+        if isinstance(self.kv_cache_spec, RBLNSingleBlockSlidingWindowSpec):
+            # TEMP: one block per request, so the table is its one column, [B, 1] on a
+            # decode and [1, 1] on a prefill, cut here on the host before staging.
+            block_tables_tensor = block_tables_tensor.reshape(
+                -1, block_tables_tensor.shape[-1]
+            )[:, :1].contiguous()
+
         cache_seq_lens = None
         cache_offsets = None
         local_block_tables = None
@@ -659,6 +669,12 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
                 # whole table.
+                # TEMP (RBLN_TMP_SWA_SINGLE_BLOCK): the builder hands this group a
+                # one-column table (the request's ring block), which takes
+                # rebel-compiler's ring body; an mm prefix mask comes in the ring's
+                # [B, 1, T, W + T - 1] form from the model.
+                swa_tables = attn_metadata.block_tables
+                swa_mask = attn_metadata.swa_attn_masks
                 attn_output = sliding_window_attention_v1(
                     query,
                     key,
@@ -666,10 +682,10 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     kv_cache,
                     attn_metadata.seq_lens,
                     self.scale,
-                    attn_metadata.block_tables,
+                    swa_tables,
                     self.sliding_window,
                     self.sinks,
-                    attn_mask=attn_metadata.swa_attn_masks,
+                    attn_mask=swa_mask,
                     is_prompt_sorted=attn_metadata.is_prompt_sorted,
                 )
             else:
