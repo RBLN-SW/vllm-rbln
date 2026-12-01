@@ -1717,6 +1717,13 @@ def _copy_groups(*groups):
 
 
 class TestProcessKvCacheCopyOps:
+    @staticmethod
+    def _runner(**attrs):
+        attrs.setdefault("shared_kv_cache_layers", {})
+        runner = _make_runner_stub(**attrs)
+        runner._index_kv_cache_layers(runner.kv_cache_config)
+        return runner
+
     @pytest.mark.parametrize(
         "block_axis, shape",
         [(0, (4, 2, 1, 1, 8, 2)), (1, (2, 4, 1, 1, 8, 2))],
@@ -1727,7 +1734,7 @@ class TestProcessKvCacheCopyOps:
         # The rbln_custom_ops and rbln_triton_ops layouts, in that order.
         kv = torch.zeros(shape)
         kv.select(block_axis, 1).fill_(5.0)  # source = block 1
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["l0"],
             kv_cache_block_axes={"l0": block_axis},
@@ -1752,7 +1759,7 @@ class TestProcessKvCacheCopyOps:
         for kb in range(16):
             kv[kb] = float(kb)
         before = kv.clone()
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["sw"],
             kv_cache_block_axes={"sw": 0},
@@ -1769,7 +1776,7 @@ class TestProcessKvCacheCopyOps:
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
         kv = torch.zeros(4, 2, 1, 1, 8, 2)
         kv[1] = 5.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["full"],
             kv_cache_whole_block_copy={"full"},
@@ -1788,7 +1795,7 @@ class TestProcessKvCacheCopyOps:
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
         kv = torch.zeros(4, 8, 2)  # (num_blocks, block_tokens, dim)
         kv[1] = 7.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["l0"],
             kv_cache_block_axes={"l0": 0},
@@ -1810,7 +1817,7 @@ class TestProcessKvCacheCopyOps:
         for i, cache in enumerate(caches):
             shape = (8,) + (1,) * (cache.ndim - 2)
             cache[1].copy_(torch.arange(8).view(shape) + i + 1)
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=caches,
             kv_cache_names=["latent", "indexer", "scale"],
             kv_cache_block_axes={"latent": 0, "indexer": 0, "scale": 0},
@@ -1824,12 +1831,14 @@ class TestProcessKvCacheCopyOps:
             assert torch.equal(cache[2, :3].float(), cache[1, :3].float())
             assert torch.count_nonzero(cache[2, 3:].float()) == 0
 
-    def test_a_cache_two_layers_share_is_copied_once(self, monkeypatch):
+    def test_shared_layers_copy_once_per_op_in_order(self, monkeypatch):
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
         kv = torch.zeros(4, 2, 1, 1, 8, 2)
         kv[1] = 5.0
+        kv[3] = 9.0
         other = torch.zeros(4, 2, 1, 1, 8, 2)
         other[1] = 6.0
+        other[3] = 10.0
         pairs = []
         real = torch._foreach_copy_
 
@@ -1838,26 +1847,27 @@ class TestProcessKvCacheCopyOps:
             return real(dsts, srcs, *args, **kwargs)
 
         monkeypatch.setattr(torch, "_foreach_copy_", spy)
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv, kv, other],
             kv_cache_names=["src", "shared", "own"],
+            shared_kv_cache_layers={"shared": "src"},
             kv_cache_block_axes={"src": 0, "shared": 0, "own": 0},
             kv_cache_config=_copy_groups(["src", "shared", "own"]),
             _kernel_block_sizes=[8],
             model_config=SimpleNamespace(use_mla=False),
             runtime_holder=[None],
         )
-        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
-        assert pairs == [2]
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, src, 2, 3) for src in (1, 3, 1)])
         assert (kv[2, ..., :3, :] == 5.0).all()
         assert (other[2, ..., :3, :] == 6.0).all()
         assert (kv[2, ..., 3:, :] == 0.0).all()
+        assert pairs == [6]
 
     def test_a_shared_cache_keeps_each_distinct_copy(self, monkeypatch):
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
         kv = torch.zeros(4, 2, 1, 1, 8, 2)
         kv[1] = 5.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv, kv],
             kv_cache_names=["prefix", "whole"],
             kv_cache_whole_block_copy={"whole"},
@@ -1877,7 +1887,7 @@ class TestProcessKvCacheCopyOps:
         kv = torch.zeros(2, 4, 2, 1, 1, 8, 2)
         kv[0, 1] = 5.0
         kv[1, 1] = 6.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv[0], kv[1]],
             kv_cache_names=["a", "b"],
             kv_cache_block_axes={"a": 0, "b": 0},

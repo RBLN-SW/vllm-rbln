@@ -363,6 +363,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # the KV connector relies on for region<->layer agreement.
         self.kv_cache_names: list[str] = []
         self.kv_cache_positions: dict[str, int] = {}
+        self.kv_cache_copy_indices: list[list[int]] = []
         self.kv_cache_allocations: dict[tuple, str] = {}
         # Layers a sub-block hit copies as whole blocks, not just the hit rows.
         self.kv_cache_whole_block_copy: set[str] = set()
@@ -3583,6 +3584,19 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_block_axes,
         )
 
+    def _index_kv_cache_layers(self, kv_cache_config: KVCacheConfig) -> None:
+        self.kv_cache_positions = {
+            name: position for position, name in enumerate(self.kv_cache_names)
+        }
+        owners = self.kv_cache_positions.keys() - self.shared_kv_cache_layers.keys()
+        self.kv_cache_copy_indices = [
+            sorted(
+                self.kv_cache_positions[name]
+                for name in owners.intersection(group.layer_names)
+            )
+            for group in kv_cache_config.kv_cache_groups
+        ]
+
     def initialize_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int]
     ) -> dict[str, torch.Tensor]:
@@ -3638,9 +3652,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         forward_context = self.compilation_config.static_forward_context
         self.kv_cache_names = get_kv_cache_names(kv_caches)
-        self.kv_cache_positions = {
-            name: position for position, name in enumerate(self.kv_cache_names)
-        }
+        self._index_kv_cache_layers(kv_cache_config)
         canonical = self._select_canonical_kv_layers_per_pool(kv_cache_config)
         # A drafter layer sharing the target's KV puts the buffers in two graphs,
         # and bound in a full-attention shape rebel-compiler places them apart in
@@ -4433,18 +4445,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         srcs: list[torch.Tensor] = []
         for op in copy_ops:
             group = self.kv_cache_config.kv_cache_groups[op.group_id]
-            layer_names = set(group.layer_names)
             src = op.src_block_id
             dst = op.dst_block_id
             nt = op.num_tokens
             per_block = (
                 group.kv_cache_spec.block_size // self._kernel_block_sizes[op.group_id]
             )
-            for layer_name, kv_cache in zip(
-                self.kv_cache_names, self.kv_caches, strict=True
-            ):
-                if layer_name not in layer_names:
-                    continue
+            for index in self.kv_cache_copy_indices[op.group_id]:
+                layer_name = self.kv_cache_names[index]
+                kv_cache = self.kv_caches[index]
                 if per_block > 1:
                     # The op names a manager block, which this view holds as
                     # per_block kernel blocks: copy all of them. An eager copy is
@@ -4469,15 +4478,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     )
                     dsts.append(kv_cache.select(axis, dst)[..., rows, :])
                     srcs.append(kv_cache.select(axis, src)[..., rows, :])
-        # A KV-shared layer binds its source's cache, so the same pair can repeat.
-        # A repeated destination makes _foreach_copy_ copy pair by pair.
-        pairs: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
-        for d, s in zip(dsts, srcs, strict=True):
-            key = tuple((t.data_ptr(), t.shape, t.stride(), t.dtype) for t in (d, s))
-            pairs.setdefault(key, (d, s))
-        torch._foreach_copy_(
-            [d for d, _ in pairs.values()], [s for _, s in pairs.values()]
-        )
+        torch._foreach_copy_(dsts, srcs)
 
 
 def _dummy_tensor_view(

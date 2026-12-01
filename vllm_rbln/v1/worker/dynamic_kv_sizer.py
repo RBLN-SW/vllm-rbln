@@ -665,6 +665,7 @@ class DynamicKvSizer:
         mr.kv_cache_bases = []
         mr.kv_cache_names = []
         mr.kv_cache_positions = {}
+        mr.kv_cache_copy_indices = []
         mr.kv_cache_block_axes = {}
         mr.kv_cache_allocations = {}
         self.program_inputs = {}
