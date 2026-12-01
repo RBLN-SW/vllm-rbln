@@ -48,3 +48,8 @@ def register_rbln_kv_connectors() -> None:
         "vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_lmcache_connector",
         "RBLNLMCacheConnectorV1",
     )
+    KVConnectorFactory.register_connector(
+        "RBLNLMCacheMPConnector",
+        "vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_lmcache_mp_connector",
+        "RBLNLMCacheMPConnector",
+    )

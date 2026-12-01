@@ -504,6 +504,9 @@ class RBLNWorker(WorkerBase):
         with set_current_vllm_config(self.vllm_config, check_compile=False):
             applied = self.dynamic_kv.apply_num_blocks(n)
             if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
+                # The connector holds the original config; resize allocates from a copy.
+                if applied is not None:
+                    rescale_kv_cache_config(self.connector_kv_cache_config, applied)
                 self.model_runner.register_kv_caches_with_connector()
                 finalize_kv_cache_registrations(get_kv_transfer_group())
             return applied
@@ -515,12 +518,6 @@ class RBLNWorker(WorkerBase):
         if not has_kv_transfer_group():
             return
         self.synchronize_device()
-        # The connector holds the config `initialize_from_config` handed it, and
-        # the dynamic-KV resize reallocates from a copy of it.
-        rescale_kv_cache_config(
-            self.connector_kv_cache_config,
-            self.model_runner.kv_cache_config.num_blocks,
-        )
         # Registration deferred to this hook may resolve the KV layout through
         # `get_current_vllm_config()`; this RPC arrives outside the scope that
         # WorkerWrapperBase opens around `initialize_from_config`.

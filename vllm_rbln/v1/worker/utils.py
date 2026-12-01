@@ -339,6 +339,7 @@ DYNAMIC_KV_SUPPORTED_CONNECTORS = (
     "RblnNixlPullConnector",
     "RblnNixlPushConnector",
     "RBLNLMCacheConnectorV1",
+    "RBLNLMCacheMPConnector",
     "LMCacheMPConnector",
 )
 # vLLM's wrapper for running several connectors at once. It is not itself in the

@@ -1525,6 +1525,9 @@ class TestDynamicKvBlockCountRpcs:
         seen: list = []
         worker = SimpleNamespace(
             vllm_config=vllm_config,
+            connector_kv_cache_config=SimpleNamespace(
+                num_blocks=4, kv_cache_tensors=[]
+            ),
             model_runner=SimpleNamespace(
                 register_kv_caches_with_connector=(
                     lambda: seen.append(get_current_vllm_config())
@@ -1637,10 +1640,13 @@ class TestNotifyKvCacheReady:
                 SimpleNamespace(size=26 * page, layer_stride=26 * page, offset=0)
             ],
         )
-        final = SimpleNamespace(num_blocks=12)
+
+        def observe_config():
+            seen.append((held[0].num_blocks, held[0].kv_cache_tensors[0].size))
+
         model_runner = SimpleNamespace(
             initialize_kv_cache=lambda cfg: None,
-            register_kv_caches_with_connector=lambda: None,
+            register_kv_caches_with_connector=observe_config,
         )
         worker = SimpleNamespace(
             fail_fast=False,
@@ -1650,17 +1656,11 @@ class TestNotifyKvCacheReady:
             model_runner=model_runner,
             dynamic_kv=SimpleNamespace(
                 shrink_for_compile=lambda cfg: cfg,
-                apply_num_blocks=lambda n: setattr(
-                    model_runner, "kv_cache_config", final
-                ),
+                apply_num_blocks=lambda n: n,
                 defers_kv_registration=True,
             ),
         )
-        connector = SimpleNamespace(
-            on_kv_cache_ready=lambda: seen.append(
-                (held[0].num_blocks, held[0].kv_cache_tensors[0].size)
-            )
-        )
+        connector = SimpleNamespace(on_kv_cache_ready=observe_config)
         monkeypatch.setattr(
             wm, "ensure_kv_transfer_initialized", lambda vc, cfg: held.append(cfg)
         )
@@ -1672,7 +1672,7 @@ class TestNotifyKvCacheReady:
         RBLNWorker.apply_dynamic_kv_num_blocks(worker, 12)
         RBLNWorker.notify_kv_cache_ready(worker)
 
-        assert seen == [(12, 12 * page)]
+        assert seen == [(12, 12 * page), (12, 12 * page)]
 
     def test_a_worker_without_a_connector_does_nothing(self, monkeypatch):
         calls: list = []

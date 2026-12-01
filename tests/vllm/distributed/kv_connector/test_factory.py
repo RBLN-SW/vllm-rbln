@@ -27,6 +27,7 @@ def test_vllm_path_registers_every_connector():
     assert "RblnNixlPullConnector" in registry
     assert "RblnNixlPushConnector" in registry
     assert "RBLNLMCacheConnectorV1" in registry
+    assert "RBLNLMCacheMPConnector" in registry
 
 
 @pytest.mark.parametrize(
