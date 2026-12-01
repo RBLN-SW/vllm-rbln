@@ -94,6 +94,22 @@ def register_nemotron_h() -> None:
     )
 
 
+@add_registration(
+    reason=(
+        "Upstream's NemotronH MTP drafter numbers its layers from 0, and the RBLN "
+        "runner orders the KV caches by the layer number in a name, one layer a "
+        "number; the RBLN class numbers the drafter's past the target's."
+    )
+)
+def register_nemotron_h_mtp() -> None:
+    from vllm.model_executor.models import ModelRegistry
+
+    ModelRegistry.register_model(
+        "NemotronHMTPModel",
+        "vllm_rbln.model_executor.models.nemotron_h:RBLNNemotronHMTP",
+    )
+
+
 @register_patch(
     target="vllm.model_executor.models.nemotron_h.NemotronHMoE.forward",
     reason=(

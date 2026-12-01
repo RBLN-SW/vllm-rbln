@@ -80,6 +80,7 @@ def _layer(ring_x, ring_bc):
         head_dim=HEAD_DIM,
         conv_kernel_size=KERNEL,
         num_spec=0,
+        drafts=None,
         conv_ring_x=SimpleNamespace(inputs=lambda: ring_x),
         conv_ring_bc=SimpleNamespace(inputs=lambda: ring_bc),
     )

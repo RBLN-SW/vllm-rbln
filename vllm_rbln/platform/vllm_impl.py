@@ -245,10 +245,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 "read the latent one, and RBLNMoERunner's DP gather routes what it "
                 f"gathers; got data_parallel_size={parallel_config.data_parallel_size}."
             )
-        if vllm_config.speculative_config is not None:
-            raise ValueError(
-                "Speculative decoding over the RBLN Mamba-2 layer is not wired yet."
-            )
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
         if kv_dtype != model_config.dtype and get_dtype_size(kv_dtype) != 1:

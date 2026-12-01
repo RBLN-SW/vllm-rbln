@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from rebel.ops.torch_custom_ops.gdn import STATE_LANES
 from rebel.ops.torch_custom_ops.kda import CONV_LANES
+from rebel.ops.torch_custom_ops.mamba2 import draft_rows
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
@@ -35,7 +36,8 @@ from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 
 
 class RBLNMamba2BlockAuxCache(RBLNGDNBlockAuxCache):
-    """A short-conv ring of a Mamba-2 layer, under its owner's backend."""
+    """A block-aux cache of a Mamba-2 layer (its short-conv rings, its MTP draft
+    buffer), under its owner's backend."""
 
     def get_attn_backend(self) -> type[RBLNMamba2AttentionBackend]:
         return RBLNMamba2AttentionBackend
@@ -93,6 +95,21 @@ class RBLNMambaMixer2(MambaMixer2):
             block_shape=(width, 2, group_channels // CONV_LANES, CONV_LANES),
             dtype=model_config.dtype,
         )
+        self.drafts = None
+        if self.num_spec:
+            self.drafts = RBLNMamba2BlockAuxCache(
+                f"{self.prefix}.drafts",
+                owner=self.prefix,
+                block_shape=(
+                    self.local_groups,
+                    self.local_heads // self.local_groups,
+                    draft_rows(self.num_spec, self.ssm_state_size, self.head_dim),
+                    STATE_LANES,
+                ),
+                dtype=model_config.dtype,
+                prefix_cacheable=False,
+                verify_only=True,
+            )
 
     def get_state_shape(self) -> tuple[tuple[int, ...]]:
         # A full-attention KV block, as RBLNQwenGatedDeltaNetAttention declares
@@ -223,7 +240,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 metadata.has_initial_state,
                 store_index=metadata.store_blocks,
             )
-        else:
+        elif self.drafts is None:
             core = torch.ops.rbln_custom_ops.mamba2_decode(
                 query,
                 key,
@@ -232,6 +249,22 @@ class RBLNMambaMixer2(MambaMixer2):
                 state,
                 metadata.load_blocks,
                 store_index=metadata.store_blocks,
+            )
+        else:
+            assert seq_len == self.num_spec + 1, seq_len
+            assert metadata.num_accepted is not None, self.prefix
+            core = torch.ops.rbln_custom_ops.mamba2_verify(
+                query,
+                key,
+                value.contiguous(),
+                g.contiguous(),
+                state,
+                self.drafts.inputs(),
+                metadata.load_blocks,
+                metadata.num_accepted,
+                draft_index=metadata.load_blocks,
+                store_index=metadata.store_blocks,
+                draft_store_index=metadata.store_blocks,
             )
         # [batch, groups, ratio, seq, P] -> [batch, seq, heads, P]
         core = core.permute(0, 3, 1, 2, 4).reshape(batch, seq_len, heads, head_dim)

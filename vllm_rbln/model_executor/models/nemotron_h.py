@@ -15,6 +15,7 @@
 import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+from vllm.model_executor.models.nemotron_h_mtp import NemotronHMTP
 
 
 class RBLNNemotronHForCausalLM(NemotronHForCausalLM):
@@ -37,3 +38,25 @@ class RBLNNemotronHForCausalLM(NemotronHForCausalLM):
                 hf_config.mamba_head_dim,
             ),
         )
+
+
+class RBLNNemotronHMTP(NemotronHMTP):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        layers = vllm_config.compilation_config.static_forward_context
+        start = self.model.mtp_start_layer_idx
+        for idx, layer in self.model.layers.items():
+            attn = getattr(layer.mixer, "attn", None)
+            if attn is None:
+                continue
+            del layers[attn.layer_name]
+            attn.layer_name = attn.layer_name.replace(
+                f".layers.{idx}.", f".layers.{start + int(idx)}."
+            )
+            layers[attn.layer_name] = attn
+
+    @staticmethod
+    def _find_quant_config(*args, **kwargs):
+        if kwargs.get("vllm_config") is None:
+            return None
+        return NemotronHMTP._find_quant_config(*args, **kwargs)
