@@ -490,20 +490,26 @@ def make_request(
     prompt_logprobs: int | None = None,
     mm_features: Any = None,
     prompt_embeds: torch.Tensor | None = None,
+    eos_token_id: int | None = None,
+    priority: int = 0,
 ) -> Request:
     _ensure_none_hash()
+    sampling_params = SamplingParams(
+        max_tokens=max_tokens, prompt_logprobs=prompt_logprobs
+    )
+    if eos_token_id is not None:
+        sampling_params.update_from_generation_config({}, eos_token_id)
     return Request(
         request_id=request_id,
         prompt_token_ids=prompt_token_ids,
         mm_features=mm_features,
-        sampling_params=SamplingParams(
-            max_tokens=max_tokens, prompt_logprobs=prompt_logprobs
-        ),
+        sampling_params=sampling_params,
         pooling_params=None,
         cache_salt=cache_salt,
         lora_request=lora_request,
         prompt_embeds=prompt_embeds,
         block_hasher=get_request_block_hasher(block_size, sha256),
+        priority=priority,
     )
 
 
