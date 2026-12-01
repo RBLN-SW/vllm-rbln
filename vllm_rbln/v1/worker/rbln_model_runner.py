@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import dataclasses
+import os
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
@@ -165,7 +165,7 @@ from vllm_rbln.v1.core.utils import (
     step_is_prefill,
     sub_block_size_in_use,
 )
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNSlidingWindowSpec
 from vllm_rbln.v1.sample.ops.fused_penalty import supports_vocab
 from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
 from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
@@ -3479,6 +3479,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         kv_cache_spec.num_kv_heads,
                         kv_cache_spec.head_size,
                         cache_dtype_str=self.cache_config.cache_dtype,
+                        **(
+                            {"head_inner": True}
+                            if layer_name in self.kv_cache_head_inner
+                            else {}
+                        ),
                     )
                     dtype = kv_cache_spec.dtype
                     try:
@@ -3603,6 +3608,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # General case
         kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
 
+        self.kv_cache_head_inner = self._kv_cache_head_inner_layers(kv_cache_config)
+
         # Change the memory buffer to the desired shape
         kv_caches, kv_cache_bases_by_layer, kv_cache_view_infos, block_axes = (
             self._reshape_kv_cache_tensors(
@@ -3674,7 +3681,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             if drafter_shares_kv
             and info.view_shape != tuple(self.kv_cache_bases[info.base_index].shape)
         }
-        self.kv_cache_head_inner = self._kv_cache_head_inner_layers(kv_cache_config)
         if dynamic_kv_enabled(self.vllm_config) and self.kv_cache_bases:
             # With shared bases these are the graph inputs and the per-layer
             # views are built inside the graph.
@@ -4422,17 +4428,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     def _kv_cache_head_inner_layers(
         self, kv_cache_config: KVCacheConfig
     ) -> dict[str, int]:
-        """TEMP (head-inner experiment): the layers whose cache blocks
-        rebel-compiler keeps head-inner, each with its RSD shard count R.
-
-        With RBLN_TMP_KV_HEAD_INNER=1 every head-TP sliding-window call keeps a
-        block of its cache as [2, R, S, H / R, D] (each node's H / R heads of a
-        token in one row) under the declared [2, H, 1, S, D]. A full-attention
-        layer with H == R holds the same bytes either way (one head per node),
-        so it is listed too; one with H > R stays head-outer. The runner reads
-        a block in that order wherever it touches rows (the sub-block copies).
-        """
-        if os.environ.get("RBLN_TMP_KV_HEAD_INNER", "0") != "1":
+        """Blocks-first attention layers using the explicit token-major cache view."""
+        if (
+            self.rbln_config.use_custom_kernel
+            or os.environ.get("RBLN_TMP_KV_HEAD_INNER") != "1"
+        ):
             return {}
         shards = 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
         layers: dict[str, int] = {}
@@ -4441,6 +4441,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             if not isinstance(spec, AttentionSpec) or self.model_config.use_mla:
                 continue
             heads = spec.num_kv_heads
+            if isinstance(spec, RBLNSlidingWindowSpec) or spec.dtype not in (
+                torch.bfloat16,
+                torch.float16,
+            ):
+                continue
             if heads % shards != 0:
                 continue
             if isinstance(spec, SlidingWindowSpec) or heads == shards:
@@ -4448,7 +4453,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     layers[name] = shards
         if layers:
             logger.info(
-                "[head-inner] %d KV cache layer(s) read as [2, R, S, H/R, D], R=%d",
+                "[head-inner] %d KV cache layer(s) use [NB, 2, 1, S, H, D], R=%d",
                 len(layers),
                 shards,
             )
@@ -4504,19 +4509,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         if layer_name in self.kv_cache_whole_block_copy
                         else slice(nt)
                     )
-                    shards = self.kv_cache_head_inner.get(layer_name)
-                    if shards is not None and rows != slice(None):
-                        # The block's bytes are [2, R, S, H / R, D]: a token row
-                        # is each node's heads together, not one row per head.
-                        def rows_of(block: torch.Tensor) -> torch.Tensor:
-                            kv, heads, one, size, dim = block.shape
-                            assert one == 1 and block.is_contiguous(), block.shape
-                            return block.view(
-                                kv, shards, size, heads // shards, dim
-                            )[:, :, rows]
-
-                        dsts.append(rows_of(kv_cache.select(axis, dst)))
-                        srcs.append(rows_of(kv_cache.select(axis, src)))
+                    if layer_name in self.kv_cache_head_inner:
+                        dsts.append(kv_cache.select(axis, dst)[:, :, rows, :, :])
+                        srcs.append(kv_cache.select(axis, src)[:, :, rows, :, :])
                         continue
                     dsts.append(kv_cache.select(axis, dst)[..., rows, :])
                     srcs.append(kv_cache.select(axis, src)[..., rows, :])

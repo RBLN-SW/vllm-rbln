@@ -114,6 +114,8 @@ class RBLNFlashAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str = "auto",
+        *,
+        head_inner: bool = False,
     ) -> tuple[int, ...]:
         """kv cache shape
         # B - num_blocks == num_partitions
@@ -129,6 +131,9 @@ class RBLNFlashAttentionBackend(AttentionBackend):
         """
         shape = [2, num_kv_heads, 1, block_size, head_size]
         axis = attention_block_axis(get_rbln_config().use_custom_kernel)
+        if head_inner:
+            assert axis == 0, "head-inner cache requires blocks-first attention"
+            return (num_blocks, 2, 1, block_size, num_kv_heads, head_size)
         shape.insert(axis, num_blocks)
         return tuple(shape)
 
@@ -170,7 +175,7 @@ class RBLNFlashAttentionMetadata:
     # so sliding layers never read `attn_masks`; a sliding group then has to
     # skip the non-causal full-width mask it builds today.
     swa_attn_masks: torch.Tensor | None = None
-    # TEMP (RBLN_TMP_SWA_SINGLE_BLOCK): a single-block sliding group's prefill, [1, 1] valid tokens.
+    # A single-block sliding group's valid prefill token count, [1, 1].
     swa_query_lens: torch.Tensor | None = None
 
     use_custom_kernel: bool = False
@@ -390,8 +395,7 @@ class RBLNFlashAttentionMetadataBuilder(
                 -1, block_tables_tensor.shape[-1]
             )[:, :1].contiguous()
             if is_prefill:
-                # The chunk's valid tokens: the ring stores no padded tail (it would overwrite
-                # keys the next tokens still read).
+                # Store only valid tokens so padding preserves the ring's live keys.
                 swa_query_lens = query_seq_lens_cpu[:1].reshape(1, 1).to(torch.int32)
 
         cache_seq_lens = None
