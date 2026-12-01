@@ -272,13 +272,11 @@ class RBLNQwen3_5ForConditionalGeneration(
     def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
         if not self.has_vision:
             return
-        encoder = _RBLNQwen3VisionEncoder(self.visual).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
-            specs_by_bucket={
-                size: self._mm_input_specs(size)
-                for size in self.mm_encoder_patch_buckets
-            },
+        self._mm_encoder = rbln_utils.BufferedVisionEncoder.compile(
+            _RBLNQwen3VisionEncoder(self.visual),
+            compile_fn,
+            bucket_sizes=self.mm_encoder_patch_buckets,
+            input_specs=self._mm_input_specs,
             device=self.visual.device,
             dtype=self.visual.dtype,
         )
@@ -286,15 +284,8 @@ class RBLNQwen3_5ForConditionalGeneration(
     def warmup_mm_encoder(self) -> None:
         if not self.has_vision:
             return
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
-        with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
-                # Every entry valid: the warm-up never masks a key.
-                inputs = buffered_encoder.input_buffers.warmup_inputs(
-                    bucket_size, fill_overrides={"key_bias": 0.0}
-                )
-                buffered_encoder.encoder(*inputs)
+        assert self._mm_encoder is not None
+        self._mm_encoder.warmup(fill_overrides={"key_bias": 0.0})
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         visual = self.visual

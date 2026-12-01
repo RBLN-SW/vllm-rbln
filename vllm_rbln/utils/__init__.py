@@ -210,9 +210,36 @@ class BufferedVisionEncoder:
         dtype: torch.dtype,
     ) -> None:
         self.encoder = encoder
+        self._bucket_sizes = tuple(specs_by_bucket)
         self.input_buffers = EncoderInputBuffers(
             device, dtype, specs_by_bucket=specs_by_bucket
         )
+
+    @classmethod
+    def compile(
+        cls,
+        encoder: torch.nn.Module,
+        compile_fn: Callable[[torch.nn.Module], torch.nn.Module],
+        *,
+        bucket_sizes: Sequence[int],
+        input_specs: Callable[[int], Sequence[EncoderInput]],
+        device: torch.device | str,
+        dtype: torch.dtype,
+    ) -> "BufferedVisionEncoder":
+        return cls(
+            compile_fn(encoder.eval()),
+            specs_by_bucket={size: input_specs(size) for size in bucket_sizes},
+            device=device,
+            dtype=dtype,
+        )
+
+    def warmup(self, *, fill_overrides: Mapping[str, float]) -> None:
+        with torch.inference_mode():
+            for bucket_size in self._bucket_sizes:
+                inputs = self.input_buffers.warmup_inputs(
+                    bucket_size, fill_overrides=fill_overrides
+                )
+                self.encoder(*inputs)
 
 
 def pad(

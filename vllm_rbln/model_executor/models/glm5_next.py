@@ -1406,32 +1406,23 @@ class RBLNGlm5NextForConditionalGeneration(
         return self
 
     def compile_mm_encoder(self, compile_fn) -> None:
-        if isinstance(self.visual, PPMissingLayer):
-            return
-        encoder = _RBLNGlm5NextVisionEncoder(self.visual, self.mm_embeds_dtype).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
-            specs_by_bucket={
-                size: self._mm_input_specs(size)
-                for size in self.mm_encoder_patch_buckets
-            },
-            device=self.visual.device,
-            dtype=self.visual.dtype,
-        )
-
-    def warmup_mm_encoder(self) -> None:
         visual = self.visual
         if isinstance(visual, PPMissingLayer):
             return
-        buffered_encoder = self._mm_encoder
-        assert buffered_encoder is not None
-        with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
-                # Every entry valid: the warm-up never masks a key.
-                inputs = buffered_encoder.input_buffers.warmup_inputs(
-                    bucket_size, fill_overrides={"key_bias": 0.0}
-                )
-                buffered_encoder.encoder(*inputs)
+        self._mm_encoder = rbln_utils.BufferedVisionEncoder.compile(
+            _RBLNGlm5NextVisionEncoder(visual, self.mm_embeds_dtype),
+            compile_fn,
+            bucket_sizes=self.mm_encoder_patch_buckets,
+            input_specs=self._mm_input_specs,
+            device=visual.device,
+            dtype=visual.dtype,
+        )
+
+    def warmup_mm_encoder(self) -> None:
+        if isinstance(self.visual, PPMissingLayer):
+            return
+        assert self._mm_encoder is not None
+        self._mm_encoder.warmup(fill_overrides={"key_bias": 0.0})
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         visual = self.visual
