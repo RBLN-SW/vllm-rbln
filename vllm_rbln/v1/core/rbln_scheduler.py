@@ -1311,6 +1311,10 @@ class RBLNScheduler(Scheduler):
             new_block_ids_to_zero=new_block_ids_to_zero,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=kv_cache_block_copies or None,
+            # NOTE(RBLN): AsyncScheduler sizes the next step's draft placeholders
+            # from this. Always the configured count: the runner drafts that many
+            # and takes no per-step count.
+            num_spec_tokens_to_schedule=self.num_spec_tokens,
         )
 
         # Drain pending copy ops from the KV cache manager.

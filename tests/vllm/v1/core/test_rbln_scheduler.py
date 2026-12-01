@@ -1403,6 +1403,23 @@ class TestAsyncMaxTokensSkip:
         sched.update_from_output(out, make_model_runner_output(out, 7))
 
 
+class TestAsyncDraftPlaceholders:
+    def test_a_step_scheduled_ahead_carries_the_drafts_of_the_one_in_flight(self):
+        # Async takes no draft ids back from the worker, so the step scheduled
+        # ahead of an output reserves a placeholder for each draft it will hold.
+        sched = create_rbln_scheduler(
+            async_scheduling=True,
+            num_speculative_tokens=4,
+            speculative_method="draft_model",
+        )
+        req = create_requests(1, num_tokens=8, max_tokens=16)[0]
+        sched.add_request(req)
+        sched.schedule()  # the prompt, its output still in flight
+        decode = sched.schedule()
+        assert decode.num_scheduled_tokens == {req.request_id: 5}
+        assert decode.scheduled_spec_decode_tokens == {req.request_id: [-1] * 4}
+
+
 class TestStopping:
     def test_eos_stops_request(self):
         # An EOS sample finishes the request and removes it from running.

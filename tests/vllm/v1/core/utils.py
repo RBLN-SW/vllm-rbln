@@ -204,6 +204,7 @@ def create_rbln_scheduler(
     block_size: int = 16,
     max_model_len: int | None = None,
     num_speculative_tokens: int | None = None,
+    speculative_method: str = "ngram",
     pipeline_parallel_size: int = 1,
     sub_block_size: int | None = None,
     policy: str = "fcfs",
@@ -241,10 +242,21 @@ def create_rbln_scheduler(
         enable_prefix_caching=enable_prefix_caching,
         mamba_cache_mode=mamba_cache_mode,
     )
+    parallel_config = ParallelConfig(pipeline_parallel_size=pipeline_parallel_size)
     speculative_config: SpeculativeConfig | None = None
-    if num_speculative_tokens is not None:
+    if num_speculative_tokens is not None and speculative_method == "ngram":
         speculative_config = SpeculativeConfig(
             model="ngram", num_speculative_tokens=num_speculative_tokens
+        )
+    elif num_speculative_tokens is not None:
+        # A drafter with a model of its own, which is what upstream admits under
+        # async scheduling. The target stands in as the draft: nothing is loaded.
+        speculative_config = SpeculativeConfig(
+            method=speculative_method,
+            model=model_config.model,
+            num_speculative_tokens=num_speculative_tokens,
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
         )
     kv_transfer_config = None
     if use_kv_connector is not None:
@@ -269,7 +281,7 @@ def create_rbln_scheduler(
         scheduler_config=scheduler_config,
         model_config=model_config,
         cache_config=cache_config,
-        parallel_config=ParallelConfig(pipeline_parallel_size=pipeline_parallel_size),
+        parallel_config=parallel_config,
         speculative_config=speculative_config,
         kv_transfer_config=kv_transfer_config,
         ec_transfer_config=ec_transfer_config,
@@ -292,6 +304,9 @@ def create_rbln_scheduler(
             ],
         )
     cache_config.num_gpu_blocks = num_blocks
+    # The platform turns async off under speculative decoding. A caller asking
+    # for both gets the scheduler as it would run with that refusal lifted.
+    scheduler_config.async_scheduling = async_scheduling
     scheduler_cls = RBLNAsyncScheduler if async_scheduling else RBLNScheduler
     return scheduler_cls(
         vllm_config=vllm_config,
