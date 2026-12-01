@@ -22,6 +22,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.inputs.engine import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
 
@@ -36,7 +37,9 @@ def patch_upstream() -> None:
     topk_topp_sampler.apply_top_k_top_p = topk_topp_sampler.apply_top_k_top_p_pytorch
 
 
-def validate_request(params: "SamplingParams | PoolingParams") -> None:
+def validate_request(
+    processed_inputs: "EngineInput", params: "SamplingParams | PoolingParams"
+) -> None:
     pass
 
 
@@ -142,6 +145,17 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
 
     disable_unsupported_prefix_caching(vllm_config)
     sync_vllm_and_optimum(vllm_config)
+
+    if (
+        model_config.runner_type == "generate"
+        and getattr(hf_config, "head_dtype", None) is not None
+        and model_config.head_dtype != model_config.dtype
+    ):
+        raise ValueError(
+            "A separate head_dtype is unsupported for generation with "
+            "--model-impl optimum. "
+            "For a separate LM head dtype, use --model-impl vllm."
+        )
 
 
 def _disable_prefix_caching(vllm_config: "VllmConfig", reason: str) -> None:

@@ -68,8 +68,10 @@ from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import (
     EncoderOnlyAttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import (
@@ -161,6 +163,7 @@ from vllm_rbln.v1.core.utils import (
     sub_block_size_in_use,
 )
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.sample.ops.fused_penalty import supports_vocab
 from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
 from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
 from vllm_rbln.v1.sample.rbln_sampler import WARM_UP_CONFIGS, RBLNSampler
@@ -350,6 +353,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_names: list[str] = []
         self.kv_cache_positions: dict[str, int] = {}
         self.kv_cache_allocations: dict[tuple, str] = {}
+        # Layers a sub-block hit copies as whole blocks, not just the hit rows.
+        self.kv_cache_whole_block_copy: set[str] = set()
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -1548,13 +1553,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     "(SupportsRBLNMmPrefix). Without it the ranges would run "
                     "causally."
                 )
-            longest = self.model.max_mm_prefix_range_len
+            longest = self.model.max_mm_prefix_range_len(self.vllm_config)
             for flag in ("long_prefill_token_threshold", "max_num_scheduled_tokens"):
                 cap = getattr(self.scheduler_config, flag)
                 if cap and cap < longest:
                     raise ValueError(
                         f"{flag}={cap} would split a multimodal range of up to "
-                        f"{longest} tokens."
+                        f"{longest} tokens. Raise it to at least {longest}, or "
+                        "lower the largest encoder budget with "
+                        "--rbln-encoder-token-budgets."
                     )
             chunks = self.rbln_config.prefill_chunk_size
             assert chunks is not None  # resolved at start-up
@@ -1567,28 +1574,32 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     fit //= 2
                 fit = max(fit, longest)
                 small = min(chunks)
+                # REBEL CR13 stores a chunk longer than a block across blocks.
+                cr13 = current_platform.is_cr13()
+                within = f", which is at most --block-size ({block_size})"
+                within = "" if cr13 else within
                 example = (
                     f"--max-num-batched-tokens {fit} "
-                    f"--rbln-prefill-chunk-size {small},{fit}"
-                    + (f" --block-size {fit}" if fit > block_size else "")
+                    f"--rbln-prefill-chunk-size {small} {fit}"
+                    + (f" --block-size {fit}" if fit > block_size and not cr13 else "")
                 )
                 if block_size % small == 0:
                     tight = -(-longest // 128) * 128
                     example += (
                         f", or --max-num-batched-tokens {tight} "
-                        f"--rbln-prefill-chunk-size {small},{tight}"
+                        f"--rbln-prefill-chunk-size {small} {tight}"
                     )
                 raise ValueError(
-                    f"--rbln-prefill-chunk-size {chunks} cannot serve "
-                    f"max_soft_tokens={longest}. The prefill chunk sizes need:\n"
-                    f"  1. each at most --max-num-batched-tokens, which is at most "
-                    f"--block-size ({block_size});\n"
-                    f"  2. the longest at least max_soft_tokens ({longest}), since "
-                    "an image or video frame runs in one chunk;\n"
+                    f"--rbln-prefill-chunk-size {chunks} cannot hold a multimodal "
+                    f"range of {longest} tokens, the largest encoder budget "
+                    "compiled. The prefill chunk sizes need:\n"
+                    f"  1. each at most --max-num-batched-tokens{within};\n"
+                    f"  2. the longest at least {longest}, since an image or video "
+                    "frame runs in one chunk;\n"
                     f"  3. for sub-block prefix caching, one that divides "
                     f"--block-size ({block_size}).\n"
-                    f"For example {example}. Or lower max_soft_tokens in "
-                    "--mm-processor-kwargs."
+                    f"For example {example}. Or drop the budgets above the longest "
+                    "chunk from --rbln-encoder-token-budgets."
                 )
             # TODO(RBLN): the drafter's builders get no row ends, so its sliding
             # layers would run the ranges causally. A Gemma4 MTP assistant only
@@ -1758,6 +1769,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 None,  # draft_probs
                 logits,
                 sampling_metadata,
+                input_batch=self.input_batch,
             )
 
         return _depad_sampler_output(out, num_reqs)
@@ -3114,7 +3126,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         logits = torch.randn(
             (num_reqs, self.model_config.get_vocab_size()),
             device=self.device,
-            dtype=self.dtype,
+            dtype=self.model_config.head_dtype,
         )
 
         for config in WARM_UP_CONFIGS:
@@ -3375,7 +3387,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             yield from attn_groups
 
     def _select_canonical_kv_layers_per_pool(
-        self, kv_cache_config: KVCacheConfig
+        self,
+        kv_cache_config: KVCacheConfig,
+        prefer: type[KVCacheSpec] = FullAttentionSpec,
     ) -> set[str]:
         """Pick one layer to stand for each KV cache buffer.
 
@@ -3389,7 +3403,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             for attn_group in self._kv_cache_spec_attn_group_iterator()
             for layer_name in attn_group.layer_names
         }
-        return canonical_kv_layers(kv_cache_config, layer_to_spec)
+        return canonical_kv_layers(kv_cache_config, layer_to_spec, prefer)
 
     def _reshape_kv_cache_tensors(
         self,
@@ -3612,13 +3626,37 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             name: position for position, name in enumerate(self.kv_cache_names)
         }
         canonical = self._select_canonical_kv_layers_per_pool(kv_cache_config)
+        # A drafter layer sharing the target's KV puts the buffers in two graphs,
+        # and bound in a full-attention shape rebel-compiler places them apart in
+        # each. They bind the sliding-window shape then; a sub-block hit copies the
+        # layers viewed otherwise as whole blocks, the only bytes both layouts
+        # place alike.
+        drafter_shares_kv = isinstance(
+            self.drafter, DRAFT_MODEL_PROPOSERS
+        ) and not self.drafter._draft_attn_layer_names.isdisjoint(
+            self.shared_kv_cache_layers
+        )
+        bound = (
+            self._select_canonical_kv_layers_per_pool(
+                kv_cache_config, prefer=SlidingWindowSpec
+            )
+            if drafter_shares_kv
+            else canonical
+        )
         # A block-aux cache is outside the KV cache config, so no canonical layer
         # names its storage; the aux layers on it all view it in one shape.
         self._update_kv_cache_base_bindings(
             kv_cache_bases_by_layer,
             kv_cache_view_infos,
-            canonical | set(self.aux_kv_cache_specs),
+            bound | set(self.aux_kv_cache_specs),
         )
+        # Empty unless a drafter shares the target's KV.
+        self.kv_cache_whole_block_copy = {
+            name
+            for name, info in zip(self.kv_cache_names, self.kv_cache_view_infos)
+            if drafter_shares_kv
+            and info.view_shape != tuple(self.kv_cache_bases[info.base_index].shape)
+        }
         if dynamic_kv_enabled(self.vllm_config) and self.kv_cache_bases:
             # With shared bases these are the graph inputs and the per-layer
             # views are built inside the graph.
@@ -4089,13 +4127,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         num_spec = self.num_spec_tokens
         vocab_size = self.model_config.get_vocab_size()
+        head_dtype = self.model_config.head_dtype
         # _sample pins the request axis to the per-PP-stage decode bound.
         batch_size = self.bucketing_manager.max_batch_size
         num_tokens = batch_size * num_spec
         num_draft_tokens = [num_spec] * batch_size
         draft_token_ids = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
         target_logits = torch.zeros(
-            num_tokens, vocab_size, dtype=self.dtype, device=self.device
+            num_tokens, vocab_size, dtype=head_dtype, device=self.device
         )
         cu_num_draft_tokens = torch.arange(
             num_spec,
@@ -4105,7 +4144,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             device=self.device,
         )
         bonus_logits = torch.zeros(
-            batch_size, vocab_size, dtype=self.dtype, device=self.device
+            batch_size, vocab_size, dtype=head_dtype, device=self.device
         )
         dummy_sampling_metadata = SamplingMetadata(
             temperature=None,
@@ -4137,6 +4176,17 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # One graph per top_k/top_p None-pattern (the sampler's WARM_UP_CONFIGS)
         # plus the one fed bonus token ids (logprobs).
         variants.append(({"bonus_token_ids": bonus_token_ids}, dummy_sampling_metadata))
+        # One identity plan per k.
+        state = self.rejection_sampler.penalty_state
+        fused_shape = torch.Size((batch_size * (num_spec + 1), vocab_size))
+        fused_plans = (
+            [
+                state.identity_plan(fused_shape, self.device, k)
+                for k in state.k_buckets(fused_shape)
+            ]
+            if state is not None and supports_vocab(vocab_size)
+            else []
+        )
         for config in WARM_UP_CONFIGS:
             metadata = dataclasses.replace(
                 dummy_sampling_metadata,
@@ -4144,7 +4194,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 all_random=config["all_random"],
                 temperature=None
                 if config["all_greedy"]
-                else torch.ones(batch_size, dtype=self.dtype, device=self.device),
+                else torch.ones(batch_size, dtype=torch.float32, device=self.device),
                 top_p=_dummy_tensor_view(
                     self.input_batch.top_p, batch_size, config.get("top_p")
                 ),
@@ -4153,6 +4203,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 ),
             )
             variants.append(({"bonus_logits": bonus_logits}, metadata))
+            if (metadata.top_p, metadata.top_k) == (None, None):
+                # A plan fills unused filters, so these two configs cover it.
+                variants.extend(
+                    ({"bonus_logits": bonus_logits, "penalty": plan}, metadata)
+                    for plan in fused_plans
+                )
 
             if batch_size > 1 and (metadata.top_p, metadata.top_k) != (None, None):
                 # A batch below the bound arrives through `_pad_rows`'s torch.cat,
@@ -4188,6 +4244,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     self.rejection_sampler.synthetic_conditional_rates
                 ),
                 bonus_logits=bonus_kwargs.get("bonus_logits"),
+                penalty=bonus_kwargs.get("penalty"),
             )
 
     def decode_graph_shapes(self) -> list[tuple[int, int, int | None]]:
@@ -4370,8 +4427,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     srcs.append(kv_cache[src, :nt])
                 else:
                     axis = self.kv_cache_block_axes[layer_name]
-                    dsts.append(kv_cache.select(axis, dst)[..., :nt, :])
-                    srcs.append(kv_cache.select(axis, src)[..., :nt, :])
+                    rows = (
+                        slice(None)
+                        if layer_name in self.kv_cache_whole_block_copy
+                        else slice(nt)
+                    )
+                    dsts.append(kv_cache.select(axis, dst)[..., rows, :])
+                    srcs.append(kv_cache.select(axis, src)[..., rows, :])
         torch._foreach_copy_(dsts, srcs)
 
 
