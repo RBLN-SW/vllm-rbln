@@ -761,8 +761,13 @@ def _async_spec_runner(make_model_runner, monkeypatch):
 
 
 def _sample_step(runner, monkeypatch, scheduler_output, sampled, drafts):
-    """Run sample_tokens for a step whose sampler and drafter return these."""
-    num_reqs = len(sampled)
+    """Run sample_tokens for a step whose sampler and drafter return these, each
+    keyed by request: the batch decides the row order."""
+    req_ids = runner.input_batch.req_ids
+    width = NUM_SPEC_TOKENS + 1
+    sampled = [sampled[r] + [-1] * (width - len(sampled[r])) for r in req_ids]
+    drafts = [drafts[r] for r in req_ids]
+    num_reqs = len(req_ids)
     runner.execute_model_state = mr.ExecuteModelState(
         scheduler_output=scheduler_output,
         logits=torch.zeros((num_reqs, 8)),
@@ -795,7 +800,7 @@ class TestAsyncSpecDecodeTokens:
         runner._update_states(scheduler_output)
 
         output = _sample_step(
-            runner, monkeypatch, scheduler_output, [[7, 8, -1, -1]], [[11, 12, 13]]
+            runner, monkeypatch, scheduler_output, {"a": [7, 8]}, {"a": [11, 12, 13]}
         )
 
         assert isinstance(output, ModelRunnerOutput)
@@ -818,8 +823,8 @@ class TestAsyncSpecDecodeDrafts:
             runner,
             monkeypatch,
             scheduler_output,
-            [[7, -1, -1, -1], [9, -1, -1, -1]],
-            [[11, 12, 13], [21, 22, 23]],
+            {"a": [7], "b": [9]},
+            {"a": [11, 12, 13], "b": [21, 22, 23]},
         )
         return runner
 
@@ -891,3 +896,115 @@ class TestAsyncSpecDecodeDrafts:
             )
         )
         assert list(runner._draft_token_ids_by_req) == ["b"]
+
+
+class TestAsyncSpecDecodePosition:
+    @staticmethod
+    def _past_the_prompt(make_model_runner, monkeypatch, *req_ids, prompts=None):
+        """Requests whose prefill sampled token 50 and drafted [11, 12, 13]."""
+        runner = _async_spec_runner(make_model_runner, monkeypatch)
+        scheduler_output = schedule_new(*req_ids, prompt_token_ids=prompts)
+        runner._update_states(scheduler_output)
+        _sample_step(
+            runner,
+            monkeypatch,
+            scheduler_output,
+            dict.fromkeys(req_ids, [50]),
+            dict.fromkeys(req_ids, [11, 12, 13]),
+        )
+        return runner
+
+    def test_a_decode_request_runs_from_the_tokens_it_holds(
+        self, make_model_runner, monkeypatch
+    ):
+        # The scheduler schedules a step before the previous one returns and counts
+        # its drafts as accepted. "a" rejected two of three, "b" none; "c" is a
+        # prompt's one-token tail, which joins the decode batch without drafts.
+        runner = self._past_the_prompt(
+            make_model_runner,
+            monkeypatch,
+            "a",
+            "b",
+            "c",
+            prompts=[None, None, [1, 2, 3, 4, 5]],
+        )
+        # "c" is still in its prompt: the first step sampled nothing for it.
+        del runner.requests["c"].output_token_ids[:]
+        placeholders = {"a": [-1, -1, -1], "b": [-1, -1, -1]}
+        first_decode = schedule_cached(
+            req_ids=["a", "b"],
+            num_computed_tokens=[3, 3],
+            num_output_tokens=[1, 1],
+            num_scheduled_tokens={"a": 4, "b": 4},
+            spec_decode_tokens=placeholders,
+        )
+        runner._update_states(first_decode)
+        _sample_step(
+            runner,
+            monkeypatch,
+            first_decode,
+            {"a": [61, 62], "b": [71, 72, 73, 74]},
+            {"a": [31, 32, 33], "b": [41, 42, 43]},
+        )
+
+        scheduler_output = schedule_cached(
+            req_ids=["a", "b", "c"],
+            num_computed_tokens=[7, 7, 4],
+            num_output_tokens=[5, 5, 0],
+            num_scheduled_tokens={"a": 4, "b": 4, "c": 1},
+            spec_decode_tokens=placeholders,
+        )
+        runner._update_states(scheduler_output)
+        runner._is_prefill_step = False
+        batch = runner.input_batch
+        runner._prepare_inputs(
+            scheduler_output,
+            np.array(
+                [scheduler_output.num_scheduled_tokens[r] for r in batch.req_ids],
+                dtype=np.int32,
+            ),
+        )
+
+        window = {}
+        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            start = int(runner.query_start_loc[batch.req_id_to_index[req_id]])
+            window[req_id] = (
+                runner.positions[start : start + num_tokens].tolist(),
+                runner.input_ids[start : start + num_tokens].tolist(),
+            )
+        assert window == {
+            "a": ([5, 6, 7, 8], [62, 31, 32, 33]),
+            "b": ([7, 8, 9, 10], [74, 41, 42, 43]),
+            "c": ([4], [5]),
+        }
+        assert runner.requests["a"].num_computed_tokens == 5
+
+    def test_a_count_further_ahead_than_a_step_of_drafts_is_refused(
+        self, make_model_runner, monkeypatch
+    ):
+        runner = self._past_the_prompt(make_model_runner, monkeypatch, "a")
+        with pytest.raises(AssertionError, match="0 to 3 ahead"):
+            runner._update_states(
+                schedule_cached(
+                    req_ids=["a"],
+                    num_computed_tokens=[len(DEFAULT_PROMPT) + NUM_SPEC_TOKENS + 1],
+                    num_output_tokens=[1],
+                )
+            )
+
+    def test_drafts_for_a_request_behind_its_tail_are_refused(
+        self, make_model_runner, monkeypatch
+    ):
+        # Drafts follow the last token a request holds; a count short of it is a
+        # prefill chunk, which carries none.
+        runner = self._past_the_prompt(make_model_runner, monkeypatch, "a")
+        with pytest.raises(AssertionError, match="0 to 3 ahead"):
+            runner._update_states(
+                schedule_cached(
+                    req_ids=["a"],
+                    num_computed_tokens=[1],
+                    num_output_tokens=[1],
+                    num_scheduled_tokens={"a": 4},
+                    spec_decode_tokens={"a": [-1, -1, -1]},
+                )
+            )

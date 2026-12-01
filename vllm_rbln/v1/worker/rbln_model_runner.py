@@ -830,6 +830,23 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     )
                     self.input_batch.num_tokens_no_spec[req_index] = end_idx
 
+            if self.use_async_spec_decode:
+                # NOTE(RBLN): the scheduler counted the drafts of this request's
+                # step still in flight as accepted, so a decode request sits that
+                # many rejections behind its count; the tokens resolved here say
+                # where. A count behind the tail is a prefill chunk's and exact.
+                ahead = num_computed_tokens - (req_state.num_tokens - 1)
+                assert ahead <= self.num_spec_tokens and (
+                    ahead >= 0 or req_id not in scheduled_spec_tokens
+                ), (
+                    f"{req_id}: the scheduler counts {num_computed_tokens} computed "
+                    f"tokens and the runner holds {req_state.num_tokens}; a decode "
+                    f"step may be 0 to {self.num_spec_tokens} ahead of the last one."
+                )
+                if ahead > 0:
+                    num_computed_tokens -= ahead
+                    req_state.num_computed_tokens = num_computed_tokens
+
             # Update the block IDs.
             if not resumed_from_preemption:
                 if new_block_ids is not None:
