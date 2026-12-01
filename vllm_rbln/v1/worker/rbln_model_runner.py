@@ -4425,14 +4425,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         """TEMP (head-inner experiment): the layers whose cache blocks
         rebel-compiler keeps head-inner, each with its RSD shard count R.
 
-        With RBLN_TMP_SWA_HEAD_INNER=1 every head-TP sliding-window call keeps a
+        With RBLN_TMP_KV_HEAD_INNER=1 every head-TP sliding-window call keeps a
         block of its cache as [2, R, S, H / R, D] (each node's H / R heads of a
         token in one row) under the declared [2, H, 1, S, D]. A full-attention
         layer with H == R holds the same bytes either way (one head per node),
         so it is listed too; one with H > R stays head-outer. The runner reads
         a block in that order wherever it touches rows (the sub-block copies).
         """
-        if os.environ.get("RBLN_TMP_SWA_HEAD_INNER", "0") != "1":
+        if os.environ.get("RBLN_TMP_KV_HEAD_INNER", "0") != "1":
             return {}
         shards = 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
         layers: dict[str, int] = {}
