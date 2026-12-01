@@ -1853,6 +1853,23 @@ class TestProcessKvCacheCopyOps:
         assert (other[2, ..., :3, :] == 6.0).all()
         assert (kv[2, ..., 3:, :] == 0.0).all()
 
+    def test_a_shared_cache_keeps_each_distinct_copy(self, monkeypatch):
+        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+        kv = torch.zeros(4, 2, 1, 1, 8, 2)
+        kv[1] = 5.0
+        r = _make_runner_stub(
+            kv_caches=[kv, kv],
+            kv_cache_names=["prefix", "whole"],
+            kv_cache_whole_block_copy={"whole"},
+            kv_cache_block_axes={"prefix": 0, "whole": 0},
+            kv_cache_config=_copy_groups(["prefix", "whole"]),
+            _kernel_block_sizes=[8],
+            model_config=SimpleNamespace(use_mla=False),
+            runtime_holder=[None],
+        )
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
+        assert (kv[2] == 5.0).all()
+
     def test_only_the_op_group_is_copied(self, monkeypatch):
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
         # Two groups sharing a buffer keep their blocks apart by block id, so a
