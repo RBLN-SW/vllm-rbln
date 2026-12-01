@@ -128,8 +128,8 @@ def test_block_aux_registration_preserves_owner_and_storage(
 
 
 def test_stage_group_order_follows_engine_groups():
-    from lmcache.integration.vllm.kv_cache_groups import (
-        create_engine_group_infos_from_vllm,
+    groups = pytest.importorskip(
+        "lmcache.integration.vllm.kv_cache_groups", exc_type=ImportError
     )
 
     from vllm_rbln.distributed.kv_transfer.kv_connector.v1 import (
@@ -158,7 +158,7 @@ def test_stage_group_order_follows_engine_groups():
         projected, views = rbln_lmcache_mp_connector._registration_layout(
             config, caches, aux
         )
-        infos = create_engine_group_infos_from_vllm(
+        infos = groups.create_engine_group_infos_from_vllm(
             projected, views, layout_hints={"kv_layout": "HND"}
         )
         assert [info.engine_group_id for info in infos] == [0, 0, 1, 1]
