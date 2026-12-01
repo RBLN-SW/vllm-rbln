@@ -1117,31 +1117,33 @@ def sync_numba_threads() -> None:
     # NOTE(RBLN): launching numba's threading layer also turns on OpenMP nested
     # parallelism, which makes torch CPU ops spawn extra threads on every call.
     # Save the nesting state of the OpenMP runtime torch uses here, and restore
-    # it after numba.set_num_threads below
+    # it after numba.set_num_threads below, even if that fails
     omp = ctypes.CDLL(None)
     max_active_levels = omp.omp_get_max_active_levels()
     nested = omp.omp_get_nested()
+    try:
+        # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
+        # however accessing numba thread settings somewhat affects torch
+        # thread settings and cause global state change leading to recompilation.
+        # Thus the only solution for now is to set both thread settings to identical
+        # value in correct order like below
 
-    # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
-    # however accessing numba thread settings somewhat affects torch
-    # thread settings and cause global state change leading to recompilation.
-    # Thus the only solution for now is to set both thread settings to identical
-    # value in correct order like below
+        # Code below sets numba num thread to torch num thread and
+        # potentially change torch num thread to other value
+        numba.set_num_threads(torch.get_num_threads())
 
-    # Code below sets numba num thread to torch num thread and
-    # potentially change torch num thread to other value
-    numba.set_num_threads(torch.get_num_threads())
-
-    # Code below restores torch num thread to its original value
-    # before numba.set_num_threads
-    torch.set_num_threads(numba.get_num_threads())
-
-    # Code below restores OpenMP nesting state changed by numba.set_num_threads.
-    # Which of the two values changes depends on the OpenMP runtime
-    if omp.omp_get_max_active_levels() != max_active_levels:
-        omp.omp_set_max_active_levels(max_active_levels)
-    if omp.omp_get_nested() != nested:
-        omp.omp_set_nested(nested)
+        # Code below restores torch num thread to its original value
+        # before numba.set_num_threads
+        torch.set_num_threads(numba.get_num_threads())
+    finally:
+        # Code below restores OpenMP nesting state changed by numba.set_num_threads.
+        # Runtimes older than OpenMP 5.0 share the level cap between threads and
+        # numba leaves it alone there, so only restore it where it is per thread
+        per_thread_cap = hasattr(omp, "omp_get_supported_active_levels")
+        if per_thread_cap and omp.omp_get_max_active_levels() != max_active_levels:
+            omp.omp_set_max_active_levels(max_active_levels)
+        if omp.omp_get_nested() != nested:
+            omp.omp_set_nested(nested)
 
 
 def prepare_kernel_block_sizes(
