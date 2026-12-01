@@ -1778,7 +1778,7 @@ class TestModelImpl:
         platform._apply_model_impl("optimum")
 
     def test_building_a_config_from_the_flag_alone_reaches_the_device(
-        self, on_the_other_path, monkeypatch
+        self, on_the_other_path
     ):
         """`LLM(...)` builds its config without ever parsing a command line.
 
@@ -1787,7 +1787,6 @@ class TestModelImpl:
         stay on the optimum path.
         """
         assert RblnPlatform.device_type == "cpu"
-        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
 
         config = _build(model_impl="vllm")
 
