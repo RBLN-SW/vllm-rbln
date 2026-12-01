@@ -1466,6 +1466,49 @@ class TestDrainReleaseCopyOps:
         manager.release_copy_ops(ops)
         assert manager.block_pool.blocks[3].ref_cnt == 0
 
+    def test_a_ring_group_indexes_nothing_a_later_block_overwrites(self):
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            register_all_kvcache_specs,
+        )
+
+        from vllm_rbln.platform import RblnPlatform
+        from vllm_rbln.v1.kv_cache import RBLNRingSlidingWindowSpec
+
+        register_all_kvcache_specs(None)
+        RblnPlatform.register_custom_kv_cache_specs(None)
+        ring_spec = RBLNRingSlidingWindowSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=6,
+        )
+        manager = RBLNKVCacheManager(
+            kv_cache_config=make_kv_cache_config(
+                [full_attention_spec(8), ring_spec], 20
+            ),
+            max_model_len=8192,
+            scheduler_block_size=8,
+            hash_block_size=8,
+            sub_block_size=4,
+            hash_fn=sha256,
+        )
+        req = make_request("0", list(range(9)), 8, max_tokens=8)
+        prefill_request(manager, req)
+        for i in range(4):
+            req.append_output_token_ids(200 + i)
+            before = req.num_computed_tokens
+            manager.allocate_slots(req, 1, 0)
+            req.num_computed_tokens = before + 1
+        manager.do_pending_indexing()
+        full_blk, ring_blk = (
+            blocks[1] for blocks in manager.coordinator.get_blocks(req.request_id)
+        )
+        full_index, ring_index = (gi.sub_block_index for gi in manager._group_infos)
+        # The prompt's last block becomes the ring, which later blocks overwrite.
+        assert full_blk.block_id in full_index._block_hashes
+        assert ring_blk.block_id not in ring_index._block_hashes
+
     def test_release_copy_ops_frees_src_refs(self):
         # release_copy_ops frees the source-block refs of the drained ops.
         manager = self._manager_with_pending_copy_op()

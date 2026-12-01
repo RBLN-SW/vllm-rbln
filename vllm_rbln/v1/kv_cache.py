@@ -20,6 +20,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -431,6 +432,10 @@ class RBLNRingSlidingWindowManager(SlidingWindowManager):
     its padded chunk writes past the prompt into those rows, so the ring is only
     filled once decoding starts. The blocks before it are freed then; they stay
     cached.
+
+    Once filled, the ring block also serves every later block a decoding request
+    enters, so later blocks copy nothing. Its rows are overwritten from then on,
+    so no block from the prompt's last one on is cached or sub-block indexed.
     """
 
     def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
@@ -458,6 +463,8 @@ class RBLNRingSlidingWindowManager(SlidingWindowManager):
         **kwargs,
     ) -> int:
         self._step_start[request_id] = total_computed_tokens
+        if self._ring_block(request_id) is not None:
+            return 0
         return super().get_num_blocks_to_allocate(
             request_id,
             num_tokens,
@@ -466,6 +473,37 @@ class RBLNRingSlidingWindowManager(SlidingWindowManager):
             *args,
             **kwargs,
         )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        ring = self._ring_block(request_id)
+        if ring is None:
+            return super().allocate_new_blocks(
+                request_id, num_tokens, num_tokens_main_model
+            )
+        req_blocks = self.req_to_blocks[request_id]
+        shared = [ring] * (cdiv(num_tokens, self.block_size) - len(req_blocks))
+        # Not recorded as new: the worker zeroes those, and this one holds the
+        # window.
+        self.block_pool.touch(shared)
+        req_blocks.extend(shared)
+        return shared
+
+    def _ring_block(self, request_id: str) -> KVCacheBlock | None:
+        """The filled ring of a decoding request, which later blocks reuse."""
+        column = self._window_column.get(request_id)
+        if column is None or request_id not in self._decode_from:
+            return None
+        block = self.req_to_blocks[request_id][column]
+        return None if block.is_null else block
+
+    def first_reused_block(self, request: Request) -> int | None:
+        """The first block index whose rows a later block of `request` may
+        overwrite, or None for a streaming session, which never reuses one."""
+        if request.resumable:
+            return None
+        return request.num_prompt_tokens // self.block_size
 
     def remove_skipped_blocks(
         self,
@@ -486,7 +524,7 @@ class RBLNRingSlidingWindowManager(SlidingWindowManager):
         ):
             self._remove_blocks_in_range(request_id, 0, column)
 
-    def cache_blocks(self, request: Request, *args, **kwargs) -> None:
+    def cache_blocks(self, request: Request, num_tokens: int, *args, **kwargs) -> None:
         request_id = request.request_id
         # A streaming session prefills again after it decodes.
         if not request.resumable:
@@ -500,7 +538,11 @@ class RBLNRingSlidingWindowManager(SlidingWindowManager):
             column = start // self.block_size
             self._window_column[request_id] = column
             blocks = self.req_to_blocks[request_id]
-            if column and not blocks[column - 1].is_null:
+            if (
+                column
+                and not blocks[column - 1].is_null
+                and blocks[column - 1] is not blocks[column]
+            ):
                 self.block_pool.touch([blocks[column - 1]])
                 self.pending_copies.append(
                     (
@@ -509,7 +551,10 @@ class RBLNRingSlidingWindowManager(SlidingWindowManager):
                         start % self.block_size,
                     )
                 )
-        super().cache_blocks(request, *args, **kwargs)
+        first_reused = self.first_reused_block(request)
+        if first_reused is not None:
+            num_tokens = min(num_tokens, first_reused * self.block_size)
+        super().cache_blocks(request, num_tokens, *args, **kwargs)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._step_start.pop(request_id, None)

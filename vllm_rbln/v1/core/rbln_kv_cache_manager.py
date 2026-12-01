@@ -787,6 +787,11 @@ class RBLNKVCacheManager(KVCacheManager):
             last_blk_idx = num_computed_tokens // gi.block_size
             if last_blk_idx >= len(block_list):
                 continue
+            manager = self.coordinator.single_type_managers[gid]
+            if isinstance(manager, RBLNRingSlidingWindowManager):
+                first_reused = manager.first_reused_block(request)
+                if first_reused is not None and last_blk_idx >= first_reused:
+                    continue
             blk = block_list[last_blk_idx]
 
             sbpb = gi.sub_blocks_per_block

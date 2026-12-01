@@ -605,11 +605,42 @@ class TestRBLNRingSlidingWindowManager:
         assert self._step(m, 20, 1) == [(first.block_id, second.block_id, 4)]
         assert first.ref_cnt == 2
         assert self._step(m, 21, 1) == []
-        for pos in range(22, 32):
+
+    def test_a_decode_step_entering_a_block_reuses_the_ring_without_a_copy(self):
+        m = self._manager()
+        self._step(m, 0, 16)
+        self._step(m, 16, 4)
+        self._step(m, 20, 1)
+        ring = m.req_to_blocks["r"][1]
+        num_free = m.block_pool.get_num_free_blocks()
+        for pos in range(21, 31):
             self._step(m, pos, 1)
-        assert self._step(m, 32, 1) == [
-            (second.block_id, m.req_to_blocks["r"][2].block_id, 0)
-        ]
+        # A step reaching into the third block takes the ring for it, from no
+        # pool block, and the step starting there copies nothing.
+        assert m.get_num_blocks_to_allocate("r", 34, [], 31, 31, 34) == 0
+        assert self._step(m, 31, 3) == []
+        assert m.req_to_blocks["r"][2] is ring
+        assert self._step(m, 34, 1) == []
+        self._step(m, 35, 1)
+        assert m.req_to_blocks["r"][1].is_null
+        assert ring.ref_cnt == 1
+        assert m.block_pool.get_num_free_blocks() == num_free
+        assert ring.block_id not in m.take_new_block_ids()
+
+    def test_the_reused_ring_is_never_cached(self):
+        m = self._manager()
+        self._step(m, 0, 16)
+        self._step(m, 16, 4)
+        first = m.req_to_blocks["r"][0]
+        for pos in range(20, 40):
+            self._step(m, pos, 1)
+        ring = m.req_to_blocks["r"][2]
+        # The prompt's full block stays cached once freed; the ring, full of the
+        # second block's tokens before it moved on, never had a hash.
+        assert first.block_hash is not None
+        assert ring.block_hash is None
+        m.free("r")
+        assert ring.ref_cnt == 0
 
     def test_a_request_resumed_at_a_block_boundary_copies_once_it_decodes(self):
         m = self._manager()
