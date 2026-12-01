@@ -1824,6 +1824,35 @@ class TestProcessKvCacheCopyOps:
             assert torch.equal(cache[2, :3].float(), cache[1, :3].float())
             assert torch.count_nonzero(cache[2, 3:].float()) == 0
 
+    def test_a_cache_two_layers_share_is_copied_once(self, monkeypatch):
+        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+        kv = torch.zeros(4, 2, 1, 1, 8, 2)
+        kv[1] = 5.0
+        other = torch.zeros(4, 2, 1, 1, 8, 2)
+        other[1] = 6.0
+        pairs = []
+        real = torch._foreach_copy_
+
+        def spy(dsts, srcs, *args, **kwargs):
+            pairs.append(len(dsts))
+            return real(dsts, srcs, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "_foreach_copy_", spy)
+        r = _make_runner_stub(
+            kv_caches=[kv, kv, other],
+            kv_cache_names=["src", "shared", "own"],
+            kv_cache_block_axes={"src": 0, "shared": 0, "own": 0},
+            kv_cache_config=_copy_groups(["src", "shared", "own"]),
+            _kernel_block_sizes=[8],
+            model_config=SimpleNamespace(use_mla=False),
+            runtime_holder=[None],
+        )
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
+        assert pairs == [2]
+        assert (kv[2, ..., :3, :] == 5.0).all()
+        assert (other[2, ..., :3, :] == 6.0).all()
+        assert (kv[2, ..., 3:, :] == 0.0).all()
+
     def test_only_the_op_group_is_copied(self, monkeypatch):
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
         # Two groups sharing a buffer keep their blocks apart by block id, so a

@@ -4440,11 +4440,18 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             per_block = (
                 group.kv_cache_spec.block_size // self._kernel_block_sizes[op.group_id]
             )
+            seen: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
             for layer_name, kv_cache in zip(
                 self.kv_cache_names, self.kv_caches, strict=True
             ):
                 if layer_name not in layer_names:
                     continue
+                # A KV-shared layer binds its source's cache. A repeated destination
+                # makes _foreach_copy_ fall back to one synchronous copy per pair.
+                key = (kv_cache.data_ptr(), tuple(kv_cache.shape), kv_cache.stride())
+                if key in seen:
+                    continue
+                seen.add(key)
                 if per_block > 1:
                     # The op names a manager block, which this view holds as
                     # per_block kernel blocks: copy all of them. An eager copy is
