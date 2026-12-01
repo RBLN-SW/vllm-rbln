@@ -27,6 +27,7 @@ is the KV of that request's tokens.
 
 from __future__ import annotations
 
+import os
 import random
 import zlib
 from collections import defaultdict, deque
@@ -290,8 +291,10 @@ class _Sim:
         self.settled: dict[str, int] = {}
         self.emitted: dict[str, list[int]] = defaultdict(list)
         self.finish_reason: dict[str, str] = {}
-        # Cached tokens each request was first admitted with.
+        # Cached tokens each request was first admitted with, and how much of
+        # its prompt a running request then held confirmed KV for.
         self.hits: dict[str, int] = {}
+        self.confirmed_prefix: dict[str, int] = {}
         self.sat_out: list[_SatOut] = []
         self.num_stale_frames = 0
         self.num_short_windows = 0
@@ -384,6 +387,10 @@ class _Sim:
         sched, runner = self.sched, self.runner
         max_model_len = sched.max_model_len
         starts = {req.request_id: req.num_computed_tokens for req in sched.running}
+        confirmed = [
+            runner.held[req.request_id].tokens[: self.settled[req.request_id]]
+            for req in sched.running
+        ]
         out = sched.schedule()
         self.trace.append(
             f"schedule {dict(out.num_scheduled_tokens)} drafts "
@@ -402,6 +409,13 @@ class _Sim:
         }
         for new in out.scheduled_new_reqs:
             self.hits[new.req_id] = new.num_computed_tokens
+            self.confirmed_prefix[new.req_id] = max(
+                (
+                    len(os.path.commonprefix([new.prompt_token_ids, tokens]))
+                    for tokens in confirmed
+                ),
+                default=0,
+            )
         admitted.update(
             (req_id, cached.num_computed_tokens[i])
             for i, req_id in enumerate(cached.req_ids)
@@ -665,6 +679,59 @@ def test_prefix_caching_with_sub_block_indexing(accept, num_blocks):
         assert not manager._req_sub_hashes and not manager._pending_indexing
         assert (sim.hits["b"], sim.hits["c"]) == (24, 40)
         assert sim.hits["d"] > len(base)
+
+
+@pytest.mark.usefixtures("cr13")
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_a_hit_reaches_what_a_running_request_has_confirmed(async_scheduling):
+    # "a" decodes one token a step (every draft rejected) while a reader of its
+    # whole sequence arrives, at each of twenty steps in turn. The reader should
+    # hit every sub-block "a" holds confirmed KV for.
+    base = _prompt(0, 37)
+    generated = [_token("a", i) for i in range(60)]
+    short = {}
+    for step in range(4, 24):
+        sim = _simulate(
+            [
+                _Arrival(0, "a", base, max_tokens=60),
+                _Arrival(step, "c", base + generated + _prompt(2, 6), max_tokens=8),
+            ],
+            _accept_none,
+            async_scheduling=async_scheduling,
+            enable_prefix_caching=True,
+            sub_block_size=4,
+        )
+        reachable = sim.confirmed_prefix["c"] // 4 * 4
+        if sim.hits["c"] < reachable:
+            short[step] = (sim.hits["c"], reachable)
+    assert not short, f"arrival step -> (hit, confirmed sub-blocks): {short}"
+
+
+@pytest.mark.usefixtures("cr13")
+def test_a_hit_reaches_the_tail_of_a_request_that_stopped_with_a_step_in_flight():
+    # With every draft accepted, max_tokens stops "a" while the step scheduled
+    # after its last one is still in flight, and its blocks are freed in that
+    # state. A later reader should hit every sub-block below a's last token.
+    # Sync is no control: its count at that point keeps the drafts max_tokens
+    # trimmed.
+    base = _prompt(0, 37)
+    short = {}
+    for max_tokens in range(8, 28):
+        tail = [_token("a", i) for i in range(max_tokens)]
+        sim = _simulate(
+            [
+                _Arrival(0, "a", base, max_tokens=max_tokens),
+                _Arrival(100, "d", base + tail + _prompt(2, 6), max_tokens=4),
+            ],
+            _accept_all,
+            async_scheduling=True,
+            enable_prefix_caching=True,
+            sub_block_size=4,
+        )
+        reachable = (len(base) + max_tokens - 1) // 4 * 4
+        if sim.hits["d"] < reachable:
+            short[max_tokens] = (sim.hits["d"], reachable)
+    assert not short, f"max_tokens -> (hit, sub-blocks below the last token): {short}"
 
 
 @pytest.mark.usefixtures("cr13")
