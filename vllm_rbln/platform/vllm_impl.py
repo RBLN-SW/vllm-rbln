@@ -140,6 +140,25 @@ def _keeps_recurrent_state(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _quantizes_online(model_config) -> bool:
+    """Whether `--quantization` falls to upstream's online path at load time
+    though `model_config.quantization_config` stays None: `fp8` and `mxfp4` read
+    no quantization file, so they go online without a config.json
+    quantization_config; `mxfp8` also reads hf_quant_config.json (ModelOpt)."""
+    quantization = model_config.quantization
+    if quantization not in ("fp8", "mxfp4", "mxfp8"):
+        return False
+    if model_config.model_arch_config.quantization_config is not None:
+        return False
+    if quantization != "mxfp8":
+        return True
+    from vllm.transformers_utils.repo_utils import file_or_path_exists
+
+    return not file_or_path_exists(
+        model_config.model, "hf_quant_config.json", model_config.revision
+    )
+
+
 def _uses_model_parallel(parallel_config) -> bool:
     return (
         parallel_config.tensor_parallel_size > 1
@@ -175,11 +194,23 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "pre-quantized checkpoint whose config.json quantization_config "
             "RBLN supports."
         )
+    if _quantizes_online(model_config):
+        raise ValueError(
+            f"--quantization {model_config.quantization} on a checkpoint "
+            "without quantization metadata is online quantization, which is "
+            "not supported on RBLN. Use a pre-quantized checkpoint."
+        )
 
-    # Refuse an indexer K-cache dtype the RBLN DSA indexer cannot read.
-    resolve_rbln_indexer_kv_dtype(
-        vllm_config.cache_config.cache_dtype, vllm_config.attention_config
-    )
+    from vllm_rbln.v1.core.utils import has_dsa_indexer
+
+    text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
+    # Upstream ignores the knob on a model without an indexer.
+    if has_dsa_indexer(model_config) or getattr(
+        text_config, "sparse_attention_config", None
+    ):
+        resolve_rbln_indexer_kv_dtype(
+            vllm_config.cache_config.cache_dtype, vllm_config.attention_config
+        )
 
     uses_gdn = _runs_gated_delta_net(vllm_config)
     if uses_gdn:
@@ -255,7 +286,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "parallelism on RBLN."
         )
 
-    text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
     if getattr(text_config, "model_type", None) == "qwen3_next":
         raise ValueError(
             "Qwen3-Next is not supported on the RBLN vLLM path yet: its "
@@ -295,6 +325,14 @@ def _validate(vllm_config: "VllmConfig") -> None:
     ):
         raise ValueError(
             "GLM-5.3 needs an fp8 KV cache on RBLN; pass --kv-cache-dtype fp8."
+        )
+    if (
+        text_config.model_type == "glm5_next_text"
+        and vllm_config.attention_config.indexer_kv_dtype not in ("auto", "fp8")
+    ):
+        raise ValueError(
+            "The GLM-5.3 indexer keeps an fp8 key cache on RBLN; got "
+            f"indexer_kv_dtype={vllm_config.attention_config.indexer_kv_dtype!r}."
         )
 
     # GLM-5.3's kpool indexer tail ring holds 3 + K positions in at most 8
@@ -336,8 +374,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
         )
 
     from vllm.platforms import current_platform
-
-    from vllm_rbln.v1.core.utils import has_dsa_indexer
 
     # REBEL CR13 stores a step longer than a block across blocks, except in its
     # sparse attention kernels (DeepSeek-V3.2, GLM-5.3, MiniMax-M3).

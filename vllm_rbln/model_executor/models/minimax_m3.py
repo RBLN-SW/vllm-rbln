@@ -362,13 +362,12 @@ class RBLNMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.head_dim = head_dim
         vllm_config = get_current_vllm_config()
         cache_dtype = cache_config.cache_dtype if cache_config is not None else "auto"
-        # An fp8 index cache keeps the K/V cache's fp8 format when that is fp8
-        # too, and e4m3 under a bf16 K/V cache.
-        if is_fp8_rbln_indexer(cache_dtype, vllm_config.attention_config):
-            if not cache_dtype.startswith("fp8"):
-                cache_dtype = "fp8"
-        else:
+        # An explicit fp8 index cache is e4m3, as upstream's and the DSA one;
+        # "auto" under an fp8 K/V cache keeps that cache's fp8 format.
+        if not is_fp8_rbln_indexer(cache_dtype, vllm_config.attention_config):
             cache_dtype = "auto"
+        elif vllm_config.attention_config.indexer_kv_dtype == "fp8":
+            cache_dtype = "fp8"
         self.fp8_dtype = _fp8_cache_dtype(cache_dtype)
         self.dtype = (
             kv_cache_dtype_str_to_dtype(cache_dtype, vllm_config.model_config)

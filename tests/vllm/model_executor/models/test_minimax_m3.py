@@ -1237,7 +1237,7 @@ def test_minimax_m3_indexer_cache_registers_its_name():
         ("fp8_e5m2", "auto", torch.float8_e5m2),
         ("auto", "fp8", torch.float8_e4m3fn),
         ("fp8", "bf16", None),
-        ("fp8_e5m2", "fp8", torch.float8_e5m2),
+        ("fp8_e5m2", "fp8", torch.float8_e4m3fn),
     ],
 )
 def test_minimax_m3_index_cache_follows_indexer_kv_dtype(

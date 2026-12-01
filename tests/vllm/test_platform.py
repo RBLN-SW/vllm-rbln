@@ -538,15 +538,59 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="--quantization-config"):
             _build(quantization_config={"linear": "fp8_per_channel"})
 
-    @pytest.mark.parametrize("indexer_kv_dtype", ["mxfp4", "nvfp4"])
-    def test_indexer_kv_dtype_without_an_rbln_kernel(self, indexer_kv_dtype):
-        with pytest.raises(ValueError, match="indexer_kv_dtype"):
-            _build(attention_config={"indexer_kv_dtype": indexer_kv_dtype})
+    @pytest.mark.parametrize("quantization", ["fp8", "mxfp4", "mxfp8"])
+    def test_online_quantization_shorthand(self, reconfigure, tmp_path, quantization):
+        """`--quantization` on a checkpoint without quantization metadata leaves
+        quantization_config None and goes online at load time."""
 
-    @pytest.mark.parametrize("indexer_kv_dtype", ["auto", "bf16", "fp8"])
-    def test_indexer_kv_dtype_accepted(self, indexer_kv_dtype):
-        config = _build(attention_config={"indexer_kv_dtype": indexer_kv_dtype})
-        assert config.attention_config.indexer_kv_dtype == indexer_kv_dtype
+        def quantize(arch_config=None, model=None):
+            def mutate(config):
+                config.model_config.quantization = quantization
+                config.model_config.model_arch_config.quantization_config = arch_config
+                if model is not None:
+                    config.model_config.model = str(model)
+
+            return mutate
+
+        with pytest.raises(ValueError, match="online quantization"):
+            reconfigure(quantize())
+        reconfigure(quantize(arch_config={"quant_method": quantization}))
+        # A ModelOpt MXFP8 checkpoint may carry only hf_quant_config.json.
+        (tmp_path / "hf_quant_config.json").write_text("{}")
+        if quantization == "mxfp8":
+            reconfigure(quantize(model=tmp_path))
+        else:
+            with pytest.raises(ValueError, match="online quantization"):
+                reconfigure(quantize(model=tmp_path))
+
+    @pytest.mark.parametrize(
+        ("where", "field", "value"),
+        [
+            ("hf_text_config", "index_topk", 2048),
+            ("hf_config", "index_topk", 2048),
+            ("hf_text_config", "sparse_attention_config", {"freq": [0, 1]}),
+        ],
+    )
+    def test_indexer_kv_dtype(self, reconfigure, where, field, value):
+        def indexer(indexer_kv_dtype, *, sparse=True):
+            def mutate(config):
+                model_config = config.model_config
+                model_config.hf_config = copy.copy(model_config.hf_text_config)
+                if sparse:
+                    setattr(getattr(model_config, where), field, value)
+                model_config.dtype = torch.bfloat16
+                config.attention_config.indexer_kv_dtype = indexer_kv_dtype
+
+            return mutate
+
+        for indexer_kv_dtype in ("auto", "bf16", "fp8"):
+            config = reconfigure(indexer(indexer_kv_dtype))
+            assert config.attention_config.indexer_kv_dtype == indexer_kv_dtype
+        for indexer_kv_dtype in ("mxfp4", "nvfp4"):
+            with pytest.raises(ValueError, match="indexer_kv_dtype"):
+                reconfigure(indexer(indexer_kv_dtype))
+            # Upstream ignores the knob on a model without an indexer.
+            reconfigure(indexer(indexer_kv_dtype, sparse=False))
 
     def test_msa_models_need_bfloat16(self, reconfigure):
         def msa(dtype):
@@ -564,10 +608,13 @@ class TestRejectedConfigs:
         reconfigure(msa(torch.bfloat16))
 
     def test_glm5_next_configs(self, reconfigure):
-        def glm5_next(*, cache_dtype="fp8", spec=None, tp=1, **cache):
+        def glm5_next(
+            *, cache_dtype="fp8", spec=None, tp=1, indexer_kv_dtype="auto", **cache
+        ):
             def mutate(config):
                 _as_glm5_next(config)
                 config.cache_config.cache_dtype = cache_dtype
+                config.attention_config.indexer_kv_dtype = indexer_kv_dtype
                 config.speculative_config = spec
                 config.parallel_config.tensor_parallel_size = tp
                 for name, value in cache.items():
@@ -584,6 +631,10 @@ class TestRejectedConfigs:
         reconfigure(glm5_next(spec=spec("mtp", 5)))
         with pytest.raises(ValueError, match="--kv-cache-dtype fp8"):
             reconfigure(glm5_next(cache_dtype="auto"))
+        for indexer_kv_dtype in ("auto", "fp8"):
+            reconfigure(glm5_next(indexer_kv_dtype=indexer_kv_dtype))
+        with pytest.raises(ValueError, match="GLM-5.3 indexer keeps an fp8"):
+            reconfigure(glm5_next(indexer_kv_dtype="bf16"))
         for method, num_speculative_tokens in (("mtp", 6), ("ngram", 1)):
             with pytest.raises(ValueError, match="MTP head"):
                 reconfigure(glm5_next(spec=spec(method, num_speculative_tokens)))
@@ -749,6 +800,10 @@ class TestRejectedConfigs:
         def fp8(config):
             gdn(config)
             config.model_config.quantization = "fp8"
+            # A pre-quantized checkpoint, not online quantization.
+            config.model_config.model_arch_config.quantization_config = {
+                "quant_method": "fp8"
+            }
 
         with pytest.raises(ValueError, match="unquantized"):
             reconfigure(fp8)
