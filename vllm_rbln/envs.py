@@ -63,6 +63,8 @@ if TYPE_CHECKING:
     # --- ATTENTION ---
     VLLM_RBLN_USE_CUSTOM_KERNEL: bool = False
     # --- MODEL INPUT / SCHEDULING ---
+    VLLM_RBLN_MM_ENCODER_DIRECT_OUTPUT: bool = True
+    VLLM_RBLN_MM_PREFILL_DIRECT_CACHE: bool = False
     VLLM_RBLN_SUB_BLOCK_CACHE: bool = True
     VLLM_RBLN_SUB_BLOCK_SIZE: int | None = None
     # --- MOE ---
@@ -202,9 +204,11 @@ environment_variables = {
     # Decoder boundaries for the compiler to roll. Unset: on for --model-impl
     # vllm, off for the optimum path; set, it applies to both.
     "VLLM_RBLN_USE_NESTED_COMPILE_REGION": (
-        lambda: None
-        if (value := os.environ.get("VLLM_RBLN_USE_NESTED_COMPILE_REGION")) is None
-        else value.lower() in ("true", "1")
+        lambda: (
+            None
+            if (value := os.environ.get("VLLM_RBLN_USE_NESTED_COMPILE_REGION")) is None
+            else value.lower() in ("true", "1")
+        )
     ),
     # Number of NPU devices per local rank (was VLLM_RBLN_TP_SIZE).
     "VLLM_RBLN_NUM_DEVICES_PER_LOCAL_RANK": get_num_devices_per_local_rank,
@@ -311,6 +315,14 @@ environment_variables = {
         )
     ),
     # --- MODEL INPUT / SCHEDULING ---
+    "VLLM_RBLN_MM_ENCODER_DIRECT_OUTPUT": lambda: (
+        os.environ.get("VLLM_RBLN_MM_ENCODER_DIRECT_OUTPUT", "True").lower()
+        in ("true", "1")
+    ),
+    "VLLM_RBLN_MM_PREFILL_DIRECT_CACHE": lambda: (
+        os.environ.get("VLLM_RBLN_MM_PREFILL_DIRECT_CACHE", "False").lower()
+        in ("true", "1")
+    ),
     # Enable sub-block prefix caching.
     # Sub-block size defaults to the prefill chunk size.
     "VLLM_RBLN_SUB_BLOCK_CACHE": lambda: (
@@ -385,6 +397,7 @@ RBLN_COMPILE_ENV = frozenset(
         "VLLM_RBLN_NUM_HIDDEN_LAYERS",
         "VLLM_RBLN_USE_NESTED_COMPILE_REGION",
         "VLLM_RBLN_USE_DEVICE_TENSOR",
+        "VLLM_RBLN_MM_PREFILL_DIRECT_CACHE",
     }
 )
 
@@ -401,6 +414,7 @@ RBLN_NON_COMPILE_ENV = frozenset(
         "VLLM_RBLN_COMPILE_ONLY",
         "VLLM_RBLN_DISABLE_OFFLOAD",
         "VLLM_RBLN_AUTO_PORT",
+        "VLLM_RBLN_MM_ENCODER_DIRECT_OUTPUT",
         "VLLM_RBLN_SUB_BLOCK_CACHE",
         "VLLM_RBLN_SUB_BLOCK_SIZE",
         # RBLNConfig fields: the config hash keys the bundle on these

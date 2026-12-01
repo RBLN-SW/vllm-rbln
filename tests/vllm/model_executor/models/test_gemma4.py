@@ -559,7 +559,7 @@ def test_the_encoder_compiles_only_where_the_tower_lives(
     )
     built = nn.Identity()
     monkeypatch.setattr(
-        gemma4, "_RBLNGemma4VisionEncoder", lambda tower, embed_vision: built
+        gemma4, "_RBLNGemma4VisionEncoder", lambda tower, embed_vision, **kwargs: built
     )
     model = _bare_model(
         # A tower with a parameter: the input buffers take its device.
@@ -585,7 +585,8 @@ def test_the_encoder_compiles_only_where_the_tower_lives(
         assert model._mm_encoder is None
 
 
-def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch):
+@pytest.mark.parametrize("direct_cache", [False, True])
+def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch, direct_cache):
     monkeypatch.setattr(
         gemma4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
     )
@@ -601,15 +602,31 @@ def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch):
             embed_input_ids=lambda ids: ids[..., None].float().expand(*ids.shape, 2)
         )
     )
-    input_ids = torch.tensor([[1, 2, 3]])
-    mm_embeds = torch.full((1, 3, 2), 9.0)
-    mm_mask = torch.tensor([[[0.0], [1.0], [0.0]]])
-
-    out = model(input_ids, None, mm_embeds=mm_embeds, mm_mask=mm_mask)
+    input_ids = torch.tensor([[1, 2, 3, 0], [4, 5, 6, 0]])
+    if direct_cache:
+        kwargs = {
+            "mm_embeds": torch.tensor([[7.0, 7.0], [9.0, 9.0], [8.0, 8.0]]),
+            "mm_cache_rows": torch.tensor(
+                [[-1, 1, -1, -1], [2, -1, -1, -1]], dtype=torch.int32
+            ),
+        }
+    else:
+        kwargs = {
+            "mm_embeds": torch.tensor([[0.0, 9.0, 0.0, 0.0], [8.0, 0.0, 0.0, 0.0]])
+            .unsqueeze(-1)
+            .expand(-1, -1, 2),
+            "mm_mask": torch.tensor(
+                [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]
+            ).unsqueeze(-1),
+        }
+    out = model(input_ids, None, **kwargs)
 
     assert out == "HIDDEN"
     assert seen["input_ids"] is None
-    assert seen["inputs_embeds"][0, :, 0].tolist() == [1.0, 9.0, 3.0]
+    assert seen["inputs_embeds"][..., 0].tolist() == [
+        [1.0, 9.0, 3.0, 0.0],
+        [8.0, 5.0, 6.0, 0.0],
+    ]
 
 
 @pytest.mark.parametrize("compiled", [False, True])

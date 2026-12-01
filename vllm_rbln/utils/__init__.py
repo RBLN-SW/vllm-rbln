@@ -12,15 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from math import prod
 from typing import TYPE_CHECKING, NamedTuple, Union
 
 import torch
+from rebel import sync_runtime
 from vllm.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from torch_rbln.memory import HostMemoryRegistration
+
+
+use_dynamo_output_buffers = getattr(sync_runtime, "use_dynamo_output_buffers", None)
+
+_mm_encoder_output_allocator: ContextVar[
+    Callable[[torch.Tensor, int], torch.Tensor] | None
+] = ContextVar("_mm_encoder_output_allocator", default=None)
+EncoderOutputAllocator = Callable[
+    [tuple[int, int], torch.dtype, torch.device, int], torch.Tensor | None
+]
+mm_encoder_direct_output_allocator: ContextVar[EncoderOutputAllocator | None] = (
+    ContextVar("mm_encoder_direct_output_allocator", default=None)
+)
+
+
+@contextmanager
+def use_mm_encoder_output_allocator(
+    allocate: Callable[[torch.Tensor, int], torch.Tensor] | None,
+    allocate_direct: EncoderOutputAllocator | None = None,
+) -> Iterator[None]:
+    token = _mm_encoder_output_allocator.set(allocate)
+    direct_token = mm_encoder_direct_output_allocator.set(allocate_direct)
+    try:
+        yield
+    finally:
+        mm_encoder_direct_output_allocator.reset(direct_token)
+        _mm_encoder_output_allocator.reset(token)
 
 
 def is_prefill_step() -> bool:
@@ -34,7 +64,7 @@ def is_prefill_step() -> bool:
 
 def run_mm_encoder(
     encoder: Callable[..., torch.Tensor],
-    inputs: list[torch.Tensor],
+    inputs: Sequence[torch.Tensor],
     num_embeddings: int,
     *,
     device: torch.device | str,
@@ -53,12 +83,16 @@ def run_mm_encoder(
 def collect_mm_encoder_outputs(
     outputs: Iterable[torch.Tensor], num_embeddings: int
 ) -> torch.Tensor:
-    """Copy each frame before the encoder can reuse its output buffer."""
+    """Collect outputs before the next encoder call reuses the source buffer."""
+    allocate = _mm_encoder_output_allocator.get()
     result = None
     offset = 0
     for embeds in outputs:
         if result is None:
-            result = embeds.new_empty((num_embeddings, embeds.shape[-1]))
+            if allocate is not None and embeds.device.type == "rbln":
+                result = allocate(embeds, num_embeddings)
+            else:
+                result = embeds.new_empty((num_embeddings, embeds.shape[-1]))
         end = offset + embeds.shape[0]
         result[offset:end].copy_(embeds)
         offset = end

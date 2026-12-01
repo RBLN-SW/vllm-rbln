@@ -17,6 +17,7 @@ compiled and its image embeddings merged inside the compiled graph."""
 
 import math
 from collections.abc import Iterable
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -39,6 +40,7 @@ from vllm.model_executor.models.gemma4_mm import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+import vllm_rbln.envs as envs
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.model_executor.models.interfaces import (
     SupportsRBLNMmPrefix,
@@ -49,6 +51,24 @@ from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 # fp32 like upstream: the patch embedder scales by 2 * (x - 0.5) before
 # casting to the weight dtype, which keeps precision near mid-gray.
 _PATCH_DTYPE = torch.float32
+
+
+@torch.library.custom_op("rbln_custom_ops::merge_mm_cache", mutates_args=())
+def _merge_mm_cache(
+    cache: torch.Tensor, text: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """Replace text rows whose cache index is nonnegative."""
+    valid = rows >= 0
+    merged = text.clone()
+    merged[valid] = cache[rows[valid].long()]
+    return merged
+
+
+@_merge_mm_cache.register_fake
+def _merge_mm_cache_fake(
+    cache: torch.Tensor, text: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    return torch.empty_like(text)
 
 
 def _build_mm_prefix_sliding_mask(
@@ -93,10 +113,13 @@ def _build_mm_prefix_sliding_mask(
 class _RBLNGemma4VisionEncoder(nn.Module):
     """Run Gemma4's vision tower and text projection in one static graph."""
 
-    def __init__(self, vision_tower: nn.Module, embed_vision: nn.Module):
+    def __init__(
+        self, vision_tower: nn.Module, embed_vision: nn.Module, cache_rows: int = 0
+    ):
         super().__init__()
         self.tower = vision_tower
         self.embed_vision = embed_vision
+        self.cache_rows = cache_rows
         # HF's cos and sin for every position along one axis, side by side: a
         # patch's are the rows at its x and at its y.
         patch_embedder = vision_tower.patch_embedder
@@ -187,7 +210,10 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         # The pooler scales in float32; standardize there too, as HF does.
         if tower.config.standardize:
             pooled = (pooled - tower.std_bias.float()) * tower.std_scale.float()
-        return self.embed_vision(inputs_embeds=pooled.to(dtype))
+        embeds = self.embed_vision(inputs_embeds=pooled.to(dtype))
+        if self.cache_rows > embeds.shape[-2]:
+            embeds = F.pad(embeds, (0, 0, 0, self.cache_rows - embeds.shape[-2]))
+        return embeds
 
 
 def split_gate_up_weights(model: nn.Module) -> set[str]:
@@ -323,6 +349,7 @@ class RBLNGemma4ForConditionalGeneration(
                 self.mm_prefix_attn_layers.append(module.attn)
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self.mm_encoder_patch_buckets: list[int] = []
+        self.mm_encoder_output_bucket_rows = 0
         mm_config = vllm_config.model_config.get_multimodal_config()
         # Upstream builds no vision tower when images and video are off.
         if not any(mm_config.get_limit_per_prompt(m) > 0 for m in ("image", "video")):
@@ -343,6 +370,7 @@ class RBLNGemma4ForConditionalGeneration(
                 )
         pool = self.config.vision_config.pooling_kernel_size
         self.mm_encoder_patch_buckets = [budget * pool**2 for budget in budgets]
+        self.mm_encoder_output_bucket_rows = budgets[-1]
 
     @property
     def logits_processor(self) -> nn.Module:
@@ -388,7 +416,13 @@ class RBLNGemma4ForConditionalGeneration(
             )
         ):
             return
-        encoder = _RBLNGemma4VisionEncoder(self.vision_tower, self.embed_vision)
+        encoder = _RBLNGemma4VisionEncoder(
+            self.vision_tower,
+            self.embed_vision,
+            cache_rows=self.mm_encoder_output_bucket_rows
+            if envs.VLLM_RBLN_MM_PREFILL_DIRECT_CACHE
+            else 0,
+        )
         self._mm_encoder = rbln_utils.BufferedVisionEncoder(
             compile_fn(encoder.eval()),
             specs_by_bucket={
@@ -420,7 +454,11 @@ class RBLNGemma4ForConditionalGeneration(
                 self._encode_vision(pixels, positions)
 
     def _encode_vision(
-        self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor
+        self,
+        pixel_values: torch.Tensor,
+        pixel_position_ids: torch.Tensor,
+        *,
+        allocate_output: rbln_utils.EncoderOutputAllocator | None = None,
     ) -> torch.Tensor:
         """Encode one frame with (-1, -1) marking padded patch positions.
 
@@ -453,13 +491,37 @@ class RBLNGemma4ForConditionalGeneration(
         )
         # The patches of a grid whose sides are multiples of the pooling kernel
         # pool into the leading cells, in order.
-        num_soft_tokens = num_patches // tower.config.pooling_kernel_size**2
-        return rbln_utils.run_mm_encoder(
-            lambda *inputs: buffered_encoder.encoder(*inputs)[0],
-            inputs,
-            num_soft_tokens,
-            device=buffered_encoder.input_buffers.device,
-        )
+        pool_area = tower.config.pooling_kernel_size**2
+        num_soft_tokens = num_patches // pool_area
+        device = buffered_encoder.input_buffers.device
+        target = None
+        if allocate_output is not None:
+            output_rows = (
+                self.mm_encoder_output_bucket_rows
+                if envs.VLLM_RBLN_MM_PREFILL_DIRECT_CACHE
+                else bucket_size // pool_area
+            )
+            target = allocate_output(
+                (output_rows, self.embed_vision.text_hidden_size),
+                self.model_dtype,
+                device,
+                num_soft_tokens,
+            )
+        binding = nullcontext()
+        if target is not None:
+            bind_output = rbln_utils.use_dynamo_output_buffers
+            assert bind_output is not None
+            binding = bind_output([target.unsqueeze(0)])
+        with binding:
+            embeds = rbln_utils.run_mm_encoder(
+                lambda *inputs: buffered_encoder.encoder(*inputs)[0],
+                inputs,
+                num_soft_tokens,
+                device=device,
+            )
+        if target is not None:
+            assert embeds.data_ptr() == target.data_ptr()
+        return embeds
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         """Use fixed input dtypes so warmup and serving share compiled graphs."""
@@ -504,12 +566,29 @@ class RBLNGemma4ForConditionalGeneration(
         pixel_values = image_input["pixel_values"]
         pixel_position_ids = image_input["pixel_position_ids"]
         outputs = []
+        allocate = rbln_utils.mm_encoder_direct_output_allocator.get()
         with torch.inference_mode():
             for pixels, positions in zip(pixel_values, pixel_position_ids, strict=True):
-                embeds = self._encode_vision(pixels, positions)
-                outputs.append(
-                    rbln_utils.collect_mm_encoder_outputs((embeds,), embeds.shape[0])
+                # The runner records the tensors it binds to the encoder outputs.
+                # Copy through the regular pool when direct allocation is unavailable.
+                bound: torch.Tensor | None = None
+
+                def allocate_output(shape, dtype, device, valid_rows):
+                    nonlocal bound
+                    assert allocate is not None
+                    bound = allocate(shape, dtype, device, valid_rows)
+                    return bound
+
+                embeds = self._encode_vision(
+                    pixels,
+                    positions,
+                    allocate_output=allocate_output if allocate is not None else None,
                 )
+                if bound is None:
+                    embeds = rbln_utils.collect_mm_encoder_outputs(
+                        (embeds,), embeds.shape[0]
+                    )
+                outputs.append(embeds)
         return outputs
 
     def _process_video_input(
@@ -545,6 +624,7 @@ class RBLNGemma4ForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         mm_embeds: torch.Tensor | None = None,
         mm_mask: torch.Tensor | None = None,
+        mm_cache_rows: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
         saved_masks = []
@@ -577,9 +657,14 @@ class RBLNGemma4ForConditionalGeneration(
                 and inputs_embeds is None
                 and get_pp_group().is_first_rank
             ):
-                assert mm_mask is not None
                 text_embeds = self.language_model.embed_input_ids(input_ids)
-                inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
+                if mm_cache_rows is None:
+                    assert mm_mask is not None
+                    inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
+                else:
+                    inputs_embeds = _merge_mm_cache(
+                        mm_embeds, text_embeds.flatten(0, 1), mm_cache_rows.flatten()
+                    ).reshape_as(text_embeds)
                 input_ids = None
             return super().forward(
                 input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
