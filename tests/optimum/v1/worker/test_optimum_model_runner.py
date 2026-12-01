@@ -337,21 +337,35 @@ def test_load_model_skips_decoder_checks_on_the_ec_producer(model_runner, monkey
     assert not hasattr(model_runner, "available_blocks")
 
 
-def test_load_multimodal_model_checks_the_decoder_dtype(model_runner, monkeypatch):
+@pytest.fixture
+def multimodal_model_runner(model_runner, monkeypatch):
     language_model = SimpleNamespace(rbln_config=SimpleNamespace(dtype=torch.bfloat16))
 
     class MultimodalModel(MockModelWrapper, RBLNOptimumMultimodalMixin):
         def get_language_model(self):
             return language_model
 
-    model = MultimodalModel(max_num_seqs=model_runner.scheduler_config.max_num_seqs)
+    model = MultimodalModel(
+        max_num_seqs=model_runner.scheduler_config.max_num_seqs, dtype=torch.float32
+    )
     model.kv_block_adapter = SimpleNamespace(_estimated_num_blocks=lambda: NUM_BLOCKS)
-    model_runner.dtype = torch.bfloat16
     monkeypatch.setattr(runner_module, "get_optimum_model", lambda vllm_config: model)
+    return model_runner
 
-    model_runner.load_model()
 
-    assert model_runner.model is model
+def test_load_multimodal_model_accepts_matching_decoder_dtype(multimodal_model_runner):
+    multimodal_model_runner.dtype = torch.bfloat16
+
+    multimodal_model_runner.load_model()
+
+
+def test_load_multimodal_model_rejects_mismatched_decoder_dtype(
+    multimodal_model_runner,
+):
+    multimodal_model_runner.dtype = torch.float32
+
+    with pytest.raises(AssertionError, match="Internal dtype mismatch"):
+        multimodal_model_runner.load_model()
 
 
 def test_pool_hands_build_pooling_cursor_the_seq_lens_tensor(model_runner):
