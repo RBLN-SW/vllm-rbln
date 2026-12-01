@@ -581,9 +581,9 @@ def _drain(sched, *, token=0, max_steps=300, per_step=None):
     return steps
 
 
-# RBLNAsyncScheduler under speculative decoding, behind the engine's batch queue:
-# the real scheduler, a model of what the worker holds, and the workloads the
-# scheduler and the runner tests both put it through.
+# The RBLN scheduler behind the engine's step loop, sync or async, with or without
+# a drafter: the real scheduler, a model of what the worker holds, and the
+# workloads the scheduler and the runner tests both put it through.
 
 SIM_NUM_SPEC = 4
 SIM_BLOCK = 16
@@ -940,19 +940,20 @@ class EngineSim:
                     self.num_trimmed_outputs += len(delivered.get(req_id, ())) < len(
                         ran.sampled
                     )
-                if not self.is_async:
+                if not self.is_async and sched.num_spec_tokens:
                     # EngineCore.post_step(): only sync takes the drafts back.
                     drafted = [r for r, ran in frame.ran.items() if ran.sampled]
                     sched.update_draft_token_ids(runner.take_draft_token_ids(drafted))
                 if deferred is not None:
                     # The engine validates the drafts the runner holds against
                     # each grammar, then builds the bitmask.
-                    sched.update_draft_token_ids_in_output(
-                        runner.take_draft_token_ids(
-                            list(deferred.out.num_scheduled_tokens)
-                        ),
-                        deferred.out,
-                    )
+                    if sched.num_spec_tokens:
+                        sched.update_draft_token_ids_in_output(
+                            runner.take_draft_token_ids(
+                                list(deferred.out.num_scheduled_tokens)
+                            ),
+                            deferred.out,
+                        )
                     self._check_grammar_bitmask(deferred.out)
                 self._check_counters()
 
@@ -1031,7 +1032,7 @@ class EngineSim:
                     )
                 continue
             # A decode step: the window opens where the request would be had
-            # every draft still in flight been accepted, and is 1 + SIM_NUM_SPEC
+            # every draft still in flight been accepted, and is 1 + num_spec_tokens
             # tokens unless max_model_len cuts it. Under async a structured
             # request with nothing in flight decodes one token.
             num_scheduled = out.num_scheduled_tokens[req_id]
@@ -1045,7 +1046,7 @@ class EngineSim:
                 req.use_structured_output and not out.pending_structured_output_tokens
             )
             one_token = self.is_async and req.use_structured_output and not in_flight
-            full = 1 if one_token else 1 + SIM_NUM_SPEC
+            full = 1 if one_token else 1 + sched.num_spec_tokens
             window = min(full, max_model_len - 1 - starts[req_id])
             assert num_scheduled == window, (
                 f"{req_id}: decode step of {num_scheduled} tokens, expected {window}"
@@ -1120,12 +1121,12 @@ class EngineSim:
 def create_sim_scheduler(*, async_scheduling: bool, **config) -> RBLNScheduler:
     return create_rbln_scheduler(
         async_scheduling=async_scheduling,
-        num_speculative_tokens=SIM_NUM_SPEC,
         speculative_method="draft_model",
         max_num_seqs=SIM_MAX_SEQS,
         max_num_batched_tokens=SIM_CHUNK,
         block_size=SIM_BLOCK,
-        **{"num_blocks": 1000, **config},
+        # num_speculative_tokens=None runs without a drafter.
+        **{"num_blocks": 1000, "num_speculative_tokens": SIM_NUM_SPEC, **config},
     )
 
 
