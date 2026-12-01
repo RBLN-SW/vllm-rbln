@@ -133,7 +133,7 @@ class RBLNFlashAttentionBackend(AttentionBackend):
         axis = attention_block_axis(get_rbln_config().use_custom_kernel)
         if head_inner:
             assert axis == 0, "head-inner cache requires blocks-first attention"
-            return (num_blocks, 2, 1, block_size, num_kv_heads, head_size)
+            return (num_blocks, 2, block_size, num_kv_heads, head_size)
         shape.insert(axis, num_blocks)
         return tuple(shape)
 

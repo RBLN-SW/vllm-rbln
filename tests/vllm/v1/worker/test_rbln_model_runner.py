@@ -1720,9 +1720,9 @@ def _copy_groups(*groups):
 class TestProcessKvCacheCopyOps:
     def test_head_inner_prefix(self, monkeypatch):
         monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
-        cache = torch.arange(3 * 2 * 8 * 16 * 2).reshape(3, 2, 1, 8, 16, 2)
+        cache = torch.arange(3 * 2 * 8 * 16 * 2).reshape(3, 2, 8, 16, 2)
         expected = cache.clone()
-        expected[2, :, :, :3] = cache[1, :, :, :3]
+        expected[2, :, :3] = cache[1, :, :3]
         runner = _make_runner_stub(
             kv_caches=[cache],
             kv_cache_names=["l0"],

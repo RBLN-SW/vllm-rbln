@@ -130,7 +130,7 @@ class TestFlashAttentionBackendStatic:
             shape = RBLNFlashAttentionBackend.get_kv_cache_shape(
                 7, 1088, 16, 256, head_inner=True
             )
-        assert shape == (7, 2, 1, 1088, 16, 256)
+        assert shape == (7, 2, 1088, 16, 256)
 
     def test_supported_head_sizes(self):
         # Pins the supported set; a change here is a deliberate capability shift.

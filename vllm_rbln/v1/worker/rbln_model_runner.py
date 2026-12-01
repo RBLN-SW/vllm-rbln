@@ -3511,6 +3511,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         kv_cache_spec,
                         self.cache_config.cache_dtype,
                         kv_cache_stride_order,
+                        head_inner=layer_name in self.kv_cache_head_inner,
                     )
                     view_block_axis = inv_order.index(base_block_axis)
                     kv_cache_block_axes[layer_name] = view_block_axis
@@ -4453,7 +4454,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     layers[name] = shards
         if layers:
             logger.info(
-                "[head-inner] %d KV cache layer(s) use [NB, 2, 1, S, H, D], R=%d",
+                "[head-inner] %d KV cache layer(s) use [NB, 2, S, H, D], R=%d",
                 len(layers),
                 shards,
             )
@@ -4510,8 +4511,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         else slice(nt)
                     )
                     if layer_name in self.kv_cache_head_inner:
-                        dsts.append(kv_cache.select(axis, dst)[:, :, rows, :, :])
-                        srcs.append(kv_cache.select(axis, src)[:, :, rows, :, :])
+                        dsts.append(kv_cache.select(axis, dst)[:, rows, :, :])
+                        srcs.append(kv_cache.select(axis, src)[:, rows, :, :])
                         continue
                     dsts.append(kv_cache.select(axis, dst)[..., rows, :])
                     srcs.append(kv_cache.select(axis, src)[..., rows, :])
