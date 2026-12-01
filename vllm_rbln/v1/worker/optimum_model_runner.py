@@ -302,12 +302,17 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.available_blocks = torch.arange(
                 self.model.kv_block_adapter._estimated_num_blocks(), dtype=torch.int16
             )
-        assert self.is_ec_producer_only or self.model.dtype == self.dtype, (
-            "Internal dtype mismatch: "
-            f"runner dtype is {self.dtype!r}, but the compiled model dtype is "
-            f"{self.model.dtype!r}. model_config.dtype may not have been synchronized "
-            "during model conversion."
-        )
+        if not self.is_ec_producer_only:
+            compiled_dtype = (
+                self.model.get_language_model().rbln_config.dtype
+                if isinstance(self.model, RBLNOptimumMultimodalMixin)
+                else self.model.dtype
+            )
+            assert compiled_dtype == self.dtype, (
+                "Internal dtype mismatch: "
+                f"runner dtype is {self.dtype!r}, but the compiled runtime dtype is "
+                f"{compiled_dtype!r}. Check model_config.dtype synchronization."
+            )
         self.use_optimum_lora = getattr(self.model.model.rbln_config, "use_lora", None)
         self.sort_batch_by_length = self._should_sort_batch_by_length(self.model)
         if self.lora_config and not self.use_optimum_lora:
