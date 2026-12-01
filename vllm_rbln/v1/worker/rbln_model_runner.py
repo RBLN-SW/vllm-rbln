@@ -510,6 +510,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         # Cached outputs.
         self._draft_token_ids: list[list[int]] | torch.Tensor | None = None
+        # Under async scheduling the scheduler has no draft ids and schedules -1
+        # placeholders: each request's drafts from its last drafter run, which a
+        # decode batch that sat out a prefill reads back in a new row order.
+        self._draft_token_ids_by_req: dict[str, list[int]] = {}
 
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
@@ -659,6 +663,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.prompt_token_arrays.pop(req_id, None)
             self.num_accepted_tokens_by_req.pop(req_id, None)
             self.state_pos_by_req.pop(req_id, None)
+            self._draft_token_ids_by_req.pop(req_id, None)
 
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
             self.encoder_cache.pop(mm_hash, None)
@@ -761,6 +766,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         is_last_rank = get_pp_group().is_last_rank
         req_data = scheduler_output.scheduled_cached_reqs
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+        if self.use_async_spec_decode:
+            scheduled_spec_tokens = {
+                req_id: self._draft_token_ids_by_req[req_id][: len(placeholders)]
+                for req_id, placeholders in scheduled_spec_tokens.items()
+            }
 
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
@@ -830,6 +840,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 # It recomputes on the new blocks: no drafts of a past step to replay.
                 self.num_accepted_tokens_by_req.pop(req_id, None)
                 self.state_pos_by_req.pop(req_id, None)
+                self._draft_token_ids_by_req.pop(req_id, None)
 
             if req_index is None:
                 # The request is not in the persistent batch.
@@ -2416,6 +2427,16 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         if propose_drafts_after_bookkeeping:
             propose_draft_token_ids(valid_sampled_token_ids)
 
+        if self.use_async_spec_decode:
+            assert isinstance(self._draft_token_ids, torch.Tensor)
+            self._draft_token_ids_by_req.update(
+                zip(
+                    self.input_batch.req_ids,
+                    self._draft_token_ids.tolist(),
+                    strict=True,
+                )
+            )
+
         # Finalize the KV connector after the draft model runs. With spec decode,
         # this was deferred from the target model forward so the draft model can
         # also save its KV cache. Unlike finalize_kv_connector(), collect events
@@ -2487,6 +2508,16 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             # above, leaving _draft_token_ids unset, and the eagle placeholder
             # is zeros nobody should schedule.
             return None
+        if self.use_async_spec_decode:
+            # The engine asks after the next step's execute_model, for the drafts
+            # that step verifies; a request still in its prefill has none.
+            return DraftTokenIds(
+                req_ids,
+                [
+                    list(self._draft_token_ids_by_req.get(req_id, ()))
+                    for req_id in req_ids
+                ],
+            )
         draft_token_ids = (
             self._draft_token_ids.tolist()
             if isinstance(self._draft_token_ids, torch.Tensor)

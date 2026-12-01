@@ -805,3 +805,89 @@ class TestAsyncSpecDecodeTokens:
         assert runner.input_batch.num_tokens_no_spec[req_index] == (
             len(DEFAULT_PROMPT) + 2
         )
+
+
+class TestAsyncSpecDecodeDrafts:
+    @staticmethod
+    def _drafted(make_model_runner, monkeypatch):
+        """ "a" and "b" after a step that sampled one token each and drafted."""
+        runner = _async_spec_runner(make_model_runner, monkeypatch)
+        scheduler_output = schedule_new("a", "b")
+        runner._update_states(scheduler_output)
+        _sample_step(
+            runner,
+            monkeypatch,
+            scheduler_output,
+            [[7, -1, -1, -1], [9, -1, -1, -1]],
+            [[11, 12, 13], [21, 22, 23]],
+        )
+        return runner
+
+    def test_placeholders_take_each_request_own_drafts(
+        self, make_model_runner, monkeypatch
+    ):
+        # The scheduler has no draft ids under async scheduling and schedules -1s.
+        # A prefill step evicts the decode batch, which then comes back in another
+        # row order, and a window near max_model_len holds fewer than k drafts.
+        runner = self._drafted(make_model_runner, monkeypatch)
+        runner._update_states(make_scheduler_output(num_scheduled_tokens={}))
+
+        runner._update_states(
+            schedule_cached(
+                req_ids=["b", "a"],
+                num_computed_tokens=[3, 3],
+                num_output_tokens=[1, 1],
+                num_scheduled_tokens={"b": 3, "a": 4},
+                spec_decode_tokens={"b": [-1, -1], "a": [-1, -1, -1]},
+            )
+        )
+
+        batch = runner.input_batch
+        tail = len(DEFAULT_PROMPT) + 1
+        for req_id, drafts in (("b", [21, 22]), ("a", [11, 12, 13])):
+            row = batch.req_id_to_index[req_id]
+            assert batch.spec_token_ids[row] == drafts
+            assert (
+                batch.token_ids_cpu[row, tail : tail + len(drafts)].tolist() == drafts
+            )
+
+    def test_the_engine_is_handed_the_drafts_by_request(
+        self, make_model_runner, monkeypatch
+    ):
+        # Under async scheduling the engine asks only to validate a deferred
+        # step's drafts against a grammar, after that step's execute_model.
+        runner = self._drafted(make_model_runner, monkeypatch)
+        runner._update_states(make_scheduler_output(num_scheduled_tokens={}))
+        runner._update_states(
+            schedule_cached(
+                req_ids=["b", "a"], num_computed_tokens=[3, 3], num_output_tokens=[1, 1]
+            )
+        )
+
+        drafts = runner.take_draft_token_ids()
+
+        assert dict(zip(drafts.req_ids, drafts.draft_token_ids)) == {
+            "a": [11, 12, 13],
+            "b": [21, 22, 23],
+        }
+        assert drafts.req_ids == runner.input_batch.req_ids
+
+    def test_a_finished_request_drops_its_drafts(self, make_model_runner, monkeypatch):
+        runner = self._drafted(make_model_runner, monkeypatch)
+        runner._update_states(make_scheduler_output(finished_req_ids={"a"}))
+        assert list(runner._draft_token_ids_by_req) == ["b"]
+
+    def test_a_resumed_request_drops_its_drafts(self, make_model_runner, monkeypatch):
+        # Its prefill runs again and the last chunk drafts anew.
+        runner = self._drafted(make_model_runner, monkeypatch)
+        runner._update_states(make_scheduler_output(num_scheduled_tokens={}))
+        runner._update_states(
+            schedule_cached(
+                req_ids=["a"],
+                num_computed_tokens=[0],
+                num_output_tokens=[1],
+                new_block_ids=[([7],)],
+                resumed_req_ids={"a"},
+            )
+        )
+        assert list(runner._draft_token_ids_by_req) == ["b"]
