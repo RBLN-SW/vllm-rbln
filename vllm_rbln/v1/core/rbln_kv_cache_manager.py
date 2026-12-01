@@ -755,7 +755,11 @@ class RBLNKVCacheManager(KVCacheManager):
             mark_cached: Whether to assign a synthetic ``block_hash`` so the
                 upstream LRU preserves the block.
         """
-        num_computed_tokens = request.num_computed_tokens
+        # Async scheduling counts a step's tokens when it is scheduled; the
+        # placeholders are the part of that count whose output has not landed.
+        num_computed_tokens = (
+            request.num_computed_tokens - request.num_output_placeholders
+        )
         state = self._get_or_compute_sub_hashes(request)
         blocks = self.coordinator.get_blocks(request.request_id)
 
