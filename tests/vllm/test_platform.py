@@ -563,7 +563,9 @@ class TestRejectedConfigs:
 
         def spec(method, num_speculative_tokens):
             return SimpleNamespace(
-                method=method, num_speculative_tokens=num_speculative_tokens
+                method=method,
+                num_speculative_tokens=num_speculative_tokens,
+                use_gemma4_mtp=lambda: False,
             )
 
         reconfigure(glm5_next())
@@ -626,7 +628,7 @@ class TestRejectedConfigs:
                 config.cache_config.mamba_cache_mode = "align"
                 config.cache_config.prefix_cache_retention_interval = retention
                 config.speculative_config = SimpleNamespace(
-                    method="mtp", num_speculative_tokens=1
+                    method="mtp", num_speculative_tokens=1, use_gemma4_mtp=lambda: False
                 )
 
             return mutate
@@ -749,7 +751,9 @@ class TestRejectedConfigs:
             def mutate(config):
                 as_model(config)
                 config.speculative_config = SimpleNamespace(
-                    method=method, num_speculative_tokens=num_speculative_tokens
+                    method=method,
+                    num_speculative_tokens=num_speculative_tokens,
+                    use_gemma4_mtp=lambda: False,
                 )
 
             return mutate
@@ -874,7 +878,7 @@ class TestRejectedConfigs:
                 config.cache_config.mamba_cache_mode = "align"
                 config.cache_config.prefix_cache_retention_interval = retention
                 config.speculative_config = SimpleNamespace(
-                    method="mtp", num_speculative_tokens=1
+                    method="mtp", num_speculative_tokens=1, use_gemma4_mtp=lambda: False
                 )
 
             return mutate
@@ -1041,7 +1045,9 @@ class TestRejectedConfigs:
     ):
         def mutate(config):
             _prefill_chunk(64)(config)
-            config.speculative_config = SimpleNamespace(method="ngram")
+            config.speculative_config = SimpleNamespace(
+                method="ngram", use_gemma4_mtp=lambda: False
+            )
 
         reconfigure(mutate)
 
@@ -1114,6 +1120,7 @@ def _aux_draft_under_pp(
             draft_model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(eagle_config=eagle_config)
             ),
+            use_gemma4_mtp=lambda: False,
         )
 
     return mutate
@@ -1370,22 +1377,48 @@ class TestSchedulerOverrides:
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 
     def test_async_scheduling_is_refused_with_speculative_decoding(self, reconfigure):
-        """The async feedback carries one sampled token per step.
+        """Only the Gemma4 MTP drafter has run under async scheduling on RBLN.
 
-        _bookkeeping_sync asserts a single sampled column, which a rejection
-        sampler output of shape (batch, num_spec + 1) cannot satisfy. vLLM allows
-        async with eagle / ngram / draft_model, so without this the combination
-        reaches the runner and dies on that assert mid-decode.
+        vLLM allows async with eagle / ngram / draft_model, so without this the
+        combination reaches a runner that was never run with those drafters.
         """
 
         def mutate(config: VllmConfig) -> None:
             config.scheduler_config.async_scheduling = True
             # eagle is a method vLLM does allow async scheduling with.
-            config.speculative_config = SimpleNamespace(method="eagle")
+            config.speculative_config = SimpleNamespace(
+                method="eagle", use_gemma4_mtp=lambda: False
+            )
 
         config = reconfigure(mutate)
         assert config.scheduler_config.async_scheduling is False
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
+
+    def test_gemma4_mtp_keeps_async_scheduling_on_a_single_rank(self, reconfigure):
+        # One test, so that the refusals beside the kept case are not tests that
+        # would pass under a gate refusing every drafter.
+        def gemma4_mtp(*widen):
+            def mutate(config: VllmConfig) -> None:
+                config.scheduler_config.async_scheduling = True
+                config.model_config.hf_text_config.model_type = "gemma4_text"
+                config.speculative_config = SimpleNamespace(
+                    method="mtp",
+                    num_speculative_tokens=4,
+                    use_gemma4_mtp=lambda: True,
+                    disable_eagle_block_drop=False,
+                )
+                for ranks in widen:
+                    ranks(config)
+
+            return mutate
+
+        config = reconfigure(gemma4_mtp())
+        assert config.scheduler_config.async_scheduling is True
+        assert config.scheduler_config.scheduler_cls.endswith("RBLNAsyncScheduler")
+
+        for ranks in (_ranks(tensor_parallel_size=2), _ranks(data_parallel_size=2)):
+            config = reconfigure(gemma4_mtp(ranks))
+            assert config.scheduler_config.async_scheduling is False
 
     def test_async_scheduling_is_refused_under_pipeline_parallelism(self, reconfigure):
         """Under PP the scheduler stops shipping the sampled tokens.
@@ -1753,7 +1786,9 @@ class TestDflashTokenBudget:
 
     def _mutate(self, scheduled):
         def mutate(config: VllmConfig) -> None:
-            config.speculative_config = SimpleNamespace(method="dflash")
+            config.speculative_config = SimpleNamespace(
+                method="dflash", use_gemma4_mtp=lambda: False
+            )
             config.scheduler_config.max_num_scheduled_tokens = scheduled
 
         return mutate
@@ -1771,7 +1806,9 @@ class TestDflashTokenBudget:
 
     def test_only_dflash_is_gated(self, reconfigure, configured):
         def mutate(config: VllmConfig) -> None:
-            config.speculative_config = SimpleNamespace(method="eagle3")
+            config.speculative_config = SimpleNamespace(
+                method="eagle3", use_gemma4_mtp=lambda: False
+            )
             config.scheduler_config.max_num_scheduled_tokens = 8
 
         assert reconfigure(mutate).scheduler_config.max_num_scheduled_tokens == 8

@@ -710,13 +710,26 @@ def _wire(vllm_config: "VllmConfig") -> None:
         )
         scheduler_config.async_scheduling = False
 
-    # TODO(yskim): Support speculative decoding on RBLN under async scheduling.
-    if scheduler_config.async_scheduling and vllm_config.speculative_config is not None:
+    # TODO(yskim): Support other drafters and model parallelism under async
+    # scheduling.
+    spec = vllm_config.speculative_config
+    if (
+        scheduler_config.async_scheduling
+        and spec is not None
+        and not (
+            spec.use_gemma4_mtp()
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+        )
+    ):
         logger.warning(
-            "Disabling asynchronous scheduling: speculative decoding is "
-            "not supported on RBLN under async scheduling, because the "
-            "async path feeds one sampled token per step back into the "
-            "next. Running synchronously."
+            "Disabling asynchronous scheduling: with speculative decoding it "
+            "runs on RBLN only for the Gemma4 MTP drafter at tensor and data "
+            "parallel size 1 (got method %s, TP %d, DP %d). Running "
+            "synchronously.",
+            spec.method,
+            parallel_config.tensor_parallel_size,
+            parallel_config.data_parallel_size,
         )
         scheduler_config.async_scheduling = False
 
