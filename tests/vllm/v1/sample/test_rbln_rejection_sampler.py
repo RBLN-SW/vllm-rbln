@@ -777,3 +777,100 @@ def test_a_padded_step_writes_its_inputs_once(impl, monkeypatch):
         [7] + [PLACEHOLDER_TOKEN_ID] * 2,
         [2, 8, PLACEHOLDER_TOKEN_ID],
     ]
+
+
+########################### host-side graph inputs ###########################
+def test_host_temperature_fills_the_packed_layout_with_one_copy(impl, monkeypatch):
+    """With the host copy of the per-request temperature, a step with fewer
+    than B*K drafts expands it on the host: no eager device expand, padding
+    rows carry 1.0, and greedy rows (temperature 0) carry 1.0 too."""
+    metadata = make_sampling_metadata(
+        temperature=torch.tensor([0.5, GREEDY_TEMPERATURE, 2.0]),
+        all_greedy=False,
+        all_random=False,
+    )
+    temperature_cpu = torch.tensor([0.5, GREEDY_TEMPERATURE, 2.0, 7.0])  # a stale row
+    monkeypatch.setattr(
+        module, "torch_expand_kernel", Mock(side_effect=AssertionError("device expand"))
+    )
+    num_draft_tokens = [2, 0, 1]
+    logits = make_target_probs([3, 5, 2])
+    bonus_logits = make_target_probs([6, 7, 1])
+    output = impl.rejection_sample(
+        draft_token_ids=torch.tensor([3, 5, 2], dtype=torch.int32),
+        num_draft_tokens=num_draft_tokens,
+        max_spec_len=NUM_SPEC_TOKENS,
+        cu_num_draft_tokens=torch.tensor([2, 2, 3], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=logits,
+        bonus_token_ids=None,
+        sampling_metadata=metadata,
+        bonus_logits=bonus_logits,
+        temperature_cpu=temperature_cpu,
+    )
+    bufs = impl._graph_input_buffers[(3, VOCAB_SIZE, logits.dtype, logits.device)]
+    assert bufs["temperature"].tolist() == [0.5, 0.5, 2.0, 1.0, 1.0, 1.0]
+    assert bufs["bonus_temperature"].tolist() == [0.5, 1.0, 2.0]
+    assert output.shape == (3, NUM_SPEC_TOKENS + 1)
+
+
+def test_host_temperature_matches_the_device_expand(impl):
+    """Same graph inputs either way."""
+    temperature = torch.tensor([0.5, 1.5, 2.0])
+    kwargs = dict(
+        draft_token_ids=torch.tensor([3, 5, 2], dtype=torch.int32),
+        num_draft_tokens=[2, 0, 1],
+        max_spec_len=NUM_SPEC_TOKENS,
+        cu_num_draft_tokens=torch.tensor([2, 2, 3], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=make_target_probs([3, 5, 2]),
+        bonus_token_ids=None,
+        sampling_metadata=make_sampling_metadata(
+            temperature=temperature, all_greedy=False, all_random=True
+        ),
+        bonus_logits=make_target_probs([6, 7, 1]),
+    )
+    impl.rejection_sample(**kwargs)
+    bufs = impl._graph_input_buffers[(3, VOCAB_SIZE, torch.float32, DEVICE)]
+    device_way = (bufs["temperature"].clone(), bufs["bonus_temperature"].clone())
+    bufs["temperature"].zero_()
+    bufs["bonus_temperature"].zero_()
+    impl.rejection_sample(**kwargs, temperature_cpu=temperature)
+    assert torch.equal(bufs["temperature"], device_way[0])
+    assert torch.equal(bufs["bonus_temperature"], device_way[1])
+
+
+def test_a_padded_step_packs_the_drafts_with_one_write(impl, monkeypatch):
+    """With fewer than B*K drafts, the per-request draft layout is built on the
+    host and copied once: no per-request write into the graph's input."""
+    metadata = make_sampling_metadata(
+        temperature=None, all_greedy=True, all_random=False
+    )
+    logits = make_target_probs([3, 5, 2])
+    writes: list[torch.Tensor] = []
+    orig_setitem = torch.Tensor.__setitem__
+
+    def spy(self, index, value):
+        if self.shape == (3, NUM_SPEC_TOKENS) and self.dtype == torch.int32:
+            writes.append(self)
+        return orig_setitem(self, index, value)
+
+    monkeypatch.setattr(torch.Tensor, "__setitem__", spy)
+    output = impl.rejection_sample(
+        draft_token_ids=torch.tensor([3, 5, 2], dtype=torch.int32),
+        num_draft_tokens=[2, 0, 1],
+        max_spec_len=NUM_SPEC_TOKENS,
+        cu_num_draft_tokens=torch.tensor([2, 2, 3], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=logits,
+        bonus_token_ids=torch.tensor([[6], [7], [8]], dtype=torch.int64),
+        sampling_metadata=metadata,
+    )
+    assert writes == []
+    bufs = impl._graph_input_buffers[(3, VOCAB_SIZE, logits.dtype, logits.device)]
+    assert bufs["draft_per_batch"].tolist() == [
+        [3, 5],
+        [PLACEHOLDER_TOKEN_ID] * 2,
+        [2, PLACEHOLDER_TOKEN_ID],
+    ]
+    assert bufs["counts"].tolist() == [2, 0, 1]

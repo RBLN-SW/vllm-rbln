@@ -15,6 +15,7 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -198,6 +199,9 @@ class RBLNRejectionSampler(RejectionSampler):
             raw_target_logits, sampling_metadata, metadata
         )
 
+        extra = {}
+        if isinstance(self.impl, RBLNRejectionSamplerImpl) and input_batch is not None:
+            extra["temperature_cpu"] = input_batch.temperature_cpu_tensor
         output_token_ids = self.impl.rejection_sample(
             metadata.draft_token_ids,
             metadata.num_draft_tokens,
@@ -211,6 +215,7 @@ class RBLNRejectionSampler(RejectionSampler):
             synthetic_conditional_rates=self.synthetic_conditional_rates,
             bonus_logits=bonus_logits,
             penalty=penalty,
+            **extra,
         )
 
         logprobs_tensors = None
@@ -449,7 +454,12 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         synthetic_conditional_rates: torch.Tensor | None = None,
         bonus_logits: torch.Tensor | None = None,
         penalty: FusedPenaltyPlan | None = None,
+        temperature_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`temperature_cpu` is the host copy of the per-request temperature
+        (`InputBatch.temperature_cpu_tensor`). With it, a step with fewer than
+        B*K drafts expands the per-token temperature on the host and fills the
+        graph's input with one copy; without it, eager device ops do that."""
         target_logits = self.apply_sampling_constraints(
             target_logits,
             cu_num_draft_tokens,
@@ -498,7 +508,8 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         # its acceptance count clips.
         N = num_tokens  # = sum(num_draft_tokens)
         padded_len = batch_size * max_spec_len
-        counts = torch.tensor(num_draft_tokens, dtype=torch.int32)
+        counts_np = np.asarray(num_draft_tokens, dtype=np.int32)
+        counts = torch.from_numpy(counts_np)
         reshaped_draft_token_ids = bufs["draft_token_ids"]
         draft_per_batch = bufs["draft_per_batch"]
         if padded_len == N:
@@ -519,15 +530,18 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
                 reshaped_target_logits[:N] = target_logits
 
             # One host-side scatter and one copy, not a device write per request.
-            per_batch = torch.full(
-                (batch_size, max_spec_len), PLACEHOLDER_TOKEN_ID, dtype=torch.int32
+            # Laid out from the counts alone, so the ids and the cumulative
+            # counts may live on either device.
+            ids = draft_token_ids
+            if ids.device.type != "cpu":
+                ids = ids.cpu()
+            per_batch = np.full(
+                (batch_size, max_spec_len), PLACEHOLDER_TOKEN_ID, dtype=np.int32
             )
-            rows = torch.repeat_interleave(torch.arange(batch_size), counts)
-            cols = torch.arange(N) - torch.repeat_interleave(
-                cu_num_draft_tokens - counts, counts
-            )
-            per_batch[rows, cols] = draft_token_ids.to(torch.int32)
-            draft_per_batch.copy_(per_batch)
+            rows = np.repeat(np.arange(batch_size), counts_np)
+            cols = np.arange(N) - np.repeat(np.cumsum(counts_np) - counts_np, counts_np)
+            per_batch[rows, cols] = ids.numpy()
+            draft_per_batch.copy_(torch.from_numpy(per_batch))
 
         if sampling_metadata.all_greedy:
             top_k, top_p = bufs["greedy_top_k"], None
@@ -555,16 +569,28 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         temperature = sampling_metadata.temperature
         if not sampling_metadata.all_greedy and temperature is not None:
             reshaped_temperature = bufs["temperature"]
-            if not sampling_metadata.all_random:
-                temperature = torch.where(
-                    temperature == GREEDY_TEMPERATURE,
-                    temperature.new_ones(()),
-                    temperature,
-                )
             if bonus_logits is not None:
                 bonus_temperature = bufs["bonus_temperature"]
-                bonus_temperature.copy_(temperature)
-            if padded_len == N:
+            if temperature_cpu is not None and temperature_cpu.shape[0] >= batch_size:
+                # Expand on the host and fill each graph input with one copy.
+                per_req = temperature_cpu[:batch_size].numpy().astype(
+                    np.float32, copy=True
+                )
+                per_req[per_req == GREEDY_TEMPERATURE] = 1.0
+                per_token = np.ones(padded_len, dtype=np.float32)
+                per_token[:N] = np.repeat(per_req, counts_np)
+                reshaped_temperature.copy_(torch.from_numpy(per_token).to(dtype))
+                if bonus_temperature is not None:
+                    bonus_temperature.copy_(torch.from_numpy(per_req).to(dtype))
+            elif padded_len == N:
+                if not sampling_metadata.all_random:
+                    temperature = torch.where(
+                        temperature == GREEDY_TEMPERATURE,
+                        temperature.new_ones(()),
+                        temperature,
+                    )
+                if bonus_temperature is not None:
+                    bonus_temperature.copy_(temperature)
                 # Full K drafts everywhere, so request r's draft c sits at
                 # r * K + c. The input must stay directly allocated: an
                 # `expand(...).reshape(-1)` view is rejected in `prepare_inputs`.
@@ -572,6 +598,14 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
                     temperature.unsqueeze(1)
                 )
             else:
+                if not sampling_metadata.all_random:
+                    temperature = torch.where(
+                        temperature == GREEDY_TEMPERATURE,
+                        temperature.new_ones(()),
+                        temperature,
+                    )
+                if bonus_temperature is not None:
+                    bonus_temperature.copy_(temperature)
                 reshaped_temperature.fill_(1)
                 reshaped_temperature[:N] = expand_batch_to_tokens(
                     temperature, cu_num_draft_tokens, num_tokens
