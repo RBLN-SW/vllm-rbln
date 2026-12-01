@@ -22,13 +22,16 @@ import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import ModelRunnerOutput, SamplerOutput
 from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
 from tests.vllm.v1.worker.utils import (
+    DEFAULT_PROMPT,
     block_table_matches_state,
     is_in_batch,
     make_scheduler_output,
+    make_speculative_config,
     schedule_cached,
     schedule_new,
 )
@@ -732,3 +735,73 @@ class TestSampleTokensOnDrafterOverflow:
         runner._update_states(schedule_new("a"))
         runner.is_strict_kv_producer = True
         assert runner.take_draft_token_ids() is None
+
+
+NUM_SPEC_TOKENS = 3
+
+
+def _async_spec_runner(make_model_runner, monkeypatch):
+    """A runner under async scheduling with a draft-model proposer.
+
+    Built on an ngram config for its token count and rejection sampler, then
+    switched to a method that drafts off hidden states, as Gemma4 MTP does. The
+    flag is set by hand, as the platform keeps async off for ngram.
+    """
+    _last_rank(monkeypatch)
+    runner = make_model_runner(
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": NUM_SPEC_TOKENS,
+            "prompt_lookup_max": 4,
+        }
+    )
+    monkeypatch.setattr(runner, "speculative_config", make_speculative_config("mtp"))
+    runner.use_async_scheduling = True
+    return runner
+
+
+def _sample_step(runner, monkeypatch, scheduler_output, sampled, drafts):
+    """Run sample_tokens for a step whose sampler and drafter return these."""
+    num_reqs = len(sampled)
+    runner.execute_model_state = mr.ExecuteModelState(
+        scheduler_output=scheduler_output,
+        logits=torch.zeros((num_reqs, 8)),
+        spec_decode_metadata=None,
+        spec_decode_common_attn_metadata=SimpleNamespace(max_seq_len=10),
+        hidden_states=torch.zeros((num_reqs, 4)),
+        sample_hidden_states=torch.zeros((num_reqs, 4)),
+        combined_hidden_states=None,
+    )
+    monkeypatch.setattr(
+        runner,
+        "_sample",
+        lambda logits, spec_decode_metadata: SamplerOutput(
+            sampled_token_ids=torch.tensor(sampled, dtype=torch.int32),
+            logprobs_tensors=None,
+        ),
+    )
+    monkeypatch.setattr(
+        runner, "propose_draft_token_ids", lambda *a, **kw: torch.tensor(drafts)
+    )
+    return runner.sample_tokens(grammar_output=None)
+
+
+class TestAsyncSpecDecodeTokens:
+    def test_a_step_returns_its_real_tokens(self, make_model_runner, monkeypatch):
+        # The sampler call returns with the tokens on the host, so the step parses
+        # them itself: no placeholder for the scheduler, no output to copy later.
+        runner = _async_spec_runner(make_model_runner, monkeypatch)
+        scheduler_output = schedule_new("a")
+        runner._update_states(scheduler_output)
+
+        output = _sample_step(
+            runner, monkeypatch, scheduler_output, [[7, 8, -1, -1]], [[11, 12, 13]]
+        )
+
+        assert isinstance(output, ModelRunnerOutput)
+        assert output.sampled_token_ids == [[7, 8]]
+        assert runner.requests["a"].output_token_ids == [7, 8]
+        req_index = runner.input_batch.req_id_to_index["a"]
+        assert runner.input_batch.num_tokens_no_spec[req_index] == (
+            len(DEFAULT_PROMPT) + 2
+        )

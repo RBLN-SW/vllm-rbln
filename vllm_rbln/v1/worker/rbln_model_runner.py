@@ -1933,7 +1933,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         invalid_req_indices: list[int] = []
         invalid_req_indices_set: set[int] = set()
 
-        if not self.use_async_scheduling:
+        sends_placeholders = (
+            self.use_async_scheduling and not self.use_async_spec_decode
+        )
+        if not sends_placeholders:
             # Get the valid generated tokens.
             max_gen_len = sampled_token_ids.shape[-1]
             if max_gen_len == 1:
@@ -1983,7 +1986,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
         for req_idx in range(num_sampled_tokens):
-            if self.use_async_scheduling:
+            if sends_placeholders:
                 sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
             else:
                 sampled_ids = valid_sampled_token_ids[req_idx]
@@ -2001,8 +2004,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             )
 
             self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
-            if self.use_async_scheduling:
-                # TODO: support spec decode with async scheduling
+            if sends_placeholders:
                 assert num_sampled_ids == 1
                 # Remember where the placeholder landed. num_tokens_no_spec moves on
                 # every step, so the position cannot be re-derived later.
@@ -2525,7 +2527,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 ec_connector_output=ec_connector_output,
             )
 
-        if not self.use_async_scheduling:
+        if not self.use_async_scheduling or self.use_async_spec_decode:
             return output
 
         async_output = AsyncRBLNModelRunnerOutput(
@@ -4062,6 +4064,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     def is_prefill(self, value: bool) -> None:
         # Sole write path for _is_prefill_step.
         self._is_prefill_step = value
+
+    @property
+    def use_async_spec_decode(self) -> bool:
+        # NOTE(RBLN): the sampler graph call returns with its tokens on the host,
+        # so with a drafter an async step resolves them itself, as a sync step
+        # does, and sends the scheduler no placeholders.
+        return self.use_async_scheduling and self.speculative_config is not None
 
     @property
     def is_intermediate_chunked_prefill(self) -> bool:
