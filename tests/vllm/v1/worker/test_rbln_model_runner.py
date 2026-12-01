@@ -82,6 +82,7 @@ from vllm_rbln.v1.worker.input_stager import InputStager
 from vllm_rbln.v1.worker.rbln_model_runner import (
     ExecuteModelState,
     RBLNModelRunner,
+    _compose_sampler_indices,
     _depad_sampler_output,
     _pad_rows,
     _pad_sampling_metadata,
@@ -2100,6 +2101,23 @@ class TestCalcSpecDecodeMetadata:
         assert md.target_logits_indices.tolist() == [0, 1, 2, 5, 6, 9]
         assert md.bonus_logits_indices.tolist() == [3, 4, 7, 8, 10]
         assert md.cu_num_draft_tokens.tolist() == [3, 3, 5, 5, 6]
+
+    def test_composed_indices_select_the_rows_the_gather_would_have(self):
+        md = self._runner()._calc_spec_decode_metadata(
+            np.array([3, 0, 2, 0, 1]), np.array([4, 104, 107, 207, 209])
+        )
+        composed = _compose_sampler_indices(md, md.logits_indices)
+        assert composed.target_logits_indices.tolist() == [0, 1, 2, 104, 105, 207]
+        assert composed.bonus_logits_indices.tolist() == [3, 103, 106, 206, 208]
+        assert torch.equal(composed.logits_indices, md.logits_indices)
+        logits = torch.arange(512).unsqueeze(1).float()
+        gathered = logits[md.logits_indices]
+        assert torch.equal(
+            logits[composed.target_logits_indices], gathered[md.target_logits_indices]
+        )
+        assert torch.equal(
+            logits[composed.bonus_logits_indices], gathered[md.bonus_logits_indices]
+        )
         assert md.cu_num_sampled_tokens.tolist() == [4, 5, 8, 9, 11]
         # With input_ids = arange, draft_token_ids == the docstring's
         # draft_token_indices (extracted at target_logits_indices + 1).
