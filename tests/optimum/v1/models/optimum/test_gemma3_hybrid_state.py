@@ -23,6 +23,7 @@ token position enabled) on every decode step. No hardware needed.
 import types
 
 import torch
+from optimum.rbln import RBLNGemma4VisionModelConfig
 
 from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
@@ -168,7 +169,9 @@ def test_gemma4_video_frames_and_image_reach_prefill_in_prompt_order():
             vision_config=types.SimpleNamespace(pooling_kernel_size=1),
         ),
         rbln_config=types.SimpleNamespace(
-            vision_tower=types.SimpleNamespace(max_soft_tokens=[4])
+            vision_tower=RBLNGemma4VisionModelConfig(
+                max_soft_tokens=[8, 4], pooling_kernel_size=1
+            )
         ),
         vocab_size=8,
         get_input_embeddings=lambda: torch.nn.Embedding.from_pretrained(

@@ -87,17 +87,16 @@ class RBLNOptimumGemma4ForConditionalGeneration(
             int(counts.sum()) for counts in frame_token_counts.split(frame_counts)
         ]
 
-        k2 = self.model.config.vision_config.pooling_kernel_size**2
-        max_soft_tokens = self.model.rbln_config.vision_tower.max_soft_tokens
+        patch_buckets = self.model.rbln_config.vision_tower.get_max_patches()
         num_patches = pixel_values.shape[1]
         bucket = min(
-            (tokens * k2 for tokens in max_soft_tokens if tokens * k2 >= num_patches),
+            (size for size in patch_buckets if size >= num_patches),
             default=None,
         )
         if bucket is None:
             raise ValueError(
                 f"Video frames require {num_patches} patches, but the largest "
-                f"compiled vision bucket only holds {max(max_soft_tokens) * k2}."
+                f"compiled vision bucket only holds {max(patch_buckets)}."
             )
         # Image-only artifacts can encode frames using a larger vision bucket.
         if pad := bucket - num_patches:
