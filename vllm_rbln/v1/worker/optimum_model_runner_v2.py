@@ -14,12 +14,19 @@
 
 import numpy as np
 import torch
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.worker.cpu.input_batch import BatchReqState
+from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
 from vllm.v1.worker.cpu.standalone_model_runner import sort_batch_req_ids
 from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.utils import get_uniform_decode_token_count
+
+from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
+    get_prefill_logits_indices,
+    prepare_pos_seq_lens,
+    prepare_prefill_inputs,
+)
 
 
 class RBLNOptimumModelRunnerV2:
@@ -43,6 +50,11 @@ class RBLNOptimumModelRunnerV2:
             max_num_batched_tokens=self.max_num_tokens,
             vocab_size=self.vocab_size,
             device=self.device,
+        )
+        self.input_buffers = InputBuffers(
+            max_num_reqs=self.max_num_reqs,
+            max_num_tokens=self.max_num_tokens,
+            device=device,
         )
 
     def _remove_request(self, req_id: str) -> bool:
@@ -163,4 +175,100 @@ class RBLNOptimumModelRunnerV2:
         )
         return batch_state, get_uniform_decode_token_count(
             num_reqs, num_toks, max_query_len, decode_graph_eligible
+        )
+
+    def prepare_inputs(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: BatchReqState,
+    ) -> InputBatch:
+        num_tokens = batch_req_state.num_tokens
+        assert num_tokens > 0
+        req_ids = batch_req_state.req_ids
+        num_reqs = len(req_ids)
+        if num_reqs != 1 or not batch_req_state.has_prefill:
+            raise NotImplementedError("Only single-request prefill is supported.")
+
+        is_padding = self.input_buffers.is_padding[:num_tokens]
+        if envs.VLLM_MOE_SKIP_PADDING:
+            is_padding.fill_(False)
+
+        num_scheduled_tokens = batch_req_state.num_scheduled_tokens
+        idx_mapping_np = batch_req_state.idx_mapping_np
+        idx_mapping = torch.from_numpy(idx_mapping_np)
+        expanded_idx_mapping = idx_mapping
+        expanded_local_pos = torch.zeros(
+            num_reqs, dtype=torch.int32, device=self.device
+        )
+
+        cu_num_logits = torch.arange(
+            num_reqs + 1, dtype=torch.int32, device=self.device
+        )
+        cu_num_logits_np = cu_num_logits.numpy()
+
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        query_start_loc_np = query_start_loc.numpy()
+        query_start_loc_np[0] = 0
+        np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
+
+        # The +empty wheel omits upstream's compiled CPU batch builders.
+        req_state_idx = int(idx_mapping_np[0])
+        num_computed = int(self.req_states.num_computed_tokens_np[req_state_idx])
+        prefill_len = int(batch_req_state.prefill_len_np[0])
+        seq_len = num_computed + num_tokens
+        prepare_prefill_inputs(
+            self.input_buffers.input_ids[:num_tokens],
+            self.req_states.next_prefill_tokens[0, req_state_idx],
+            self.req_states.all_token_ids[req_state_idx],
+            num_computed,
+            seq_len,
+            prefill_len,
+        )
+
+        seq_lens = self.input_buffers.seq_lens[:num_reqs]
+        prepare_pos_seq_lens(
+            num_computed, seq_len, self.input_buffers.positions[:num_tokens], seq_lens
+        )
+        logits_indices = get_prefill_logits_indices(query_start_loc)
+
+        num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+        prompt_lens = None
+        if self.model_config.rswa_window is not None:
+            prompt_lens = self.req_states.prompt_len[idx_mapping]
+
+        return InputBatch(
+            req_ids=req_ids,
+            num_reqs=num_reqs,
+            num_reqs_after_padding=num_reqs,
+            idx_mapping=idx_mapping,
+            idx_mapping_np=idx_mapping_np,
+            expanded_idx_mapping=expanded_idx_mapping,
+            expanded_local_pos=expanded_local_pos,
+            num_scheduled_tokens=num_scheduled_tokens,
+            num_tokens=num_tokens,
+            num_tokens_after_padding=num_tokens,
+            query_start_loc=query_start_loc,
+            query_start_loc_np=query_start_loc_np,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens,
+            num_computed_tokens_np=num_computed_tokens_np,
+            prefill_len_np=batch_req_state.prefill_len_np,
+            num_computed_prefill_tokens_np=(
+                batch_req_state.num_computed_prefill_tokens_np
+            ),
+            is_prefilling_np=batch_req_state.is_prefilling_np,
+            has_prefill=batch_req_state.has_prefill,
+            prefill_runs_as_decode_np=batch_req_state.prefill_runs_as_decode_np,
+            decode_graph_eligible=batch_req_state.decode_graph_eligible,
+            max_seq_len_np=batch_req_state.max_seq_len_np,
+            input_ids=self.input_buffers.input_ids[:num_tokens],
+            positions=self.input_buffers.positions[:num_tokens],
+            is_padding=is_padding,
+            logits_indices=logits_indices,
+            cu_num_logits=cu_num_logits,
+            cu_num_logits_np=cu_num_logits_np,
+            has_structured_output_reqs=(
+                scheduler_output.has_structured_output_requests
+            ),
+            prompt_lens=prompt_lens,
         )

@@ -64,3 +64,41 @@ def test_gather_batch_req_state_orders_decode_by_length_when_required(
     ]
     assert uniform_decode_token_count == (1 if num_computed_long else None)
     assert runner.req_states.req_id_to_index == req_id_to_index
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "next_prefill_token"),
+    [([9, 8, 7, 6, 5], 5), ([9, 8, 7, 6], 0)],
+)
+def test_prepare_inputs_for_single_chunked_prefill(token_ids, next_prefill_token):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=64, get_vocab_size=lambda: 64, rswa_window=None
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+    )
+    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner.req_states.add_request("prompt", len(token_ids), token_ids, 2, 8)
+    req_index = runner.req_states.req_id_to_index["prompt"]
+    runner.req_states.next_prefill_tokens[0, req_index] = 63
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"prompt": 2}
+    scheduler_output.total_num_scheduled_tokens = 2
+    batch_req_state, _ = runner.gather_batch_req_state(
+        scheduler_output, dummy_run=False
+    )
+    assert batch_req_state is not None
+
+    input_batch = runner.prepare_inputs(scheduler_output, batch_req_state)
+
+    assert input_batch.req_ids == ["prompt"]
+    assert input_batch.idx_mapping.tolist() == [req_index]
+    assert input_batch.input_ids.tolist() == [7, 6]
+    assert input_batch.positions.tolist() == [2, 3]
+    assert input_batch.query_start_loc.tolist() == [0, 2]
+    assert input_batch.seq_lens.tolist() == [4]
+    assert input_batch.logits_indices.tolist() == [1]
+    assert (
+        runner.req_states.next_prefill_tokens[0, req_index].item() == next_prefill_token
+    )
