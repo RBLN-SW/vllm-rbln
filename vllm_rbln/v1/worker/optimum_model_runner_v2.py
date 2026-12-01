@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -30,7 +31,11 @@ from vllm.v1.worker.cpu.standalone_model_runner import (
 from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_rbln.model_executor.models.optimum_model_input import ModelInputForRBLN
+from vllm_rbln.logger import init_logger
+from vllm_rbln.model_executor.models.optimum_model_input import (
+    KVCacheCopyError,
+    ModelInputForRBLN,
+)
 from vllm_rbln.utils.optimum.block_size import get_attn_block_size
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
     GraphInputBuffers,
@@ -45,8 +50,11 @@ if TYPE_CHECKING:
 
     from vllm_rbln.model_executor.models.optimum.model_base import (
         RBLNOptimumDecoderMixin,
+        RBLNOptimumPrefixCacheMixin,
     )
     from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+
+logger = init_logger(__name__)
 
 
 class RBLNOptimumModelRunnerV2:
@@ -341,6 +349,36 @@ class RBLNOptimumModelRunnerV2:
             prompt_lens=prompt_lens,
         )
 
+    def _prepare_prefill_graph_inputs(
+        self,
+        scheduler_output: "RBLNSchedulerOutput",
+        input_batch: InputBatch,
+    ) -> ModelInputForRBLN:
+        req_id = input_batch.req_ids[0]
+        if self.block_tables is None:
+            block_table = scheduler_output.block_table_dict[req_id]
+        else:
+            req_index = int(input_batch.idx_mapping_np[0])
+            block_ids = self.block_tables.block_tables[0][req_index]
+            num_blocks = int(self.block_tables.num_blocks_np[0, req_index])
+            block_table = self.model_graph_input_buffers.block_tables[0]
+            torch.sub(block_ids[:num_blocks], 1, out=block_table[:num_blocks])
+            block_table[num_blocks:].zero_()
+
+        cache_slot_ids = self.request_cache_slot_ids[:1]
+        cache_slot_ids.fill_(scheduler_output.cache_slot_id_dict[req_id])
+        return ModelInputForRBLN(
+            input_tokens=input_batch.input_ids.unsqueeze(0),
+            input_positions=input_batch.positions.to(torch.int32).unsqueeze(0),
+            block_tables=block_table,
+            running_requests_ids=input_batch.req_ids,
+            padded_batch_size=1,
+            batch_rows=slice(0, 1),
+            is_prompt=True,
+            dummy_block=scheduler_output.dummy_block,
+            cache_slot_ids=cache_slot_ids,
+        )
+
     def _prepare_decode_graph_inputs(
         self,
         scheduler_output: "RBLNSchedulerOutput",
@@ -467,16 +505,46 @@ class RBLNOptimumModelRunnerV2:
             scheduler_output, dummy_run=False
         )
         assert batch_req_state is not None
-        if batch_req_state.has_prefill:
-            raise NotImplementedError("Optimum V2 prefill forward is not implemented.")
-
         input_batch = self.prepare_inputs(scheduler_output, batch_req_state)
-        model_input = self._prepare_decode_graph_inputs(
-            scheduler_output, batch_req_state
-        )
+        if batch_req_state.has_prefill:
+            model_input = self._prepare_prefill_graph_inputs(
+                scheduler_output, input_batch
+            )
+            cached_tokens = 0
+            if (
+                self.cache_config.enable_prefix_caching
+                and scheduler_output.cached_block_table
+            ):
+                cached_tokens = sum(scheduler_output.cached_length)
+                model = cast("RBLNOptimumPrefixCacheMixin", self.model)
+                try:
+                    model.copy_cached_kv_blocks(
+                        scheduler_output.cached_block_table,
+                        scheduler_output.cached_length,
+                        model_input.block_tables,
+                    )
+                except KVCacheCopyError:
+                    cached_tokens = 0
+                    logger.exception(
+                        "Copying prefix-cached KV failed for %s. "
+                        "Falling back to a full prefill.",
+                        model_input.running_requests_ids,
+                    )
+            if cached_tokens:
+                assert cached_tokens < input_batch.num_tokens
+                model_input = replace(
+                    model_input,
+                    input_tokens=model_input.input_tokens[:, cached_tokens:],
+                    input_positions=model_input.input_positions[:, cached_tokens:],
+                )
+        else:
+            model_input = self._prepare_decode_graph_inputs(
+                scheduler_output, batch_req_state
+            )
         hidden_states = self.model(model_input)
         assert isinstance(hidden_states, torch.Tensor)
-        hidden_states = hidden_states[model_input.batch_rows]
+        if not model_input.is_prompt:
+            hidden_states = hidden_states[model_input.batch_rows]
 
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,

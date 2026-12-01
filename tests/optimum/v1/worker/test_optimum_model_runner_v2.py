@@ -21,6 +21,7 @@ from vllm.config import CacheConfig
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 
 from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
 
@@ -107,6 +108,80 @@ def test_prepare_inputs_for_single_chunked_prefill(token_ids, next_prefill_token
     assert input_batch.logits_indices.tolist() == [1]
     assert (
         runner.req_states.next_prefill_tokens[0, req_index].item() == next_prefill_token
+    )
+
+
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "copy_error", "start"),
+    [(False, None, 0), (True, None, 16), (True, KVCacheCopyError("copy failed"), 0)],
+)
+def test_execute_model_prepares_prefill_graph_inputs(
+    enable_prefix_caching, copy_error, start
+):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=64, get_vocab_size=lambda: 64, rswa_window=None
+        ),
+        cache_config=CacheConfig(
+            block_size=16, enable_prefix_caching=enable_prefix_caching
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+        additional_config=OptimumRBLNConfig(attn_block_size=32),
+    )
+    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    hidden_states = torch.arange(20).view(20, 1)
+    runner.model = Mock(return_value=hidden_states)
+    runner.model.copy_cached_kv_blocks.side_effect = copy_error
+    output = RBLNSchedulerOutput.make_empty()
+    tokens = list(range(20))
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="prompt",
+            prompt_token_ids=tokens,
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=([2, 3],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=tokens,
+        )
+    ]
+    output.num_scheduled_tokens = {"prompt": 20}
+    output.total_num_scheduled_tokens = 20
+    output.cache_slot_id_dict = {"prompt": 1}
+    if enable_prefix_caching:
+        output.block_table_dict = {"prompt": torch.tensor([5, 0], dtype=torch.int16)}
+        output.cached_block_table = [7]
+        output.cached_length = [16]
+
+    assert runner.execute_model(output) is None
+
+    model_input = runner.model.call_args.args[0]
+    assert model_input.is_prompt
+    assert model_input.input_tokens.tolist() == [tokens[start:]]
+    assert model_input.input_positions.tolist() == [list(range(start, 20))]
+    assert model_input.input_positions.dtype == torch.int32
+    assert model_input.block_tables.tolist() == (
+        [5, 0] if enable_prefix_caching else [1, 2, 0, 0]
+    )
+    assert model_input.cache_slot_ids.tolist() == [1]
+    if enable_prefix_caching:
+        copy_call, forward_call = runner.model.mock_calls
+        assert copy_call[0] == "copy_cached_kv_blocks"
+        assert copy_call.args[:2] == ([7], [16])
+        assert copy_call.args[2] is model_input.block_tables
+        assert forward_call[0] == ""
+    else:
+        runner.model.copy_cached_kv_blocks.assert_not_called()
+
+    state = runner.execute_model_state
+    assert state is not None
+    assert state.hidden_states is hidden_states
+    assert state.input_batch.input_ids.tolist() == tokens
+    assert (
+        model_input.input_tokens.untyped_storage().data_ptr()
+        == state.input_batch.input_ids.untyped_storage().data_ptr()
     )
 
 

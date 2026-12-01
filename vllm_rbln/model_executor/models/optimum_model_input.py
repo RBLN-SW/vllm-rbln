@@ -17,6 +17,10 @@ import torch
 from vllm.multimodal.inputs import BatchedTensorInputs
 
 
+class KVCacheCopyError(RuntimeError):
+    """Prefix-cache copy failed and the destination needs a full prefill."""
+
+
 @dataclass(frozen=True)
 class ModelInputForRBLN:
     """Inputs of one optimum-rbln forward, laid out for the compiled graphs.
