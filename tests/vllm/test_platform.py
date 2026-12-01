@@ -1707,6 +1707,148 @@ class TestDeprecatedDeviceControlEnvVar:
         assert RblnPlatform.device_control_env_var not in os.environ
 
 
+class TestSwaRing:
+    """use_swa_ring gives every sliding layer one ring block per request, so
+    the block has to hold a window plus a verify step's drafts, nothing may
+    share it, and the window must not split it into kernel blocks."""
+
+    @pytest.fixture
+    def ring(self, monkeypatch):
+        """Run the hook on the serve configuration, mutated first: a Gemma4-like
+        window on the small model, its MTP drafter, prefix caching off."""
+        monkeypatch.setattr(
+            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
+        )
+        base = _build(
+            block_size=1088,
+            max_model_len=2048,
+            max_num_batched_tokens=1280,
+            enable_prefix_caching=False,
+            additional_config={"prefill_chunk_size": [1280]},
+        )
+
+        def run(mutate=None) -> VllmConfig:
+            config = copy.deepcopy(base)
+            config.additional_config = replace(
+                config.additional_config, use_swa_ring=True
+            )
+            config.model_config.hf_text_config.sliding_window = 1024
+            config.speculative_config = SimpleNamespace(
+                method="mtp", num_speculative_tokens=4, use_gemma4_mtp=lambda: True
+            )
+            if mutate is not None:
+                mutate(config)
+            RblnPlatform.check_and_update_config(config)
+            return config
+
+        return run
+
+    def test_the_serve_configuration_passes(self, ring):
+        config = ring()
+        assert config.additional_config.use_swa_ring
+        assert config.additional_config.prefill_chunk_size == [1280]
+
+    @staticmethod
+    def _block_size(size):
+        def mutate(config):
+            config.cache_config.block_size = size
+
+        return mutate
+
+    @staticmethod
+    def _speculative(method, use_gemma4_mtp):
+        def mutate(config):
+            config.speculative_config = SimpleNamespace(
+                method=method,
+                num_speculative_tokens=1,
+                use_gemma4_mtp=lambda: use_gemma4_mtp,
+            )
+
+        return mutate
+
+    @staticmethod
+    def _prefix_caching(config):
+        config.cache_config.enable_prefix_caching = True
+
+    @staticmethod
+    def _no_window(config):
+        config.model_config.hf_text_config.sliding_window = None
+
+    @staticmethod
+    def _kv_connector(config):
+        config.kv_transfer_config = SimpleNamespace(kv_connector="RblnNixlConnector")
+
+    @staticmethod
+    def _hybrid_manager_off(config):
+        config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    @staticmethod
+    def _fp8_kv_cache(config):
+        config.cache_config.cache_dtype = "fp8"
+
+    @pytest.mark.parametrize(
+        ("mutate", "message"),
+        [
+            # 1024 < 1024 + 4: a verify's rejected drafts would overwrite keys.
+            (_block_size(1024), "block_size >= sliding_window"),
+            (_block_size(1056), "multiple of 64"),
+            # 2048 holds 1024 twice, so the kernel would block the window.
+            (_block_size(2048), "the sliding window does not divide"),
+            (_prefix_caching, "--no-enable-prefix-caching"),
+            (_speculative("eagle", False), "Gemma4 MTP drafter only"),
+            (_speculative("mtp", False), "Gemma4 MTP drafter only"),
+            (_no_window, "sliding-window layers"),
+            (_kv_connector, "no KV connector"),
+            # Upstream promotes every sliding spec to full attention then.
+            (_hybrid_manager_off, "--disable-hybrid-kv-cache-manager"),
+            # The kernel keeps a ring on a bf16 / fp16 cache only.
+            (_fp8_kv_cache, "bf16 or fp16 KV cache"),
+        ],
+    )
+    def test_rejected(self, ring, mutate, message):
+        with pytest.raises(ValueError, match=message):
+            ring(mutate)
+
+    @pytest.mark.parametrize("num_speculative_tokens", [None, 8])
+    def test_the_drafts_widen_the_bound(self, ring, num_speculative_tokens):
+        # A 1024 block holds a 1020 window alone, not with eight drafts.
+        def mutate(config):
+            config.model_config.hf_text_config.sliding_window = 1020
+            config.cache_config.block_size = 1024
+            if num_speculative_tokens is None:
+                config.speculative_config = None
+            else:
+                config.speculative_config.num_speculative_tokens = (
+                    num_speculative_tokens
+                )
+
+        if num_speculative_tokens is None:
+            ring(mutate)
+            return
+        with pytest.raises(ValueError, match="block_size >= sliding_window"):
+            ring(mutate)
+
+    def test_needs_cr13(self, monkeypatch, ring):
+        def mutate(config):
+            monkeypatch.setattr(
+                platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
+            )
+            # Keep the step within the block, which every other NPU requires,
+            # so the ring rule is the one that fires.
+            config.scheduler_config.max_num_batched_tokens = 1088
+            config.additional_config = replace(
+                config.additional_config, prefill_chunk_size=[1088]
+            )
+
+        with pytest.raises(ValueError, match="REBEL CR13 only"):
+            ring(mutate)
+
+    def test_needs_device_tensors(self, monkeypatch, ring):
+        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
+        with pytest.raises(ValueError, match="device tensors"):
+            ring()
+
+
 class TestCustomKvCacheSpecs:
     @pytest.fixture(autouse=True)
     def restore_registry(self):

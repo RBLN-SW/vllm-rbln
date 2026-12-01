@@ -32,10 +32,15 @@ from vllm_rbln.patches import register_patch
 from vllm_rbln.patches.registry import MIN_PATCH_PRIORITY
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNSingleBlockSlidingWindowSpec,
+    RBLNSlidingWindowSpec,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention import MLAAttention
+
+    from vllm_rbln.config import RBLNConfig
 
 attention_original_forward = Attention.forward
 
@@ -182,7 +187,8 @@ def patched_attention_forward(
         "A sliding-window layer needs the RBLN spec for the kernel that "
         "shifts the window in place: one block per request, no reclaim, no "
         "prefix sharing. REBEL CR13 carries sliding_window_attention_v1, "
-        "which appends into several blocks and takes upstream's spec."
+        "which appends into several blocks and takes upstream's spec, or "
+        "keeps one block per request as a ring (use_swa_ring)."
     ),
 )
 def patched_get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
@@ -195,9 +201,13 @@ def patched_get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
             raise NotImplementedError(
                 "MLA is not supported with sliding window attention."
             )
-        spec_cls = (
-            SlidingWindowSpec if current_platform.is_cr13() else RBLNSlidingWindowSpec
-        )
+        rbln_config: RBLNConfig = vllm_config.additional_config
+        if not current_platform.is_cr13():
+            spec_cls = RBLNSlidingWindowSpec
+        elif rbln_config.use_swa_ring:
+            spec_cls = RBLNSingleBlockSlidingWindowSpec
+        else:
+            spec_cls = SlidingWindowSpec
         return spec_cls(
             block_size=block_size,
             num_kv_heads=self.num_kv_heads,
