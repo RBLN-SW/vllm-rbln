@@ -12,28 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import torch
-from vllm.logger import init_logger
+import torch.nn.functional as F
 from vllm.model_executor.models.gemma4_mm import (
-    Gemma4AudioInputs,
     Gemma4ImageInputs,
     Gemma4ImagePixelInputs,
     Gemma4VideoInputs,
 )
+from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 
-from .gemma3 import (
-    RBLNOptimumGemma3ForConditionalGeneration,
-)
-
-logger = init_logger(__name__)
+from .gemma3 import RBLNOptimumGemma3ForConditionalGeneration
 
 
 class RBLNOptimumGemma4ForConditionalGeneration(
     RBLNOptimumGemma3ForConditionalGeneration
 ):
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        if modality.startswith("video"):
+            return "<|video|>"
+        return super().get_placeholder_str(modality, i)
+
     def _image_token_id(self) -> int:
         # Gemma4Config names the image placeholder `image_token_id`
         # (Gemma3Config uses `image_token_index`, the base-class default).
         return self.model.config.image_token_id
+
+    def _multimodal_token_type_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        # The base implementation already marks image tokens as type 1.
+        token_type_ids = super()._multimodal_token_type_ids(input_ids)
+        video_token_id = self.model.config.video_token_id
+        token_type_ids[input_ids == video_token_id] = 2
+        return token_type_ids
+
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings | None = None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if is_multimodal is None:
+            is_multimodal = self._multimodal_token_type_ids(input_ids) != 0
+        return super().embed_input_ids(
+            input_ids, multimodal_embeddings, is_multimodal=is_multimodal
+        )
+
+    def _vision_token_counts(self, pixel_position_ids: torch.Tensor) -> torch.Tensor:
+        # The pooler averages each k**2 patch block into one soft token.
+        k2 = self.model.config.vision_config.pooling_kernel_size**2
+        valid_patches = (pixel_position_ids != -1).any(dim=-1).sum(dim=-1)
+        return valid_patches // k2
 
     def _process_image_input(
         self, image_input: Gemma4ImageInputs
@@ -41,36 +69,62 @@ class RBLNOptimumGemma4ForConditionalGeneration(
         assert image_input["type"] == "pixel_values"
         pixel_values = image_input["pixel_values"]
         pixel_position_ids = image_input["pixel_position_ids"]
-        # get_image_features returns one flat [total_soft_tokens, hidden] tensor
-        # (padding stripped by the pooler mask), so split it back per image as
-        # the base embed path and partial prefix-cache slicing expect.
-        # Upstream vLLM splits the same way:
-        # https://github.com/vllm-project/vllm/blob/v0.22.0/vllm/model_executor/models/gemma4_mm.py#L1348
         image_embeds = self.model.get_image_features(
             pixel_values=pixel_values, pixel_position_ids=pixel_position_ids
         )
-        # The pooler averages each k**2 patch block into one soft token, so
-        # soft_tokens(i) = non_padding_patches(i) // k**2 (padding is (-1, -1)).
-        k2 = self.model.config.vision_config.pooling_kernel_size**2
-        valid_patches = (~(pixel_position_ids == -1).all(dim=-1)).sum(dim=-1)
-        valid_lens = (valid_patches // k2).tolist()
-        return list(torch.split(image_embeds, valid_lens))
+        return list(
+            image_embeds.split(self._vision_token_counts(pixel_position_ids).tolist())
+        )
 
-    def _parse_and_validate_multimodal_inputs(
-        self, **kwargs: object
-    ) -> dict[str, Gemma4ImageInputs | Gemma4AudioInputs | Gemma4VideoInputs | None]:
-        mm_input_by_modality = {}
-        for input_key in list(kwargs):
-            if (
-                input_key in ("pixel_values", "image_embeds")
-                and "image" not in mm_input_by_modality
-            ):
-                mm_input_by_modality["image"] = self._parse_and_validate_image_input(
-                    **kwargs
+    def _process_video_input(
+        self, video_input: Gemma4VideoInputs
+    ) -> list[torch.Tensor]:
+        pixel_values = video_input["pixel_values_videos"]
+        pixel_position_ids = video_input["pixel_position_ids_videos"]
+        frame_counts = video_input["video_frame_counts"].tolist()
+        frame_token_counts = self._vision_token_counts(pixel_position_ids)
+        video_token_counts = [
+            int(counts.sum()) for counts in frame_token_counts.split(frame_counts)
+        ]
+
+        patch_buckets = self.model.rbln_config.vision_tower.get_max_patches()
+        num_patches = pixel_values.shape[1]
+        bucket = min(
+            (size for size in patch_buckets if size >= num_patches),
+            default=None,
+        )
+        if bucket is None:
+            raise ValueError(
+                f"Video frames require {num_patches} patches, but the largest "
+                f"compiled vision bucket only holds {max(patch_buckets)}."
+            )
+        # Image-only artifacts can encode frames using a larger vision bucket.
+        if pad := bucket - num_patches:
+            pixel_values = F.pad(pixel_values, (0, 0, 0, pad))
+            pixel_position_ids = F.pad(pixel_position_ids, (0, 0, 0, pad), value=-1)
+        video_embeds = self.model.get_image_features(
+            pixel_values=pixel_values, pixel_position_ids=pixel_position_ids
+        )
+        return list(video_embeds.split(video_token_counts))
+
+    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
+        image_input = self._parse_and_validate_image_input(**kwargs)
+        embeddings: list[torch.Tensor] = []
+        for input_key, value in kwargs.items():
+            if input_key == "pixel_values" and image_input is not None:
+                embeddings.extend(self._process_image_input(image_input))
+            elif input_key == "pixel_values_videos" and value is not None:
+                if self.model.config.video_token_id is None:
+                    raise ValueError(
+                        "Gemma4 video inputs require a configured video_token_id."
+                    )
+                video_input = Gemma4VideoInputs(
+                    pixel_values_videos=value,
+                    pixel_position_ids_videos=kwargs.get("pixel_position_ids_videos"),
+                    video_frame_counts=kwargs.get("video_frame_counts"),
                 )
-            # NOTE: Other multimodal types (audio, video) will be implemented later.
-
-        return mm_input_by_modality
+                embeddings.extend(self._process_video_input(video_input))
+        return embeddings
 
     def _parse_and_validate_image_input(
         self, **kwargs: object
