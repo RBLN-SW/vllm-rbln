@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import random
+import time
 import zlib
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
@@ -58,7 +59,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.kv_cache_interface import (
@@ -502,10 +503,13 @@ def make_request(
     prompt_embeds: torch.Tensor | None = None,
     eos_token_id: int | None = None,
     priority: int = 0,
+    structured_outputs: StructuredOutputsParams | None = None,
 ) -> Request:
     _ensure_none_hash()
     sampling_params = SamplingParams(
-        max_tokens=max_tokens, prompt_logprobs=prompt_logprobs
+        max_tokens=max_tokens,
+        prompt_logprobs=prompt_logprobs,
+        structured_outputs=structured_outputs,
     )
     if eos_token_id is not None:
         sampling_params.update_from_generation_config({}, eos_token_id)
@@ -585,6 +589,10 @@ SIM_NUM_SPEC = 4
 SIM_BLOCK = 16
 SIM_CHUNK = 32
 SIM_MAX_SEQS = 4
+# The grammar of every structured request, and the one token such a request
+# generates and drafts: "a" in opt-125m's vocabulary.
+SIM_GRAMMAR = "a*"
+SIM_GRAMMAR_TOKEN = 102
 
 # (request id, tokens generated so far, drafts scheduled) -> drafts accepted
 Accept = Callable[[str, int, int], int]
@@ -615,10 +623,8 @@ ACCEPTS = [
 ]
 
 
-def generated_token(req_id: str, index: int, eos_at: int | None = None) -> int:
+def generated_token(req_id: str, index: int) -> int:
     """The ``index``-th token ``req_id`` generates, whichever step produces it."""
-    if index == eos_at:
-        return EOS_TOKEN_ID
     return 1000 + zlib.crc32(f"{req_id}:{index}".encode()) % 30000
 
 
@@ -634,6 +640,16 @@ class Arrival:
     max_tokens: int
     eos_at: int | None = None
     priority: int = 0
+    # Decodes under SIM_GRAMMAR.
+    structured: bool = False
+
+    def token(self, index: int) -> int:
+        """The ``index``-th token this request generates."""
+        if index == self.eos_at:
+            return EOS_TOKEN_ID
+        if self.structured:
+            return SIM_GRAMMAR_TOKEN
+        return generated_token(self.req_id, index)
 
     def expected(self, max_model_len: int) -> tuple[list[int], str]:
         """The stream and finish reason, from check_stop()'s rules alone."""
@@ -643,9 +659,7 @@ class Arrival:
         )
         if self.eos_at is not None and self.eos_at < num_tokens:
             num_tokens, reason = self.eos_at + 1, "stop"
-        return [
-            generated_token(self.req_id, i, self.eos_at) for i in range(num_tokens)
-        ], reason
+        return [self.token(i) for i in range(num_tokens)], reason
 
 
 @dataclass
@@ -709,9 +723,9 @@ class RunnerModel:
     scheduler's count, which under async assumes drafts still unverified.
     """
 
-    def __init__(self, accept: Accept, eos_at: dict[str, int | None]) -> None:
+    def __init__(self, accept: Accept, arrivals: dict[str, Arrival]) -> None:
         self.accept = accept
-        self.eos_at = eos_at
+        self.arrivals = arrivals
         self.held: dict[str, _Held] = {}
         # (block id, offset) -> mark of the token prefix whose KV the slot holds.
         self.slots: dict[tuple[int, int], int | None] = {}
@@ -779,8 +793,7 @@ class RunnerModel:
                 index = len(held.tokens) - held.prompt_len
                 accepted = self.accept(req_id, index, num_drafts)
                 sampled = [
-                    generated_token(req_id, index + i, self.eos_at[req_id])
-                    for i in range(accepted + 1)
+                    self.arrivals[req_id].token(index + i) for i in range(accepted + 1)
                 ]
                 for token in sampled:
                     held.append(token)
@@ -805,6 +818,13 @@ class RunnerModel:
         )
         return _Frame(out, runner_output, ran)
 
+    @staticmethod
+    def take_draft_token_ids(req_ids: list[str]) -> DraftTokenIds:
+        """Drafts for these requests, all of which SIM_GRAMMAR accepts."""
+        return DraftTokenIds(
+            req_ids, [[SIM_GRAMMAR_TOKEN] * SIM_NUM_SPEC for _ in req_ids]
+        )
+
 
 class EngineSim:
     """EngineCore's step loop around a scheduler and a RunnerModel.
@@ -814,10 +834,10 @@ class EngineSim:
     """
 
     def __init__(
-        self, sched: RBLNScheduler, accept: Accept, eos_at: dict[str, int | None]
+        self, sched: RBLNScheduler, accept: Accept, arrivals: dict[str, Arrival]
     ) -> None:
         self.sched = sched
-        self.runner = RunnerModel(accept, eos_at)
+        self.runner = RunnerModel(accept, arrivals)
         self.is_async = isinstance(sched, RBLNAsyncScheduler)
         self.queue: deque[_Frame] = deque()
         # KV-valid tokens per request as of the outputs delivered so far.
@@ -833,6 +853,9 @@ class EngineSim:
         self.num_short_windows = 0
         self.num_trimmed_outputs = 0
         self.num_prefill_steps = 0
+        # Decode steps of a structured request that the engine samples without
+        # waiting for the step before.
+        self.num_undeferred_structured_decodes = 0
         self.trace: list[str] = []
 
     def _in_flight(self, req_id: str) -> list[_Ran]:
@@ -855,26 +878,43 @@ class EngineSim:
         try:
             while step <= max(by_step) or sched.has_requests() or self.queue:
                 for arrival in by_step.get(step, ()):
-                    sched.add_request(
-                        make_request(
-                            arrival.req_id,
-                            list(arrival.prompt),
-                            SIM_BLOCK,
-                            max_tokens=arrival.max_tokens,
-                            eos_token_id=EOS_TOKEN_ID,
-                            priority=arrival.priority,
-                        )
+                    structured_outputs = None
+                    if arrival.structured:
+                        structured_outputs = StructuredOutputsParams(regex=SIM_GRAMMAR)
+                        # The input processor resolves the backend.
+                        structured_outputs._backend = "xgrammar"
+                    request = make_request(
+                        arrival.req_id,
+                        list(arrival.prompt),
+                        SIM_BLOCK,
+                        max_tokens=arrival.max_tokens,
+                        eos_token_id=EOS_TOKEN_ID,
+                        priority=arrival.priority,
+                        structured_outputs=structured_outputs,
                     )
+                    if request.structured_output_request is not None:
+                        # EngineCore.add_request() starts the compile; waiting
+                        # for it keeps the step the request is admitted at fixed.
+                        sched.structured_output_manager.grammar_init(request)
+                        while not request.structured_output_request.is_grammar_ready:
+                            time.sleep(0.001)
+                    sched.add_request(request)
                 step += 1
                 assert step < max_steps, "the run did not converge"
 
                 # EngineCore.step_with_batch_queue(), or step() at depth 1:
                 # schedule while the queue has room, else take the oldest output.
                 deliver = bool(self.queue)
+                deferred = None
                 if sched.has_requests():
                     frame = self._schedule()
                     self.queue.appendleft(frame)
                     self._check_counters()
+                    if frame.out.pending_structured_output_tokens:
+                        # Sampled once the step before is delivered, which the
+                        # engine then pops whatever the queue holds.
+                        assert len(self.queue) == depth, "nothing to pop before it"
+                        deferred = frame
                     deliver = len(self.queue) == depth or not (
                         frame.out.total_num_scheduled_tokens or sched.has_requests()
                     )
@@ -903,9 +943,17 @@ class EngineSim:
                 if not self.is_async:
                     # EngineCore.post_step(): only sync takes the drafts back.
                     drafted = [r for r, ran in frame.ran.items() if ran.sampled]
-                    sched.update_draft_token_ids(
-                        DraftTokenIds(drafted, [[7] * SIM_NUM_SPEC for _ in drafted])
+                    sched.update_draft_token_ids(runner.take_draft_token_ids(drafted))
+                if deferred is not None:
+                    # The engine validates the drafts the runner holds against
+                    # each grammar, then builds the bitmask.
+                    sched.update_draft_token_ids_in_output(
+                        runner.take_draft_token_ids(
+                            list(deferred.out.num_scheduled_tokens)
+                        ),
+                        deferred.out,
                     )
+                    self._check_grammar_bitmask(deferred.out)
                 self._check_counters()
 
             assert not sched.running and not runner.held
@@ -929,7 +977,10 @@ class EngineSim:
             f"schedule {dict(out.num_scheduled_tokens)} drafts "
             f"{ {r: len(d) for r, d in out.scheduled_spec_decode_tokens.items()} } "
             f"preempted {sorted(out.preempted_req_ids)}"
+            + (" deferred" if out.pending_structured_output_tokens else "")
         )
+        if not out.pending_structured_output_tokens:
+            self._check_grammar_bitmask(out)
 
         for req_id in out.preempted_req_ids:
             self.settled[req_id] = 0
@@ -981,22 +1032,27 @@ class EngineSim:
                 continue
             # A decode step: the window opens where the request would be had
             # every draft still in flight been accepted, and is 1 + SIM_NUM_SPEC
-            # tokens unless max_model_len cuts it.
+            # tokens unless max_model_len cuts it. Under async a structured
+            # request with nothing in flight decodes one token.
             num_scheduled = out.num_scheduled_tokens[req_id]
-            unseen_rejections = sum(
-                ran.drafts - ran.accepted for ran in self._in_flight(req_id)
-            )
+            in_flight = self._in_flight(req_id)
+            unseen_rejections = sum(ran.drafts - ran.accepted for ran in in_flight)
             assert starts[req_id] == held.kv_len + unseen_rejections, (
                 f"{req_id}: decode window opens at {starts[req_id]}, the runner is "
                 f"at {held.kv_len} with {unseen_rejections} rejections unseen"
             )
-            window = min(1 + SIM_NUM_SPEC, max_model_len - 1 - starts[req_id])
+            self.num_undeferred_structured_decodes += (
+                req.use_structured_output and not out.pending_structured_output_tokens
+            )
+            one_token = self.is_async and req.use_structured_output and not in_flight
+            full = 1 if one_token else 1 + SIM_NUM_SPEC
+            window = min(full, max_model_len - 1 - starts[req_id])
             assert num_scheduled == window, (
                 f"{req_id}: decode step of {num_scheduled} tokens, expected {window}"
             )
             num_drafts = len(out.scheduled_spec_decode_tokens.get(req_id, ()))
             assert num_drafts == num_scheduled - 1
-            self.num_short_windows += window < 1 + SIM_NUM_SPEC
+            self.num_short_windows += window < full
 
         frame = runner.execute(out)
         for req_id in out.num_scheduled_tokens:
@@ -1009,6 +1065,21 @@ class EngineSim:
                 window_end + sched.num_lookahead_tokens, max_model_len
             ), f"{req_id}: {len(block_ids)} blocks do not cover {window_end}"
         return frame
+
+    def _check_grammar_bitmask(self, out: RBLNSchedulerOutput) -> None:
+        """The bitmask the engine samples ``out`` with constrains every row of
+        a structured request: SIM_GRAMMAR accepts every draft the runner holds.
+        """
+        grammar_output = self.sched.get_grammar_bitmask(out)
+        if grammar_output is None:
+            return
+        rows = iter(grammar_output.grammar_bitmask)
+        for req_id in grammar_output.structured_output_request_ids:
+            num_rows = 1 + len(out.scheduled_spec_decode_tokens.get(req_id, ()))
+            for row in range(num_rows):
+                assert (next(rows) != -1).any(), (
+                    f"{req_id}: bitmask row {row} of {num_rows} allows every token"
+                )
 
     def _check_counters(self) -> None:
         for req in self.sched.requests.values():
@@ -1098,7 +1169,7 @@ PREEMPTION_WITH_AN_OUTPUT_IN_FLIGHT: Workload = (
 )
 
 
-def random_workload(seed: int) -> Workload:
+def random_workload(seed: int, *, structured: bool = False) -> Workload:
     rng = random.Random(seed)
     stems = [random_prompt(1000 * seed + i, 90) for i in range(2)]
     arrivals = [
@@ -1111,6 +1182,7 @@ def random_workload(seed: int) -> Workload:
             max_tokens=rng.randint(1, 50),
             eos_at=rng.choice([None, None, rng.randint(0, 30)]),
             priority=rng.randint(0, 2),
+            structured=structured and i % 2 == 0,
         )
         for i in range(rng.randint(3, 8))
     ]
