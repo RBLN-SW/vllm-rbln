@@ -101,8 +101,7 @@ class RBLNEagleProposer(EagleProposer):
         next_token_ids: torch.Tensor,
         token_indices_to_sample: torch.Tensor | None,
         common_attn_metadata: CommonAttentionMetadata,
-        mm_embed_inputs: tuple[list[tuple[int, int, torch.Tensor]], torch.Tensor]
-        | None = None,
+        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         target_mrope_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -786,13 +785,12 @@ class RBLNEagleProposer(EagleProposer):
         self,
         input_ids: torch.Tensor,
         is_prefill: bool,
-        mm_embed_inputs: tuple[list[tuple[int, int, torch.Tensor]], torch.Tensor]
-        | None = None,
+        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         if not (self.supports_mm_inputs and is_prefill):
             return {}
         if mm_embed_inputs is None:
-            rows: list[tuple[int, int, torch.Tensor]] = []
+            rows: list[torch.Tensor] = []
             mask = torch.zeros(*input_ids.shape, 1, dtype=self.dtype)
         else:
             rows, mask = mm_embed_inputs

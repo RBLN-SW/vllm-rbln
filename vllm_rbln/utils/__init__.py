@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from math import prod
 from typing import TYPE_CHECKING, NamedTuple, Union
 
@@ -37,12 +37,33 @@ def run_mm_encoder(
     inputs: list[torch.Tensor],
     num_embeddings: int,
     *,
+    device: torch.device | str,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
+    """Return valid embeddings on `device`.
+
+    The device is required so that a caller cannot fall back to a host copy by
+    omitting it; the compiled encoder's output lives on the model's device.
+    """
+    output_device = torch.device(device)
     embeds = encoder(*inputs)[:num_embeddings]
-    if dtype is None:
-        return embeds.cpu()
-    return embeds.to(device="cpu", dtype=dtype)
+    return embeds.to(device=output_device, dtype=dtype)
+
+
+def collect_mm_encoder_outputs(
+    outputs: Iterable[torch.Tensor], num_embeddings: int
+) -> torch.Tensor:
+    """Copy each frame before the encoder can reuse its output buffer."""
+    result = None
+    offset = 0
+    for embeds in outputs:
+        if result is None:
+            result = embeds.new_empty((num_embeddings, embeds.shape[-1]))
+        end = offset + embeds.shape[0]
+        result[offset:end].copy_(embeds)
+        offset = end
+    assert result is not None and offset == num_embeddings
+    return result
 
 
 class EncoderInput(NamedTuple):

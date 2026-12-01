@@ -374,20 +374,22 @@ class RBLNQwen3_5ForConditionalGeneration(
         grids = grid_thw.tolist()
         sizes = [math.prod(g) for g in grids]
         tokens = [h * w // self.visual.spatial_merge_size**2 for _, h, w in grids]
+        device = self.visual.device
         embeds = []
         with torch.inference_mode():
             # TODO: a video's temporal patches share h and w, so their position
             # embeddings and key mask could be built once per video.
-            for pixels, (_, h, w), n in zip(pixel_values.split(sizes), grids, tokens):
-                frames = [
+            for pixels, (t, h, w), n in zip(pixel_values.split(sizes), grids, tokens):
+                frames = (
                     rbln_utils.run_mm_encoder(
                         buffered_encoder.encoder,
                         self._encoder_inputs(buffered_encoder, frame, [1, h, w]),
                         n,
+                        device=device,
                     )
                     for frame in pixels.split(h * w)
-                ]
-                embeds.append(torch.cat(frames))
+                )
+                embeds.append(rbln_utils.collect_mm_encoder_outputs(frames, t * n))
         return tuple(embeds)
 
     def _process_image_input(self, image_input) -> tuple[torch.Tensor, ...]:

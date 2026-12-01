@@ -521,7 +521,9 @@ def test_construction_builds_the_hf_processor_of_every_budget(monkeypatch):
 
 
 def test_video_frames_are_regrouped_per_video(monkeypatch):
-    model = _bare_model()
+    model = _bare_model(
+        vision_tower=SimpleNamespace(config=SimpleNamespace(pooling_kernel_size=1))
+    )
     monkeypatch.setattr(
         model, "_encode_vision", lambda pixels, positions: pixels[:1].clone()
     )
@@ -530,7 +532,9 @@ def test_video_frames_are_regrouped_per_video(monkeypatch):
     videos = model._process_video_input(
         {
             "pixel_values_videos": frames,
-            "pixel_position_ids_videos": torch.zeros(5, 2, 2),
+            "pixel_position_ids_videos": torch.tensor([[0, 0], [-1, -1]]).expand(
+                5, -1, -1
+            ),
             "video_frame_counts": torch.tensor([2, 3]),
         }
     )

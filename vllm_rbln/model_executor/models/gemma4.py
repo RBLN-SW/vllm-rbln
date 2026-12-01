@@ -458,6 +458,7 @@ class RBLNGemma4ForConditionalGeneration(
             lambda *inputs: buffered_encoder.encoder(*inputs)[0],
             inputs,
             num_soft_tokens,
+            device=buffered_encoder.input_buffers.device,
         )
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
@@ -502,30 +503,39 @@ class RBLNGemma4ForConditionalGeneration(
     ) -> list[torch.Tensor]:
         pixel_values = image_input["pixel_values"]
         pixel_position_ids = image_input["pixel_position_ids"]
+        outputs = []
         with torch.inference_mode():
-            return [
-                self._encode_vision(pixel_values[i], pixel_position_ids[i])
-                for i in range(len(pixel_values))
-            ]
+            for pixels, positions in zip(pixel_values, pixel_position_ids, strict=True):
+                embeds = self._encode_vision(pixels, positions)
+                outputs.append(
+                    rbln_utils.collect_mm_encoder_outputs((embeds,), embeds.shape[0])
+                )
+        return outputs
 
     def _process_video_input(
         self, video_input: Gemma4VideoInputs
     ) -> list[torch.Tensor]:
         pixel_values = video_input["pixel_values_videos"]
         pixel_position_ids = video_input["pixel_position_ids_videos"]
-        with torch.inference_mode():
-            frames = [
-                self._encode_vision(pixel_values[i], pixel_position_ids[i])
-                for i in range(pixel_values.shape[0])
-            ]
         frame_counts = video_input["video_frame_counts"]
         if isinstance(frame_counts, torch.Tensor):
             frame_counts = frame_counts.tolist()
-        videos = []
-        for count in frame_counts:
-            videos.append(torch.cat(frames[:count]))
-            frames = frames[count:]
-        return videos
+        pool_area = self.vision_tower.config.pooling_kernel_size**2
+        with torch.inference_mode():
+            return [
+                rbln_utils.collect_mm_encoder_outputs(
+                    (
+                        self._encode_vision(frame, ids)
+                        for frame, ids in zip(pixels, positions, strict=True)
+                    ),
+                    int((positions >= 0).all(dim=-1).sum()) // pool_area,
+                )
+                for pixels, positions in zip(
+                    pixel_values.split(frame_counts),
+                    pixel_position_ids.split(frame_counts),
+                    strict=True,
+                )
+            ]
 
     def forward(
         self,

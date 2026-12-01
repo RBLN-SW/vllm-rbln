@@ -20,8 +20,10 @@ region is included in that sum. Drafter time stays in the E2E residual.
 Non-last PP ranks close their pass after the hand-off waits on compute.
 With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs
 completed on the calling thread during the model call.
-Multimodal encoder calls through their existing CPU output copy are reported
-per input shape as ENCODER. Input preparation is outside that interval.
+Multimodal encoder calls are reported per input shape as ENCODER. On RBLN
+the timer starts after the output stream's pending work is synchronized and
+ends after the encoder's completion event; the later copy into the cache
+buffer falls outside that interval, as does input preparation.
 """
 
 import contextlib
@@ -29,6 +31,7 @@ import functools
 import time
 
 import rebel
+import torch
 from vllm.sequence import IntermediateTensors
 from vllm.v1.utils import record_function_or_nullcontext
 
@@ -120,14 +123,22 @@ def load_model(self, *args, **kwargs):
 
 
 @functools.wraps(_run_mm_encoder)
-def run_mm_encoder(encoder, inputs, num_embeddings, *, dtype=None):
+def run_mm_encoder(encoder, inputs, num_embeddings, *, device, dtype=None):
     ctx = _ACTIVE_CTX
     if ctx is None or not ctx.in_pass:
-        return _run_mm_encoder(encoder, inputs, num_embeddings, dtype=dtype)
+        return _run_mm_encoder(
+            encoder, inputs, num_embeddings, device=device, dtype=dtype
+        )
+    output_device = torch.device(device)
+    if output_device.type == "rbln":
+        torch.rbln.current_stream(output_device).synchronize()
     start = time.perf_counter()
-    output = _run_mm_encoder(encoder, inputs, num_embeddings, dtype=dtype)
+    output = _run_mm_encoder(
+        encoder, inputs, num_embeddings, device=device, dtype=dtype
+    )
+    if output.device.type == "rbln":
+        torch.rbln.current_stream(output.device).record_event().synchronize()
     latency = time.perf_counter() - start
-    # The existing CPU copy completes the graph and transfer without a new barrier.
     shape = "x".join(map(str, inputs[0].shape))
     ctx.record_encoder(shape, latency)
     return output
@@ -244,8 +255,8 @@ def _register_patches() -> None:
         (
             "vllm_rbln.utils.run_mm_encoder",
             run_mm_encoder,
-            "The per-image CPU handoff is the existing blocking boundary for "
-            "encoder execution; the runner only sees a batch of completed outputs.",
+            "The helper is the per-image or per-segment boundary for encoder "
+            "execution; the runner only sees the assembled outputs.",
         ),
         (
             f"{_RUNNER}._determine_batch_execution_and_padding",

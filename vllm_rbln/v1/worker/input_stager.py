@@ -168,14 +168,22 @@ class InputStager:
 
     def stage_mm_embeds(
         self,
-        mm_rows: list[tuple[int, int, torch.Tensor]],
+        mm_embeds: list[torch.Tensor],
         mm_mask: torch.Tensor,
         hidden_size: int,
         layout: InputLayout,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pad a multimodal model's 0 / 1 mask [R, L, 1] to the layout as text
-        (mask 0), and copy each ``(request, first token, [N, H] rows)`` run of
-        vision embeddings into a [R, L, H] buffer in the mask's dtype."""
+        """Stage vision embeddings at the mask's nonzero positions.
+
+        Ordering contract with ``_gather_mm_embeddings``:
+        1. Concatenating ``mm_embeds`` gives one row per nonzero mask position.
+        2. Rows come in request order, then token order within a request.
+        3. Rows are placed by that order alone; the row-count assertion cannot
+           catch two equally sized items that were swapped.
+
+        The host mask [R, L, 1] excludes text and padding; the embedding
+        buffer [R, L, H] is reused across steps in the mask's dtype.
+        """
         key = (layout.shape, mm_mask.dtype, hidden_size)
         if (bufs := self._mm_embeds_buffers.get(key)) is None:
             bufs = (
@@ -193,12 +201,19 @@ class InputStager:
         embeds, mask = bufs
         mask.zero_()
         mask[: layout.num_reqs, : layout.query_len].copy_(mm_mask, non_blocking=True)
-        for req_index, start, rows in mm_rows:
-            assert req_index < layout.num_reqs
-            assert start + rows.shape[0] <= layout.query_len
-            embeds[req_index, start : start + rows.shape[0]].copy_(
-                rows, non_blocking=True
+        req_indices, token_indices = mm_mask.squeeze(-1).nonzero(as_tuple=True)
+        indices = (req_indices * layout.query_len_padded + token_indices).to(
+            embeds.device
+        )
+        offset = 0
+        for rows in mm_embeds:
+            rows = rows.to(device=embeds.device, dtype=embeds.dtype)
+            count = rows.shape[0]
+            embeds.view(-1, hidden_size).index_copy_(
+                0, indices[offset : offset + count], rows
             )
+            offset += count
+        assert offset == indices.numel()
         return bufs
 
     def _stage_token_indices(

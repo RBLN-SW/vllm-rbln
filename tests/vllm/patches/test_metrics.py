@@ -669,30 +669,111 @@ class TestMmEncoder:
 
         return encoder
 
+    @pytest.mark.parametrize("recording", [False, True])
+    def test_the_output_device_is_required(self, ctx, clock, monkeypatch, recording):
+        """Omitting the device fails at the call site rather than silently
+        taking the host-output path, for the helper and the wrapper alike."""
+        import vllm_rbln.utils as utils
+
+        monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
+        encoder = self._encoder(clock, latency=7 * MS)
+        if recording:
+            ctx.start_pass()
+        with pytest.raises(TypeError, match="device"):
+            pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)
+        with pytest.raises(TypeError, match="device"):
+            utils.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)
+        assert not ctx._encoder
+
     def test_a_call_is_a_sample_per_input_shape_only_while_recording(
         self, ctx, clock, monkeypatch
     ):
         monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
         encoder = self._encoder(clock, latency=7 * MS)
 
-        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)  # warm-up
+        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1, device="cpu")  # warm-up
         ctx.start_pass()
-        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)
+        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1, device="cpu")
         ctx.end_pass()
         ctx.start_pass()
-        pm.run_mm_encoder(encoder, [torch.zeros(8, 3)], 1)
+        pm.run_mm_encoder(encoder, [torch.zeros(8, 3)], 1, device="cpu")
         ctx.end_pass()
-        pm.run_mm_encoder(encoder, [torch.zeros(16, 3)], 1)
+        pm.run_mm_encoder(encoder, [torch.zeros(16, 3)], 1, device="cpu")
         monkeypatch.setattr(pm, "_ACTIVE_CTX", None)
-        pm.run_mm_encoder(encoder, [torch.zeros(32, 3)], 1)
+        pm.run_mm_encoder(encoder, [torch.zeros(32, 3)], 1, device="cpu")
 
         assert {k: m.latencies for k, m in ctx._encoder.items()} == {
             "4x3": [pytest.approx(7 * MS)],
             "8x3": [pytest.approx(7 * MS)],
         }
 
+    @pytest.mark.parametrize("recording", [False, True])
+    def test_rbln_latency_waits_for_encoder_completion(
+        self, ctx, clock, monkeypatch, recording
+    ):
+        monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
+        rbln_device = torch.device("rbln:1")
+        pixels = types.SimpleNamespace(device=rbln_device, shape=(4, 3))
+        output = types.SimpleNamespace(device=rbln_device)
+        waits = []
+
+        def wait_for_previous_work():
+            waits.append("before")
+            clock.advance(11 * MS)
+
+        def wait_for_encoder():
+            waits.append("after")
+            clock.advance(7 * MS)
+
+        stream = types.SimpleNamespace(
+            synchronize=wait_for_previous_work,
+            record_event=lambda: types.SimpleNamespace(synchronize=wait_for_encoder),
+        )
+
+        def current_stream(device):
+            assert device == rbln_device
+            return stream
+
+        def run_encoder(*args, **kwargs):
+            clock.advance(1 * MS)
+            return output
+
+        monkeypatch.setattr(torch.rbln, "current_stream", current_stream)
+        monkeypatch.setattr(pm, "_run_mm_encoder", run_encoder)
+        if recording:
+            ctx.start_pass()
+        assert pm.run_mm_encoder(None, [pixels], 2, device=rbln_device) is output
+
+        if recording:
+            assert waits == ["before", "after"]
+            assert ctx._encoder["4x3"].latencies == pytest.approx([8 * MS])
+        else:
+            assert waits == []
+            assert not ctx._encoder
+
+    @pytest.mark.parametrize("recording", [False, True])
+    @pytest.mark.parametrize("device", ["meta", torch.device("meta")])
+    @pytest.mark.parametrize("dtype", [None, torch.bfloat16])
+    def test_encoder_device_and_dtype_are_forwarded(
+        self, ctx, monkeypatch, recording, device, dtype
+    ):
+        monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
+        if recording:
+            ctx.start_pass()
+        pixels = torch.ones(4, 3)
+
+        output = pm.run_mm_encoder(
+            lambda pixels: pixels, [pixels], 2, device=device, dtype=dtype
+        )
+
+        if recording:
+            ctx.end_pass()
+        assert output.device == torch.device("meta")
+        assert output.dtype == (pixels.dtype if dtype is None else dtype)
+        assert output.shape == (2, 3)
+
     @pytest.mark.parametrize("model_name", ["glm", "minimax"])
-    def test_model_handoff_records_each_image_through_its_existing_cpu_copy(
+    def test_model_handoff_records_each_image_with_requested_device(
         self, ctx, clock, monkeypatch, model_name
     ):
         import vllm_rbln.utils as utils
@@ -711,11 +792,12 @@ class TestMmEncoder:
         torch.nn.Module.__init__(model)
         model.mm_embeds_dtype = torch.bfloat16
         vision_model = types.SimpleNamespace(vision_segment_max_frames=None)
-        setattr(
-            model,
-            tower,
-            types.SimpleNamespace(spatial_merge_size=1, vision_model=vision_model),
-        )
+        vision_tower = torch.nn.Module()
+        vision_tower.register_parameter("anchor", torch.nn.Parameter(torch.zeros(1)))
+        vision_tower.device = next(vision_tower.parameters()).device
+        vision_tower.spatial_merge_size = 1
+        vision_tower.vision_model = vision_model
+        setattr(model, tower, vision_tower)
         # MiniMax-M3 also passes the modality.
         model._encoder_inputs = lambda encoder, pixels, grid, *modality: [pixels]
         events = []
@@ -728,17 +810,11 @@ class TestMmEncoder:
                 events.append("slice")
                 return PendingOutput(self.pixels[index])
 
-            def cpu(self):
-                events.append("cpu")
-                # Completion and transfer occur at the model's existing CPU copy.
-                clock.advance(30 * MS)
-                return self.pixels.clone()
-
             def to(self, *, device, dtype):
-                assert device == "cpu"
+                assert device == vision_tower.device
                 events.append("to")
                 clock.advance(35 * MS)
-                return self.pixels.to(dtype=dtype)
+                return self.pixels.to(device=device, dtype=dtype)
 
         def encoder(pixels):
             events.append("encoder")
@@ -776,7 +852,7 @@ class TestMmEncoder:
         encoder = self._encoder(clock, latency=7 * MS)
         ctx.start_pass()
         ctx.mark_phase(wm.Phase.PREFILL)
-        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)
+        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1, device="cpu")
         clock.advance(2 * MS)
         ctx.add_graph_time(2 * MS)
         ctx.end_pass()

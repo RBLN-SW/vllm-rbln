@@ -402,7 +402,7 @@ class TestPropose:
             token_indices_to_sample=torch.tensor([2], dtype=torch.int32),
             common_attn_metadata=make_cad([0, 3], [3]),
             mm_embed_inputs=(
-                [(0, 1, rows)],
+                [rows],
                 torch.tensor([[0], [1], [0]], dtype=proposer.dtype),
             ),
         )

@@ -15,6 +15,8 @@
 """Tests for the input staging buffers (input_stager.py): pad-and-copy into
 reused, key-cached buffers, compared on .cpu() (device from current_platform)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.platforms import current_platform
@@ -352,26 +354,39 @@ class TestHiddenStates:
 
 @pytest.mark.use_device
 class TestMultimodalEmbeddings:
-    def test_writes_only_the_image_runs_and_pads_the_mask_as_text(self):
+    @pytest.mark.parametrize(
+        "source_on_cpu", [True, False], ids=["cpu_source", "device_source"]
+    )
+    @pytest.mark.parametrize("source_dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("split_first", [False, True])
+    def test_scatters_embeddings_across_text_holes_and_padded_requests(
+        self, split_first, source_dtype, source_on_cpu
+    ):
         stager = _stager()
+        source_device = torch.device("cpu") if source_on_cpu else stager.device
         first = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4) + 1
         second = torch.full((1, 4), 7.0, dtype=torch.bfloat16)
-        mask = torch.tensor([[[0], [1], [1]], [[1], [0], [0]]], dtype=torch.bfloat16)
+        mask = torch.tensor([[[1], [0], [1]], [[1], [0], [0]]], dtype=torch.bfloat16)
+        sources = [first[:1], first[1:], second] if split_first else [first, second]
         staged, staged_mask = stager.stage_mm_embeds(
-            [(0, 1, first), (1, 0, second)], mask, 4, _layout()
+            [rows.to(device=source_device, dtype=source_dtype) for rows in sources],
+            mask,
+            4,
+            _layout(),
         )
         expected = torch.zeros(4, 8, 4, dtype=torch.bfloat16)
-        expected[0, 1:3] = first
+        expected[0, 0] = first[0]
+        expected[0, 2] = first[1]
         expected[1, 0] = second
         expected_mask = torch.zeros(4, 8, 1, dtype=torch.bfloat16)
         expected_mask[:2, :3] = mask
         torch.testing.assert_close(staged.cpu(), expected)
         torch.testing.assert_close(staged_mask.cpu(), expected_mask)
 
-        # A later step rewrites only its own runs; the mask hides the rest.
+        # A later step rewrites only its own positions; the mask hides the rest.
         third = torch.full((1, 4), 9.0, dtype=torch.bfloat16)
         next_embeds, next_mask = stager.stage_mm_embeds(
-            [(0, 0, third)],
+            [third.to(device=source_device, dtype=source_dtype)],
             torch.tensor([[[1], [0]]], dtype=torch.bfloat16),
             4,
             _layout(num_reqs=1, query_len=2),
@@ -383,6 +398,176 @@ class TestMultimodalEmbeddings:
         expected_mask.zero_()
         expected_mask[0, 0] = 1
         torch.testing.assert_close(next_mask.cpu(), expected_mask)
+
+        empty_embeds, empty_mask = stager.stage_mm_embeds(
+            [],
+            torch.zeros(1, 2, 1, dtype=torch.bfloat16),
+            4,
+            _layout(num_reqs=1, query_len=2),
+        )
+        assert empty_embeds is staged
+        torch.testing.assert_close(empty_embeds.cpu(), expected)
+        torch.testing.assert_close(empty_mask.cpu(), torch.zeros_like(expected_mask))
+
+
+@pytest.mark.use_device
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_stage_mm_embeds_has_no_d2h(dtype):
+    from rebel.core.torch_compile import rbln_backend
+
+    device = torch.device("rbln:0")
+    stager = InputStager(device)
+    layout = _layout(query_len=6)
+    mm_mask = torch.zeros(2, 6, 1, dtype=dtype)
+    mm_mask[0, 1:3] = 1
+    mm_mask[0, 5] = 1
+    mm_mask[1, 0] = 1
+    expected = torch.arange(4 * 64, dtype=torch.float32).reshape(4, 64).to(dtype)
+    lhs = torch.eye(4, dtype=dtype).to(device)
+    rhs = expected.to(device)
+    matmul = torch.compile(
+        torch.matmul,
+        backend=rbln_backend,
+        fullgraph=True,
+        dynamic=False,
+        options={"dtype": str(dtype).removeprefix("torch."), "use_static_output": True},
+    )
+    previous = None
+    for _ in range(2):
+        # Refresh the device output after correctness checks synchronize host data.
+        source = matmul(lhs, rhs)
+        with torch.rbln.explain(with_stack=True) as trace:
+            staged, mask = stager.stage_mm_embeds(
+                [source[:2], source[2:]], mm_mask, 64, layout
+            )
+            torch.rbln.synchronize(device)
+        residency = trace.dump()["runtime_residency"]
+        assert residency["available"], trace.report()
+        assert residency["real_host_sync_d2h"] == {"count": 0, "bytes": 0}, residency
+        with torch.rbln.explain(with_stack=True) as cpu_trace:
+            host_source = source.cpu()
+        assert cpu_trace.dump()["runtime_residency"]["real_host_sync_d2h"] == {
+            "count": 1,
+            "bytes": source.numel() * source.element_size(),
+        }
+        torch.testing.assert_close(host_source, expected, atol=0, rtol=0)
+        if previous is not None:
+            assert staged is previous
+        previous = staged
+        expected_staged = torch.zeros(4, 8, 64, dtype=dtype)
+        expected_staged[0, 1:3] = expected[:2]
+        expected_staged[0, 5] = expected[2]
+        expected_staged[1, 0] = expected[3]
+        torch.testing.assert_close(staged.cpu(), expected_staged, atol=0, rtol=0)
+        expected_mask = torch.zeros(4, 8, 1, dtype=dtype)
+        expected_mask[:2, :6] = mm_mask
+        torch.testing.assert_close(mask.cpu(), expected_mask, atol=0, rtol=0)
+
+
+@pytest.mark.use_device
+@pytest.mark.parametrize("model_name", ["gemma4", "glm5_next", "qwen3_5", "minimax_m3"])
+def test_multimodal_encoder_to_stager_has_no_d2h(model_name):
+    from rebel.core.torch_compile import rbln_backend
+
+    from vllm_rbln.model_executor.models.gemma4 import (
+        RBLNGemma4ForConditionalGeneration,
+    )
+    from vllm_rbln.model_executor.models.glm5_next import (
+        RBLNGlm5NextForConditionalGeneration,
+    )
+    from vllm_rbln.model_executor.models.minimax_m3 import (
+        RBLNMiniMaxM3SparseForConditionalGeneration,
+    )
+    from vllm_rbln.model_executor.models.qwen3_5 import (
+        RBLNQwen3_5ForConditionalGeneration,
+    )
+
+    # Exercise each model's tensor handoff using a real compiled static output.
+    model_class = {
+        "gemma4": RBLNGemma4ForConditionalGeneration,
+        "glm5_next": RBLNGlm5NextForConditionalGeneration,
+        "qwen3_5": RBLNQwen3_5ForConditionalGeneration,
+        "minimax_m3": RBLNMiniMaxM3SparseForConditionalGeneration,
+    }[model_name]
+    model = model_class.__new__(model_class)
+    torch.nn.Module.__init__(model)
+    device = torch.device("rbln:0")
+    dtype = torch.bfloat16
+    pixels = torch.arange(8 * 64, dtype=torch.float32).view(2, 4, 64)
+    weights = torch.eye(64, dtype=dtype, device=device)
+
+    def project(frame, weights):
+        return frame.to(weights.dtype) @ weights
+
+    compiled = torch.compile(
+        project,
+        backend=rbln_backend,
+        fullgraph=True,
+        dynamic=False,
+        options={"dtype": "bfloat16", "use_static_output": True},
+    )
+
+    def encoder(frame, *args):
+        return compiled(frame.view(4, 64), weights).view_as(frame)
+
+    input_buffers = SimpleNamespace(
+        device=device,
+        stage=lambda bucket, inputs, num_valid: [
+            tensor.to(device) for tensor in inputs
+        ],
+    )
+    object.__setattr__(
+        model,
+        "_mm_encoder",
+        SimpleNamespace(encoder=encoder, input_buffers=input_buffers),
+    )
+    model.mm_encoder_patch_buckets = [4]
+    model.mm_embeds_dtype = dtype
+    model.model_dtype = dtype
+    model.is_multimodal_pruning_enabled = False
+    model.visual = SimpleNamespace(device=device, spatial_merge_size=1)
+    model.vision_tower = torch.nn.Linear(1, 1, device=device)
+    model.vision_tower.config = SimpleNamespace(pooling_kernel_size=1)
+    model.vision_tower.spatial_merge_size = 1
+    model.vision_tower.vision_model = SimpleNamespace(vision_segment_max_frames=1)
+    model._encoder_inputs = lambda buffered, frame, *args: [frame.to(device)]
+
+    video = dict(
+        pixel_values_videos=pixels.flatten(0, 1),
+        video_grid_thw=torch.tensor([[2, 2, 2]]),
+    )
+    if model_name == "gemma4":
+        positions = torch.cartesian_prod(torch.arange(2), torch.arange(2))
+        video = dict(
+            pixel_values_videos=pixels,
+            pixel_position_ids_videos=positions.expand(2, -1, -1),
+            video_frame_counts=torch.tensor([2]),
+        )
+
+    stager = InputStager(device)
+    layout = InputLayout(1, 1, 8, 8)
+    mask = torch.ones(1, 8, 1, dtype=dtype)
+    with torch.inference_mode():
+        model.embed_multimodal(**video)
+        torch.rbln.synchronize(device)
+        with torch.rbln.explain(with_stack=True) as trace:
+            embeds = model.embed_multimodal(**video)
+            staged, _ = stager.stage_mm_embeds(embeds, mask, 64, layout)
+            torch.rbln.synchronize(device)
+
+        residency = trace.dump()["runtime_residency"]
+        assert residency["available"], trace.report()
+        d2h = residency["real_host_sync_d2h"]
+        print(f"{model_name}: D2H {d2h['count']} transfers, {d2h['bytes']} bytes")
+        assert d2h == {"count": 0, "bytes": 0}, trace.report()
+        assert len(embeds) == 1 and embeds[0].device == device
+        torch.testing.assert_close(staged.cpu(), pixels.view(1, 8, 64).to(dtype))
+
+        # Confirm that a host read of a fresh compiled output is observable.
+        source = encoder(pixels[0].to(device))
+        with torch.rbln.explain(with_stack=True) as cpu_trace:
+            source.cpu()
+        assert cpu_trace.dump()["runtime_residency"]["real_host_sync_d2h"]["count"] > 0
 
 
 @pytest.mark.use_device

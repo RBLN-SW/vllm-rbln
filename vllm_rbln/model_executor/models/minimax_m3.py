@@ -16,7 +16,7 @@ import importlib.util
 import inspect
 import math
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import islice
 from pathlib import Path
 from types import ModuleType
@@ -1427,22 +1427,26 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         frames = tower.vision_model.vision_segment_max_frames
         if frames is None:
             frames = t
-        merge = tower.spatial_merge_size
-        segments = []
-        for start in range(0, t, frames):
-            seg_t = min(frames, t - start)
-            seg_pixels = pixel_values[start * h * w : (start + seg_t) * h * w]
-            segments.append(
-                rbln_utils.run_mm_encoder(
+        tokens_per_frame = h * w // tower.spatial_merge_size**2
+        device = buffered_encoder.input_buffers.device
+
+        def segments() -> Iterator[torch.Tensor]:
+            for start in range(0, t, frames):
+                seg_t = min(frames, t - start)
+                seg_pixels = pixel_values[start * h * w : (start + seg_t) * h * w]
+                yield rbln_utils.run_mm_encoder(
                     buffered_encoder.encoder,
                     self._encoder_inputs(
                         buffered_encoder, seg_pixels, [seg_t, h, w], modality
                     ),
-                    seg_t * h * w // (merge * merge),
+                    seg_t * tokens_per_frame,
+                    device=device,
                     dtype=self.mm_embeds_dtype,
                 )
-            )
-        return segments[0] if len(segments) == 1 else torch.cat(segments)
+
+        # The collector copies each segment out before the next one reuses the
+        # compiled encoder's output buffer.
+        return rbln_utils.collect_mm_encoder_outputs(segments(), t * tokens_per_frame)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         outputs: list[torch.Tensor] = []
