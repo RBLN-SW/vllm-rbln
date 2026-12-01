@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
 from vllm_rbln.config import RBLNConfig
+from vllm_rbln.model_executor.layers.quantization import fp8
 from vllm_rbln.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 
 EXPERTS, HIDDEN, INTER, TOKENS, BLOCK = 2, 128, 128, 8, 128
@@ -137,10 +138,41 @@ def test_apply_refuses_an_interleaved_w13():
         _method(layer).apply(layer, x, routing)
 
 
-def test_apply_refuses_a_non_gated_expert():
-    layer = _layer(None)
-    layer.activation = MoEActivation.RELU2_NO_MUL
-    x = torch.randn(TOKENS, HIDDEN)
-    routing = torch.softmax(torch.randn(EXPERTS, TOKENS), dim=0)
-    with pytest.raises(NotImplementedError, match="gated experts only"):
-        _method(layer).apply(layer, x, routing)
+def test_apply_runs_a_non_gated_expert():
+    """relu2_no_mul (Nemotron-H): w13 and its block scale are up alone, and the
+    expert is relu(up)^2."""
+    layer = _layer(None, activation="relu2_no_mul")
+    layer.w13_weight = layer.w13_weight[:, :INTER]
+    layer.w13_weight_scale_inv = layer.w13_weight_scale_inv[:, : INTER // BLOCK]
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(TOKENS, HIDDEN, generator=g)
+    routing = torch.softmax(torch.randn(EXPERTS, TOKENS, generator=g), dim=0)
+    out = _method(layer).apply(layer, x, routing).float()
+
+    def deq(w, s):
+        return w.float() * s.repeat_interleave(BLOCK, 1).repeat_interleave(BLOCK, 2)
+
+    up_w = deq(layer.w13_weight, layer.w13_weight_scale_inv)
+    w2 = deq(layer.w2_weight, layer.w2_weight_scale_inv)
+    expected = torch.zeros(TOKENS, HIDDEN)
+    for e in range(EXPERTS):
+        up = x @ up_w[e].T
+        expected += (torch.relu(up) ** 2 @ w2[e].T) * routing[e, :, None]
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("shards", [2, 1])
+def test_create_weights_sizes_w13_by_its_shards(monkeypatch, shards):
+    """w13 and its block scale hold gate + up, or up alone when non-gated."""
+    monkeypatch.setattr(fp8, "get_tensor_model_parallel_world_size", lambda: 1)
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(w13_num_shards=shards)
+    _method(layer).create_weights(
+        layer, EXPERTS, HIDDEN, INTER, torch.bfloat16, weight_loader=None
+    )
+    assert layer.w13_weight.shape == (EXPERTS, shards * INTER, HIDDEN)
+    assert layer.w13_weight_scale_inv.shape == (
+        EXPERTS,
+        shards * INTER // BLOCK,
+        HIDDEN // BLOCK,
+    )
