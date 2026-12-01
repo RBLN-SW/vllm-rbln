@@ -23,9 +23,11 @@ from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 
 class RBLNOptimumModelRunnerV2:
-    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
+
         self.device = device
 
         self.vocab_size = self.model_config.get_vocab_size()
@@ -44,7 +46,10 @@ class RBLNOptimumModelRunnerV2:
         )
 
     def _remove_request(self, req_id: str) -> bool:
-        return self.req_states.remove_request(req_id) is not None
+        req_idx = self.req_states.remove_request(req_id)
+        if req_idx is None:  # noqa: SIM103
+            return False
+        return True
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         finished_req_ids = scheduler_output.finished_req_ids
@@ -57,18 +62,18 @@ class RBLNOptimumModelRunnerV2:
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+
+            # A reused request ID needs a fresh state for the new prefill tokens.
             self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
-            max_tokens = sampling_params.max_tokens if sampling_params else 1
-            assert max_tokens is not None
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
-                max_tokens=max_tokens,
+                max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
