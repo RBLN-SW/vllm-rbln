@@ -16,6 +16,22 @@ import numpy as np
 import torch
 
 
+class GraphInputBuffers:
+    def __init__(self, max_batch_size: int, num_blocks: int, device: torch.device):
+        self.input_tokens = torch.empty(
+            (max_batch_size, 1), dtype=torch.int64, device=device
+        )
+        self.input_positions = torch.empty(
+            (max_batch_size, 1), dtype=torch.int32, device=device
+        )
+        self.block_tables = torch.empty(
+            (max_batch_size, num_blocks), dtype=torch.int16, device=device
+        )
+        self.cache_slot_ids = torch.empty(
+            (max_batch_size, 1), dtype=torch.int16, device=device
+        )
+
+
 def prepare_prefill_inputs(
     input_ids: torch.Tensor,
     next_prefill_token: torch.Tensor,

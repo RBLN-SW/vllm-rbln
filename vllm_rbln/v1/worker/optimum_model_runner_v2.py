@@ -12,31 +12,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING, cast
+
 import numpy as np
 import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
-from vllm.v1.worker.cpu.standalone_model_runner import sort_batch_req_ids
+from vllm.v1.worker.cpu.standalone_model_runner import (
+    ExecuteModelState,
+    sort_batch_req_ids,
+)
 from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_rbln.model_executor.models.optimum_model_input import ModelInputForRBLN
+from vllm_rbln.utils.optimum.block_size import get_attn_block_size
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
+    GraphInputBuffers,
     get_logits_indices,
     prepare_decode_inputs,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
 )
 
+if TYPE_CHECKING:
+    from vllm.sequence import IntermediateTensors
+
+    from vllm_rbln.model_executor.models.optimum.model_base import (
+        RBLNOptimumDecoderMixin,
+    )
+    from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+
 
 class RBLNOptimumModelRunnerV2:
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
 
         self.device = device
+        self.model: torch.nn.Module
+        self.execute_model_state: ExecuteModelState | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
@@ -56,6 +78,30 @@ class RBLNOptimumModelRunnerV2:
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=device,
+        )
+        block_size = get_attn_block_size(vllm_config)
+        self.block_tables: CPUBlockTables | None = None
+        if self.cache_config.enable_prefix_caching:
+            # Match the width of the prefix cache manager's outer block table.
+            num_blocks = self.max_model_len // block_size
+            self.request_block_tables = torch.empty(
+                (self.max_num_reqs, num_blocks), dtype=torch.int16, device=device
+            )
+        else:
+            num_blocks = cdiv(self.max_model_len, block_size)
+            self.block_tables = CPUBlockTables(
+                block_sizes=[block_size],
+                max_num_reqs=self.max_num_reqs,
+                max_num_batched_tokens=self.max_num_tokens,
+                max_num_blocks_per_group=[num_blocks],
+                device=device,
+                slot_mapping_enabled=[False],
+            )
+        self.model_graph_input_buffers = GraphInputBuffers(
+            self.max_num_reqs, num_blocks, device
+        )
+        self.request_cache_slot_ids = torch.empty(
+            self.max_num_reqs, dtype=torch.int16, device=device
         )
 
     def _remove_request(self, req_id: str) -> bool:
@@ -88,13 +134,24 @@ class RBLNOptimumModelRunnerV2:
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
+            if self.block_tables is not None and new_req_data.block_ids:
+                req_index = self.req_states.req_id_to_index[req_id]
+                self.block_tables.append_block_ids(
+                    req_index, new_req_data.block_ids, overwrite=True
+                )
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
-        for req_id, num_computed_tokens in zip(reqs.req_ids, reqs.num_computed_tokens):
+        for req_id, num_computed_tokens, req_new_block_ids in zip(
+            reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids
+        ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            if self.block_tables is not None and req_new_block_ids:
+                self.block_tables.append_block_ids(
+                    req_index, req_new_block_ids, overwrite=False
+                )
 
         np.minimum(
             self.req_states.num_computed_tokens_np,
@@ -283,3 +340,148 @@ class RBLNOptimumModelRunnerV2:
             ),
             prompt_lens=prompt_lens,
         )
+
+    def _prepare_decode_graph_inputs(
+        self,
+        scheduler_output: "RBLNSchedulerOutput",
+        batch_req_state: BatchReqState,
+    ) -> ModelInputForRBLN:
+        """Write decode inputs in graph row order after gathering request state.
+
+        Consume the returned views before preparing the next decode batch.
+        """
+        req_ids = batch_req_state.req_ids
+        num_reqs = len(req_ids)
+        if batch_req_state.has_prefill or np.any(
+            batch_req_state.num_scheduled_tokens != 1
+        ):
+            raise ValueError("Expected a decode batch with one token per request.")
+
+        idx_mapping = torch.from_numpy(batch_req_state.idx_mapping_np)
+        if self.block_tables is None:
+            block_tables = self.request_block_tables[:num_reqs]
+            torch.stack(
+                [scheduler_output.block_table_dict[req_id] for req_id in req_ids],
+                out=block_tables,
+            )
+        else:
+            block_tables = self.block_tables.input_block_tables[0][:num_reqs]
+            torch.index_select(
+                self.block_tables.block_tables[0], 0, idx_mapping, out=block_tables
+            )
+            # Scheduler IDs include the null block. Graph IDs start at zero.
+            block_tables.sub_(1)
+            num_blocks_per_req = self.block_tables.num_blocks[0, idx_mapping]
+            block_indices = torch.arange(block_tables.shape[1], device=self.device)
+            block_tables.masked_fill_(
+                block_indices >= num_blocks_per_req.unsqueeze(1), 0
+            )
+
+        cache_slot_ids = self.request_cache_slot_ids[:num_reqs]
+        cache_slot_ids.numpy()[:] = [
+            scheduler_output.cache_slot_id_dict[req_id] for req_id in req_ids
+        ]
+        model = cast("RBLNOptimumDecoderMixin", self.model)
+        padded_batch_size, rows = model.decode_layout(cache_slot_ids, block_tables)
+        assert num_reqs <= padded_batch_size <= self.max_num_reqs
+        input_buffers = self.model_graph_input_buffers
+        assert block_tables.shape[1] == input_buffers.block_tables.shape[1]
+
+        input_tokens = input_buffers.input_tokens[:padded_batch_size]
+        input_positions = input_buffers.input_positions[:padded_batch_size]
+        padded_block_tables = input_buffers.block_tables[:padded_batch_size]
+        padded_cache_slot_ids = input_buffers.cache_slot_ids[:padded_batch_size]
+
+        pad_block = scheduler_output.dummy_block
+        if padded_batch_size > num_reqs:
+            if pad_block is None:
+                if (
+                    num_reqs != self.req_states.num_reqs
+                    or model.kv_block_adapter is None
+                ):
+                    raise ValueError(
+                        "Decode padding requires a scheduler scratch KV block."
+                    )
+                used_blocks = set(block_tables.flatten().tolist())
+                pad_block = next(
+                    (
+                        block_id
+                        for block_id in range(
+                            model.kv_block_adapter._estimated_num_blocks()
+                        )
+                        if block_id not in used_blocks
+                    ),
+                    None,
+                )
+                if pad_block is None:
+                    raise ValueError("No free KV block for decode padding.")
+
+            used_slots = set(cache_slot_ids.tolist())
+            pad_slot = next(
+                slot for slot in range(padded_batch_size) if slot not in used_slots
+            )
+            input_tokens.zero_()
+            input_positions.zero_()
+            padded_block_tables.fill_(pad_block)
+            padded_cache_slot_ids.fill_(pad_slot)
+
+        input_tokens[rows, 0] = self.req_states.last_sampled_tokens[idx_mapping, 0]
+        input_positions[rows, 0] = self.req_states.num_computed_tokens[idx_mapping]
+        padded_block_tables[rows] = block_tables.to(torch.int16)
+        padded_cache_slot_ids[rows, 0] = cache_slot_ids
+
+        return ModelInputForRBLN(
+            input_tokens=input_tokens,
+            input_positions=input_positions,
+            block_tables=padded_block_tables,
+            running_requests_ids=req_ids,
+            padded_batch_size=padded_batch_size,
+            batch_rows=rows,
+            dummy_block=scheduler_output.dummy_block,
+            cache_slot_ids=padded_cache_slot_ids,
+        )
+
+    @torch.inference_mode()
+    def execute_model(
+        self,
+        scheduler_output: "RBLNSchedulerOutput",
+        intermediate_tensors: "IntermediateTensors | None" = None,
+    ) -> ModelRunnerOutput | None:
+        if self.execute_model_state is not None:
+            raise RuntimeError(
+                "State error: sample_tokens() must be called "
+                "after execute_model() returns None."
+            )
+        if intermediate_tensors is not None:
+            raise NotImplementedError(
+                "Optimum V2 does not support pipeline parallelism."
+            )
+
+        self.finish_requests(scheduler_output)
+        self.add_requests(scheduler_output)
+        self.update_requests(scheduler_output)
+        if scheduler_output.total_num_scheduled_tokens == 0:
+            return EMPTY_MODEL_RUNNER_OUTPUT
+
+        batch_req_state, _ = self.gather_batch_req_state(
+            scheduler_output, dummy_run=False
+        )
+        assert batch_req_state is not None
+        if batch_req_state.has_prefill:
+            raise NotImplementedError("Optimum V2 prefill forward is not implemented.")
+
+        input_batch = self.prepare_inputs(scheduler_output, batch_req_state)
+        model_input = self._prepare_decode_graph_inputs(
+            scheduler_output, batch_req_state
+        )
+        hidden_states = self.model(model_input)
+        assert isinstance(hidden_states, torch.Tensor)
+        hidden_states = hidden_states[model_input.batch_rows]
+
+        self.execute_model_state = ExecuteModelState(
+            input_batch=input_batch,
+            hidden_states=hidden_states,
+            finished_req_ids=scheduler_output.finished_req_ids,
+            ec_connector_output=None,
+        )
+        return None
