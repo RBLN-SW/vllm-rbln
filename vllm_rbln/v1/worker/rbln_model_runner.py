@@ -2210,7 +2210,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     self.input_stager.stage_mm_embeds(
                         model_kwargs["mm_embeds"],
                         model_kwargs["mm_mask"],
-                        self.model_config.get_hidden_size(),
+                        cast(SupportsRBLNMultiModal, self.model).get_mm_embeds_size(
+                            self.model_config
+                        ),
                         input_layout,
                     )
                 )
@@ -3126,7 +3128,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         mm_embeds, mm_mask = self.input_stager.stage_mm_embeds(
             [],
             torch.zeros(layout.num_reqs, layout.query_len, 1, dtype=self.dtype),
-            self.model_config.get_hidden_size(),
+            cast(SupportsRBLNMultiModal, self.model).get_mm_embeds_size(
+                self.model_config
+            ),
             layout,
         )
         return {"mm_embeds": mm_embeds, "mm_mask": mm_mask}

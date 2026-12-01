@@ -58,6 +58,7 @@ from . import (
     qwen2_moe,
     qwen3_moe,
     qwen3_next,
+    qwen3_vl,
     rotary_embedding,
     sampler,
     speculative_config,

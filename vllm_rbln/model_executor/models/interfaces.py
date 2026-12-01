@@ -22,7 +22,7 @@ from typing_extensions import TypeIs
 from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
 
 
 @runtime_checkable
@@ -45,6 +45,11 @@ class SupportsRBLNMultiModal(Protocol):
     merges_mm_embeds_in_graph: ClassVar[Literal[True]] = True
     mm_encoder_patch_buckets: list[int]
     """Resolved, sorted, unique patch counts used by encoder warmup."""
+
+    def get_mm_embeds_size(self, model_config: "ModelConfig") -> int:
+        """The width ``H`` of an encoder output row: the language model's hidden
+        size, unless a row carries more (Qwen3-VL's deepstack levels)."""
+        return model_config.get_hidden_size()
 
     def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
         """Compile the multimodal encoder with the runner's compile wrapper. A

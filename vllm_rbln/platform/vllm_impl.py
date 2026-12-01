@@ -250,14 +250,15 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "the RBLN GatedDeltaNet layer, whose weight regrouping and platform "
             "rules cover the dense Qwen3.5 models only."
         )
-    if (
-        model_config.uses_mrope
-        and getattr(text_config, "model_type", None) != "qwen3_5_text"
+    if model_config.uses_mrope and getattr(text_config, "model_type", None) not in (
+        "qwen3_5_text",
+        "qwen3_vl_text",
     ):
-        # The RBLN M-RoPE forward has run on Qwen3.5 only.
+        # The RBLN M-RoPE forward has run on Qwen3.5 and Qwen3-VL only.
         raise ValueError(
-            "M-RoPE models other than Qwen3.5 (e.g. the Qwen2-VL family) are not "
-            "supported on the RBLN vLLM path yet. Use the optimum path."
+            "M-RoPE models other than Qwen3.5 and Qwen3-VL (e.g. the Qwen2-VL "
+            "family) are not supported on the RBLN vLLM path yet. Use the optimum "
+            "path."
         )
     if (
         getattr(text_config, "sparse_attention_config", None)
