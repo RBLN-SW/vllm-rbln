@@ -57,9 +57,13 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
     )
 
     assert vllm_config.speculative_config is None, (
-        "Speculative decoding is not supported on the optimum model path. "
+        "Speculative decoding is not supported on the optimum model impl. "
         "Set --model-impl vllm to use it."
     )
+    if vllm_config.cache_config.kv_sharing_fast_prefill:
+        raise ValueError(
+            "--kv-sharing-fast-prefill is not supported on the optimum model impl."
+        )
 
     # Everything below, and the sync at the end, reads additional_config as an
     # OptimumRBLNConfig. The sync also writes its derived fields back.
