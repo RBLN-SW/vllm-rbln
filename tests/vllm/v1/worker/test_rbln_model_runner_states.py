@@ -15,6 +15,7 @@
 # _update_states on a real runner: the block table, the CPU token buffers and the
 # pipeline-parallel branches, none of which a bare stub can reach.
 
+import zlib
 from collections.abc import Iterable
 from types import SimpleNamespace
 
@@ -26,15 +27,29 @@ from vllm.v1.outputs import ModelRunnerOutput, SamplerOutput
 from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
+from tests.vllm.v1.core.utils import (
+    ACCEPTS,
+    PREEMPTION_WITH_AN_OUTPUT_IN_FLIGHT,
+    PREFILLS_BETWEEN_DECODE_STEPS,
+    SIM_BLOCK,
+    SIM_NUM_SPEC,
+    UP_TO_MAX_MODEL_LEN,
+    EngineSim,
+    RunnerModel,
+    create_sim_scheduler,
+    random_workload,
+)
 from tests.vllm.v1.worker.utils import (
     DEFAULT_PROMPT,
     block_table_matches_state,
     is_in_batch,
+    make_kv_cache_config,
     make_scheduler_output,
     make_speculative_config,
     schedule_cached,
     schedule_new,
 )
+from vllm_rbln.v1.core.utils import step_is_prefill
 
 pytestmark = pytest.mark.use_device
 
@@ -740,7 +755,9 @@ class TestSampleTokensOnDrafterOverflow:
 NUM_SPEC_TOKENS = 3
 
 
-def _async_spec_runner(make_model_runner, monkeypatch):
+def _async_spec_runner(
+    make_model_runner, monkeypatch, num_spec_tokens=NUM_SPEC_TOKENS, **config
+):
     """A runner under async scheduling with a draft-model proposer.
 
     Built on an ngram config for its token count and rejection sampler, then
@@ -751,9 +768,10 @@ def _async_spec_runner(make_model_runner, monkeypatch):
     runner = make_model_runner(
         speculative_config={
             "method": "ngram",
-            "num_speculative_tokens": NUM_SPEC_TOKENS,
+            "num_speculative_tokens": num_spec_tokens,
             "prompt_lookup_max": 4,
-        }
+        },
+        **config,
     )
     monkeypatch.setattr(runner, "speculative_config", make_speculative_config("mtp"))
     runner.use_async_scheduling = True
@@ -1008,3 +1026,147 @@ class TestAsyncSpecDecodePosition:
                     spec_decode_tokens={"a": [-1, -1, -1]},
                 )
             )
+
+
+class _RunnerBehindTheScheduler(RunnerModel):
+    """The simulation's runner model with the real runner's host half beside it.
+
+    The model says where each step lands and what it draws. The real runner
+    gathers that step's inputs and resolves those tokens, and the scheduler is
+    fed the real runner's output.
+    """
+
+    def __init__(self, accept, arrivals, runner, monkeypatch) -> None:
+        super().__init__(accept, arrivals)
+        self.real = runner
+        self.monkeypatch = monkeypatch
+        # What the stand-in drafter last proposed for each request.
+        self.drafted: dict[str, list[int]] = {}
+
+    def execute(self, out):
+        frame = super().execute(out)
+        real = self.real
+        real.is_prefill = step_is_prefill(out, strict_kv_producer=False)
+        real._update_states(out)
+        if not out.total_num_scheduled_tokens:
+            return frame
+
+        req_ids = real.input_batch.req_ids
+        ran = [frame.ran[req_id] for req_id in req_ids]
+        _, spec_decode_metadata, _, num_query_tokens = real._prepare_inputs(
+            out, np.array([r.scheduled for r in ran], dtype=np.int32)
+        )
+        starts = real.query_start_loc_np
+        for row, (req_id, step) in enumerate(zip(req_ids, ran)):
+            held = self.held[req_id]
+            base = step.scheduled - step.drafts
+            position = step.kv_after - step.accepted - base
+            # A window that would cross max_model_len is shifted back onto
+            # computed positions; the scheduled tokens follow those.
+            first = (
+                int(starts[row + 1])
+                - step.scheduled
+                - int(real.decode_back_pad_np[row])
+            )
+            window = slice(first, first + step.scheduled)
+            assert real.positions[window].tolist() == list(
+                range(position, position + step.scheduled)
+            ), f"{req_id}: the step does not run from position {position}"
+            assert real.input_ids[window].tolist() == (
+                held.tokens[position : position + base]
+                + self.drafted.get(req_id, [])[: step.drafts]
+            ), f"{req_id}: the step does not read its own tokens and drafts"
+
+        width = 1 if spec_decode_metadata is None else real.num_spec_tokens + 1
+        sampled = torch.full((len(req_ids), width), -1, dtype=torch.int32)
+        for row, step in enumerate(ran):
+            sampled[row, : len(step.sampled)] = torch.tensor(step.sampled)
+        drafts = [
+            [
+                100_000
+                + zlib.crc32(f"{req_id}:{len(self.held[req_id].tokens)}:{i}".encode())
+                % 10_000
+                for i in range(real.num_spec_tokens)
+            ]
+            for req_id in req_ids
+        ]
+        self.drafted.update(zip(req_ids, drafts))
+        self.monkeypatch.setattr(
+            real,
+            "_sample",
+            lambda logits, spec_decode_metadata: SamplerOutput(
+                sampled_token_ids=sampled, logprobs_tensors=None
+            ),
+        )
+        self.monkeypatch.setattr(
+            real, "propose_draft_token_ids", lambda *a, **kw: torch.tensor(drafts)
+        )
+        real.execute_model_state = mr.ExecuteModelState(
+            scheduler_output=out,
+            logits=torch.zeros((len(req_ids), 8)),
+            spec_decode_metadata=spec_decode_metadata,
+            spec_decode_common_attn_metadata=SimpleNamespace(max_seq_len=0),
+            hidden_states=torch.zeros((num_query_tokens, 4)),
+            sample_hidden_states=torch.zeros((num_query_tokens, 4)),
+            combined_hidden_states=None,
+        )
+        output = real.sample_tokens(grammar_output=None)
+
+        assert isinstance(output, ModelRunnerOutput)
+        for req_id, step in frame.ran.items():
+            assert (
+                output.sampled_token_ids[output.req_id_to_index[req_id]] == step.sampled
+            )
+        frame.runner_output = output
+        return frame
+
+
+class TestAsyncSpecDecodeBehindTheScheduler:
+    @pytest.mark.usefixtures("cr13")
+    @pytest.mark.parametrize(
+        ("arrivals", "config"),
+        [
+            pytest.param(*PREFILLS_BETWEEN_DECODE_STEPS, id="prefills"),
+            pytest.param(*UP_TO_MAX_MODEL_LEN, id="max_model_len"),
+            pytest.param(*PREEMPTION_WITH_AN_OUTPUT_IN_FLIGHT, id="preemption"),
+            # Prompts sharing stems under prefix caching, stopped by max_tokens
+            # and by an EOS.
+            pytest.param(*random_workload(6), id="prefix_hits6"),
+            pytest.param(*random_workload(7), id="prefix_hits7"),
+        ],
+    )
+    @pytest.mark.parametrize("accept", ACCEPTS)
+    def test_every_step_runs_from_the_request_own_tokens_and_drafts(
+        self, make_model_runner, monkeypatch, arrivals, config, accept
+    ):
+        # RBLNAsyncScheduler behind the engine's batch queue: each step is
+        # scheduled before the previous one returns, with -1 for its drafts and a
+        # position that takes the drafts in flight as accepted.
+        sched = create_sim_scheduler(async_scheduling=True, **config)
+        runner = _async_spec_runner(
+            make_model_runner,
+            monkeypatch,
+            num_spec_tokens=SIM_NUM_SPEC,
+            max_model_len=sched.max_model_len,
+            init_kv_cache=False,
+        )
+        runner.initialize_kv_cache(
+            make_kv_cache_config(
+                runner,
+                num_blocks=sched.kv_cache_config.num_blocks,
+                block_size=SIM_BLOCK,
+            )
+        )
+        simulation = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
+        simulation.runner = _RunnerBehindTheScheduler(
+            accept, simulation.runner.arrivals, runner, monkeypatch
+        )
+
+        simulation.run(arrivals)
+
+        for arrival in arrivals:
+            assert (
+                simulation.emitted[arrival.req_id],
+                simulation.finish_reason[arrival.req_id],
+            ) == arrival.expected(sched.max_model_len)
+        assert not runner._draft_token_ids_by_req
