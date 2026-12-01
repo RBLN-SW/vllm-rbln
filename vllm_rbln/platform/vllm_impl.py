@@ -251,14 +251,15 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "rules cover the dense Qwen3.5 models only."
         )
     if model_config.uses_mrope and getattr(text_config, "model_type", None) not in (
+        "qwen2_5_vl_text",
         "qwen3_5_text",
         "qwen3_vl_text",
     ):
-        # The RBLN M-RoPE forward has run on Qwen3.5 and Qwen3-VL only.
+        # The RBLN M-RoPE forward has run on Qwen2.5-VL, Qwen3.5 and Qwen3-VL only.
         raise ValueError(
-            "M-RoPE models other than Qwen3.5 and Qwen3-VL (e.g. the Qwen2-VL "
-            "family) are not supported on the RBLN vLLM path yet. Use the optimum "
-            "path."
+            "M-RoPE models other than Qwen2.5-VL, Qwen3.5 and Qwen3-VL (e.g. "
+            "Qwen2-VL) are not supported on the RBLN vLLM path yet. Use the "
+            "optimum path."
         )
     if (
         getattr(text_config, "sparse_attention_config", None)

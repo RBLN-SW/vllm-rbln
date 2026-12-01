@@ -55,6 +55,7 @@ from . import (
     multiproc_executor,
     nan_logprobs,
     oot,
+    qwen2_5_vl,
     qwen2_moe,
     qwen3_moe,
     qwen3_next,
