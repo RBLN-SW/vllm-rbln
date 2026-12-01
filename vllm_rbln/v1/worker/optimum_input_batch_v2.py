@@ -1,4 +1,4 @@
-# Copyright 2025 Rebellions Inc. All rights reserved.
+# Copyright 2026 Rebellions Inc. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import torch
 
 
@@ -32,14 +33,27 @@ def prepare_prefill_inputs(
 
 
 def prepare_pos_seq_lens(
-    num_computed: int,
-    seq_len: int,
+    num_computed_tokens: np.ndarray,
+    num_scheduled_tokens: np.ndarray,
     positions: torch.Tensor,
     seq_lens: torch.Tensor,
 ) -> None:
-    torch.arange(num_computed, seq_len, out=positions)
-    seq_lens[0] = seq_len
+    seq_lens_np = seq_lens.numpy()
+    np.add(num_computed_tokens, num_scheduled_tokens, out=seq_lens_np)
+    if len(num_computed_tokens) == 1:
+        torch.arange(int(num_computed_tokens[0]), int(seq_lens_np[0]), out=positions)
+    else:
+        # Batched decode schedules one token per request.
+        positions.numpy()[:] = num_computed_tokens
 
 
-def get_prefill_logits_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
+def prepare_decode_inputs(
+    input_ids: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    idx_mapping: torch.Tensor,
+) -> None:
+    input_ids.copy_(last_sampled_tokens[idx_mapping, 0])
+
+
+def get_logits_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
     return query_start_loc[1:].to(torch.int64) - 1

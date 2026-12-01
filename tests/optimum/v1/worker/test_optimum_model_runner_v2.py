@@ -102,3 +102,47 @@ def test_prepare_inputs_for_single_chunked_prefill(token_ids, next_prefill_token
     assert (
         runner.req_states.next_prefill_tokens[0, req_index].item() == next_prefill_token
     )
+
+
+@pytest.mark.parametrize("scheduled_req_ids", [["short"], ["short", "long"]])
+def test_prepare_inputs_for_decode_uses_last_sampled_tokens(scheduled_req_ids):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=64, get_vocab_size=lambda: 64, rswa_window=None
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+    )
+    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner.sort_batch_by_length = True
+    state = runner.req_states
+    state.add_request("short", 8, list(range(8)), 8, 8)
+    state.add_request("long", 32, list(range(33)), 33, 8)
+    state.last_sampled_tokens[state.req_id_to_index["short"], 0] = 59
+    state.last_sampled_tokens[state.req_id_to_index["long"], 0] = 61
+    runner.input_buffers.input_ids.fill_(63)
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = dict.fromkeys(scheduled_req_ids, 1)
+    scheduler_output.total_num_scheduled_tokens = len(scheduled_req_ids)
+    batch_req_state, _ = runner.gather_batch_req_state(
+        scheduler_output, dummy_run=False
+    )
+    assert batch_req_state is not None
+
+    input_batch = runner.prepare_inputs(scheduler_output, batch_req_state)
+
+    expected_req_ids = scheduled_req_ids[::-1]
+    num_reqs = len(expected_req_ids)
+    assert not input_batch.has_prefill
+    assert input_batch.req_ids == expected_req_ids
+    assert input_batch.input_ids.tolist() == [
+        {"short": 59, "long": 61}[req_id] for req_id in expected_req_ids
+    ]
+    assert input_batch.positions.tolist() == [
+        {"short": 8, "long": 33}[req_id] for req_id in expected_req_ids
+    ]
+    assert input_batch.seq_lens.tolist() == [
+        {"short": 9, "long": 34}[req_id] for req_id in expected_req_ids
+    ]
+    assert input_batch.query_start_loc.tolist() == list(range(num_reqs + 1))
+    assert input_batch.logits_indices.tolist() == list(range(num_reqs))

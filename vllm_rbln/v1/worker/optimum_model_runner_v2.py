@@ -1,4 +1,4 @@
-# Copyright 2025 Rebellions Inc. All rights reserved.
+# Copyright 2026 Rebellions Inc. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,7 +23,8 @@ from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
-    get_prefill_logits_indices,
+    get_logits_indices,
+    prepare_decode_inputs,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
 )
@@ -186,14 +187,16 @@ class RBLNOptimumModelRunnerV2:
         assert num_tokens > 0
         req_ids = batch_req_state.req_ids
         num_reqs = len(req_ids)
-        if num_reqs != 1 or not batch_req_state.has_prefill:
-            raise NotImplementedError("Only single-request prefill is supported.")
+        num_scheduled_tokens = batch_req_state.num_scheduled_tokens
+        if batch_req_state.has_prefill and num_reqs != 1:
+            raise NotImplementedError("Prefill must be scheduled on its own.")
+        if not batch_req_state.has_prefill and np.any(num_scheduled_tokens != 1):
+            raise NotImplementedError("Decode supports one token per request.")
 
         is_padding = self.input_buffers.is_padding[:num_tokens]
         if envs.VLLM_MOE_SKIP_PADDING:
             is_padding.fill_(False)
 
-        num_scheduled_tokens = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
         idx_mapping = torch.from_numpy(idx_mapping_np)
         expanded_idx_mapping = idx_mapping
@@ -212,26 +215,34 @@ class RBLNOptimumModelRunnerV2:
         np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
 
         # The +empty wheel omits upstream's compiled CPU batch builders.
-        req_state_idx = int(idx_mapping_np[0])
-        num_computed = int(self.req_states.num_computed_tokens_np[req_state_idx])
-        prefill_len = int(batch_req_state.prefill_len_np[0])
-        seq_len = num_computed + num_tokens
-        prepare_prefill_inputs(
-            self.input_buffers.input_ids[:num_tokens],
-            self.req_states.next_prefill_tokens[0, req_state_idx],
-            self.req_states.all_token_ids[req_state_idx],
-            num_computed,
-            seq_len,
-            prefill_len,
-        )
+        num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+        if batch_req_state.has_prefill:
+            req_state_idx = int(idx_mapping_np[0])
+            num_computed = int(num_computed_tokens_np[0])
+            prepare_prefill_inputs(
+                self.input_buffers.input_ids[:num_tokens],
+                self.req_states.next_prefill_tokens[0, req_state_idx],
+                self.req_states.all_token_ids[req_state_idx],
+                num_computed,
+                num_computed + num_tokens,
+                int(batch_req_state.prefill_len_np[0]),
+            )
 
         seq_lens = self.input_buffers.seq_lens[:num_reqs]
         prepare_pos_seq_lens(
-            num_computed, seq_len, self.input_buffers.positions[:num_tokens], seq_lens
+            num_computed_tokens_np,
+            num_scheduled_tokens,
+            self.input_buffers.positions[:num_tokens],
+            seq_lens,
         )
-        logits_indices = get_prefill_logits_indices(query_start_loc)
+        logits_indices = get_logits_indices(query_start_loc)
+        if not batch_req_state.has_prefill:
+            prepare_decode_inputs(
+                self.input_buffers.input_ids[:num_tokens],
+                self.req_states.last_sampled_tokens,
+                idx_mapping,
+            )
 
-        num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
         prompt_lens = None
         if self.model_config.rswa_window is not None:
             prompt_lens = self.req_states.prompt_len[idx_mapping]
