@@ -121,6 +121,14 @@ def _build_mm_prefix_ring_mask(
     return (within_prefix & within_window).to(dtype).view(1, 1, query_length, -1)
 
 
+def _head_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Gemma4RMSNorm in x's dtype. HF's float() and type_as stay as two casts
+    when the off-64 head_dim padding sits between them and the norm; the
+    compiler runs the norm in the model dtype either way."""
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.eps)
+    return x * norm.weight if norm.with_scale else x
+
+
 class _RBLNGemma4VisionEncoder(nn.Module):
     """Run Gemma4's vision tower and text projection in one static graph."""
 
@@ -190,9 +198,9 @@ class _RBLNGemma4VisionEncoder(nn.Module):
             hidden_states = layer.input_layernorm(hidden_states)
             attn = layer.self_attn
             shape = (*hidden_states.shape[:-1], -1, attn.head_dim)
-            q = attn.q_norm(attn.q_proj(hidden_states).view(shape))
-            k = attn.k_norm(attn.k_proj(hidden_states).view(shape))
-            v = attn.v_norm(attn.v_proj(hidden_states).view(shape))
+            q = _head_rms_norm(attn.q_norm, attn.q_proj(hidden_states).view(shape))
+            k = _head_rms_norm(attn.k_norm, attn.k_proj(hidden_states).view(shape))
+            v = _head_rms_norm(attn.v_norm, attn.v_proj(hidden_states).view(shape))
             # [heads, patches, head_dim] of the one image: 3D matmuls lower to
             # batched matmuls; the 4D form, which SDPA also falls back to for an
             # off-64 head_dim, does not and runs slower.
