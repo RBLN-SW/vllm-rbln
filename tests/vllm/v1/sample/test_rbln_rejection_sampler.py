@@ -711,3 +711,69 @@ def test_synthetic_acceptance_stops_before_an_out_of_range_draft_id(
         synthetic_conditional_rates=torch.ones(NUM_SPEC_TOKENS),
     )
     assert output.tolist() == expected
+
+
+########################### fixed graph input buffers ###########################
+def test_gather_target_logits_lands_in_the_graphs_fixed_input(impl):
+    """The gathered rows are the graph's own [B*K, V] input, so a padded step
+    does not copy them a second time, and the input keeps its address."""
+    logits = torch.randn(7, 16)
+    indices = torch.tensor([0, 1, 3, 4, 6])
+    out = impl.gather_target_logits(logits, indices, batch_size=3)
+    assert torch.equal(out, logits[indices])
+    buf = impl._graph_input_buffers[(3, 16, logits.dtype, logits.device)][
+        "target_logits"
+    ]
+    assert buf.shape == (3 * NUM_SPEC_TOKENS, 16)
+    assert out.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+
+    again = impl.gather_target_logits(logits, torch.tensor([2, 5]), batch_size=3)
+    assert again.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+    assert torch.equal(buf[:2], logits[[2, 5]])
+
+
+def test_a_padded_step_writes_its_inputs_once(impl, monkeypatch):
+    """With fewer than B*K drafts the op's inputs are filled with one copy each:
+    no per-request draft write, and no second copy of logits that were
+    gathered into the input already."""
+    metadata = make_sampling_metadata(
+        temperature=None, all_greedy=True, all_random=False
+    )
+    num_draft_tokens = [2, 0, 1]
+    logits = make_target_probs([3, 5, 2])
+    target_logits = impl.gather_target_logits(
+        logits, torch.arange(3), batch_size=len(num_draft_tokens)
+    )
+    bufs = impl._buffers(3, logits.shape[-1], logits.dtype, logits.device)
+    writes: list[torch.Tensor] = []
+    orig_setitem = torch.Tensor.__setitem__
+
+    def spy(self, index, value):
+        if self is bufs["draft_per_batch"] or self is bufs["target_logits"]:
+            writes.append(self)
+        return orig_setitem(self, index, value)
+
+    monkeypatch.setattr(torch.Tensor, "__setitem__", spy)
+    output = impl.rejection_sample(
+        draft_token_ids=torch.tensor([3, 5, 2], dtype=torch.int32),
+        num_draft_tokens=num_draft_tokens,
+        max_spec_len=NUM_SPEC_TOKENS,
+        cu_num_draft_tokens=torch.tensor([2, 2, 3], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([[6], [7], [8]], dtype=torch.int64),
+        sampling_metadata=metadata,
+    )
+    assert writes == []
+    assert torch.equal(
+        bufs["draft_per_batch"],
+        torch.tensor(
+            [[3, 5], [PLACEHOLDER_TOKEN_ID] * 2, [2, PLACEHOLDER_TOKEN_ID]],
+            dtype=torch.int32,
+        ),
+    )
+    assert output.tolist() == [
+        [3, 5, 6],
+        [7] + [PLACEHOLDER_TOKEN_ID] * 2,
+        [2, 8, PLACEHOLDER_TOKEN_ID],
+    ]
