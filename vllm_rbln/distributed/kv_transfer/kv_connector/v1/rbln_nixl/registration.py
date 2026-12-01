@@ -21,9 +21,6 @@ import msgspec
 import rebel
 import torch
 from rebel.kv_cache import aligned_tensor
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    CopyBlocksOp,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlAgentMetadata,
 )
@@ -1043,15 +1040,3 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 runs,
             )
         self._block_aux_specs = dict(specs)
-
-    def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
-        """Assign copy (d2h, h2d) operations when host buffer is used.
-
-        Overrides upstream only to drop its `device_type == "cpu"` early
-        return: RblnPlatform reports `device_type == "cpu"` yet still needs
-        the host-buffer copies wired up on the host-bounce path.
-        """
-        if self.kv_buffer_device != "cpu":
-            return
-        assert self.use_host_buffer
-        self.copy_blocks = copy_operation
