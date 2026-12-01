@@ -18,11 +18,14 @@ The scheduler is the real one. The runner is a model that keeps what a worker
 holds -- each request's tokens, its block table, and what every KV slot
 contains -- and executes outputs in the order they were scheduled, at the
 position its own state gives. It accepts a number of drafts the scheduler only
-learns one step late, and never hands draft ids back.
+learns one step late. Its draft ids reach the scheduler where the engine asks
+for them: after a sync step, and before an async step deferred for a grammar.
 
 Every schedule() and update_from_output() is followed by the bookkeeping
 checks in EngineSim; the runner checks on each step that the KV it is told to
-read is the KV of that request's tokens.
+read is the KV of that request's tokens. Every step's grammar bitmask is built
+when the engine would build it, and has to constrain every row of a structured
+request.
 """
 
 from __future__ import annotations
@@ -58,7 +61,7 @@ def _simulate(
     **config,
 ) -> EngineSim:
     sched = create_sim_scheduler(async_scheduling=async_scheduling, **config)
-    sim = EngineSim(sched, accept, {a.req_id: a.eos_at for a in arrivals})
+    sim = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
     sim.run(arrivals)
     return sim
 
@@ -150,6 +153,19 @@ def test_arrivals_interleave_prefill_steps_with_decode(accept):
         if not sat_out.in_flight:
             assert sat_out.placeholders == 0, sat_out
             assert sat_out.confirmed == sat_out.kv_len, sat_out
+
+
+@pytest.mark.parametrize("accept", ACCEPTS)
+def test_a_structured_request_returns_from_a_prefill_step(accept):
+    # "a" decodes under a grammar when "b"'s prefill evicts it. a's output lands
+    # while b prefills, so a returns with nothing in flight, and the engine
+    # builds the bitmask of that step without waiting for any step before it.
+    arrivals = [
+        Arrival(0, "a", random_prompt(0, 20), max_tokens=30, structured=True),
+        Arrival(4, "b", random_prompt(1, 28), max_tokens=20),
+    ]
+    _, async_ = _simulate_both(arrivals, accept)
+    assert async_.num_undeferred_structured_decodes
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
@@ -247,7 +263,8 @@ def test_a_hit_reaches_the_tail_of_a_request_that_stopped_with_a_step_in_flight(
 
 
 @pytest.mark.usefixtures("cr13")
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
 @pytest.mark.parametrize("seed", range(40))
-def test_random_workloads(seed):
-    arrivals, config = random_workload(seed)
+def test_random_workloads(seed, structured):
+    arrivals, config = random_workload(seed, structured=structured)
     _simulate_both(arrivals, random_accept(seed), **config)
