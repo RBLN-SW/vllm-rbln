@@ -260,9 +260,6 @@ class RBLNOptimumModelRunnerV2:
                 max_variants_per_frame,
             )
 
-    def get_model(self) -> torch.nn.Module:
-        return self.model
-
     def _load_lora_model(self, model: "RBLNDecoderOnlyModelForCausalLM | None") -> None:
         compiled_config = getattr(model, "rbln_config", None)
         compiled_lora = (
@@ -297,6 +294,9 @@ class RBLNOptimumModelRunnerV2:
         self._lora_model = model
         self._lora_adapters = adapters
 
+    def get_model(self) -> torch.nn.Module:
+        return self.model
+
     def list_loras(self) -> set[int]:
         return set(self._lora_adapters)
 
@@ -316,17 +316,6 @@ class RBLNOptimumModelRunnerV2:
             raise NotImplementedError(
                 "Optimum LoRA adapters are fixed at compile time."
             )
-
-    def _set_active_loras(
-        self, request_lora_ids: np.ndarray, model_input: ModelInputForRBLN
-    ) -> None:
-        assert self._lora_model is not None
-        lora_id_buffer = self.model_graph_input_buffers.lora_ids
-        assert lora_id_buffer is not None
-        lora_ids = lora_id_buffer[: model_input.padded_batch_size]
-        lora_ids.fill_(NO_LORA_ID)
-        lora_ids[model_input.batch_rows] = torch.from_numpy(request_lora_ids)
-        self._lora_model.set_lora_int_ids(lora_ids)
 
     @property
     def is_ec_producer_only(self) -> bool:
@@ -872,6 +861,67 @@ class RBLNOptimumModelRunnerV2:
             cache_slot_ids=padded_cache_slot_ids,
         )
 
+    def _set_active_loras(
+        self, request_lora_ids: np.ndarray, model_input: ModelInputForRBLN
+    ) -> None:
+        assert self._lora_model is not None
+        lora_id_buffer = self.model_graph_input_buffers.lora_ids
+        assert lora_id_buffer is not None
+        lora_ids = lora_id_buffer[: model_input.padded_batch_size]
+        lora_ids.fill_(NO_LORA_ID)
+        lora_ids[model_input.batch_rows] = torch.from_numpy(request_lora_ids)
+        self._lora_model.set_lora_int_ids(lora_ids)
+
+    def sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: "GrammarOutput | None",
+    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        # Optimum graphs can return logits for just the last position.
+        logits = hidden_states.reshape(
+            input_batch.num_reqs, -1, hidden_states.shape[-1]
+        )[:, -1, : self.vocab_size]
+        if grammar_output is not None and logits.shape[0] > 0:
+            assert self.structured_outputs_worker is not None
+            self.structured_outputs_worker.apply_grammar_bitmask(
+                logits,
+                input_batch,
+                grammar_output.structured_output_request_ids,
+                grammar_output.grammar_bitmask,
+            )
+
+        sampler_output = self.sampler(logits, input_batch)
+        return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def postprocess_sampled(
+        self,
+        idx_mapping: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> None:
+        post_update(
+            idx_mapping,
+            self.req_states.num_computed_tokens,
+            self.req_states.last_sampled_tokens,
+            None,
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            query_start_loc,
+            self.req_states.all_token_ids,
+            self.req_states.total_len,
+        )
+
+    def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
+        # Pooling query offsets can cover only a cache-miss suffix. The sequence
+        # lengths still count the cached prefix and are exact without speculation.
+        self.req_states.num_computed_tokens[input_batch.idx_mapping] = (
+            input_batch.seq_lens_cpu_upper_bound
+        )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -976,85 +1026,6 @@ class RBLNOptimumModelRunnerV2:
         )
         return None
 
-    def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
-        # Pooling query offsets can cover only a cache-miss suffix. The sequence
-        # lengths still count the cached prefix and are exact without speculation.
-        self.req_states.num_computed_tokens[input_batch.idx_mapping] = (
-            input_batch.seq_lens_cpu_upper_bound
-        )
-
-    @torch.inference_mode()
-    def pool(self) -> ModelRunnerOutput | None:
-        if self.execute_model_state is None:
-            return None
-
-        input_batch = self.execute_model_state.input_batch
-        hidden_states = self.execute_model_state.hidden_states
-        self.execute_model_state = None
-
-        assert hidden_states is not None
-        assert self.pooling_runner is not None
-        pooler_output, finished_mask = self.pooling_runner.pool(
-            hidden_states, input_batch, self.req_states
-        )
-        outputs = (
-            pooler_output.unbind()
-            if isinstance(pooler_output, torch.Tensor)
-            else pooler_output
-        )
-        model_runner_output = ModelRunnerOutput(
-            req_ids=input_batch.req_ids,
-            pooler_output=[
-                None if output is None or not is_finished else output
-                for output, is_finished in zip(outputs, finished_mask, strict=True)
-            ],
-        )
-        self.postprocess_num_computed_tokens(input_batch)
-        return model_runner_output
-
-    def sample(
-        self,
-        hidden_states: torch.Tensor,
-        input_batch: InputBatch,
-        grammar_output: "GrammarOutput | None",
-    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        # Optimum graphs can return logits for just the last position.
-        logits = hidden_states.reshape(
-            input_batch.num_reqs, -1, hidden_states.shape[-1]
-        )[:, -1, : self.vocab_size]
-        if grammar_output is not None and logits.shape[0] > 0:
-            assert self.structured_outputs_worker is not None
-            self.structured_outputs_worker.apply_grammar_bitmask(
-                logits,
-                input_batch,
-                grammar_output.structured_output_request_ids,
-                grammar_output.grammar_bitmask,
-            )
-
-        sampler_output = self.sampler(logits, input_batch)
-        return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
-
-    def postprocess_sampled(
-        self,
-        idx_mapping: torch.Tensor,
-        sampled_tokens: torch.Tensor,
-        num_sampled: torch.Tensor,
-        num_rejected: torch.Tensor,
-        query_start_loc: torch.Tensor | None = None,
-    ) -> None:
-        post_update(
-            idx_mapping,
-            self.req_states.num_computed_tokens,
-            self.req_states.last_sampled_tokens,
-            None,
-            sampled_tokens,
-            num_sampled,
-            num_rejected,
-            query_start_loc,
-            self.req_states.all_token_ids,
-            self.req_states.total_len,
-        )
-
     @torch.inference_mode()
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
@@ -1105,4 +1076,33 @@ class RBLNOptimumModelRunnerV2:
             and model_runner_output.num_nans_in_logits is not None
         ):
             raise_if_nan_logits(model_runner_output.num_nans_in_logits)
+        return model_runner_output
+
+    @torch.inference_mode()
+    def pool(self) -> ModelRunnerOutput | None:
+        if self.execute_model_state is None:
+            return None
+
+        input_batch = self.execute_model_state.input_batch
+        hidden_states = self.execute_model_state.hidden_states
+        self.execute_model_state = None
+
+        assert hidden_states is not None
+        assert self.pooling_runner is not None
+        pooler_output, finished_mask = self.pooling_runner.pool(
+            hidden_states, input_batch, self.req_states
+        )
+        outputs = (
+            pooler_output.unbind()
+            if isinstance(pooler_output, torch.Tensor)
+            else pooler_output
+        )
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            pooler_output=[
+                None if output is None or not is_finished else output
+                for output, is_finished in zip(outputs, finished_mask, strict=True)
+            ],
+        )
+        self.postprocess_num_computed_tokens(input_batch)
         return model_runner_output
