@@ -21,6 +21,7 @@ import torch
 from vllm.config import CacheConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.cpu.sampler import CPUSampler
 
 from vllm_rbln.config import OptimumRBLNConfig
@@ -472,6 +473,215 @@ def test_load_model_reads_batch_sort_from_language_graph():
     runner.load_model(model=model)
 
     assert runner.sort_batch_by_length
+
+
+@pytest.mark.parametrize(
+    ("runner_type", "can_generate", "transcription_only", "expected_tasks"),
+    [
+        ("generate", True, False, ("generate",)),
+        ("generate", False, False, ()),
+        ("generate", True, True, ()),
+        ("pooling", True, False, ()),
+    ],
+)
+def test_get_model_and_supported_tasks(
+    runner_type, can_generate, transcription_only, expected_tasks
+):
+    class Model(torch.nn.Module):
+        def __init__(self, vllm_config):
+            super().__init__()
+            self.compute_logits = Mock() if can_generate else None
+            self.supports_transcription = transcription_only
+            self.supports_transcription_only = transcription_only
+
+        def embed_input_ids(self, input_ids):
+            return input_ids
+
+        def forward(self, input_ids, positions):
+            return input_ids
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=64, get_vocab_size=lambda: 64, runner_type=runner_type
+        ),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+    )
+    runner = make_runner(config)
+    model = Model(config)
+    runner.load_model(model=model)
+
+    assert runner.get_model() is model
+    assert runner.get_supported_tasks() == expected_tasks
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "enable_prefix_caching", "expected_dtype"),
+    [("auto", False, torch.bfloat16), ("float16", True, torch.float16)],
+)
+def test_get_kv_cache_spec(cache_dtype, enable_prefix_caching, expected_dtype):
+    model_config = SimpleNamespace(
+        max_model_len=64,
+        dtype=torch.bfloat16,
+        get_vocab_size=lambda: 64,
+        get_head_size=lambda: 32,
+        get_num_layers=Mock(return_value=2),
+        get_num_kv_heads=Mock(return_value=4),
+    )
+    config = SimpleNamespace(
+        model_config=model_config,
+        cache_config=CacheConfig(
+            block_size=16,
+            cache_dtype=cache_dtype,
+            enable_prefix_caching=enable_prefix_caching,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+        additional_config=OptimumRBLNConfig(attn_block_size=32),
+    )
+    runner = make_runner(config)
+
+    specs = runner.get_kv_cache_spec()
+
+    expected_spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=32, dtype=expected_dtype
+    )
+    assert specs == {"0": expected_spec, "1": expected_spec}
+    model_config.get_num_layers.assert_called_once_with(config.parallel_config)
+    model_config.get_num_kv_heads.assert_called_once_with(config.parallel_config)
+
+
+@pytest.mark.parametrize(
+    (
+        "runner_type",
+        "use_custom_sampler",
+        "use_fused_sampling",
+        "has_live_request",
+        "expected_buckets",
+    ),
+    [
+        ("generate", True, False, False, [1, 2, 5]),
+        ("generate", True, True, False, [1, 2, 5]),
+        ("generate", True, True, True, []),
+        ("generate", False, False, False, []),
+        ("pooling", True, False, False, []),
+    ],
+)
+def test_dummy_sampler_run(
+    monkeypatch,
+    runner_type,
+    use_custom_sampler,
+    use_fused_sampling,
+    has_live_request,
+    expected_buckets,
+):
+    greedy = Mock(side_effect=lambda logits: logits.argmax(dim=-1))
+    top_k_top_p = Mock(side_effect=lambda logits, *_: logits.argmax(dim=-1))
+    min_p = Mock(side_effect=lambda logits, *_: logits.argmax(dim=-1))
+    fused_greedy = Mock(side_effect=lambda logits, *_: logits.argmax(dim=-1))
+    fused_top_k_top_p = Mock(side_effect=lambda logits, *_: logits.argmax(dim=-1))
+    fused_penalize = Mock(side_effect=lambda logits, *_: logits)
+    graphs = {
+        "rbln_greedy_sample": greedy,
+        "rbln_top_k_top_p_sample": top_k_top_p,
+        "rbln_min_p_sample": min_p,
+        "fused_greedy": fused_greedy,
+        "fused_top_k_top_p": fused_top_k_top_p,
+        "fused_penalize": fused_penalize,
+    }
+
+    def compile_graph(graph, _):
+        name = graph.__name__
+        return graphs[name.rsplit("_", 2)[0] if name.startswith("fused_") else name]
+
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler",
+        compile_graph,
+    )
+    vocab_size = 8192 if use_fused_sampling else 8
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: vocab_size,
+            dtype=torch.float16,
+            runner_type=runner_type,
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(
+            use_custom_sampler=use_custom_sampler, use_fused_sampling=use_fused_sampling
+        ),
+    )
+    runner = make_runner(config)
+    with torch._dynamo.config.patch(recompile_limit=1, accumulated_recompile_limit=1):
+        runner.load_model(model=Mock(model=None, decoder_batch_sizes=(2, 5, 8)))
+        assert torch._dynamo.config.recompile_limit == (12 if use_custom_sampler else 1)
+        assert torch._dynamo.config.accumulated_recompile_limit == (
+            12 if use_custom_sampler else 1
+        )
+    if has_live_request:
+        runner.req_states.add_request("live", 1, [3], 1, 4)
+        req_idx = runner.req_states.req_id_to_index["live"]
+        runner.sampler.add_request(req_idx, SamplingParams(temperature=0.7))
+    runner.input_buffers.input_ids.fill_(3)
+    free_indices = runner.req_states.free_indices.copy()
+
+    with (
+        patch.object(runner.sampler, "sample", wraps=runner.sampler.sample) as sample,
+        patch.object(
+            runner.req_states, "add_request", wraps=runner.req_states.add_request
+        ) as register_request,
+    ):
+        runner.dummy_sampler_run()
+
+    assert sample.call_count == (9 if use_fused_sampling else 5) * len(expected_buckets)
+    expected_registrations = (
+        3 * sum(min(bucket, runner.max_num_reqs) for bucket in expected_buckets)
+        if use_fused_sampling
+        else 0
+    )
+    assert register_request.call_count == expected_registrations
+    assert runner.req_states.free_indices == free_indices
+    if has_live_request:
+        assert runner.req_states.req_id_to_index == {"live": req_idx}
+        assert runner.sampler.sampling_states.temperature[req_idx].item() == (
+            pytest.approx(0.7)
+        )
+    else:
+        assert runner.req_states.num_reqs == 0
+    assert torch.all(runner.input_buffers.input_ids == 3)
+    assert [call.args[0].shape for call in greedy.call_args_list] == [
+        (bucket, vocab_size) for bucket in expected_buckets
+    ]
+    assert top_k_top_p.call_count == 4 * len(expected_buckets)
+    for index, call in enumerate(top_k_top_p.call_args_list):
+        logits, temperature, top_k, top_p = call.args
+        bucket = expected_buckets[index // 4]
+        assert logits.shape == (bucket, vocab_size)
+        assert logits.dtype == torch.float16
+        assert temperature is None
+        assert (top_k is not None, top_p is not None) == (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        )[index % 4]
+        if top_k is not None:
+            assert top_k.shape == (bucket,)
+            assert top_k.dtype == torch.int32
+        if top_p is not None:
+            assert top_p.shape == (bucket,)
+            assert top_p.dtype == torch.float32
+
+    fused_buckets = expected_buckets if use_fused_sampling else []
+    for graph in (fused_greedy, fused_top_k_top_p, fused_penalize):
+        assert [call.args[0].shape[0] for call in graph.call_args_list] == fused_buckets
+    assert [call.args[0].shape[0] for call in min_p.call_args_list] == [
+        bucket for bucket in fused_buckets for _ in range(2)
+    ]
+    assert [call.args[1] is None for call in min_p.call_args_list] == [
+        is_none for _ in fused_buckets for is_none in (True, False)
+    ]
 
 
 @pytest.mark.parametrize(

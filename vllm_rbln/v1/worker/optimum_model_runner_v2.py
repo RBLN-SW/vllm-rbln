@@ -19,8 +19,13 @@ import numpy as np
 import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.models.interfaces import supports_transcription
+from vllm.model_executor.models.interfaces_base import is_text_generation_model
+from vllm.sampling_params import SamplingParams
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
@@ -53,6 +58,7 @@ from vllm_rbln.v1.worker.optimum_sampler_v2 import (
 
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
+    from vllm.tasks import SupportedTask
     from vllm.v1.core.sched.output import GrammarOutput
 
     from vllm_rbln.config import OptimumRBLNConfig
@@ -64,6 +70,20 @@ if TYPE_CHECKING:
     from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 
 logger = init_logger(__name__)
+
+_SAMPLER_WARM_UP_PARAMS = (
+    SamplingParams(temperature=0.0, seed=0),
+    SamplingParams(temperature=1.0, seed=0),
+    SamplingParams(temperature=1.0, top_k=1, seed=0),
+    SamplingParams(temperature=1.0, top_p=0.9, seed=0),
+    SamplingParams(temperature=1.0, top_k=1, top_p=0.9, seed=0),
+)
+_FUSED_SAMPLER_WARM_UP_PARAMS = (
+    SamplingParams(temperature=0.0, logit_bias={0: 1.0}, seed=0),
+    SamplingParams(temperature=1.0, top_k=1, top_p=0.9, logit_bias={0: 1.0}, seed=0),
+    SamplingParams(temperature=1.0, min_p=0.5, seed=0),
+    SamplingParams(temperature=1.0, min_p=0.5, logit_bias={0: 1.0}, seed=0),
+)
 
 
 class RBLNOptimumModelRunnerV2:
@@ -122,6 +142,15 @@ class RBLNOptimumModelRunnerV2:
             self.max_num_reqs, dtype=torch.int16, device=device
         )
 
+    def get_supported_tasks(self) -> tuple["SupportedTask", ...]:
+        if self.model_config.runner_type != "generate":
+            return ()
+
+        model = self.get_model()
+        if supports_transcription(model) and model.supports_transcription_only:
+            return ()
+        return ("generate",) if is_text_generation_model(model) else ()
+
     def load_model(self, *, model: torch.nn.Module | None = None) -> None:
         if model is None:
             from vllm_rbln.model_executor.model_loader.rbln_model_loader import (
@@ -165,6 +194,96 @@ class RBLNOptimumModelRunnerV2:
                 dtype=self.model_config.dtype,
                 decoder_batch_sizes=getattr(model, "decoder_batch_sizes", None),
             )
+            num_buckets = 1 + sum(
+                size < self.max_num_reqs for size in self.sampler.bucket_sizes[:-1]
+            )
+            # Dynamo limits apply per frame. Top-k/top-p has the most
+            # variants per bucket, one for each combination of optional filters.
+            max_variants_per_frame = (len(_SAMPLER_WARM_UP_PARAMS) - 1) * num_buckets
+            torch._dynamo.config.recompile_limit = max(
+                torch._dynamo.config.recompile_limit, max_variants_per_frame
+            )
+            torch._dynamo.config.accumulated_recompile_limit = max(
+                torch._dynamo.config.accumulated_recompile_limit,
+                max_variants_per_frame,
+            )
+
+    def get_model(self) -> torch.nn.Module:
+        return self.model
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        parallel_config = self.vllm_config.parallel_config
+        head_size = self.model_config.get_head_size()
+        num_layers = self.model_config.get_num_layers(parallel_config)
+        num_kv_heads = self.model_config.get_num_kv_heads(parallel_config)
+        dtype = kv_cache_dtype_str_to_dtype(
+            self.cache_config.cache_dtype, self.model_config
+        )
+        return {
+            str(layer_idx): FullAttentionSpec(
+                block_size=self.cache_config.block_size,
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+                dtype=dtype,
+            )
+            for layer_idx in range(num_layers)
+        }
+
+    @torch.inference_mode()
+    def dummy_sampler_run(self) -> None:
+        if (
+            self.model_config.runner_type != "generate"
+            or not isinstance(self.sampler, OptimumNPUSampler)
+            or self.req_states.num_reqs
+        ):
+            return
+
+        input_buffers = InputBuffers(
+            max_num_reqs=self.max_num_reqs,
+            max_num_tokens=self.max_num_reqs,
+            device=self.device,
+        )
+        sampling_params: tuple[SamplingParams, ...] = _SAMPLER_WARM_UP_PARAMS
+        if self.sampler.fused_sampling_enabled:
+            sampling_params += _FUSED_SAMPLER_WARM_UP_PARAMS
+        for bucket_size in self.sampler.bucket_sizes:
+            num_reqs = min(bucket_size, self.max_num_reqs)
+            input_batch = InputBatch.make_dummy(num_reqs, num_reqs, input_buffers)
+            logits = torch.zeros(
+                (num_reqs, self.vocab_size),
+                dtype=self.model_config.dtype,
+                device=self.device,
+            )
+            for params in sampling_params:
+                batch = input_batch
+                # Logit bias activates the fused penalty planner, which reads
+                # request IDs and token history from req_states.
+                dummy_req_ids = input_batch.req_ids if params.logit_bias else []
+                try:
+                    if dummy_req_ids:
+                        for req_id in dummy_req_ids:
+                            self.req_states.add_request(req_id, 1, [0], 0, 1)
+                        idx_mapping = input_batch.idx_mapping.new_tensor(
+                            [
+                                self.req_states.req_id_to_index[rid]
+                                for rid in dummy_req_ids
+                            ]
+                        )
+                        batch = replace(
+                            input_batch,
+                            idx_mapping=idx_mapping,
+                            idx_mapping_np=idx_mapping.numpy(),
+                            expanded_idx_mapping=idx_mapping,
+                        )
+                    for req_idx in batch.idx_mapping.tolist():
+                        self.sampler.add_request(req_idx, params)
+                    self.sampler(logits, batch)
+                finally:
+                    for req_id in reversed(dummy_req_ids):
+                        self._remove_request(req_id)
+
+            if num_reqs == self.max_num_reqs:
+                break
 
     def _remove_request(self, req_id: str) -> bool:
         req_idx = self.req_states.remove_request(req_id)

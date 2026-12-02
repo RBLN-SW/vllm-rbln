@@ -187,6 +187,14 @@ class OptimumNPUSampler(_SamplerBase):
             if bucket_size > 1
         }
 
+    @property
+    def bucket_sizes(self) -> tuple[int, ...]:
+        return self._bucket_sizes
+
+    @property
+    def fused_sampling_enabled(self) -> bool:
+        return self._fused_sampler is not None
+
     def forget_requests(self, req_ids: Iterable[str]) -> None:
         if self._fused_sampler is not None:
             self._fused_sampler.forget_requests(req_ids)
