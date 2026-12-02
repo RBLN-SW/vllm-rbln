@@ -150,7 +150,10 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_base_bindings,
     build_kv_cache_forward_context_kwargs,
     kv_cache_dynamic_axis,
+    ViewKey,
     kv_cache_tensor_key,
+    sub_block_copy_pairs,
+    tag_kv_view_layouts,
     validate_shared_attention_kv_cache_contiguity,
 )
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
@@ -356,6 +359,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_allocations: dict[tuple, str] = {}
         # Layers a sub-block hit copies as whole blocks, not just the hit rows.
         self.kv_cache_whole_block_copy: set[str] = set()
+        # Device layout each KV view's kernel writes, by (dtype, view shape).
+        # Filled from the compiled programs once the compiler exports them.
+        self.kv_view_layouts: dict[ViewKey, Any] = {}
+        self.kv_cache_tagged_layers: set[str] = set()
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -3687,6 +3694,16 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 tuple(self.kv_cache_bases[0].shape),
             )
         self.kv_caches = [kv_caches[name] for name in self.kv_cache_names]
+        self.kv_cache_tagged_layers = (
+            tag_kv_view_layouts(
+                self.kv_cache_names,
+                self.kv_caches,
+                self.kv_cache_view_infos,
+                self.kv_view_layouts,
+            )
+            if self.kv_view_layouts
+            else set()
+        )
         # The runner owns the cache storage until sizing finishes. Rebuild keys
         # on allocation so addresses are never matched across cache generations.
         self.kv_cache_allocations = {}
@@ -4430,6 +4447,20 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 self.kv_cache_names, self.kv_caches, strict=True
             ):
                 if layer_name not in layer_names:
+                    continue
+                if layer_name in self.kv_cache_tagged_layers:
+                    # The tag reads each view in the layout its kernel wrote,
+                    # so only the prefix rows move.
+                    for dst_view, src_view in sub_block_copy_pairs(
+                        kv_cache,
+                        self.kv_cache_block_axes[layer_name],
+                        src,
+                        dst,
+                        nt,
+                        per_block,
+                    ):
+                        dsts.append(dst_view)
+                        srcs.append(src_view)
                     continue
                 if per_block > 1:
                     # The op names a manager block, which this view holds as

@@ -27,6 +27,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
     kv_cache_dynamic_axis,
     materialize_kv_cache_view,
+    sub_block_copy_pairs,
     validate_shared_attention_kv_cache_contiguity,
 )
 
@@ -501,3 +502,23 @@ class TestBuildForwardContextKwargs:
         value = out["kv_cache_bases"]
         assert isinstance(value, tuple)
         assert value[0] is t0 and value[1] is t1
+
+
+@pytest.mark.parametrize(
+    ("per_block", "num_tokens"),
+    [(1, 44), (1, 128), (4, 44), (4, 128), (4, 300), (4, 512)],
+)
+def test_sub_block_copy_pairs_move_only_the_prefix_rows(per_block, num_tokens):
+    # [kernel blocks, kv, heads, 1, rows, head_dim]; manager blocks 1 -> 2.
+    kv = torch.arange(4 * per_block * 2 * 2 * 128 * 4, dtype=torch.float32).view(
+        4 * per_block, 2, 2, 1, 128, 4
+    )
+    expected = kv.clone()
+    for t in range(num_tokens):
+        block, row = divmod(t, 128)
+        expected[2 * per_block + block, ..., row, :] = kv[per_block + block, ..., row, :]
+
+    for dst, src in sub_block_copy_pairs(kv, 0, 1, 2, num_tokens, per_block):
+        dst.copy_(src)
+
+    torch.testing.assert_close(kv, expected)
