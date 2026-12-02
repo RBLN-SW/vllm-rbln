@@ -381,7 +381,7 @@ class TestSamplePadding:
         import vllm_rbln.v1.sample.rbln_sampler as sampling
         from tests.vllm.v1.sample.utils import build_input_batch
 
-        monkeypatch.setattr(sampling, "compile_sampler", lambda fn, _: fn)
+        monkeypatch.setattr(sampling, "compile_sampler", lambda fn: fn)
         monkeypatch.setattr(sampling, "rbln_greedy_sample", lambda x: x.argmax(dim=-1))
         batch = build_input_batch(
             [("a", SamplingParams(temperature=0.0, repetition_penalty=1.2))],

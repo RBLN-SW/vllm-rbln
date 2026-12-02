@@ -40,7 +40,6 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 import vllm_rbln.platform as platform
-from tests.vllm.utils import LAYERS_PINNABLE_ENV
 from tests.vllm.vllm_config import local_model_path
 from vllm_rbln.config import OptimumRBLNConfig, RBLNConfig
 from vllm_rbln.platform import (
@@ -1942,10 +1941,17 @@ class TestModelImpl:
         ):
             _build(model_impl="vllm")
 
+    @pytest.fixture
+    def clean_validation_env(self, monkeypatch):
+        from vllm.envs import environment_variables
+
+        for name in tuple(os.environ):
+            if name.startswith("VLLM_") and name not in environment_variables:
+                monkeypatch.delenv(name)
+
     def test_legacy_device_tensor_on_warns_under_strict_validation(
-        self, on_the_other_path, monkeypatch, caplog
+        self, on_the_other_path, clean_validation_env, monkeypatch, caplog
     ):
-        monkeypatch.delenv(LAYERS_PINNABLE_ENV, raising=False)
         monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "1")
         monkeypatch.setattr(platform.logger, "propagate", True)
 
@@ -1954,7 +1960,9 @@ class TestModelImpl:
         assert isinstance(config.additional_config, RBLNConfig)
         assert "VLLM_RBLN_USE_DEVICE_TENSOR is deprecated" in caplog.text
 
-    def test_auto_reads_the_model_off_the_engine_args(self, monkeypatch):
+    def test_auto_reads_the_model_off_the_engine_args(
+        self, clean_validation_env, monkeypatch
+    ):
         """The wrapper is the only place `auto` can be handed a model to read.
 
         Resolution takes the flag and the additional_config as arguments, and
@@ -1963,7 +1971,6 @@ class TestModelImpl:
         """
         monkeypatch.setattr(platform.envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
-        monkeypatch.delenv(LAYERS_PINNABLE_ENV, raising=False)
         monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
         monkeypatch.setenv(platform.envs.RESOLVED_MODEL_IMPL_ENV, _UNTOUCHED)
         platform._apply_model_impl("vllm")
