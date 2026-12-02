@@ -379,7 +379,9 @@ class RBLNOptimumModelRunnerV2:
                 or sampling_params.watermarking
             ):
                 raise NotImplementedError(
-                    "Optimum V2 does not support this sampling configuration."
+                    "Optimum V2 does not support thinking_token_budget, "
+                    "trace_decode_token_ids, or watermarking. "
+                    "Retry with these options omitted."
                 )
             if sampling_params is not None and (
                 sampling_params.prompt_logprobs is not None
