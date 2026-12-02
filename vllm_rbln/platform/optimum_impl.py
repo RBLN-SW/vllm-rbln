@@ -56,6 +56,9 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
         is_multi_modal,
     )
 
+    if getattr(vllm_config, "ec_transfer_config", None) is not None:
+        raise ValueError("--ec-transfer-config is not supported by Optimum V2.")
+
     assert vllm_config.speculative_config is None, (
         "Speculative decoding is not supported on the optimum model impl. "
         "Set --model-impl vllm to use it."

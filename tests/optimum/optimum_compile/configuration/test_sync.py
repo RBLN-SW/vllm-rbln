@@ -82,6 +82,13 @@ class TestSync:
         ):
             check_and_update(cfg)
 
+    def test_platform_rejects_ec_transfer(self):
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(ec_transfer_config=SimpleNamespace())
+        with pytest.raises(ValueError, match="--ec-transfer-config is not supported"):
+            check_and_update(cfg)
+
     @pytest.mark.parametrize("block_source", ["vllm", "optimum"])
     @pytest.mark.parametrize(
         "architecture", ["LlamaForCausalLM", "Gemma3ForConditionalGeneration"]
