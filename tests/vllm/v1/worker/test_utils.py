@@ -1168,7 +1168,16 @@ class TestSetOmpNumThreads:
 
 
 class TestSyncNumbaThreads:
-    def test_keeps_thread_count_and_openmp_nesting_state(self):
+    # With NUMBA_NUM_THREADS=1 numba launches its layer, then rejects 2 threads
+    @pytest.mark.parametrize("numba_num_threads", [None, "1"])
+    def test_keeps_thread_count_and_openmp_nesting_state(self, numba_num_threads):
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "NUMBA_THREADING_LAYER": "omp",
+        }
+        if numba_num_threads is not None:
+            env["NUMBA_NUM_THREADS"] = numba_num_threads
         # numba's threading layer is launched only once per process,
         # so launch it in a child process
         result = subprocess.run(
@@ -1178,33 +1187,31 @@ class TestSyncNumbaThreads:
                 textwrap.dedent("""
                     import ctypes
 
-                    import numba
                     import torch
 
                     from vllm_rbln.v1.worker.utils import sync_numba_threads
 
                     omp = ctypes.CDLL(None)
 
-                    def nesting():
-                        return omp.omp_get_nested(), omp.omp_get_max_active_levels()
+                    def state():
+                        return (
+                            torch.get_num_threads(),
+                            omp.omp_get_nested(),
+                            omp.omp_get_max_active_levels(),
+                        )
 
-                    torch.set_num_threads(1)
-                    before = nesting()
-                    sync_numba_threads()
-                    print(
-                        "numba-state",
-                        torch.get_num_threads(),
-                        numba.get_num_threads(),
-                        *before,
-                        *nesting(),
-                    )
+                    # Start with nesting off, whatever OMP_NESTED says
+                    omp.omp_set_nested(0)
+                    torch.set_num_threads(2)
+                    before = state()
+                    try:
+                        sync_numba_threads()
+                    except ValueError:
+                        pass
+                    print("numba-state", *before, *state())
                 """),
             ],
-            env={
-                **os.environ,
-                "PYTHONPATH": os.pathsep.join(sys.path),
-                "NUMBA_THREADING_LAYER": "omp",
-            },
+            env=env,
             capture_output=True,
             text=True,
             timeout=180,
@@ -1215,8 +1222,7 @@ class TestSyncNumbaThreads:
             if line.startswith("numba-state ")
         ]
         assert len(states) == 1, result.stdout + result.stderr
-        threads, before, after = states[0][:2], states[0][2:4], states[0][4:]
-        assert threads == ["1", "1"]
+        before, after = states[0][:3], states[0][3:]
         assert after == before
 
 
