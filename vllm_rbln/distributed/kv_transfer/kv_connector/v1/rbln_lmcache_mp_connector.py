@@ -17,7 +17,18 @@ from math import prod
 from typing import TYPE_CHECKING
 
 import torch
-from lmcache.integration.vllm.kv_cache_groups import group_layer_specs
+
+try:
+    from lmcache.integration.vllm.kv_cache_groups import (
+        group_layer_specs,
+        is_scratch_group,
+    )
+except ImportError as e:
+    raise ImportError(
+        "RBLNLMCacheMPConnector requires an LMCache build with the engine-driven "
+        "cache-group APIs (LMCache/LMCache#6027) and the RBLN MP companion change; "
+        "the lmcache 0.5.7 wheel pinned in uv.lock predates them"
+    ) from e
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -27,11 +38,31 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+logger = init_logger(__name__)
+
+
+def _check_stage_groups(config: KVCacheConfig) -> None:
+    # LMCache numbers object groups by position and assumes a stage holds a
+    # prefix of them (LMCache#6027). A stage missing an engine group that a later
+    # group follows would shift every later number against the other stages.
+    missing = None
+    for index, group in enumerate(config.kv_cache_groups):
+        if not group.layer_names:
+            if missing is None:
+                missing = index
+        elif missing is not None and not is_scratch_group(group):
+            raise ValueError(
+                f"This pipeline stage holds no layer of KV cache group {missing} "
+                f"but holds group {index}; LMCache would number this stage's "
+                "object groups differently from the other stages"
+            )
 
 
 def _state_view(name, tensor, block_shape, dtype):
@@ -132,6 +163,8 @@ class RBLNLMCacheMPConnector(LMCacheMPConnector):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         config = self._engine_kv_cache_config
         aux = getattr(self, "_aux_specs", {})
+        if config is not None:
+            _check_stage_groups(config)
         if not aux and (config is None or not config.has_mamba_layers):
             self._kv_cache_config = config
             return super().register_kv_caches(kv_caches)
@@ -143,4 +176,17 @@ class RBLNLMCacheMPConnector(LMCacheMPConnector):
             )
         # The parent may consume this configuration later, at engine readiness.
         self._kv_cache_config, views = _registration_layout(config, kv_caches, aux)
+        # Layer counts may differ between pipeline stages, but every stage must
+        # have auxiliary tensors in the same groups: a group's auxiliary tensors
+        # add an LMCache object group, and LMCache#6027 cannot detect the shift.
+        logger.info(
+            "RBLN LMCache MP registration: per engine group (layers, aux) %s",
+            [
+                (
+                    len(group.layer_names),
+                    sum(name in aux for name in group.layer_names),
+                )
+                for group in self._kv_cache_config.kv_cache_groups
+            ],
+        )
         super().register_kv_caches(views)
