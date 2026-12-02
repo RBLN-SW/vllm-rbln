@@ -50,6 +50,7 @@ from tests.vllm.v1.worker.utils import (
     schedule_new,
 )
 from vllm_rbln.v1.core.utils import step_is_prefill
+from vllm_rbln.v1.spec_decode.gemma4 import RBLNGemma4Proposer
 
 pytestmark = pytest.mark.use_device
 
@@ -758,11 +759,12 @@ NUM_SPEC_TOKENS = 3
 def _async_spec_runner(
     make_model_runner, monkeypatch, num_spec_tokens=NUM_SPEC_TOKENS, **config
 ):
-    """A runner under async scheduling with a draft-model proposer.
+    """A runner under async scheduling with the Gemma4 MTP proposer.
 
     Built on an ngram config for its token count and rejection sampler, then
-    switched to a method that drafts off hidden states, as Gemma4 MTP does. The
-    flag is set by hand, as the platform keeps async off for ngram.
+    switched to a method that drafts off hidden states and to a Gemma4 drafter,
+    which drafts nothing on a prefill step. The flag is set by hand, as the
+    platform keeps async off for ngram.
     """
     _last_rank(monkeypatch)
     runner = make_model_runner(
@@ -774,6 +776,9 @@ def _async_spec_runner(
         **config,
     )
     monkeypatch.setattr(runner, "speculative_config", make_speculative_config("mtp"))
+    drafter = object.__new__(RBLNGemma4Proposer)
+    drafter.kv_cache_gid = 0
+    monkeypatch.setattr(runner, "drafter", drafter)
     runner.use_async_scheduling = True
     return runner
 
@@ -894,6 +899,31 @@ class TestAsyncSpecDecodeDrafts:
             "b": [21, 22, 23],
         }
         assert drafts.req_ids == runner.input_batch.req_ids
+
+    def test_drafts_its_prefill_step_did_not_draft_are_refused(
+        self, make_model_runner, monkeypatch
+    ):
+        # The scheduler gives the first decode after a prefill step no drafts, as
+        # the Gemma4 drafter skips that step; a step that has some disagrees.
+        runner = _async_spec_runner(make_model_runner, monkeypatch)
+        scheduler_output = schedule_new("a")
+        runner._update_states(scheduler_output)
+        runner.is_prefill = True
+        _sample_step(
+            runner, monkeypatch, scheduler_output, {"a": [7]}, {"a": [11, 12, 13]}
+        )
+        assert not runner._draft_token_ids_by_req
+
+        with pytest.raises(AssertionError, match="3 drafts scheduled, 0 drafted"):
+            runner._update_states(
+                schedule_cached(
+                    req_ids=["a"],
+                    num_computed_tokens=[len(DEFAULT_PROMPT)],
+                    num_output_tokens=[1],
+                    num_scheduled_tokens={"a": 4},
+                    spec_decode_tokens={"a": [-1, -1, -1]},
+                )
+            )
 
     def test_a_finished_request_drops_its_drafts(self, make_model_runner, monkeypatch):
         runner = self._drafted(make_model_runner, monkeypatch)

@@ -180,8 +180,9 @@ def test_sample_tokens_collects_deferred_store_in_the_same_output(
     assert events.aggregate().get_all_events() == [event]
 
 
+@pytest.mark.parametrize("use_async_scheduling", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("is_prefill", [True, False])
-def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill):
+def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill, use_async_scheduling):
     drafted = []
 
     def propose(*args):
@@ -201,6 +202,10 @@ def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill):
         kv_connector_output=None,
         ec_connector_output=None,
         _is_prefill_step=is_prefill,
+        use_async_scheduling=use_async_scheduling,
+        # Under async scheduling, the drafts of a decode request sitting the step
+        # out, which it verifies when it returns.
+        _draft_token_ids_by_req={"b": [5, 6, 7, 8]},
         drafter=object.__new__(RBLNGemma4Proposer),
         speculative_config=SimpleNamespace(use_eagle=lambda: True),
         _sample=lambda *a: SamplerOutput(torch.tensor([[7]]), None),
@@ -216,6 +221,11 @@ def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill):
     drafts = runner.take_draft_token_ids()
     assert drafts.req_ids == ["r"]
     assert drafts.draft_token_ids == ([[]] if is_prefill else [[1, 2, 3, 4]])
+    if use_async_scheduling:
+        assert runner._draft_token_ids_by_req == {
+            "b": [5, 6, 7, 8],
+            **({} if is_prefill else {"r": [1, 2, 3, 4]}),
+        }
 
 
 def _sampling_metadata(
