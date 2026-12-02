@@ -2426,7 +2426,33 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 spec_decode_metadata is not None or self.uses_fixed_decode_window
             ):
                 num_rows = logits_indices.shape[0]
-                if int(logits_indices[-1]) == num_rows - 1:
+                window = self.num_spec_tokens + 1
+                num_windows = self.bucketing_manager.max_batch_size
+                md = spec_decode_metadata
+                if (
+                    md is not None
+                    and self.rbln_config.use_custom_sampler
+                    # The grammar bitmask has one row per sampled token.
+                    and not scheduler_output.has_structured_output_requests
+                    and logits.shape[0] == num_windows * window
+                    and logits_indices[md.bonus_logits_indices].tolist()
+                    == [r * window + n for r, n in enumerate(md.num_draft_tokens)]
+                ):
+                    # Every request's rows start at r * window. The rejection
+                    # sampler reads them there, padded windows included, which
+                    # is the layout its windowed graph takes as the model wrote it.
+                    starts = torch.arange(num_windows, dtype=torch.int32) * window
+                    bonus = starts.clone()
+                    bonus[: len(md.num_draft_tokens)] += torch.tensor(
+                        md.num_draft_tokens, dtype=torch.int32
+                    )
+                    spec_decode_metadata = dataclasses.replace(
+                        md,
+                        target_logits_indices=logits_indices[md.target_logits_indices],
+                        bonus_logits_indices=bonus,
+                        cu_num_sampled_tokens=starts + window,
+                    )
+                elif int(logits_indices[-1]) == num_rows - 1:
                     # Ascending indices ending at num_rows - 1 are exactly 0..num_rows-1
                     logits = logits[:num_rows]
                 elif (
