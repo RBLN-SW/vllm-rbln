@@ -950,6 +950,32 @@ class TestAsyncSpecDecodeTokens:
             "device": "cpu",
         }
 
+    def test_a_prefill_step_stashes_the_decode_row_it_evicts_with_the_last_step(
+        self, make_model_runner, monkeypatch
+    ):
+        # The prefill step records the last decode step before it evicts the
+        # decode batch, so the row it stashes for the re-add is final.
+        runner = TestAsyncSpecDecodePosition._past_the_prompt(
+            make_model_runner, monkeypatch, "a"
+        )
+        decode = schedule_cached(
+            req_ids=["a"],
+            num_computed_tokens=[3],
+            num_output_tokens=[1],
+            num_scheduled_tokens={"a": 4},
+            spec_decode_tokens={"a": [-1, -1, -1]},
+        )
+        _next_step(runner, decode)
+        _sample_step(runner, monkeypatch, decode, {"a": [61, 62]}, {"a": [31, 32, 33]})
+        monkeypatch.setattr(
+            mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+        )
+
+        _next_step(runner, schedule_new("b"))
+
+        assert runner.input_batch.req_ids == ["b"]
+        assert runner._evicted_rows["a"].tolist() == [50, 61, 62]
+
 
 class TestAsyncSpecDecodeDrafts:
     @staticmethod

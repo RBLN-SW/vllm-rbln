@@ -979,10 +979,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         so no list is converted; the re-add checks the length and falls back
         to the request's list if anything moved meanwhile.
         """
-        # Under async scheduling the list still holds a placeholder that the
-        # output repair fills in before the re-add, and a rank that does not
-        # sample learns its tokens from the scheduler: the row would be stale.
-        if self.use_async_scheduling or not get_pp_group().is_last_rank:
+        # Under async scheduling without a drafter the list still holds a
+        # placeholder that the output repair fills in before the re-add, and a
+        # rank that does not sample learns its tokens from the scheduler: the
+        # row would be stale. With a drafter the last step is recorded already.
+        if (
+            self.use_async_scheduling and not self.use_async_spec_decode
+        ) or not get_pp_group().is_last_rank:
             return
         req_index = self.input_batch.req_id_to_index.get(req_id)
         req_state = self.requests.get(req_id)
