@@ -467,14 +467,8 @@ class RblnPlatform(Platform):
 
     @classmethod
     def get_nixl_supported_devices(cls) -> dict[str, tuple[str, ...]]:
-        # kv_buffer_device "cpu" is the host-bounce path; "rbln" is the D2D
-        # path (upstream NixlConnectorWorker.__init__ rejects kv_buffer_device
-        # values not listed here). Listed under both device_types because
-        # device_type is "rbln" on the vllm model path.
-        return {
-            "cpu": ("cpu", "rbln"),
-            "rbln": ("rbln", "cpu"),
-        }
+        # Map each execution device type to its supported NIXL KV buffer devices.
+        return {"rbln": ("rbln", "cpu")}
 
     @classmethod
     def get_nixl_memory_type(cls) -> str | None:

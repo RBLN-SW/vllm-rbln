@@ -383,12 +383,7 @@ class TestPlatformIdentity:
         assert getattr(RblnPlatform, method)() == expected
 
     def test_nixl_supported_devices(self):
-        # Upstream rejects any kv_buffer_device not listed here, so both the
-        # host-bounce ("cpu") and D2D ("rbln") pairings must stay.
-        assert RblnPlatform.get_nixl_supported_devices() == {
-            "cpu": ("cpu", "rbln"),
-            "rbln": ("rbln", "cpu"),
-        }
+        assert RblnPlatform.get_nixl_supported_devices() == {"rbln": ("rbln", "cpu")}
 
 
 def _as_glm5_next(config: VllmConfig) -> None:
