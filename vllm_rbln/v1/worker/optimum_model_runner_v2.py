@@ -19,18 +19,12 @@ import numpy as np
 import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.sampling_params import SamplingType
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
-from vllm.v1.worker.cpu.input_batch import (
-    BatchReqState,
-    InputBatch,
-    InputBuffers,
-    get_num_sampled_and_rejected,
-)
-from vllm.v1.worker.cpu.sampler import SamplerOutput, get_num_nans
+from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
+from vllm.v1.worker.cpu.sampler import SamplerOutput
 from vllm.v1.worker.cpu.standalone_model_runner import (
     ExecuteModelState,
     sort_batch_req_ids,
@@ -52,6 +46,7 @@ from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
 )
+from vllm_rbln.v1.worker.optimum_sampler_v2 import OptimumCPUSampler
 
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
@@ -90,6 +85,14 @@ class RBLNOptimumModelRunnerV2:
             max_num_batched_tokens=self.max_num_tokens,
             vocab_size=self.vocab_size,
             device=self.device,
+        )
+        self.sampler = OptimumCPUSampler(
+            vllm_config=vllm_config,
+            max_num_reqs=self.max_num_reqs,
+            vocab_size=self.vocab_size,
+            device=self.device,
+            req_states=self.req_states,
+            use_fp64_gumbel=self.model_config.use_fp64_gumbel,
         )
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -142,7 +145,7 @@ class RBLNOptimumModelRunnerV2:
             if new_req_data.pooling_params is not None:
                 raise NotImplementedError("Optimum V2 pooling is not implemented.")
             if sampling_params is not None and (
-                sampling_params.sampling_type != SamplingType.GREEDY
+                sampling_params.min_p != 0.0
                 or sampling_params.presence_penalty != 0.0
                 or sampling_params.frequency_penalty != 0.0
                 or sampling_params.repetition_penalty != 1.0
@@ -160,7 +163,7 @@ class RBLNOptimumModelRunnerV2:
                 or sampling_params.watermarking
             ):
                 raise NotImplementedError(
-                    "Optimum V2 only supports basic greedy sampling."
+                    "Optimum V2 does not support this sampling configuration."
                 )
 
             # A reused request ID needs a fresh state for the new prefill tokens.
@@ -174,11 +177,13 @@ class RBLNOptimumModelRunnerV2:
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
+            req_index = self.req_states.req_id_to_index[req_id]
             if self.block_tables is not None and new_req_data.block_ids:
-                req_index = self.req_states.req_id_to_index[req_id]
                 self.block_tables.append_block_ids(
                     req_index, new_req_data.block_ids, overwrite=True
                 )
+            if sampling_params is not None:
+                self.sampler.add_request(req_index, sampling_params)
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         reqs = scheduler_output.scheduled_cached_reqs
@@ -600,37 +605,11 @@ class RBLNOptimumModelRunnerV2:
                 "Optimum V2 structured output is not implemented."
             )
 
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            torch.ones_like(input_batch.seq_lens),
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len,
-        )
-        sample_rows = num_sampled.nonzero(as_tuple=True)[0]
-        sampled_token_ids = torch.zeros(
-            (input_batch.num_reqs, 1), dtype=torch.int64, device=self.device
-        )
-        num_nans = None
-        if sample_rows.numel():
-            # Optimum graphs return logits, and prefill can return only the
-            # last position (including when prefix caching trimmed the input).
-            logits = hidden_states.reshape(
-                input_batch.num_reqs, -1, hidden_states.shape[-1]
-            )
-            logits = logits[sample_rows, -1, : self.vocab_size]
-            if envs.VLLM_COMPUTE_NANS_IN_LOGITS:
-                num_nans = torch.zeros_like(num_sampled)
-                num_nans[sample_rows] = get_num_nans(logits)
-            sampled_token_ids[sample_rows, 0] = logits.argmax(dim=-1)
-
-        sampler_output = SamplerOutput(
-            sampled_token_ids=sampled_token_ids,
-            logprobs_tensors=None,
-            num_nans=num_nans,
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
-        )
+        # Optimum graphs can return logits for just the last position.
+        logits = hidden_states.reshape(
+            input_batch.num_reqs, -1, hidden_states.shape[-1]
+        )[:, -1, : self.vocab_size]
+        sampler_output = self.sampler(logits, input_batch)
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     def postprocess_sampled(

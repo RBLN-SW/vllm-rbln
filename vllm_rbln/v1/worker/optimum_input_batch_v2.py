@@ -75,6 +75,71 @@ def get_logits_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
     return query_start_loc[1:].to(torch.int64) - 1
 
 
+def _murmur3_mix(hash_value: np.ndarray, key: np.ndarray) -> np.ndarray:
+    key = key * np.uint32(0xCC9E2D51)
+    key = ((key << 15) | (key >> 17)) * np.uint32(0x1B873593)
+    hash_value = hash_value ^ key
+    hash_value = (hash_value << 13) | (hash_value >> 19)
+    return hash_value * np.uint32(5) + np.uint32(0xE6546B64)
+
+
+def _murmur3_hash32(
+    token_ids: np.ndarray, seed: int, position: int, domain: int = 0
+) -> np.ndarray:
+    hash_value = np.array([domain], dtype=np.uint32)
+    for key in (seed, seed >> 32, position):
+        hash_value = _murmur3_mix(
+            hash_value, np.array([key & 0xFFFFFFFF], dtype=np.uint32)
+        )
+    hash_value = _murmur3_mix(hash_value, token_ids) ^ np.uint32(16)
+    hash_value ^= hash_value >> 16
+    hash_value *= np.uint32(0x85EBCA6B)
+    hash_value ^= hash_value >> 13
+    hash_value *= np.uint32(0xC2B2AE35)
+    return hash_value ^ (hash_value >> 16)
+
+
+def gumbel_sample(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    pos: torch.Tensor,
+    use_fp64: bool = False,
+) -> torch.Tensor:
+    """Sample prescaled CPU logits using upstream's Murmur3 noise stream."""
+    sampled_tokens = logits.argmax(dim=-1)
+    logits_np = logits.numpy()
+    sampled_tokens_np = sampled_tokens.numpy()
+    temperatures = temperature.numpy()
+    seeds = seed.numpy()
+    token_ids = np.arange(logits.shape[1], dtype=np.uint32)
+    for row, (req_idx, position) in enumerate(
+        zip(expanded_idx_mapping.tolist(), pos.tolist(), strict=True)
+    ):
+        if req_idx < 0 or temperatures[req_idx] == 0.0:
+            continue
+
+        req_seed = int(seeds[req_idx])
+        random = _murmur3_hash32(token_ids, req_seed, position)
+        if use_fp64:
+            high = _murmur3_hash32(token_ids, req_seed, position, domain=0x9E3779B9)
+            random53 = ((high.astype(np.uint64) << 32) | random) >> 11
+            uniform = (random53.astype(np.float64) + 0.5) * 2.0**-53
+            np.minimum(uniform, 1.0 - 2.0**-53, out=uniform)
+            noise = -np.log(-np.log(uniform))
+        else:
+            high = (random >> 16).astype(np.float32)
+            low = (random & 0xFFFF).astype(np.float32)
+            uniform = high * 2.0**-16 + (low + 0.5) * 2.0**-32
+            np.minimum(uniform, np.float32(1.0 - 2.0**-24), out=uniform)
+            noise = -np.log(-np.log1p(-uniform))
+        scores = logits_np[row] + noise
+        np.fmax(scores, -np.inf, out=scores)
+        sampled_tokens_np[row] = scores.argmax()
+    return sampled_tokens
+
+
 def post_update(
     idx_mapping: torch.Tensor,
     num_computed_tokens: torch.Tensor,

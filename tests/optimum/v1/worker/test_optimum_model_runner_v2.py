@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,6 +27,14 @@ from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import post_update
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
+
+
+def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunnerV2:
+    config.reasoning_config = None
+    config.model_config.use_fp64_gumbel = getattr(
+        config.model_config, "use_fp64_gumbel", False
+    )
+    return RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
 
 
 @pytest.mark.parametrize(
@@ -44,7 +53,7 @@ def test_gather_batch_req_state_orders_decode_by_length_when_required(
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     runner.sort_batch_by_length = sort_batch_by_length
     runner.req_states.add_request("long", 32, list(range(32)), num_computed_long, 8)
     runner.req_states.add_request("short", 8, list(range(8)), 8, 8)
@@ -86,7 +95,7 @@ def test_prepare_inputs_for_single_chunked_prefill(token_ids, next_prefill_token
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     runner.req_states.add_request("prompt", len(token_ids), token_ids, 2, 8)
     req_index = runner.req_states.req_id_to_index["prompt"]
     runner.req_states.next_prefill_tokens[0, req_index] = 63
@@ -145,13 +154,100 @@ def test_post_update_matches_cpu_op_state_updates(has_query_start_loc):
     assert output_bin_counts[2, 3].item() == 2
 
 
+@pytest.mark.parametrize("use_fp64_gumbel", [False, True])
+def test_sampling_states_follow_batch_order_and_reset_on_slot_reuse(use_fp64_gumbel):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=64,
+            get_vocab_size=lambda: 64,
+            rswa_window=None,
+            use_fp64_gumbel=use_fp64_gumbel,
+        ),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+    )
+    runner = make_runner(config)
+    runner.sort_batch_by_length = True
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=[1] * length,
+            mm_features=[],
+            sampling_params=params,
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=length,
+            lora_request=None,
+            prefill_token_ids=[1] * length,
+        )
+        for req_id, length, params in [
+            ("short", 4, SamplingParams(temperature=0.5, top_k=4, top_p=0.5, seed=11)),
+            ("long", 8, SamplingParams(temperature=2.0, top_k=8, top_p=0.75, seed=23)),
+        ]
+    ]
+    output.num_scheduled_tokens = {"short": 1, "long": 1}
+    output.total_num_scheduled_tokens = 2
+    runner.add_requests(output)
+
+    batch_state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+    assert batch_state is not None
+    input_batch = runner.prepare_inputs(output, batch_state)
+    assert input_batch.req_ids == ["long", "short"]
+    idx_mapping = input_batch.idx_mapping
+    states = runner.sampler.sampling_states
+    assert states.temperature[idx_mapping].tolist() == [2.0, 0.5]
+    assert states.top_k[idx_mapping].tolist() == [8, 4]
+    assert states.top_p[idx_mapping].tolist() == [0.75, 0.5]
+    assert states.seeds[idx_mapping].tolist() == [23, 11]
+    assert states.any_explicit_seed(input_batch.idx_mapping_np)
+
+    logits = torch.arange(64, dtype=torch.float32).view(1, 1, 64).repeat(2, 1, 1) / 4
+    sampled, _, _ = runner.sample(logits, input_batch, None)
+    long_token, short_token = sampled.sampled_token_ids[:, 0].tolist()
+    assert long_token in range(58, 64)
+    assert short_token in (62, 63)
+
+    runner.sort_batch_by_length = False
+    batch_state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+    assert batch_state is not None
+    input_batch = runner.prepare_inputs(output, batch_state)
+    assert input_batch.req_ids == ["short", "long"]
+    sampled, _, _ = runner.sample(logits, input_batch, None)
+    assert sampled.sampled_token_ids[:, 0].tolist() == [short_token, long_token]
+
+    long_slot = runner.req_states.req_id_to_index["long"]
+    output.finished_req_ids = {"long"}
+    runner.finish_requests(output)
+    output.scheduled_new_reqs = [
+        replace(
+            output.scheduled_new_reqs[1],
+            req_id="replacement",
+            sampling_params=SamplingParams(temperature=0),
+        )
+    ]
+    runner.add_requests(output)
+    assert runner.req_states.req_id_to_index["replacement"] == long_slot
+    assert states.temperature[long_slot].item() == 0.0
+    assert states.top_k[long_slot].item() == 64
+    assert states.top_p[long_slot].item() == 1.0
+    assert not states.seeds_set[long_slot]
+
+    output.num_scheduled_tokens = {"short": 1, "replacement": 1}
+    batch_state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+    assert batch_state is not None
+    input_batch = runner.prepare_inputs(output, batch_state)
+    sampled, _, _ = runner.sample(logits, input_batch, None)
+    assert sampled.sampled_token_ids[:, 0].tolist() == [short_token, 63]
+
+
 def test_execute_model_rejects_dummy_run_before_updating_requests():
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=64, get_vocab_size=lambda: 64),
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     runner.req_states.add_request("live", 1, [1], 1, 8)
     output = RBLNSchedulerOutput.make_empty()
     output.finished_req_ids = {"live"}
@@ -179,7 +275,7 @@ def test_execute_model_prepares_prefill_graph_inputs(
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
         additional_config=OptimumRBLNConfig(attn_block_size=32),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     hidden_states = torch.arange(20).view(20, 1)
     runner.model = Mock(return_value=hidden_states)
     runner.model.copy_cached_kv_blocks.side_effect = copy_error
@@ -257,7 +353,7 @@ def test_sample_tokens_feeds_prefill_sample_into_decode(
         cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     prefill_logits = torch.zeros(1, 1, 9)
     prefill_logits[0, 0, 5] = 1
     prefill_logits[0, 0, 8] = float("nan")
@@ -265,7 +361,7 @@ def test_sample_tokens_feeds_prefill_sample_into_decode(
     decode_logits[0, 0, 7] = float("nan")
     decode_logits[1, 0, 6] = float("nan") if decode_has_nan else 1
     runner.model = Mock(
-        side_effect=[prefill_logits, prefill_logits, decode_logits],
+        side_effect=[prefill_logits, decode_logits],
         decode_layout=lambda cache_slot_ids, block_tables: (2, slice(1, 2)),
     )
     output = RBLNSchedulerOutput.make_empty()
@@ -282,24 +378,9 @@ def test_sample_tokens_feeds_prefill_sample_into_decode(
             prefill_token_ids=[1, 2, 3, 4],
         )
     ]
-    output.num_scheduled_tokens = {"prompt": 2}
-    output.total_num_scheduled_tokens = 2
+    output.num_scheduled_tokens = {"prompt": 4}
+    output.total_num_scheduled_tokens = 4
     output.cache_slot_id_dict = {"prompt": 1}
-    assert runner.execute_model(output) is None
-    sample = runner.sample_tokens(None)
-    assert sample is not None
-    assert sample.sampled_token_ids == [[]]
-    req_idx = runner.req_states.req_id_to_index["prompt"]
-    assert runner.req_states.num_computed_tokens_np[req_idx] == 2
-
-    output.scheduled_new_reqs = []
-    output.scheduled_cached_reqs = CachedRequestData(
-        req_ids=["prompt"],
-        new_token_ids=[],
-        new_block_ids=[None],
-        num_computed_tokens=[2],
-        num_output_tokens=[0],
-    )
     assert runner.execute_model(output) is None
     sample = runner.sample_tokens(None)
     assert sample is not None
@@ -308,12 +389,19 @@ def test_sample_tokens_feeds_prefill_sample_into_decode(
     assert sample.num_nans_in_logits == (
         {"prompt": 0} if compute_nans or raise_on_nan else None
     )
+    req_idx = runner.req_states.req_id_to_index["prompt"]
+    assert runner.req_states.num_computed_tokens_np[req_idx] == 4
 
+    output.scheduled_new_reqs = []
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["prompt"],
+        new_token_ids=[],
+        new_block_ids=[([3],)],
+        num_computed_tokens=[4],
+        num_output_tokens=[1],
+    )
     output.num_scheduled_tokens = {"prompt": 1}
     output.total_num_scheduled_tokens = 1
-    output.scheduled_cached_reqs.num_computed_tokens = [4]
-    output.scheduled_cached_reqs.num_output_tokens = [1]
-    output.scheduled_cached_reqs.new_block_ids = [([3],)]
     output.dummy_block = 7
     assert runner.execute_model(output) is None
     assert runner.model.call_args.args[0].input_tokens.tolist() == [[0], [5]]
@@ -347,7 +435,7 @@ def test_prepare_inputs_for_decode_uses_last_sampled_tokens(scheduled_req_ids):
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     runner.sort_batch_by_length = True
     state = runner.req_states
     state.add_request("short", 8, list(range(8)), 8, 8)
@@ -390,7 +478,7 @@ def test_prepare_decode_writes_to_reusable_graph_rows():
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         additional_config=OptimumRBLNConfig(attn_block_size=32),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     assert runner.block_tables is None
     input_buffers = runner.model_graph_input_buffers
     assert input_buffers is not None
@@ -473,7 +561,7 @@ def test_prepare_decode_uses_block_updates_without_prefix_caching():
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
     )
-    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner = make_runner(config)
     runner.model = Mock(
         return_value=torch.tensor([[[0.0]], [[3.0]]]),
         decode_layout=lambda cache_slot_ids, block_tables: (2, slice(1, 2)),
