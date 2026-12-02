@@ -119,7 +119,10 @@ def _uses_gated_delta_net(model_config) -> bool:
     """A GatedDeltaNet model (Qwen3.5) by its HF text model type. GLM-5.3's KDA
     layers share the `linear_attention` layer type and stay out."""
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
-    return getattr(text_config, "model_type", None) == "qwen3_5_text"
+    return getattr(text_config, "model_type", None) in (
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+    )
 
 
 def _runs_gated_delta_net(vllm_config: "VllmConfig") -> bool:
@@ -232,11 +235,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 f"{parallel_config.pipeline_parallel_size}, data_parallel_size="
                 f"{parallel_config.data_parallel_size}."
             )
-        if model_config.quantization is not None:
-            raise ValueError(
-                "GatedDeltaNet models run unquantized on the RBLN vLLM path for "
-                f"now; got quantization={model_config.quantization}."
-            )
         text_config = model_config.hf_text_config
         num_v_heads = text_config.linear_num_value_heads
         # Per rank, so the rule holds as it is once TP is supported.
@@ -292,16 +290,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "GatedDeltaNet projections are interleaved by key head, a layout the "
             "RBLN layer does not read."
         )
-    if getattr(text_config, "model_type", None) == "qwen3_5_moe_text":
-        raise ValueError(
-            "Qwen3.5-MoE is not supported on the RBLN vLLM path yet: it builds "
-            "the RBLN GatedDeltaNet layer, whose weight regrouping and platform "
-            "rules cover the dense Qwen3.5 models only."
-        )
-    if (
-        model_config.uses_mrope
-        and getattr(text_config, "model_type", None) != "qwen3_5_text"
-    ):
+    if model_config.uses_mrope and not _uses_gated_delta_net(model_config):
         # The RBLN M-RoPE forward has run on Qwen3.5 only.
         raise ValueError(
             "M-RoPE models other than Qwen3.5 (e.g. the Qwen2-VL family) are not "
