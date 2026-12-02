@@ -2444,14 +2444,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     # Every request's rows start at r * window. The rejection
                     # sampler reads them there, padded windows included, which
                     # is the layout its windowed graph takes as the model wrote it.
+                    composed = _compose_sampler_indices(md, logits_indices)
                     starts = torch.arange(num_windows, dtype=torch.int32) * window
                     bonus = starts.clone()
-                    bonus[: len(md.num_draft_tokens)] += torch.tensor(
-                        md.num_draft_tokens, dtype=torch.int32
-                    )
+                    bonus[: len(md.num_draft_tokens)] = composed.bonus_logits_indices
                     spec_decode_metadata = dataclasses.replace(
-                        md,
-                        target_logits_indices=logits_indices[md.target_logits_indices],
+                        composed,
                         bonus_logits_indices=bonus,
                         cu_num_sampled_tokens=starts + window,
                     )
