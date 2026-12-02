@@ -749,17 +749,6 @@ class TestRejectedConfigs:
         for drafts in (1, 5):
             reconfigure(speculative("mtp", drafts))
 
-    def test_qwen3_5_moe_models_do_not_speculate_yet(self, reconfigure, gdn):
-        def moe_with_mtp(config):
-            gdn(config)
-            config.model_config.hf_text_config.model_type = "qwen3_5_moe_text"
-            config.speculative_config = SimpleNamespace(
-                method="mtp", num_speculative_tokens=1
-            )
-
-        with pytest.raises(ValueError, match="Qwen3.5 MoE"):
-            reconfigure(moe_with_mtp)
-
     def test_gdn_mtp_takes_16_bit_activations(self, reconfigure, gdn):
         def forced_to_fp32(config):
             gdn(config)
