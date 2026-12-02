@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -885,8 +886,10 @@ def test_whisper_prefill_batches_audio_and_constrains_language_tokens(
     ],
 )
 def test_worker_pools_after_optimum_prefill(
-    task, cached_tokens, use_cached_tokens, image_offset
+    task, cached_tokens, use_cached_tokens, image_offset, monkeypatch, tmp_path
 ):
+    monkeypatch.setenv("VLLM_RBLN_METRICS", "1")
+    monkeypatch.setenv("VLLM_RBLN_METRICS_DIR", str(tmp_path))
     image_embedding = torch.tensor([[42.0]])
     image_mrope = torch.arange(18).view(3, 6)
 
@@ -941,7 +944,7 @@ def test_worker_pools_after_optimum_prefill(
     runner.load_model(model=model)
     assert not hasattr(runner, "sampler")
     worker = SimpleNamespace(
-        model_runner=runner, annotate_profile=lambda _: nullcontext()
+        model_runner=runner, annotate_profile=lambda _: nullcontext(), profiler=None
     )
     tokens = [1, 2, 3, 4, 5, 6]
     mm_features = []
@@ -987,6 +990,7 @@ def test_worker_pools_after_optimum_prefill(
     )
     torch.testing.assert_close(result.pooler_output[0], expected)
     assert runner.execute_model_state is None
+    assert runner._metrics_ctx is not None and not runner._metrics_ctx.in_pass
     req_index = runner.req_states.req_id_to_index["r0"]
     assert runner.req_states.num_computed_tokens_np[req_index] == len(tokens)
     assert model.copy_cached_kv_blocks.call_count == use_cached_tokens
@@ -1010,6 +1014,10 @@ def test_worker_pools_after_optimum_prefill(
     finished.finished_req_ids = {"r0"}
     finished.free_encoder_mm_hashes = ["image"]
     RBLNOptimumWorker.execute_model(worker, finished)
+    RBLNOptimumWorker.shutdown(worker)
+    sections = json.loads((tmp_path / "metrics.json").read_text())["sections"]
+    assert set(sections) == {"MODEL + SAMPLE (PREFILL)", "E2E (PREFILL)"}
+    assert all(section["call_count"] == 1 for section in sections.values())
     assert runner.pooling_runner is not None
     assert not runner.pooling_runner.pooling_params
     encoder_cache = runner.encoder_cache
@@ -1642,19 +1650,22 @@ def test_execute_model_prepares_prefill_graph_inputs(
 
 
 @pytest.mark.parametrize(
-    ("compute_nans", "raise_on_nan", "decode_has_nan"),
+    ("compute_nans", "raise_on_nan", "decode_has_nan", "record_metrics"),
     [
-        (False, False, False),
-        (True, False, True),
-        (False, True, True),
-        (False, True, False),
+        (False, False, False, False),
+        (True, False, True, False),
+        (False, True, True, False),
+        (False, True, False, False),
+        (False, False, False, True),
     ],
 )
 def test_sample_tokens_feeds_prefill_sample_into_decode(
-    monkeypatch, compute_nans, raise_on_nan, decode_has_nan
+    monkeypatch, tmp_path, compute_nans, raise_on_nan, decode_has_nan, record_metrics
 ):
     monkeypatch.setenv("VLLM_COMPUTE_NANS_IN_LOGITS", str(int(compute_nans)))
     monkeypatch.setenv("VLLM_RAISE_ON_LOGIT_NANS", str(int(raise_on_nan)))
+    monkeypatch.setenv("VLLM_RBLN_METRICS", str(int(record_metrics)))
+    monkeypatch.setenv("VLLM_RBLN_METRICS_DIR", str(tmp_path))
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             max_model_len=16, get_vocab_size=lambda: 8, rswa_window=None
@@ -1694,6 +1705,8 @@ def test_sample_tokens_feeds_prefill_sample_into_decode(
     output.total_num_scheduled_tokens = 4
     output.cache_slot_id_dict = {"prompt": 1}
     assert runner.execute_model(output) is None
+    if record_metrics:
+        assert runner._metrics_ctx is not None and runner._metrics_ctx.in_pass
     sample = runner.sample_tokens(None)
     assert sample is not None
     assert sample.req_ids == ["prompt"]
@@ -1736,6 +1749,20 @@ def test_sample_tokens_feeds_prefill_sample_into_decode(
     assert runner.req_states.total_len[req_idx].item() == 6
     assert runner.req_states.all_token_ids[req_idx, :6].tolist() == [1, 2, 3, 4, 5, 6]
     assert runner.sample_tokens(None) is None
+    worker = SimpleNamespace(model_runner=runner, profiler=None)
+    RBLNOptimumWorker.shutdown(worker)
+    if not record_metrics:
+        assert runner._metrics_ctx is None
+        assert list(tmp_path.iterdir()) == []
+        return
+    assert runner._metrics_ctx is not None and not runner._metrics_ctx.in_pass
+    sections = json.loads((tmp_path / "metrics.json").read_text())["sections"]
+    assert len(sections) == 4
+    for phase in ("PREFILL", "DECODE"):
+        graph = sections[f"MODEL + SAMPLE ({phase})"]
+        e2e = sections[f"E2E ({phase})"]
+        assert graph["call_count"] == e2e["call_count"] == 1
+        assert e2e["mean_latency_ms"] >= graph["mean_latency_ms"] > 0
 
 
 @pytest.mark.parametrize("scheduled_req_ids", [["short"], ["short", "long"]])

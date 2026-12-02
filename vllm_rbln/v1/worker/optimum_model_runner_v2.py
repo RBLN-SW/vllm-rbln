@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -48,6 +49,12 @@ from vllm_rbln.model_executor.models.optimum_model_input import (
     ModelInputForRBLN,
 )
 from vllm_rbln.utils.optimum.block_size import get_attn_block_size
+from vllm_rbln.v1.metrics.performance import (
+    PerformanceContext,
+    Phase,
+    get_performance_context,
+    metrics_enabled,
+)
 from vllm_rbln.v1.worker.optimum_cpu_ops import (
     get_logits_indices,
     post_update,
@@ -115,6 +122,7 @@ class RBLNOptimumModelRunnerV2:
         self.structured_outputs_worker: CPUStructuredOutputsWorker | None = None
         self.encoder_cache: EncoderCache | None = None
         self.execute_model_state: ExecuteModelState | None = None
+        self._metrics_ctx: PerformanceContext | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
@@ -891,7 +899,12 @@ class RBLNOptimumModelRunnerV2:
                 grammar_output.grammar_bitmask,
             )
 
+        metrics = self._metrics_ctx
+        if metrics is not None:
+            sampler_start_time = time.perf_counter()
         sampler_output = self.sampler(logits, input_batch)
+        if metrics is not None:
+            metrics.add_graph_time(time.perf_counter() - sampler_start_time)
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     def postprocess_sampled(
@@ -941,11 +954,17 @@ class RBLNOptimumModelRunnerV2:
                 "Optimum V2 does not support pipeline parallelism."
             )
 
+        metrics = None
+        if metrics_enabled():
+            metrics = get_performance_context(self)
+            metrics.start_pass()
         self.finish_requests(scheduler_output)
         self.free_states(scheduler_output)
         self.add_requests(scheduler_output)
         self.update_requests(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens == 0:
+            if metrics is not None:
+                metrics.end_pass()
             return EMPTY_MODEL_RUNNER_OUTPUT
 
         batch_req_state, _ = self.gather_batch_req_state(
@@ -1013,7 +1032,12 @@ class RBLNOptimumModelRunnerV2:
             model_input = self.model_state.prepare_inputs(
                 model_input_batch, model_input
             )
+        if metrics is not None:
+            model_start_time = time.perf_counter()
         hidden_states = self.model(model_input)
+        if metrics is not None:
+            metrics.add_graph_time(time.perf_counter() - model_start_time)
+            metrics.mark_phase(Phase.PREFILL if model_input.is_prompt else Phase.DECODE)
         assert isinstance(hidden_states, torch.Tensor)
         if not model_input.is_prompt:
             hidden_states = hidden_states[model_input.batch_rows]
@@ -1042,6 +1066,9 @@ class RBLNOptimumModelRunnerV2:
             hidden_states, input_batch, grammar_output
         )
 
+        metrics = self._metrics_ctx
+        if metrics is not None:
+            bookkeeping_start_time = time.perf_counter()
         sampled_token_ids = sampler_output.sampled_token_ids.tolist()
         num_sampled_list = num_sampled.tolist()
         for token_ids, num_tokens in zip(
@@ -1071,11 +1098,15 @@ class RBLNOptimumModelRunnerV2:
             num_rejected,
             input_batch.query_start_loc,
         )
+        if metrics is not None:
+            metrics.add_graph_time(time.perf_counter() - bookkeeping_start_time)
         if (
             envs.VLLM_RAISE_ON_LOGIT_NANS
             and model_runner_output.num_nans_in_logits is not None
         ):
             raise_if_nan_logits(model_runner_output.num_nans_in_logits)
+        if metrics is not None:
+            metrics.end_pass()
         return model_runner_output
 
     @torch.inference_mode()
@@ -1105,4 +1136,6 @@ class RBLNOptimumModelRunnerV2:
             ],
         )
         self.postprocess_num_computed_tokens(input_batch)
+        if self._metrics_ctx is not None:
+            self._metrics_ctx.end_pass()
         return model_runner_output
