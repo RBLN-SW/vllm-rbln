@@ -56,12 +56,16 @@ FrameTokens = Callable[[Qwen2VLProcessingInfo, str, int], int]
 
 
 class _RBLNQwenVisionBlock(nn.Module):
-    """A Qwen2.5-VL or Qwen3-VL vision block with dense, masked attention."""
+    """A Qwen2.5-VL, Qwen3-VL or EXAONE-4.5 vision block with dense, masked
+    attention; EXAONE's is grouped-query."""
 
-    def __init__(self, block: nn.Module, num_heads: int, head_dim: int):
+    def __init__(
+        self, block: nn.Module, num_heads: int, num_kv_heads: int, head_dim: int
+    ):
         super().__init__()
         self.block = block
         self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
 
     def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
@@ -79,10 +83,16 @@ class _RBLNQwenVisionBlock(nn.Module):
         n = x.shape[0]
         block = self.block
         qkv, _ = block.attn.qkv(block.norm1(x))
-        qkv = qkv.view(n, 3, self.num_heads, self.head_dim)
-        q = self._rotate(qkv[:, 0], cos, sin).transpose(0, 1)
-        k = self._rotate(qkv[:, 1], cos, sin).transpose(0, 1)
-        v = qkv[:, 2].transpose(0, 1)
+        heads, kv_heads = self.num_heads, self.num_kv_heads
+        q, k, v = qkv.view(n, heads + 2 * kv_heads, self.head_dim).split(
+            [heads, kv_heads, kv_heads], dim=1
+        )
+        q = self._rotate(q, cos, sin).transpose(0, 1)
+        k = self._rotate(k, cos, sin).transpose(0, 1)
+        v = v.transpose(0, 1)
+        if kv_heads != heads:
+            k = k.repeat_interleave(heads // kv_heads, dim=0)
+            v = v.repeat_interleave(heads // kv_heads, dim=0)
         scores = torch.matmul(q, k.transpose(1, 2)) * self.head_dim**-0.5 + key_bias
         out = torch.matmul(torch.softmax(scores, dim=-1), v)
         out, _ = block.attn.proj(out.transpose(0, 1).reshape(n, -1))
@@ -94,8 +104,12 @@ def _vision_blocks(visual: nn.Module) -> nn.ModuleList:
     attn = visual.blocks[0].attn
     num_heads = attn.num_attention_heads_per_partition
     head_dim = attn.hidden_size_per_attention_head
+    # The fused projection is [q | k | v] rows: the key heads are what is left
+    # past the query heads, halved.
+    num_kv_heads = (attn.qkv.output_size_per_partition // head_dim - num_heads) // 2
     return nn.ModuleList(
-        _RBLNQwenVisionBlock(block, num_heads, head_dim) for block in visual.blocks
+        _RBLNQwenVisionBlock(block, num_heads, num_kv_heads, head_dim)
+        for block in visual.blocks
     )
 
 

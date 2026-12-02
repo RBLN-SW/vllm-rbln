@@ -60,6 +60,20 @@ MODELS: list[CompileModelSpec] = [
         num_hidden_layers=5,
     ),
     CompileModelSpec(
+        "LGAI-EXAONE/EXAONE-4.5-33B",
+        # Images on; five layers hold a full sliding-window group and the
+        # full-attention layer after it, under the grouped-query vision tower.
+        {
+            "max_num_seqs": 1,
+            "max_model_len": 4096,
+            "block_size": 1024,
+            "limit_mm_per_prompt": {"image": 1, "video": 0},
+            "mm_processor_kwargs": {"max_pixels": 448 * 448},
+        },
+        chips=REBEL,
+        num_hidden_layers=5,
+    ),
+    CompileModelSpec(
         "Qwen/Qwen3-30B-A3B",
         {
             "max_num_seqs": 1,
