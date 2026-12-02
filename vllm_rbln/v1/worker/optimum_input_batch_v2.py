@@ -73,3 +73,43 @@ def prepare_decode_inputs(
 
 def get_logits_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
     return query_start_loc[1:].to(torch.int64) - 1
+
+
+def post_update(
+    idx_mapping: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    output_bin_counts: torch.Tensor | None,
+    sampled_tokens: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    query_start_loc: torch.Tensor | None,
+    all_token_ids: torch.Tensor,
+    total_len: torch.Tensor,
+) -> None:
+    """Apply upstream post_update_cpu semantics without the native CPU op."""
+    num_computed_tokens_np = num_computed_tokens.numpy()
+    last_sampled_tokens_np = last_sampled_tokens.numpy()
+    all_token_ids_np = all_token_ids.numpy()
+    total_len_np = total_len.numpy()
+    sampled_tokens_np = sampled_tokens.numpy()
+    output_bin_counts_np = (
+        output_bin_counts.numpy() if output_bin_counts is not None else None
+    )
+    query_lens = np.diff(query_start_loc.numpy()) if query_start_loc is not None else 0
+    computed_deltas = query_lens - num_rejected.numpy()
+
+    for row, (req_idx, count) in enumerate(
+        zip(idx_mapping.tolist(), num_sampled.tolist(), strict=True)
+    ):
+        if req_idx < 0:
+            continue
+        if count > 0:
+            start = total_len_np[req_idx]
+            tokens = sampled_tokens_np[row, :count]
+            last_sampled_tokens_np[req_idx] = tokens[-1]
+            total_len_np[req_idx] = start + count
+            all_token_ids_np[req_idx, start : start + count] = tokens
+            if output_bin_counts_np is not None:
+                np.add.at(output_bin_counts_np[req_idx], tokens, 1)
+        num_computed_tokens_np[req_idx] += computed_deltas[row]

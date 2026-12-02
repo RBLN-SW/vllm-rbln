@@ -19,17 +19,24 @@ import numpy as np
 import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.sampling_params import SamplingType
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
-from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
+from vllm.v1.worker.cpu.input_batch import (
+    BatchReqState,
+    InputBatch,
+    InputBuffers,
+    get_num_sampled_and_rejected,
+)
+from vllm.v1.worker.cpu.sampler import SamplerOutput, get_num_nans
 from vllm.v1.worker.cpu.standalone_model_runner import (
     ExecuteModelState,
     sort_batch_req_ids,
 )
 from vllm.v1.worker.cpu.states import CPURequestState
-from vllm.v1.worker.utils import get_uniform_decode_token_count
+from vllm.v1.worker.utils import get_uniform_decode_token_count, raise_if_nan_logits
 
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.models.optimum_model_input import (
@@ -40,6 +47,7 @@ from vllm_rbln.utils.optimum.block_size import get_attn_block_size
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
     GraphInputBuffers,
     get_logits_indices,
+    post_update,
     prepare_decode_inputs,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
@@ -47,6 +55,7 @@ from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
 
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
+    from vllm.v1.core.sched.output import GrammarOutput
 
     from vllm_rbln.model_executor.models.optimum.model_base import (
         RBLNOptimumDecoderMixin,
@@ -129,12 +138,35 @@ class RBLNOptimumModelRunnerV2:
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+            sampling_params = new_req_data.sampling_params
+            if new_req_data.pooling_params is not None:
+                raise NotImplementedError("Optimum V2 pooling is not implemented.")
+            if sampling_params is not None and (
+                sampling_params.sampling_type != SamplingType.GREEDY
+                or sampling_params.presence_penalty != 0.0
+                or sampling_params.frequency_penalty != 0.0
+                or sampling_params.repetition_penalty != 1.0
+                or sampling_params.min_tokens != 0
+                or sampling_params.logprobs is not None
+                or sampling_params.prompt_logprobs is not None
+                or sampling_params.logprob_token_ids
+                or sampling_params.prompt_logprob_token_ids
+                or sampling_params.logit_bias
+                or sampling_params.allowed_token_ids
+                or sampling_params.bad_words
+                or sampling_params.structured_outputs is not None
+                or sampling_params.thinking_token_budget is not None
+                or sampling_params.trace_decode_token_ids
+                or sampling_params.watermarking
+            ):
+                raise NotImplementedError(
+                    "Optimum V2 only supports basic greedy sampling."
+                )
 
             # A reused request ID needs a fresh state for the new prefill tokens.
             self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
-            sampling_params = new_req_data.sampling_params
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
@@ -556,3 +588,118 @@ class RBLNOptimumModelRunnerV2:
             ec_connector_output=None,
         )
         return None
+
+    def sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: "GrammarOutput | None",
+    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if grammar_output is not None:
+            raise NotImplementedError(
+                "Optimum V2 structured output is not implemented."
+            )
+
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            torch.ones_like(input_batch.seq_lens),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.req_states.prefill_len,
+        )
+        sample_rows = num_sampled.nonzero(as_tuple=True)[0]
+        sampled_token_ids = torch.zeros(
+            (input_batch.num_reqs, 1), dtype=torch.int64, device=self.device
+        )
+        num_nans = None
+        if sample_rows.numel():
+            # Optimum graphs return logits, and prefill can return only the
+            # last position (including when prefix caching trimmed the input).
+            logits = hidden_states.reshape(
+                input_batch.num_reqs, -1, hidden_states.shape[-1]
+            )
+            logits = logits[sample_rows, -1, : self.vocab_size]
+            if envs.VLLM_COMPUTE_NANS_IN_LOGITS:
+                num_nans = torch.zeros_like(num_sampled)
+                num_nans[sample_rows] = get_num_nans(logits)
+            sampled_token_ids[sample_rows, 0] = logits.argmax(dim=-1)
+
+        sampler_output = SamplerOutput(
+            sampled_token_ids=sampled_token_ids,
+            logprobs_tensors=None,
+            num_nans=num_nans,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+        return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def postprocess_sampled(
+        self,
+        idx_mapping: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> None:
+        post_update(
+            idx_mapping,
+            self.req_states.num_computed_tokens,
+            self.req_states.last_sampled_tokens,
+            None,
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            query_start_loc,
+            self.req_states.all_token_ids,
+            self.req_states.total_len,
+        )
+
+    @torch.inference_mode()
+    def sample_tokens(
+        self, grammar_output: "GrammarOutput | None"
+    ) -> ModelRunnerOutput | None:
+        if self.execute_model_state is None:
+            return None
+
+        input_batch = self.execute_model_state.input_batch
+        hidden_states = self.execute_model_state.hidden_states
+        self.execute_model_state = None
+
+        assert hidden_states is not None
+        sampler_output, num_sampled, num_rejected = self.sample(
+            hidden_states, input_batch, grammar_output
+        )
+
+        sampled_token_ids = sampler_output.sampled_token_ids.tolist()
+        num_sampled_list = num_sampled.tolist()
+        for token_ids, num_tokens in zip(
+            sampled_token_ids, num_sampled_list, strict=True
+        ):
+            del token_ids[num_tokens:]
+
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            sampled_token_ids=sampled_token_ids,
+        )
+        if sampler_output.num_nans is not None:
+            model_runner_output.num_nans_in_logits = dict(
+                zip(
+                    input_batch.req_ids,
+                    sampler_output.num_nans.tolist(),
+                    strict=True,
+                )
+            )
+
+        self.postprocess_sampled(
+            input_batch.idx_mapping,
+            sampler_output.sampled_token_ids,
+            num_sampled,
+            num_rejected,
+            input_batch.query_start_loc,
+        )
+        if (
+            envs.VLLM_RAISE_ON_LOGIT_NANS
+            and model_runner_output.num_nans_in_logits is not None
+        ):
+            raise_if_nan_logits(model_runner_output.num_nans_in_logits)
+        return model_runner_output

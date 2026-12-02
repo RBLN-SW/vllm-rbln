@@ -18,11 +18,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CacheConfig
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+from vllm_rbln.v1.worker.optimum_input_batch_v2 import post_update
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
 
 
@@ -109,6 +111,38 @@ def test_prepare_inputs_for_single_chunked_prefill(token_ids, next_prefill_token
     assert (
         runner.req_states.next_prefill_tokens[0, req_index].item() == next_prefill_token
     )
+
+
+@pytest.mark.parametrize("has_query_start_loc", [False, True])
+def test_post_update_matches_cpu_op_state_updates(has_query_start_loc):
+    num_computed_tokens = torch.tensor([3, 4, 5], dtype=torch.int32)
+    last_sampled_tokens = torch.tensor([[1], [2], [4]])
+    all_token_ids = torch.zeros((3, 8), dtype=torch.int32)
+    total_len = torch.tensor([4, 5, 6], dtype=torch.int32)
+    output_bin_counts = torch.zeros((3, 8), dtype=torch.int32)
+
+    post_update(
+        torch.tensor([2, -1, 0]),
+        num_computed_tokens,
+        last_sampled_tokens,
+        output_bin_counts,
+        torch.tensor([[3, 3], [7, 0], [6, 0]]),
+        torch.tensor([2, 1, 0], dtype=torch.int32),
+        torch.tensor([1, 0, 0], dtype=torch.int32),
+        torch.tensor([0, 3, 4, 6], dtype=torch.int32) if has_query_start_loc else None,
+        all_token_ids,
+        total_len,
+    )
+
+    assert num_computed_tokens.tolist() == (
+        [5, 4, 7] if has_query_start_loc else [3, 4, 4]
+    )
+    assert last_sampled_tokens[:, 0].tolist() == [1, 2, 3]
+    assert total_len.tolist() == [4, 5, 8]
+    assert all_token_ids.nonzero().tolist() == [[2, 6], [2, 7]]
+    assert all_token_ids[2, 6:].tolist() == [3, 3]
+    assert output_bin_counts.nonzero().tolist() == [[2, 3]]
+    assert output_bin_counts[2, 3].item() == 2
 
 
 def test_execute_model_rejects_dummy_run_before_updating_requests():
@@ -200,6 +234,108 @@ def test_execute_model_prepares_prefill_graph_inputs(
         model_input.input_tokens.untyped_storage().data_ptr()
         == state.input_batch.input_ids.untyped_storage().data_ptr()
     )
+
+
+@pytest.mark.parametrize(
+    ("compute_nans", "raise_on_nan", "decode_has_nan"),
+    [
+        (False, False, False),
+        (True, False, True),
+        (False, True, True),
+        (False, True, False),
+    ],
+)
+def test_sample_tokens_feeds_prefill_sample_into_decode(
+    monkeypatch, compute_nans, raise_on_nan, decode_has_nan
+):
+    monkeypatch.setenv("VLLM_COMPUTE_NANS_IN_LOGITS", str(int(compute_nans)))
+    monkeypatch.setenv("VLLM_RAISE_ON_LOGIT_NANS", str(int(raise_on_nan)))
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16, get_vocab_size=lambda: 8, rswa_window=None
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16),
+    )
+    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    prefill_logits = torch.zeros(1, 1, 9)
+    prefill_logits[0, 0, 5] = 1
+    prefill_logits[0, 0, 8] = float("nan")
+    decode_logits = torch.zeros(2, 1, 8)
+    decode_logits[0, 0, 7] = float("nan")
+    decode_logits[1, 0, 6] = float("nan") if decode_has_nan else 1
+    runner.model = Mock(
+        side_effect=[prefill_logits, prefill_logits, decode_logits],
+        decode_layout=lambda cache_slot_ids, block_tables: (2, slice(1, 2)),
+    )
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="prompt",
+            prompt_token_ids=[1, 2, 3, 4],
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=0, max_tokens=2),
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=[1, 2, 3, 4],
+        )
+    ]
+    output.num_scheduled_tokens = {"prompt": 2}
+    output.total_num_scheduled_tokens = 2
+    output.cache_slot_id_dict = {"prompt": 1}
+    assert runner.execute_model(output) is None
+    sample = runner.sample_tokens(None)
+    assert sample is not None
+    assert sample.sampled_token_ids == [[]]
+    req_idx = runner.req_states.req_id_to_index["prompt"]
+    assert runner.req_states.num_computed_tokens_np[req_idx] == 2
+
+    output.scheduled_new_reqs = []
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["prompt"],
+        new_token_ids=[],
+        new_block_ids=[None],
+        num_computed_tokens=[2],
+        num_output_tokens=[0],
+    )
+    assert runner.execute_model(output) is None
+    sample = runner.sample_tokens(None)
+    assert sample is not None
+    assert sample.req_ids == ["prompt"]
+    assert sample.sampled_token_ids == [[5]]
+    assert sample.num_nans_in_logits == (
+        {"prompt": 0} if compute_nans or raise_on_nan else None
+    )
+
+    output.num_scheduled_tokens = {"prompt": 1}
+    output.total_num_scheduled_tokens = 1
+    output.scheduled_cached_reqs.num_computed_tokens = [4]
+    output.scheduled_cached_reqs.num_output_tokens = [1]
+    output.scheduled_cached_reqs.new_block_ids = [([3],)]
+    output.dummy_block = 7
+    assert runner.execute_model(output) is None
+    assert runner.model.call_args.args[0].input_tokens.tolist() == [[0], [5]]
+    if raise_on_nan and decode_has_nan:
+        with pytest.raises(RuntimeError, match="NaNs detected in logits: .*prompt.*1"):
+            runner.sample_tokens(None)
+        assert runner.req_states.last_sampled_tokens[req_idx, 0].item() == 6
+        assert runner.req_states.num_computed_tokens_np[req_idx] == 5
+        assert runner.execute_model_state is None
+        return
+
+    sample = runner.sample_tokens(None)
+    assert sample is not None
+    assert sample.sampled_token_ids == [[6]]
+    assert sample.num_nans_in_logits == (
+        {"prompt": int(decode_has_nan)} if compute_nans or raise_on_nan else None
+    )
+    assert runner.req_states.num_computed_tokens_np[req_idx] == 5
+    assert runner.req_states.last_sampled_tokens[req_idx, 0].item() == 6
+    assert runner.req_states.total_len[req_idx].item() == 6
+    assert runner.req_states.all_token_ids[req_idx, :6].tolist() == [1, 2, 3, 4, 5, 6]
+    assert runner.sample_tokens(None) is None
 
 
 @pytest.mark.parametrize("scheduled_req_ids", [["short"], ["short", "long"]])
