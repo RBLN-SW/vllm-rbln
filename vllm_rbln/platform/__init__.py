@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 else:
     VllmConfig = None
 
-import rebel
 import vllm.logger as vllm_logger
 from torch._dynamo import register_backend
 from vllm.logger import init_logger
@@ -158,6 +157,10 @@ class RblnPlatform(Platform):
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
+        # rebel is imported where it is used, so that the config hooks of this
+        # package (vllm_impl) import in a process without rebel-compiler.
+        import rebel
+
         # No NPU mounted (e.g., CPU-only compile worker): fall back to the env var
         # the compiler CI sets - RBLN_FORCE_NPU_NAME (RBLN_TARGET_SOC = legacy).
         device_name = (
@@ -189,6 +192,8 @@ class RblnPlatform(Platform):
 
     @classmethod
     def manual_seed_all(cls, seed: int) -> None:
+        import rebel
+
         rebel.manual_seed(seed)
 
     @classmethod
