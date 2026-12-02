@@ -64,12 +64,20 @@ def get_logits_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
 def apply_logit_bias(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
+    num_allowed_token_ids: np.ndarray,
+    allowed_token_ids: torch.Tensor,
     num_logit_bias: np.ndarray,
     logit_bias_token_ids: torch.Tensor,
     logit_bias: torch.Tensor,
 ) -> None:
     for row, req_idx in enumerate(expanded_idx_mapping.tolist()):
         if req_idx >= 0:
+            num_allowed = num_allowed_token_ids[req_idx]
+            if num_allowed:
+                token_ids = allowed_token_ids[req_idx, :num_allowed].long()
+                allowed_logits = logits[row, token_ids]
+                logits[row].fill_(-torch.inf)
+                logits[row, token_ids] = allowed_logits
             count = num_logit_bias[req_idx]
             token_ids = logit_bias_token_ids[req_idx, :count].long()
             logits[row, token_ids] += logit_bias[req_idx, :count]

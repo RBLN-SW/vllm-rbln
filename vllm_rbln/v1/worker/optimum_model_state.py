@@ -16,13 +16,16 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import torch
-from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.model_executor.models.interfaces import supports_transcription
+from vllm.model_executor.models.interfaces_base import is_text_generation_model
+from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.worker.cpu.encoder_runner import EncoderRunner
 from vllm.v1.worker.cpu.rope import get_rope_state
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
+    from vllm.tasks import GenerationTask
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.cpu.encoder_cache import EncoderCache
     from vllm.v1.worker.cpu.input_batch import InputBatch
@@ -44,9 +47,10 @@ class OptimumModelState:
     ) -> None:
         self.model = model
         self.encoder_cache = encoder_cache
+        self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
         self.encoder_runner: EncoderRunner | None = None
         self.rope_state: RopeState | None = None
-        if encoder_cache is None:
+        if encoder_cache is None or self.is_encoder_decoder:
             return
 
         model_config = vllm_config.model_config
@@ -67,6 +71,16 @@ class OptimumModelState:
             dtype=model_config.dtype,
             device=device,
         )
+
+    def get_supported_generation_tasks(self) -> tuple["GenerationTask", ...]:
+        supported_tasks: list[GenerationTask] = []
+        if is_text_generation_model(self.model):
+            supported_tasks.append("generate")
+        if supports_transcription(self.model):
+            if self.model.supports_transcription_only:
+                return ("transcription",)
+            supported_tasks.append("transcription")
+        return tuple(supported_tasks)
 
     def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
         if self.rope_state is not None:
@@ -112,6 +126,21 @@ class OptimumModelState:
         if self.encoder_cache is None:
             return model_input
 
+        if self.is_encoder_decoder:
+            if not model_input.is_prompt:
+                return model_input
+            audio = self.encoder_cache.mm_features[input_batch.req_ids[0]]
+            if len(audio) != 1 or audio[0].data is None:
+                raise ValueError("Whisper requires one audio input per request.")
+            # Audio positions belong to the encoder, independently of the
+            # decoder prompt's token positions.
+            _, _, audio_kwargs = next(
+                group_and_batch_mm_kwargs(
+                    [("audio", audio[0].data)], device=model_input.input_tokens.device
+                )
+            )
+            return replace(model_input, multi_modal_kwargs=audio_kwargs)
+
         multimodal_model = cast("RBLNOptimumMultimodalMixin", self.model)
         if not model_input.is_prompt:
             if self.rope_state is not None:
@@ -131,7 +160,7 @@ class OptimumModelState:
         start = int(model_input.input_positions[0, 0])
         end = start + input_batch.num_tokens
         if mm_features:
-            # Encode only images overlapping the tokens forwarded to the graph.
+            # Encode only media overlapping the tokens forwarded to the graph.
             lo, hi = get_mm_features_in_window(mm_features, start, end)
             self.execute_mm_encoder({req_id: list(range(lo, hi))})
             mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)

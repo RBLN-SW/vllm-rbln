@@ -189,7 +189,6 @@ class RBLNOptimumModelBase(nn.Module):
                 "compile config must be resolved before loading"
             )
             hf_config = deepcopy(compile_config.hf_config)
-            _, model_cls_name = get_rbln_model_info(hf_config)
             model_cls = getattr(optimum.rbln, compile_config.model_cls)
             logger.info(
                 "Compiling %s via optimum-rbln (%s) with rbln_config:\n%s",
@@ -228,10 +227,6 @@ class RBLNOptimumModelBase(nn.Module):
                 **load_kwargs,
             )
             model.save_pretrained(artifact_path)  # type: ignore[attr-defined]
-
-        self.supports_transcription_only = (
-            model_cls_name == "RBLNOptimumWhisperForConditionalGeneration"
-        )
 
         self.model = model
         self.rbln_model_config = model.rbln_config

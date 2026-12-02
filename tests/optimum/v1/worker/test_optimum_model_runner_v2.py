@@ -23,7 +23,9 @@ from vllm.config import CacheConfig, PoolerConfig, set_current_vllm_config
 from vllm.model_executor.layers.pooler.seqwise.methods import LastPool
 from vllm.model_executor.layers.pooler.tokwise.methods import AllPool
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
+    MultiModalFieldElem,
     MultiModalKwargsItem,
     PlaceholderRange,
 )
@@ -36,6 +38,9 @@ from vllm.v1.worker.cpu.sampler import CPUSampler
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.model_executor.models.optimum.model_base import (
     RBLNOptimumMultimodalMixin,
+)
+from vllm_rbln.model_executor.models.optimum.whisper import (
+    RBLNOptimumWhisperForConditionalGeneration,
 )
 from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
@@ -90,6 +95,9 @@ def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunnerV2:
     config.reasoning_config = None
     config.model_config.runner_type = getattr(
         config.model_config, "runner_type", "generate"
+    )
+    config.model_config.is_encoder_decoder = getattr(
+        config.model_config, "is_encoder_decoder", False
     )
     if not hasattr(config, "additional_config"):
         config.additional_config = OptimumRBLNConfig(use_custom_sampler=False)
@@ -494,7 +502,7 @@ def test_load_model_reads_batch_sort_from_language_graph():
     [
         ("generate", True, False, ("generate",)),
         ("generate", False, False, ()),
-        ("generate", True, True, ()),
+        ("generate", True, True, ("transcription",)),
         (
             "pooling",
             True,
@@ -539,6 +547,106 @@ def test_get_model_and_supported_tasks(
 
     assert runner.get_model() is model
     assert runner.get_supported_tasks() == expected_tasks
+
+
+@pytest.mark.parametrize("use_custom_sampler", [False, True])
+def test_whisper_prefill_batches_audio_and_constrains_language_tokens(
+    monkeypatch, use_custom_sampler
+):
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", lambda graph, _: graph
+    )
+    monkeypatch.setattr(
+        torch.ops.rbln, "argmax", lambda logits: logits.argmax(dim=-1), raising=False
+    )
+    vocab_size = 8192
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: vocab_size,
+            is_encoder_decoder=True,
+            rswa_window=None,
+            dtype=torch.float32,
+        ),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+        additional_config=OptimumRBLNConfig(
+            use_custom_sampler=use_custom_sampler, use_fused_sampling=use_custom_sampler
+        ),
+    )
+    model = RBLNOptimumWhisperForConditionalGeneration.__new__(
+        RBLNOptimumWhisperForConditionalGeneration
+    )
+    torch.nn.Module.__init__(model)
+    model.batch_size = model.decoder_batch_size = 2
+    model.dec_max_seq_len = 16
+    model.dec_lengths = [0, 0]
+    logits = torch.zeros(2, 1, vocab_size)
+    logits[:, :, 3] = 9
+    logits[:, :, 6] = 2
+    model.model = SimpleNamespace(
+        encoder=Mock(),
+        decoder=Mock(return_value=SimpleNamespace(logits=logits)),
+        rbln_config=SimpleNamespace(dtype=torch.float32),
+    )
+    runner = make_runner(config)
+    runner.load_model(model=model)
+    assert runner.get_supported_tasks() == ("transcription",)
+    input_features = torch.ones(80, 16)
+    audio = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem(
+            {
+                "input_features": MultiModalFieldElem(
+                    data=input_features, field=MultiModalBatchedField()
+                )
+            }
+        ),
+        modality="audio",
+        identifier="audio",
+        mm_position=PlaceholderRange(offset=8, length=16),
+    )
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="audio",
+            prompt_token_ids=[1],
+            mm_features=[audio],
+            sampling_params=SamplingParams(
+                temperature=0, allowed_token_ids=[5, 6], logit_bias={5: 4.0}, logprobs=1
+            ),
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=[1],
+        )
+    ]
+    output.num_scheduled_tokens = {"audio": 1}
+    output.total_num_scheduled_tokens = 1
+    output.cache_slot_id_dict = {"audio": 0}
+    output.dummy_block = 2
+
+    assert runner.execute_model(output) is None
+    runner_output = runner.sample_tokens(None)
+    assert runner_output.sampled_token_ids == [[5]]
+    assert runner_output.logprobs.logprob_token_ids[0, 0] == 5
+    audio_kwargs = model.model.encoder.call_args.kwargs
+    torch.testing.assert_close(audio_kwargs["input_features"], input_features[None])
+    assert audio_kwargs["block_tables"].tolist() == [1]
+    assert model.model.decoder.call_args.kwargs["block_tables"].tolist() == [[2], [1]]
+
+    output.scheduled_new_reqs = []
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["audio"],
+        new_token_ids=[],
+        new_block_ids=[None],
+        num_computed_tokens=[1],
+        num_output_tokens=[1],
+    )
+    assert runner.execute_model(output) is None
+    assert runner.sample_tokens(None).sampled_token_ids == [[5]]
+    model.model.encoder.assert_called_once()
+    assert model.model.decoder.call_args.kwargs["cache_position"].tolist() == [[0], [1]]
 
 
 @pytest.mark.parametrize(
@@ -689,21 +797,29 @@ def test_worker_pools_after_optimum_prefill(
     assert not encoder_cache.encoder_outputs
 
 
-def test_multimodal_generation_prepares_mrope_in_decode_graph_order():
+@pytest.mark.parametrize("cached_tokens", [0, 4])
+@pytest.mark.parametrize(
+    "modalities", [("image", "image"), ("video", "image"), ("video", "video")]
+)
+def test_multimodal_generation_prepares_mrope_in_decode_graph_order(
+    cached_tokens, modalities
+):
     class Model(torch.nn.Module, RBLNOptimumMultimodalMixin):
         supports_mrope = True
 
         def __init__(self):
             super().__init__()
             self.copy_cached_kv_blocks = Mock()
-            self.embed_multimodal = Mock(return_value=[torch.ones(1, 2)])
+            self.embed_multimodal = Mock(
+                side_effect=lambda **kwargs: list(next(iter(kwargs.values())).unbind())
+            )
 
         def get_language_model(self):
             return SimpleNamespace(rbln_config=SimpleNamespace())
 
         def get_mrope_input_positions(self, input_tokens, mm_features):
             positions = torch.arange(len(input_tokens)).expand(3, -1)
-            return positions, -2 if mm_features else 0
+            return positions, -len(mm_features)
 
         def build_prefill_forward_inputs(self, model_input):
             self.prefill_inputs = model_input
@@ -740,15 +856,27 @@ def test_multimodal_generation_prepares_mrope_in_decode_graph_order():
     runner = make_runner(config)
     model = Model()
     runner.load_model(model=model)
-    image = MultiModalFeatureSpec(
-        data=MultiModalKwargsItem.dummy(),
-        modality="image",
-        identifier="image",
-        mm_position=PlaceholderRange(offset=4, length=1),
-    )
+    media = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem(
+                {
+                    (
+                        "pixel_values" if modality == "image" else "pixel_values_videos"
+                    ): MultiModalFieldElem(
+                        data=torch.full((1, 2), float(offset)),
+                        field=MultiModalBatchedField(),
+                    )
+                }
+            ),
+            modality=modality,
+            identifier=f"{modality}-{offset}",
+            mm_position=PlaceholderRange(offset=offset, length=1),
+        )
+        for offset, modality in zip((1, 4), modalities, strict=True)
+    ]
     block_table = torch.tensor([0, 0], dtype=torch.int16)
     for req_id, prompt, slot, features in (
-        ("image", [1, 2, 3, 4, 5, 6], 3, [image]),
+        ("media", [1, 2, 3, 4, 5, 6], 3, media),
         ("text", [1, 2, 3], 1, []),
     ):
         output = RBLNSchedulerOutput.make_empty()
@@ -769,38 +897,49 @@ def test_multimodal_generation_prepares_mrope_in_decode_graph_order():
         output.block_table_dict = {req_id: block_table}
         output.num_scheduled_tokens = {req_id: len(prompt)}
         output.total_num_scheduled_tokens = len(prompt)
-        if features:
+        if features and cached_tokens:
             output.cached_block_table = [3]
-            output.cached_length = [4]
+            output.cached_length = [cached_tokens]
 
         assert runner.execute_model(output) is None
         if features:
-            assert model.prefill_inputs.input_tokens.tolist() == [[5, 6]]
-            assert model.prefill_inputs.is_mm_embed.tolist() == [[True, False]]
-            assert model.prefill_inputs.mrope_positions.tolist() == [[[4, 5]]] * 3
+            assert model.prefill_inputs.input_tokens.tolist() == [
+                prompt[cached_tokens:]
+            ]
+            assert model.prefill_inputs.is_mm_embed.tolist() == [
+                [offset in (1, 4) for offset in range(cached_tokens, len(prompt))]
+            ]
+            assert [tensor.tolist() for tensor in model.prefill_inputs.mm_embeds] == [
+                [[float(offset)] * 2] for offset in (1, 4) if offset >= cached_tokens
+            ]
+            assert (
+                model.prefill_inputs.mrope_positions.tolist()
+                == [[list(range(cached_tokens, len(prompt)))]] * 3
+            )
         assert runner.sample_tokens(None).sampled_token_ids == [[3]]
         req_index = runner.req_states.req_id_to_index[req_id]
         assert runner.req_states.num_computed_tokens_np[req_index] == len(prompt)
 
     output = RBLNSchedulerOutput.make_empty()
     output.scheduled_cached_reqs = CachedRequestData(
-        req_ids=["image", "text"],
+        req_ids=["media", "text"],
         new_token_ids=[],
         new_block_ids=[None, None],
         num_computed_tokens=[6, 3],
         num_output_tokens=[1, 1],
     )
-    output.num_scheduled_tokens = {"image": 1, "text": 1}
+    output.num_scheduled_tokens = {"media": 1, "text": 1}
     output.total_num_scheduled_tokens = 2
-    output.cache_slot_id_dict = {"image": 3, "text": 1}
-    output.block_table_dict = {"image": block_table, "text": block_table}
+    output.cache_slot_id_dict = {"media": 3, "text": 1}
+    output.block_table_dict = {"media": block_table, "text": block_table}
     output.dummy_block = 7
 
     assert runner.execute_model(output) is None
     assert model.decode_inputs.input_positions[:, 0].tolist() == [0, 3, 0, 6]
     assert model.decode_inputs.mrope_positions[:, :, 0].tolist() == [[0, 3, 0, 4]] * 3
     assert runner.sample_tokens(None).sampled_token_ids == [[3], [3]]
-    assert model.embed_multimodal.call_count == 1
+    expected_calls = 1 if cached_tokens else len(set(modalities))
+    assert model.embed_multimodal.call_count == expected_calls
 
 
 @pytest.mark.parametrize(

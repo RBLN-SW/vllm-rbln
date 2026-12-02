@@ -20,8 +20,8 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.models.interfaces import supports_mrope, supports_transcription
-from vllm.model_executor.models.interfaces_base import is_text_generation_model
 from vllm.sampling_params import SamplingParams
+from vllm.tasks import SupportedTask
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -61,7 +61,6 @@ from vllm_rbln.v1.worker.optimum_sampler_v2 import (
 
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
-    from vllm.tasks import SupportedTask
     from vllm.v1.core.sched.output import GrammarOutput
 
     from vllm_rbln.config import OptimumRBLNConfig
@@ -100,6 +99,7 @@ class RBLNOptimumModelRunnerV2:
         self.model_state: OptimumModelState
         self.sampler: CPUSampler
         self.is_pooling_model = self.model_config.runner_type == "pooling"
+        self.is_encoder_decoder = self.model_config.is_encoder_decoder
         self.pooling_runner: PoolingRunner | None = None
         self.encoder_cache: EncoderCache | None = None
         self.execute_model_state: ExecuteModelState | None = None
@@ -148,14 +148,10 @@ class RBLNOptimumModelRunnerV2:
             self.max_num_reqs, dtype=torch.int16, device=device
         )
 
-    def get_supported_tasks(self) -> tuple["SupportedTask", ...]:
+    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
         if self.model_config.runner_type == "generate":
-            model = self.model
-            if not (
-                supports_transcription(model) and model.supports_transcription_only
-            ) and is_text_generation_model(model):
-                tasks.append("generate")
+            tasks.extend(self.model_state.get_supported_generation_tasks())
         if self.is_pooling_model:
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
         return tuple(tasks)
@@ -176,8 +172,11 @@ class RBLNOptimumModelRunnerV2:
         self.model = model
         self.encoder_cache = (
             EncoderCache()
-            if isinstance(model, RBLNOptimumMultimodalMixin)
-            and (self.is_pooling_model or supports_mrope(model))
+            if (self.is_encoder_decoder and supports_transcription(model))
+            or (
+                isinstance(model, RBLNOptimumMultimodalMixin)
+                and (self.is_pooling_model or supports_mrope(model))
+            )
             else None
         )
         self.model_state = OptimumModelState(
@@ -353,17 +352,10 @@ class RBLNOptimumModelRunnerV2:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
             sampling_params = new_req_data.sampling_params
-            if new_req_data.mm_features:
-                mm_features = new_req_data.mm_features
-                if (
-                    self.encoder_cache is None
-                    or len(mm_features) != 1
-                    or mm_features[0].modality != "image"
-                ):
-                    raise NotImplementedError(
-                        "Optimum V2 multimodal inputs require a compatible "
-                        "model and a single image."
-                    )
+            if new_req_data.mm_features and self.encoder_cache is None:
+                raise NotImplementedError(
+                    "Multimodal inputs require an encoder cache in Optimum V2."
+                )
             if (
                 sampling_params is not None
                 and sampling_params.seed is not None
@@ -375,11 +367,12 @@ class RBLNOptimumModelRunnerV2:
                 )
             if sampling_params is not None and (
                 sampling_params.min_tokens != 0
-                or sampling_params.logprobs is not None
+                or (
+                    sampling_params.logprobs is not None and not self.is_encoder_decoder
+                )
                 or sampling_params.prompt_logprobs is not None
                 or sampling_params.logprob_token_ids
                 or sampling_params.prompt_logprob_token_ids
-                or sampling_params.allowed_token_ids
                 or sampling_params.bad_words
                 or sampling_params.structured_outputs is not None
                 or sampling_params.thinking_token_budget is not None
@@ -983,6 +976,8 @@ class RBLNOptimumModelRunnerV2:
             req_ids=input_batch.req_ids,
             sampled_token_ids=sampled_token_ids,
         )
+        if sampler_output.logprobs_tensors is not None:
+            model_runner_output.logprobs = sampler_output.logprobs_tensors.tolists()
         if sampler_output.num_nans is not None:
             model_runner_output.num_nans_in_logits = dict(
                 zip(

@@ -54,11 +54,13 @@ if TYPE_CHECKING:
 class _LogitBiasState(CPULogitBiasState):
     # vLLM's +empty build omits apply_logit_bias_cpu.
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
-        if not np.any(self.num_logit_bias_np[ctx.idx_mapping_np]):
+        if not np.any(self.use_logit_bias[ctx.idx_mapping_np]):
             return logits
         apply_logit_bias(
             logits,
             ctx.expanded_idx_mapping,
+            self.num_allowed_token_ids_np,
+            self.allowed_token_ids,
             self.num_logit_bias_np,
             self.logit_bias_token_ids,
             self.logit_bias,
@@ -212,7 +214,9 @@ class OptimumNPUSampler(_SamplerBase):
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         penalty = None
-        if self._fused_sampler is not None:
+        if self._fused_sampler is not None and not np.any(
+            self._logit_bias_state.num_allowed_token_ids_np[idx_mapping_np]
+        ):
             penalty = self._fused_sampler.plan_penalties(
                 logits.shape,
                 idx_mapping_np,
