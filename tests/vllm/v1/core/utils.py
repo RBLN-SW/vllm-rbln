@@ -69,7 +69,11 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     SlidingWindowSpec,
 )
-from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
+    DraftTokenIds,
+    ModelRunnerOutput,
+)
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -678,6 +682,9 @@ class _Held:
     # Sampled on a decode step since it was last admitted, so its next step
     # carries drafts: RBLNGemma4Proposer drafts nothing on a prefill step.
     drafting: bool = False
+    # Leading tokens the runner has recorded; a late runner records a step's
+    # tokens before its next step, not when the step returns.
+    recorded: int = 0
 
     def append(self, token: int) -> None:
         self.tokens.append(token)
@@ -702,7 +709,7 @@ class _Frame:
     """A scheduled step and what running it returned."""
 
     out: RBLNSchedulerOutput
-    runner_output: ModelRunnerOutput
+    runner_output: ModelRunnerOutput | AsyncModelRunnerOutput
     ran: dict[str, _Ran]
 
 
@@ -718,19 +725,59 @@ class _SatOut:
     kv_len: int
 
 
+class _LateOutput(AsyncModelRunnerOutput):
+    """A step's output as a late runner returns it: read when the engine asks."""
+
+    def __init__(self, output: ModelRunnerOutput) -> None:
+        self.output = output
+
+    def get_output(self) -> ModelRunnerOutput:
+        return self.output
+
+
 class RunnerModel:
     """Keeps what a worker holds and executes outputs in the order scheduled.
 
     A step lands at the position this runner's own state gives, never at the
     scheduler's count, which under async assumes drafts still unverified.
+    A ``late`` runner, as under async scheduling with a drafter, records a
+    step's tokens and drafts before its next step or when asked for drafts.
     """
 
-    def __init__(self, accept: Accept, arrivals: dict[str, Arrival]) -> None:
+    def __init__(
+        self, accept: Accept, arrivals: dict[str, Arrival], late: bool = False
+    ) -> None:
         self.accept = accept
         self.arrivals = arrivals
+        self.late = late
         self.held: dict[str, _Held] = {}
         # (block id, offset) -> mark of the token prefix whose KV the slot holds.
         self.slots: dict[tuple[int, int], int | None] = {}
+        # The step a late runner has not recorded yet, and whether it was a
+        # prefill step.
+        self.unrecorded: tuple[_Frame, bool] | None = None
+
+    def record(self) -> None:
+        """Record the tokens and drafts of the step not recorded yet."""
+        if self.unrecorded is None:
+            return
+        frame, is_prefill_step = self.unrecorded
+        self.unrecorded = None
+        for req_id, ran in frame.ran.items():
+            held = self.held.get(req_id)
+            if held is None or not ran.sampled:
+                continue
+            held.recorded = len(held.tokens)
+            held.drafting = not is_prefill_step
+
+    def will_draft(self, req_id: str) -> bool:
+        """Whether the runner holds drafts for ``req_id`` once it records."""
+        if self.unrecorded is not None:
+            frame, is_prefill_step = self.unrecorded
+            ran = frame.ran.get(req_id)
+            if ran is not None and ran.sampled:
+                return not is_prefill_step
+        return self.held[req_id].drafting
 
     @staticmethod
     def _slot(req_id: str, held: _Held, position: int) -> tuple[int, int]:
@@ -741,6 +788,7 @@ class RunnerModel:
 
     def execute(self, out: RBLNSchedulerOutput) -> _Frame:
         assert not out.kv_cache_block_copies
+        self.record()
         is_prefill_step = step_is_prefill(out, strict_kv_producer=False)
         for req_id in out.finished_req_ids:
             self.held.pop(req_id, None)
@@ -760,6 +808,7 @@ class RunnerModel:
             )
             for token in new.prompt_token_ids:
                 held.append(token)
+            held.recorded = len(held.tokens)
             self.held[new.req_id] = held
         cached = out.scheduled_cached_reqs
         for i, req_id in enumerate(cached.req_ids):
@@ -783,8 +832,8 @@ class RunnerModel:
                 ), f"{req_id}: the KV at position {position} is not of its tokens"
 
             end = held.kv_len + num_scheduled - num_drafts
-            assert end <= len(held.tokens), (
-                f"{req_id}: scheduled past the {len(held.tokens)} tokens it has"
+            assert end <= held.recorded, (
+                f"{req_id}: scheduled past the {held.recorded} tokens it recorded"
             )
             for position in range(held.kv_len, end):
                 self.slots[self._slot(req_id, held, position)] = held.marks[position]
@@ -804,7 +853,9 @@ class RunnerModel:
                     self.slots[self._slot(req_id, held, end + i)] = (
                         held.marks[end + i] if i < accepted else None
                     )
-                held.drafting = not is_prefill_step
+                if not self.late:
+                    held.recorded = len(held.tokens)
+                    held.drafting = not is_prefill_step
             held.kv_len = end + accepted
             ran[req_id] = _Ran(
                 num_scheduled, num_drafts, accepted, sampled, held.kv_len
@@ -819,10 +870,15 @@ class RunnerModel:
             prompt_logprobs_dict={},
             pooler_output=[],
         )
-        return _Frame(out, runner_output, ran)
+        frame = _Frame(out, runner_output, ran)
+        if self.late:
+            frame.runner_output = _LateOutput(runner_output)
+            self.unrecorded = (frame, is_prefill_step)
+        return frame
 
     def take_draft_token_ids(self, req_ids: list[str]) -> DraftTokenIds:
         """The drafts held for these requests, all of which SIM_GRAMMAR accepts."""
+        self.record()
         return DraftTokenIds(
             req_ids,
             [
@@ -843,8 +899,8 @@ class EngineSim:
         self, sched: RBLNScheduler, accept: Accept, arrivals: dict[str, Arrival]
     ) -> None:
         self.sched = sched
-        self.runner = RunnerModel(accept, arrivals)
         self.is_async = isinstance(sched, RBLNAsyncScheduler)
+        self.runner = RunnerModel(accept, arrivals, late=self.is_async)
         self.queue: deque[_Frame] = deque()
         # KV-valid tokens per request as of the outputs delivered so far.
         self.settled: dict[str, int] = {}
@@ -928,7 +984,10 @@ class EngineSim:
                     continue
 
                 frame = self.queue.pop()
-                outputs = sched.update_from_output(frame.out, frame.runner_output)
+                runner_output = frame.runner_output
+                if isinstance(runner_output, AsyncModelRunnerOutput):
+                    runner_output = runner_output.get_output()
+                outputs = sched.update_from_output(frame.out, runner_output)
                 delivered: dict[str, list[int]] = {}
                 for engine_outputs in outputs.values():
                     for output in engine_outputs.outputs:
@@ -1024,7 +1083,7 @@ class EngineSim:
             if held is None or req_id in admitted:
                 continue
             if req_id not in out.num_scheduled_tokens:
-                if is_prefill_step and held.drafting:
+                if is_prefill_step and runner.will_draft(req_id):
                     self.sat_out.append(
                         _SatOut(
                             req_id,
@@ -1054,7 +1113,7 @@ class EngineSim:
             self.num_undeferred_structured_decodes += (
                 req.use_structured_output and not out.pending_structured_output_tokens
             )
-            one_token = not held.drafting or (
+            one_token = not runner.will_draft(req_id) or (
                 self.is_async and req.use_structured_output and not in_flight
             )
             full = 1 if one_token else 1 + sched.num_spec_tokens
