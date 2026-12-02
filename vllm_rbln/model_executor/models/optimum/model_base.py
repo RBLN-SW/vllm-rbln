@@ -28,7 +28,6 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
-from vllm.v1.sample.metadata import SamplingMetadata
 
 import optimum.rbln
 from optimum.rbln.transformers.models.decoderonly import (
@@ -362,11 +361,8 @@ class RBLNOptimumDecoderMixin(RBLNOptimumPrefixCacheMixin, VllmModelForTextGener
         )
         return padded_batch_size, slice(0, num_reqs)
 
-    # It is required for decoder models in openai api server
-    def compute_logits(
-        self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata
-    ) -> torch.Tensor:
-        return self.logits_processor(None, hidden_states, sampling_metadata)
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(None, hidden_states)
 
 
 class RBLNOptimumMultimodalMixin(SupportsMultiModal):

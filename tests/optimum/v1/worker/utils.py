@@ -20,7 +20,6 @@ import torch.nn as nn
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
-from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.model_base import (
@@ -68,9 +67,7 @@ class MockModelWrapper(nn.Module, RBLNOptimumDecoderMixin):
             # stores the compiled decoder batch sizes.
             self.decoder_batch_sizes = decoder_batch_sizes
 
-    def compute_logits(
-        self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata
-    ) -> torch.Tensor:
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states
 
 

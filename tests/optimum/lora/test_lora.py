@@ -135,10 +135,8 @@ class MockModelWrapper(nn.Module, RBLNOptimumDecoderMixin):
 
         return fake_logits
 
-    def compute_logits(
-        self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata
-    ) -> torch.Tensor:
-        return self.logits_processor(None, hidden_states, sampling_metadata)
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(None, hidden_states)
 
     def sample(
         self,

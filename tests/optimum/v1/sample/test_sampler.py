@@ -449,10 +449,10 @@ def test_sampler_logits_reshape_keeps_shape_and_stride_stable(
     call_count = 0
     real_compute_logits = runner.model.compute_logits
 
-    def compute_logits_flaky(hidden_states, sampling_metadata):
+    def compute_logits_flaky(hidden_states):
         nonlocal call_count
         call_count += 1
-        logits_2d = real_compute_logits(hidden_states, sampling_metadata)
+        logits_2d = real_compute_logits(hidden_states)
         if call_count % 2 == 1:
             vocab_size = logits_2d.shape[-1]
             # Change stride from (vocab_size, 1) to (vocab_size * 2, 1)
