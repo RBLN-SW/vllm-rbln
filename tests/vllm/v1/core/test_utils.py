@@ -212,11 +212,7 @@ class TestSubBlockSizeInUse:
     @pytest.fixture(autouse=True)
     def _not_cr13(self, monkeypatch):
         # The runner's own card would otherwise decide the decoupled cases.
-        from vllm_rbln import platform
-
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR03"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR03")
 
     def _call(self, **kw):
         args = dict(
@@ -318,14 +314,10 @@ class TestSubBlockSizeInUse:
 
     def test_a_size_below_the_chunk_needs_cr13(self, eligible, monkeypatch):
         # The multi-block store the decoupled size needs is CR13-only.
-        from vllm_rbln import platform
-
         eligible(True)
         with pytest.raises(ValueError, match="REBEL CR13"):
             self._call(sub_block_size=128)
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
         assert self._call(sub_block_size=128) == 128
 
     @pytest.mark.parametrize("model_type", ["deepseek_v32", "axk2", "axk3"])
