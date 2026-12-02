@@ -119,6 +119,7 @@ def _make_runner_stub(**attrs):
     runner.use_async_scheduling = False
     runner._prev_async_output = None
     runner.kv_cache_whole_block_copy = set()
+    runner.kv_cache_head_inner = {}
     for key, value in attrs.items():
         setattr(runner, key, value)
     return runner
@@ -1835,6 +1836,23 @@ def _copy_groups(*groups):
 
 
 class TestProcessKvCacheCopyOps:
+    def test_head_inner_prefix(self, monkeypatch):
+        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+        cache = torch.arange(3 * 2 * 8 * 16 * 2).reshape(3, 2, 8, 16, 2)
+        expected = cache.clone()
+        expected[2, :, :3] = cache[1, :, :3]
+        runner = _make_runner_stub(
+            kv_caches=[cache],
+            kv_cache_names=["l0"],
+            kv_cache_head_inner={"l0": 4},
+            kv_cache_block_axes={"l0": 0},
+            kv_cache_config=_copy_groups(["l0"]),
+            _kernel_block_sizes=[8],
+            model_config=SimpleNamespace(use_mla=False),
+        )
+        runner._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
+        assert torch.equal(cache, expected)
+
     @pytest.mark.parametrize(
         "block_axis, shape",
         [(0, (4, 2, 1, 1, 8, 2)), (1, (2, 4, 1, 1, 8, 2))],

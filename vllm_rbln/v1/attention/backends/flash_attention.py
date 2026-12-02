@@ -114,6 +114,8 @@ class RBLNFlashAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str = "auto",
+        *,
+        head_inner: bool = False,
     ) -> tuple[int, ...]:
         """kv cache shape
         # B - num_blocks == num_partitions
@@ -129,6 +131,9 @@ class RBLNFlashAttentionBackend(AttentionBackend):
         """
         shape = [2, num_kv_heads, 1, block_size, head_size]
         axis = attention_block_axis(get_rbln_config().use_custom_kernel)
+        if head_inner:
+            assert axis == 0, "head-inner cache requires blocks-first attention"
+            return (num_blocks, 2, block_size, num_kv_heads, head_size)
         shape.insert(axis, num_blocks)
         return tuple(shape)
 
