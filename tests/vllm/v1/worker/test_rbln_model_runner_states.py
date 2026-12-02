@@ -759,12 +759,11 @@ NUM_SPEC_TOKENS = 3
 def _async_spec_runner(
     make_model_runner, monkeypatch, num_spec_tokens=NUM_SPEC_TOKENS, **config
 ):
-    """A runner under async scheduling with the Gemma4 MTP proposer.
+    """A runner under async scheduling with a draft-model proposer.
 
     Built on an ngram config for its token count and rejection sampler, then
-    switched to a method that drafts off hidden states and to a Gemma4 drafter,
-    which drafts nothing on a prefill step. The flag is set by hand, as the
-    platform keeps async off for ngram.
+    switched to a method that drafts off hidden states, as Gemma4 MTP does. The
+    flag is set by hand, as the platform keeps async off for ngram.
     """
     _last_rank(monkeypatch)
     runner = make_model_runner(
@@ -776,11 +775,16 @@ def _async_spec_runner(
         **config,
     )
     monkeypatch.setattr(runner, "speculative_config", make_speculative_config("mtp"))
+    runner.use_async_scheduling = True
+    return runner
+
+
+def _skip_prefill_drafts(runner, monkeypatch) -> None:
+    """Give a runner with its KV cache a Gemma4 drafter, which drafts nothing on
+    a prefill step."""
     drafter = object.__new__(RBLNGemma4Proposer)
     drafter.kv_cache_gid = 0
     monkeypatch.setattr(runner, "drafter", drafter)
-    runner.use_async_scheduling = True
-    return runner
 
 
 def _sample_step(runner, monkeypatch, scheduler_output, sampled, drafts):
@@ -906,6 +910,7 @@ class TestAsyncSpecDecodeDrafts:
         # The scheduler gives the first decode after a prefill step no drafts, as
         # the Gemma4 drafter skips that step; a step that has some disagrees.
         runner = _async_spec_runner(make_model_runner, monkeypatch)
+        _skip_prefill_drafts(runner, monkeypatch)
         scheduler_output = schedule_new("a")
         runner._update_states(scheduler_output)
         runner.is_prefill = True
@@ -1187,6 +1192,7 @@ class TestAsyncSpecDecodeBehindTheScheduler:
                 block_size=SIM_BLOCK,
             )
         )
+        _skip_prefill_drafts(runner, monkeypatch)
         simulation = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
         simulation.runner = _RunnerBehindTheScheduler(
             accept, simulation.runner.arrivals, runner, monkeypatch
