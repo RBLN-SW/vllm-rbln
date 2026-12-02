@@ -3393,10 +3393,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     ) -> set[str]:
         """Pick one layer to stand for each KV cache buffer.
 
-        Layers that share a buffer (`kv_cache_extents`) must be named once
-        for `mark_static_address` and bound once as a graph input, in that
-        layer's shape. A `KVCacheTensor` is not a buffer: it lists many
-        layers, each with its own.
+        Each buffer shared by layers on the same extent is bound once as a
+        graph input, using the selected layer's KV cache shape.
+        A `KVCacheTensor` describes one buffer per layer it lists.
         """
         layer_to_spec: dict[str, KVCacheSpec] = {
             layer_name: attn_group.kv_cache_spec
