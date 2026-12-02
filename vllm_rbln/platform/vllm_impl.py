@@ -114,15 +114,14 @@ def validate_request(
         )
 
 
-# Qwen3.5 dense and MoE: the text model types that build GatedDeltaNet layers.
-QWEN3_5_TEXT_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
-
-
 def _uses_gated_delta_net(model_config) -> bool:
     """A GatedDeltaNet model (Qwen3.5) by its HF text model type. GLM-5.3's KDA
     layers share the `linear_attention` layer type and stay out."""
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
-    return getattr(text_config, "model_type", None) in QWEN3_5_TEXT_MODEL_TYPES
+    return getattr(text_config, "model_type", None) in (
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+    )
 
 
 def _runs_gated_delta_net(vllm_config: "VllmConfig") -> bool:
@@ -243,10 +242,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "GatedDeltaNet projections are interleaved by key head, a layout the "
             "RBLN layer does not read."
         )
-    if (
-        model_config.uses_mrope
-        and getattr(text_config, "model_type", None) not in QWEN3_5_TEXT_MODEL_TYPES
-    ):
+    if model_config.uses_mrope and not _uses_gated_delta_net(model_config):
         # The RBLN M-RoPE forward has run on Qwen3.5 only.
         raise ValueError(
             "M-RoPE models other than Qwen3.5 (e.g. the Qwen2-VL family) are not "

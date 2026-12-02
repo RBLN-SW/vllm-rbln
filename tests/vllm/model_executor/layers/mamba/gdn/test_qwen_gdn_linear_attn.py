@@ -36,7 +36,6 @@ from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-    QWEN3_5_ARCHITECTURES,
     QwenGatedDeltaNetAttention,
     RBLNQwenGatedDeltaNetAttention,
 )
@@ -535,7 +534,10 @@ class TestStateSpec:
         )
 
 
-@pytest.mark.parametrize("architecture", QWEN3_5_ARCHITECTURES)
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"],
+)
 def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
     def init_upstream(layer, _text_config, config, prefix):
         torch.nn.Module.__init__(layer)
