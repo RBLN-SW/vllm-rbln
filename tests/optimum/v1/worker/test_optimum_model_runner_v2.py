@@ -956,6 +956,7 @@ def test_execute_model_prepares_prefill_graph_inputs(
     model_input = runner.model.call_args.args[0]
     assert model_input.is_prompt
     assert model_input.input_tokens.tolist() == [tokens[start:]]
+    assert model_input.input_tokens.dtype == torch.int64
     assert model_input.input_positions.tolist() == [list(range(start, 20))]
     assert model_input.input_positions.dtype == torch.int32
     assert model_input.block_tables.tolist() == (
@@ -975,10 +976,7 @@ def test_execute_model_prepares_prefill_graph_inputs(
     assert state is not None
     assert state.hidden_states is hidden_states
     assert state.input_batch.input_ids.tolist() == tokens
-    assert (
-        model_input.input_tokens.untyped_storage().data_ptr()
-        == state.input_batch.input_ids.untyped_storage().data_ptr()
-    )
+    assert state.input_batch.input_ids.dtype == torch.int32
 
 
 @pytest.mark.parametrize(

@@ -573,7 +573,7 @@ class RBLNOptimumModelRunnerV2:
         cache_slot_ids = self.request_cache_slot_ids[:1]
         cache_slot_ids.fill_(scheduler_output.cache_slot_id_dict[req_id])
         return ModelInputForRBLN(
-            input_tokens=input_batch.input_ids.unsqueeze(0),
+            input_tokens=input_batch.input_ids.to(torch.int64).unsqueeze(0),
             input_positions=input_batch.positions.to(torch.int32).unsqueeze(0),
             block_tables=block_table,
             running_requests_ids=input_batch.req_ids,
