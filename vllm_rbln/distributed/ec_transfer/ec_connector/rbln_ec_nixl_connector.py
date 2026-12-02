@@ -903,8 +903,9 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         engine_id, tinfo = self._tensor_registry[mm_hash]
         remote_agent_name = self._remote_agents[engine_id]
 
-        numel = tinfo.nbytes // _dtype_size(tinfo.dtype_str)
-        local_buf = aligned_tensor(numel).reshape(tinfo.shape)
+        local_buf = _allocate_transfer_buffer(tinfo.nbytes, tinfo.dtype_str).reshape(
+            tinfo.shape
+        )
         local_reg_data = [(local_buf.data_ptr(), tinfo.nbytes, 0, "")]
         local_xfer_data = [(local_buf.data_ptr(), tinfo.nbytes, 0)]
         remote_xfer_data = [(tinfo.base_addr, tinfo.nbytes, tinfo.device_id)]
@@ -961,15 +962,16 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             return
 
         t = encoder_cache[mm_hash].detach().cpu()
-        buf = aligned_tensor(t.numel()).reshape(t.shape)
+        nbytes = t.numel() * t.element_size()
+        dtype_str = str(t.dtype)
+        buf = _allocate_transfer_buffer(nbytes, dtype_str).reshape(t.shape)
         buf.copy_(t)
-        nbytes = buf.numel() * buf.element_size()
         tensor_info = ECNixlTensorInfo(
             base_addr=buf.data_ptr(),
             nbytes=nbytes,
             device_id=0,
             shape=list(buf.shape),
-            dtype_str=str(buf.dtype),
+            dtype_str=dtype_str,
         )
 
         # Enforce LRU capacity + TTL before registering a new entry.
@@ -1250,17 +1252,24 @@ class RblnECNixlConnector(ECConnectorBase):
 # Helpers
 # ---------------------------------------------------------------------------
 
-_DTYPE_SIZES = {
-    "torch.float16": 2,
-    "torch.bfloat16": 2,
-    "torch.float32": 4,
-    "torch.int64": 8,
-    "torch.int32": 4,
+_TRANSFER_DTYPES = {
+    str(dtype): dtype
+    for dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.int64,
+        torch.int32,
+    )
 }
 
 
-def _dtype_size(dtype_str: str) -> int:
-    size = _DTYPE_SIZES.get(dtype_str)
-    if size is None:
+def _allocate_transfer_buffer(nbytes: int, dtype_str: str) -> torch.Tensor:
+    dtype = _TRANSFER_DTYPES.get(dtype_str)
+    if dtype is None:
         raise ValueError(f"Unsupported dtype: {dtype_str}")
-    return size
+    if nbytes % dtype.itemsize:
+        raise ValueError(f"Invalid transfer size {nbytes} for {dtype_str}")
+
+    # aligned_tensor allocates FP16 storage. A dtype view preserves the wire bytes.
+    return aligned_tensor(nbytes // torch.float16.itemsize).view(dtype)
