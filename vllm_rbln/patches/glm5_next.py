@@ -14,14 +14,65 @@
 
 import functools
 
+import torch
+from vllm.config import get_current_vllm_config_or_none
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization import register_quantization_config
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 
+from vllm_rbln.logger import init_logger
+from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+    RBLNModelOptNvFp4FusedMoE,
+    RBLNModelOptNvFp4LinearMethod,
+)
 from vllm_rbln.patches.model_arch_config import register_convertor
 from vllm_rbln.patches.registry import add_registration, register_patch
 
 _MODULE = "vllm_rbln.model_executor.models.glm5_next"
+logger = init_logger(__name__)
+
+
+class RBLNGlm5NextNvFp4Config(ModelOptNvFp4Config):
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        config = get_current_vllm_config_or_none()
+        if (
+            getattr(current_platform, "plugin_name", None) != "rbln"
+            or config is None
+            or config.model_config is None
+            or getattr(config.model_config.hf_text_config, "model_type", None)
+            not in ("glm5_next", "glm5_next_text")
+            or not isinstance(layer, (LinearBase, RoutedExperts))
+            or ".mlp." not in prefix
+            or self.is_layer_excluded(prefix)
+        ):
+            return super().get_quant_method(layer, prefix)
+
+        if not current_platform.is_cr13():
+            raise ValueError("GLM-5.3 NVFP4 MLPs require an RBLN-CR13 target")
+        if config.model_config.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("GLM-5.3 NVFP4 MLPs require 16-bit activations")
+        logger.info_once(
+            "GLM-5.3 NVFP4 MLPs use W4A16 with %s activations on CR13",
+            config.model_config.dtype,
+        )
+        if isinstance(layer, RoutedExperts):
+            return RBLNModelOptNvFp4FusedMoE(self, layer.moe_config)
+        return RBLNModelOptNvFp4LinearMethod(self)
+
+
+@add_registration(
+    reason="Select packed NVFP4 weight-only kernels for the CR13 GLM-5.3 MLPs."
+)
+def register_glm5_next_nvfp4() -> None:
+    register_quantization_config("modelopt_fp4")(RBLNGlm5NextNvFp4Config)
 
 
 class Glm5NextMTPConvertor(ModelArchConfigConvertorBase):

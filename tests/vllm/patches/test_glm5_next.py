@@ -24,6 +24,68 @@ from vllm_rbln import envs
 from vllm_rbln.v1.worker.utils import kv_cache_extents
 
 
+def test_nvfp4_dispatch_preserves_checkpoint_exclusions_and_other_models(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization import get_quantization_config
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+
+    from vllm_rbln.model_executor.models.glm5_next import (
+        RBLNGlm5NextForConditionalGeneration,
+    )
+    from vllm_rbln.patches import glm5_next as glm
+
+    config = get_quantization_config("modelopt_fp4").from_config(
+        {
+            "quant_algo": "NVFP4",
+            "ignore": [
+                "model.language_model.layers.3.mlp.gate",
+                "model.language_model.layers.3.mlp.shared_experts*",
+                "model.language_model.layers.3.self_attn*",
+            ],
+        }
+    )
+    configure_quant_config(config, RBLNGlm5NextForConditionalGeneration)
+    text_config = SimpleNamespace(model_type="glm5_next_text")
+    model = SimpleNamespace(hf_text_config=text_config, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        glm,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(model_config=model),
+    )
+    monkeypatch.setattr(
+        glm,
+        "current_platform",
+        SimpleNamespace(plugin_name="rbln", is_cr13=lambda: True),
+    )
+    layer = ReplicatedLinear.__new__(ReplicatedLinear)
+    assert isinstance(
+        config.get_quant_method(layer, "model.layers.0.mlp.down_proj"),
+        glm.RBLNModelOptNvFp4LinearMethod,
+    )
+    experts = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    experts.moe_config = SimpleNamespace()
+    assert isinstance(
+        config.get_quant_method(experts, "model.layers.3.mlp.experts"),
+        glm.RBLNModelOptNvFp4FusedMoE,
+    )
+    for name in ("mlp.gate", "mlp.shared_experts.gate_up_proj", "self_attn.q_b_proj"):
+        assert isinstance(
+            config.get_quant_method(layer, f"model.layers.3.{name}"),
+            UnquantizedLinearMethod,
+        )
+    text_config.model_type = "other"
+    prefix = "model.layers.0.mlp.down_proj"
+    assert type(config.get_quant_method(layer, prefix)) is type(
+        ModelOptNvFp4Config.get_quant_method(config, layer, prefix)
+    )
+
+
 @pytest.mark.parametrize(
     "pp, pool_start, same_phase_layers", [(4, 11, (12, 16)), (8, 10, (10, 14))]
 )
