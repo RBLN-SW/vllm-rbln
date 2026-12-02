@@ -25,6 +25,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_rbln.v1.attention.backends.gdn_attn import (
@@ -157,10 +158,12 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         return replace(spec, num_speculative_blocks=0)
 
     def get_state_dtype(self) -> tuple[torch.dtype]:
-        # The delta-rule kernels take the state in the activation dtype.
         # TODO(RBLN): support cache_config.mamba_ssm_cache_dtype (float32 in the
         # Qwen3.5 HF config).
-        return (self.model_config.dtype,)
+        dtype = kv_cache_dtype_str_to_dtype(
+            self.cache_config.cache_dtype, self.model_config
+        )
+        return (torch.uint8 if dtype.itemsize == 1 else dtype,)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """

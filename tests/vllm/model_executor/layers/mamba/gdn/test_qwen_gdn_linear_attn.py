@@ -473,12 +473,23 @@ class TestStateSpec:
         layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
         layer.cache_config = SimpleNamespace(
             block_size=1024,
+            cache_dtype="auto",
             mamba_block_size=8192,
             mamba_page_size_padded=None,
             mamba_cache_mode="none",
             use_kda_recoverssm=False,
         )
         return layer
+
+    @pytest.mark.parametrize(
+        "cache_dtype, dtype", [("auto", torch.bfloat16), ("fp8", torch.uint8)]
+    )
+    def test_state_takes_the_kv_cache_dtype(self, cache_dtype, dtype):
+        # No dtype view of the shared buffer: an fp8 cache's uint8 container
+        # holds the 16-bit states' bytes.
+        layer = self._layer()
+        layer.cache_config.cache_dtype = cache_dtype
+        assert layer.get_state_dtype() == (dtype,)
 
     @pytest.mark.parametrize("num_kv_heads, rows", [(4, 256), (2, 128)])
     def test_spec_uses_full_attention_page(self, num_kv_heads, rows):

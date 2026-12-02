@@ -196,12 +196,14 @@ def _validate(vllm_config: "VllmConfig") -> None:
         # cover the recurrent state, with any remainder as padding.
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
-        if kv_dtype != model_config.dtype:
+        if kv_dtype != model_config.dtype and get_dtype_size(kv_dtype) != 1:
+            # The ops take the KV page itself as the state: one in the activation
+            # dtype, or an fp8 page whose bytes they reinterpret as it.
             raise ValueError(
-                "A GatedDeltaNet state is declared in the activation dtype as a "
-                "full-attention KV block on RBLN, so the KV cache has to keep "
-                f"that dtype; got --kv-cache-dtype {cache_config.cache_dtype} "
-                f"for dtype {model_config.dtype}."
+                "A GatedDeltaNet state is kept in a full-attention KV block on "
+                "RBLN, in the activation dtype or as an fp8 page's bytes; got "
+                f"--kv-cache-dtype {cache_config.cache_dtype} for dtype "
+                f"{model_config.dtype}."
             )
         token_bytes = (
             2

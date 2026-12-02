@@ -773,15 +773,30 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="rbln-use-custom-kernel"):
             reconfigure(custom_kernel)
 
-    def test_gdn_models_keep_the_kv_cache_in_the_activation_dtype(
-        self, reconfigure, gdn
-    ):
-        def fp8_cache(config):
+    def test_gdn_models_refuse_another_16_bit_kv_cache(self, reconfigure, gdn):
+        def other_16_bit_cache(config):
             gdn(config)
-            config.cache_config.cache_dtype = "fp8"
+            config.cache_config.cache_dtype = (
+                "float16" if config.model_config.dtype == torch.bfloat16 else "bfloat16"
+            )
 
         with pytest.raises(ValueError, match="kv-cache-dtype"):
-            reconfigure(fp8_cache)
+            reconfigure(other_16_bit_cache)
+
+    def test_gdn_state_takes_an_fp8_page_as_its_bytes(self, reconfigure, gdn):
+        # The page holds the 16-bit states' bytes: twice the block of a page in
+        # the activation dtype.
+        def fp8_cache(block_scale):
+            def mutate(config):
+                gdn(config)
+                config.cache_config.cache_dtype = "fp8"
+                config.cache_config.block_size *= block_scale
+
+            return mutate
+
+        with pytest.raises(ValueError, match="must fit in a full-attention"):
+            reconfigure(fp8_cache(1))
+        assert reconfigure(fp8_cache(2)).cache_config.cache_dtype == "fp8"
 
     def test_every_gdn_prefill_chunk_size_is_a_multiple_of_128(self, reconfigure, gdn):
         def chunks(sizes):
