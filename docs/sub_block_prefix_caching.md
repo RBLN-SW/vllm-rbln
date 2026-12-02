@@ -420,11 +420,3 @@ a local memcpy of `block_size - sub_block_size` tokens + a remote transfer of 1 
 In the future, we can allow-list KV connectors
 that are verified to be compatible with sub-block caching,
 or patch existing connectors as needed.
-
-## Limitations
-
-- KV cache copy implementation (`_copy_kv_cache`) limitations
-    - **Per-tensor copy not yet implemented.**
-      Currently it copies for all layers, so it is not applicable to multi-group setups.
-    - **Synchronous.**
-      Currently it is blocking.
