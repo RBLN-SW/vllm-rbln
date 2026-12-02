@@ -261,7 +261,7 @@ class RBLNQwen3_5ForConditionalGeneration(
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype]:
-        return (vllm_config.model_config.dtype,)
+        return (torch.uint16,)
 
     @classmethod
     def get_mamba_state_shape_from_config(

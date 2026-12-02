@@ -160,10 +160,11 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         return replace(spec, num_speculative_blocks=0)
 
     def get_state_dtype(self) -> tuple[torch.dtype]:
-        # The delta-rule kernels take the state in the activation dtype.
+        # The delta-rule kernels own the format of the state's 16-bit words, so
+        # the cache is declared as raw words and not as values of the model dtype.
         # TODO(RBLN): support cache_config.mamba_ssm_cache_dtype (float32 in the
         # Qwen3.5 HF config).
-        return (self.model_config.dtype,)
+        return (torch.uint16,)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """
