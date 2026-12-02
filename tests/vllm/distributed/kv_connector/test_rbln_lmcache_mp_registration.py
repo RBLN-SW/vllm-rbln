@@ -44,7 +44,9 @@ def _connector(config, monkeypatch, defer=False):
         LMCacheMPWorkerAdapter,
     )
 
-    if defer and not hasattr(parent.LMCacheMPConnector, "on_kv_cache_ready"):
+    # vllm_rbln adds on_kv_cache_ready to vLLM's connector base, so only a
+    # definition on LMCache's own class means it can defer registration.
+    if defer and "on_kv_cache_ready" not in vars(parent.LMCacheMPConnector):
         pytest.skip("This LMCache version registers KV caches immediately")
     connector = object.__new__(connector_module.RBLNLMCacheMPConnector)
     connector._engine_kv_cache_config = config
