@@ -211,6 +211,14 @@ class RBLNOptimumModelRunnerV2:
     def get_model(self) -> torch.nn.Module:
         return self.model
 
+    @property
+    def is_ec_producer_only(self) -> bool:
+        from vllm_rbln.model_executor.models.optimum.ec_disaggregation import (
+            is_ec_producer_only,
+        )
+
+        return is_ec_producer_only(self.vllm_config)
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         parallel_config = self.vllm_config.parallel_config
         head_size = self.model_config.get_head_size()

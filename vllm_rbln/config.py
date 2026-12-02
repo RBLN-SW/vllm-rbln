@@ -312,18 +312,19 @@ class OptimumRBLNConfig(RBLNConfigBase):
     """Set once num_gpu_blocks is derived from the compiled model, so the second
     run of the sync in EngineCore does not derive it again."""
 
-    def compute_hash(self) -> str:
-        """Hash of the fields that change the compiled artifact.
-
-        `VllmConfig.compute_hash()` requires this of an `additional_config` that
-        is not a dict, and `mega_cache` keys its bundle on the result.
-        """
-        from vllm.config.utils import get_hash_factors, hash_factors
+    def compile_factors(self) -> dict[str, object]:
+        """Fields that affect the compiled Optimum artifact."""
+        from vllm.config.utils import get_compile_factors
 
         ignored_factors = _UNHASHED_SAMPLER_FIELDS | {
             f.name for f in _fields_of(type(self)) if f.metadata.get("derived")
         }
-        return hash_factors(get_hash_factors(self, ignored_factors))
+        return get_compile_factors(self, ignored_factors)
+
+    def compute_hash(self) -> str:
+        from vllm.config.utils import hash_factors
+
+        return hash_factors(self.compile_factors())
 
 
 # Every class a `--rbln-*` flag can belong to.
