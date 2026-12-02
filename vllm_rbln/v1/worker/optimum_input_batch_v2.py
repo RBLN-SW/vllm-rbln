@@ -16,7 +16,13 @@ import torch
 
 
 class GraphInputBuffers:
-    def __init__(self, max_batch_size: int, num_blocks: int, device: torch.device):
+    def __init__(
+        self,
+        max_batch_size: int,
+        num_blocks: int,
+        device: torch.device,
+        enable_lora: bool = False,
+    ):
         self.input_tokens = torch.empty(
             (max_batch_size, 1), dtype=torch.int64, device=device
         )
@@ -28,4 +34,9 @@ class GraphInputBuffers:
         )
         self.cache_slot_ids = torch.empty(
             (max_batch_size, 1), dtype=torch.int16, device=device
+        )
+        self.lora_ids = (
+            torch.empty(max_batch_size, dtype=torch.int32, device=device)
+            if enable_lora
+            else None
         )

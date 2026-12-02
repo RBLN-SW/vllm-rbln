@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -30,6 +31,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
+from vllm.v1.worker.cpu.lora_utils import NO_LORA_ID, LoraState
 from vllm.v1.worker.cpu.pooling_runner import PoolingRunner
 from vllm.v1.worker.cpu.sampler import CPUSampler, SamplerOutput
 from vllm.v1.worker.cpu.standalone_model_runner import (
@@ -61,6 +63,13 @@ from vllm_rbln.v1.worker.optimum_sampler_v2 import (
 )
 
 if TYPE_CHECKING:
+    from optimum.rbln.transformers.models.decoderonly.configuration_lora import (
+        RBLNLoRAAdapterConfig,
+    )
+    from optimum.rbln.transformers.models.decoderonly.modeling_decoderonly import (
+        RBLNDecoderOnlyModelForCausalLM,
+    )
+    from vllm.lora.request import LoRARequest
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import GrammarOutput
 
@@ -94,6 +103,7 @@ class RBLNOptimumModelRunnerV2:
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
+        self.lora_config = vllm_config.lora_config
 
         self.device = device
         self.model: torch.nn.Module
@@ -112,6 +122,9 @@ class RBLNOptimumModelRunnerV2:
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.decode_query_len = 1
         self.sort_batch_by_length = False
+        self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
+        self._lora_model: RBLNDecoderOnlyModelForCausalLM | None = None
+        self._lora_adapters: dict[int, RBLNLoRAAdapterConfig] = {}
 
         self.req_states = CPURequestState(
             max_num_reqs=self.max_num_reqs,
@@ -144,7 +157,10 @@ class RBLNOptimumModelRunnerV2:
                 slot_mapping_enabled=[False],
             )
         self.model_graph_input_buffers = GraphInputBuffers(
-            self.max_num_reqs, num_blocks, device
+            self.max_num_reqs,
+            num_blocks,
+            device,
+            enable_lora=self.lora_config is not None,
         )
         self.request_cache_slot_ids = torch.empty(
             self.max_num_reqs, dtype=torch.int16, device=device
@@ -172,6 +188,22 @@ class RBLNOptimumModelRunnerV2:
                 model = get_optimum_model(vllm_config=self.vllm_config)
 
         self.model = model
+        compiled_model = getattr(model, "model", None)
+        compiled_config = getattr(compiled_model, "rbln_config", None)
+        requires_batch_sort = bool(
+            getattr(compiled_config, "requires_batch_sort", False)
+        )
+        if isinstance(model, RBLNOptimumMultimodalMixin) and (
+            not self.is_pooling_model or self.lora_config is not None
+        ):
+            # Optimum multimodal wrappers expose a separate language graph.
+            compiled_model = model.get_language_model()
+            compiled_config = compiled_model.rbln_config
+            requires_batch_sort |= bool(
+                getattr(compiled_config, "requires_batch_sort", False)
+            )
+        self._load_lora_model(compiled_model)
+
         self.encoder_cache = (
             EncoderCache()
             if (self.is_encoder_decoder and supports_transcription(model))
@@ -184,23 +216,12 @@ class RBLNOptimumModelRunnerV2:
         self.model_state = OptimumModelState(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+
         if self.is_pooling_model:
             self.pooling_runner = PoolingRunner(model, self.vllm_config)
             return
 
-        compiled_config = getattr(getattr(model, "model", None), "rbln_config", None)
-        self.sort_batch_by_length = bool(
-            getattr(compiled_config, "requires_batch_sort", False)
-        )
-        if not self.sort_batch_by_length and isinstance(
-            model, RBLNOptimumMultimodalMixin
-        ):
-            # Optimum multimodal wrappers expose a separate language graph.
-            language_model = model.get_language_model()
-            self.sort_batch_by_length = bool(
-                getattr(language_model.rbln_config, "requires_batch_sort", False)
-            )
-
+        self.sort_batch_by_length = requires_batch_sort
         rbln_config: OptimumRBLNConfig = self.vllm_config.additional_config
         sampler_cls = (
             OptimumNPUSampler if rbln_config.use_custom_sampler else OptimumCPUSampler
@@ -241,6 +262,71 @@ class RBLNOptimumModelRunnerV2:
 
     def get_model(self) -> torch.nn.Module:
         return self.model
+
+    def _load_lora_model(self, model: "RBLNDecoderOnlyModelForCausalLM | None") -> None:
+        compiled_config = getattr(model, "rbln_config", None)
+        compiled_lora = (
+            getattr(compiled_config, "lora_config", None)
+            if getattr(compiled_config, "use_lora", False) is True
+            else None
+        )
+        if compiled_lora is None:
+            if self.lora_config is not None:
+                raise ValueError(
+                    "Optimum LoRA requires a model compiled with adapters."
+                )
+            return
+        if self.lora_config is None:
+            raise ValueError("Enable LoRA to use this compiled Optimum model.")
+
+        adapters = {
+            adapter.lora_int_id: adapter
+            for adapter in compiled_lora.adapters
+            if adapter.lora_int_id != NO_LORA_ID
+        }
+        if self.cache_config.enable_prefix_caching:
+            adapter_keys = {
+                (adapter.lora_name, Path(adapter.lora_path))
+                for adapter in adapters.values()
+            }
+            if len(adapter_keys) != len(adapters):
+                raise ValueError(
+                    "Prefix caching requires a unique name and path "
+                    "for each LoRA adapter."
+                )
+        self._lora_model = model
+        self._lora_adapters = adapters
+
+    def list_loras(self) -> set[int]:
+        return set(self._lora_adapters)
+
+    def validate_lora_request(self, lora_request: "LoRARequest") -> None:
+        adapter = self._lora_adapters.get(lora_request.lora_int_id)
+        if (
+            adapter is None
+            or adapter.lora_name != lora_request.lora_name
+            or Path(adapter.lora_path) != Path(lora_request.lora_path)
+        ):
+            raise ValueError(
+                f"LoRA {lora_request.lora_name!r} (ID {lora_request.lora_int_id}) "
+                "must match an adapter compiled into the Optimum model by ID, "
+                "name, and path."
+            )
+        if lora_request.load_inplace:
+            raise NotImplementedError(
+                "Optimum LoRA adapters are fixed at compile time."
+            )
+
+    def _set_active_loras(
+        self, request_lora_ids: np.ndarray, model_input: ModelInputForRBLN
+    ) -> None:
+        assert self._lora_model is not None
+        lora_id_buffer = self.model_graph_input_buffers.lora_ids
+        assert lora_id_buffer is not None
+        lora_ids = lora_id_buffer[: model_input.padded_batch_size]
+        lora_ids.fill_(NO_LORA_ID)
+        lora_ids[model_input.batch_rows] = torch.from_numpy(request_lora_ids)
+        self._lora_model.set_lora_int_ids(lora_ids)
 
     @property
     def is_ec_producer_only(self) -> bool:
@@ -339,6 +425,7 @@ class RBLNOptimumModelRunnerV2:
         sampler = getattr(self, "sampler", None)
         if isinstance(sampler, OptimumNPUSampler):
             sampler.forget_requests((req_id,))
+        self.lora_state.remove_request(req_id)
         return True
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -360,6 +447,8 @@ class RBLNOptimumModelRunnerV2:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
             sampling_params = new_req_data.sampling_params
+            if new_req_data.lora_request is not None:
+                self.validate_lora_request(new_req_data.lora_request)
             if new_req_data.mm_features and self.encoder_cache is None:
                 raise NotImplementedError(
                     "Multimodal inputs require an encoder cache in Optimum V2."
@@ -419,6 +508,7 @@ class RBLNOptimumModelRunnerV2:
                 self.block_tables.append_block_ids(
                     req_index, new_req_data.block_ids, overwrite=True
                 )
+            self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
             if sampling_params is not None:
                 self.sampler.add_request(req_index, sampling_params)
 
@@ -866,6 +956,9 @@ class RBLNOptimumModelRunnerV2:
             model_input = self._prepare_decode_graph_inputs(
                 scheduler_output, batch_req_state
             )
+        if self.lora_config is not None:
+            lora_ids = self.lora_state.lora_ids[input_batch.idx_mapping_np]
+            self._set_active_loras(lora_ids, model_input)
         if self.encoder_cache is not None:
             model_input = self.model_state.prepare_inputs(
                 model_input_batch, model_input

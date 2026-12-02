@@ -20,7 +20,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
-from vllm.config import CacheConfig, PoolerConfig, set_current_vllm_config
+from vllm.config import CacheConfig, LoRAConfig, PoolerConfig, set_current_vllm_config
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.pooler.seqwise.methods import LastPool
 from vllm.model_executor.layers.pooler.tokwise.methods import AllPool
 from vllm.multimodal.inputs import (
@@ -99,6 +100,7 @@ def test_npu_sampler_buckets_reuse_logits(
 
 def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunnerV2:
     config.reasoning_config = None
+    config.lora_config = getattr(config, "lora_config", None)
     config.model_config.runner_type = getattr(
         config.model_config, "runner_type", "generate"
     )
@@ -610,6 +612,91 @@ def test_runner_scores_output_tokens(monkeypatch, use_custom_sampler, logprobs_m
         probs, k, p = random_op.call_args.args
         assert probs.tolist() == [[0.0, 0.0, 0.0, 0.0, 1.0]]
         assert k is None and p is None
+
+
+def test_runner_selects_compiled_loras_in_graph_row_order():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16, get_vocab_size=lambda: 8, rswa_window=None
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        lora_config=LoRAConfig(max_loras=2),
+    )
+    first = LoRARequest("first", 1, "/adapters/first")
+    second = LoRARequest("second", 2, "/adapters/second")
+    adapter_ids = []
+    compiled_model = SimpleNamespace(
+        rbln_config=SimpleNamespace(
+            use_lora=True, lora_config=SimpleNamespace(adapters=[first, second])
+        ),
+        set_lora_int_ids=lambda ids: adapter_ids.append(ids.tolist()),
+    )
+    model = Mock(
+        model=compiled_model,
+        side_effect=lambda model_input: torch.zeros(
+            model_input.padded_batch_size, 1, 8
+        ),
+        decode_layout=lambda cache_slot_ids, block_tables: (
+            4,
+            cache_slot_ids.to(torch.long),
+        ),
+    )
+    runner = make_runner(config)
+    runner.load_model(model=model)
+    worker = object.__new__(RBLNOptimumWorker)
+    worker.model_runner = runner
+    assert worker.list_loras() == {1, 2}
+    assert worker.add_lora(second)
+    with pytest.raises(ValueError, match="must match an adapter"):
+        worker.add_lora(LoRARequest("second", 2, "/adapters/different"))
+
+    for req_id, slot, lora_request in (
+        ("a", 3, second),
+        ("b", 0, None),
+        ("c", 1, first),
+    ):
+        output = RBLNSchedulerOutput.make_empty()
+        output.scheduled_new_reqs = [
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=[1, 2],
+                mm_features=[],
+                sampling_params=SamplingParams(temperature=0),
+                pooling_params=None,
+                block_ids=([slot + 2],),
+                num_computed_tokens=0,
+                lora_request=lora_request,
+                prefill_token_ids=[1, 2],
+            )
+        ]
+        output.num_scheduled_tokens = {req_id: 2}
+        output.total_num_scheduled_tokens = 2
+        output.cache_slot_id_dict = {req_id: slot}
+        assert runner.execute_model(output) is None
+        runner.sample_tokens(None)
+    assert adapter_ids == [[2], [0], [1]]
+
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["a", "b", "c"],
+        new_token_ids=[],
+        new_block_ids=[None, None, None],
+        num_computed_tokens=[2, 2, 2],
+        num_output_tokens=[1, 1, 1],
+    )
+    output.num_scheduled_tokens = {"a": 1, "b": 1, "c": 1}
+    output.total_num_scheduled_tokens = 3
+    output.cache_slot_id_dict = {"a": 3, "b": 0, "c": 1}
+    output.dummy_block = 7
+    assert runner.execute_model(output) is None
+    runner.sample_tokens(None)
+    assert adapter_ids[-1] == [0, 1, 0, 2]
+
+    finished = RBLNSchedulerOutput.make_empty()
+    finished.finished_req_ids = {"a", "c"}
+    runner.finish_requests(finished)
+    assert runner.lora_state.lora_requests == {}
 
 
 def test_load_model_reads_batch_sort_from_language_graph():
