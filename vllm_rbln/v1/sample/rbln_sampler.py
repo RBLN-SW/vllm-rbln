@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from collections.abc import Callable, Iterable
-from types import FunctionType
-from typing import Any, Literal
+from typing import Any
 
 import rebel
 import torch
@@ -29,64 +28,24 @@ from vllm.v1.worker.gpu_input_batch import InputBatch
 from vllm_rbln.compilation import create_compile_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.platform import use_device_tensor
+from vllm_rbln.v1.fused_penalty import FusedGraphKind, fused_graph_fn
 from vllm_rbln.v1.sample.ops.fused_penalty import (
     FusedPenaltyPlan,
     FusedPenaltyState,
     active_argmax_invariant,
-    apply_fused_penalty,
     supports_vocab,
     without_penalties_and_logit_bias,
 )
-from vllm_rbln.v1.sample.ops.min_p import apply_min_p, graph_log_min_p
+from vllm_rbln.v1.sample.ops.min_p import graph_log_min_p
 from vllm_rbln.v1.sample.ops.top_k_top_p import build_op_top_k_top_p
 from vllm_rbln.v1.sampler_graphs import (
     compile_sampler,
     rbln_greedy_sample,
+    rbln_min_p_sample,
     rbln_top_k_top_p_sample,
 )
 
 logger = init_logger(__name__)
-
-
-def rbln_min_p_sample(
-    logits: torch.Tensor,
-    temperature: torch.Tensor,
-    k: torch.Tensor,
-    p: torch.Tensor,
-    log_min_p: torch.Tensor,
-) -> torch.Tensor:
-    """Temperature, min_p, then top-k top-p. `k` and `p` are never None here, so
-    one graph serves every filter combination."""
-    logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
-    probs = torch.nn.functional.softmax(apply_min_p(logits, log_min_p), dim=-1)
-    return torch.ops.rbln.top_k_top_p(probs, k, p)
-
-
-FusedGraphKind = Literal["penalize", "greedy", "top_k_top_p"]
-
-
-def _fused_graph_fn(
-    kind: FusedGraphKind, rows: int, row_vocab: int, k: int
-) -> Callable[..., torch.Tensor]:
-    def penalize(logits, cidx, lanes):
-        return apply_fused_penalty(logits, cidx, lanes, rows, row_vocab, k)
-
-    def greedy(logits, cidx, lanes):
-        return rbln_greedy_sample(penalize(logits, cidx, lanes))
-
-    def top_k_top_p(logits, cidx, lanes, temperature, top_k, top_p):
-        logits = penalize(logits, cidx, lanes)
-        return rbln_top_k_top_p_sample(logits, temperature, top_k, top_p)
-
-    graphs: dict[str, Callable[..., torch.Tensor]] = {
-        "penalize": penalize,
-        "greedy": greedy,
-        "top_k_top_p": top_k_top_p,
-    }
-    fn = graphs[kind]
-    # Dynamo caps compiled entries per code object, so each key gets its own.
-    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{row_vocab}_k{k}")
-    return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
 
 
 class RBLNTopKTopPSampler(nn.Module):
@@ -206,7 +165,7 @@ class RBLNSampler(VLLMSampler):
         fn = self._fused_graphs.get(key)
         if fn is None:
             fn = self._fused_graphs[key] = compile_sampler(
-                _fused_graph_fn(*key), self._compile_context
+                fused_graph_fn(*key), self._compile_context
             )
         return fn
 

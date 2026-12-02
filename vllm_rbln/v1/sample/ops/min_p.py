@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
-_DROP = -1e4
+from vllm_rbln.v1.sampler_graphs import apply_min_p as apply_min_p
 
 
 def graph_log_min_p(
@@ -42,13 +42,3 @@ def graph_log_min_p(
     on = min_p > 0
     out[:n][on] = np.log(min_p[on])
     return torch.from_numpy(out).to(device)
-
-
-def apply_min_p(logits: torch.Tensor, log_min_p: torch.Tensor) -> torch.Tensor:
-    # Compare the gap to the max, not the logit to max + log(min_p): the gap
-    # rounds relative to itself, while a threshold near the max rounds by ~6%.
-    gap = logits - logits.amax(dim=-1, keepdim=True)
-    keep = gap >= log_min_p.to(logits.dtype).unsqueeze(1)
-    # An additive mask, not where(keep, logits, -inf): the latter fails to tile
-    # next to top_k_top_p at some batch sizes. Softmax still gives 0 there.
-    return logits + torch.where(keep, 0.0, _DROP).to(logits.dtype)

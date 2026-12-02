@@ -48,8 +48,7 @@ from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
 )
 from vllm_rbln.v1.worker.optimum_sampler_v2 import (
     OptimumCPUSampler,
-    OptimumRBLNSampler,
-    RBLNSamplerBuckets,
+    OptimumNPUSampler,
 )
 
 if TYPE_CHECKING:
@@ -150,7 +149,7 @@ class RBLNOptimumModelRunnerV2:
 
         rbln_config: OptimumRBLNConfig = self.vllm_config.additional_config
         sampler_cls = (
-            OptimumRBLNSampler if rbln_config.use_custom_sampler else OptimumCPUSampler
+            OptimumNPUSampler if rbln_config.use_custom_sampler else OptimumCPUSampler
         )
         self.sampler = sampler_cls(
             vllm_config=self.vllm_config,
@@ -158,21 +157,22 @@ class RBLNOptimumModelRunnerV2:
             vocab_size=self.vocab_size,
             device=self.device,
             req_states=self.req_states,
+            logprobs_mode=self.model_config.logprobs_mode,
             use_fp64_gumbel=self.model_config.use_fp64_gumbel,
         )
-        if isinstance(self.sampler, OptimumRBLNSampler):
-            self.sampler.buckets = RBLNSamplerBuckets(
-                max_num_seqs=self.max_num_reqs,
-                vocab_size=self.vocab_size,
+        if isinstance(self.sampler, OptimumNPUSampler):
+            self.sampler.initialize_buckets(
                 dtype=self.model_config.dtype,
-                device=self.device,
                 decoder_batch_sizes=getattr(model, "decoder_batch_sizes", None),
             )
 
     def _remove_request(self, req_id: str) -> bool:
         req_idx = self.req_states.remove_request(req_id)
-        if req_idx is None:  # noqa: SIM103
+        if req_idx is None:
             return False
+        sampler = getattr(self, "sampler", None)
+        if isinstance(sampler, OptimumNPUSampler):
+            sampler.forget_requests((req_id,))
         return True
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -193,22 +193,17 @@ class RBLNOptimumModelRunnerV2:
                 sampling_params is not None
                 and sampling_params.seed is not None
                 and sampling_params.temperature != 0.0
-                and isinstance(self.sampler, OptimumRBLNSampler)
+                and isinstance(self.sampler, OptimumNPUSampler)
             ):
                 raise NotImplementedError(
                     "RBLN sampling does not support per-request seeds."
                 )
             if sampling_params is not None and (
-                sampling_params.min_p != 0.0
-                or sampling_params.presence_penalty != 0.0
-                or sampling_params.frequency_penalty != 0.0
-                or sampling_params.repetition_penalty != 1.0
-                or sampling_params.min_tokens != 0
+                sampling_params.min_tokens != 0
                 or sampling_params.logprobs is not None
                 or sampling_params.prompt_logprobs is not None
                 or sampling_params.logprob_token_ids
                 or sampling_params.prompt_logprob_token_ids
-                or sampling_params.logit_bias
                 or sampling_params.allowed_token_ids
                 or sampling_params.bad_words
                 or sampling_params.structured_outputs is not None

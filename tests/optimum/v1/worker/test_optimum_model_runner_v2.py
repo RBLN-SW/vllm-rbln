@@ -28,41 +28,46 @@ from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import gumbel_sample, post_update
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
-from vllm_rbln.v1.worker.optimum_sampler_v2 import (
-    OptimumRBLNSampler,
-    RBLNSamplerBuckets,
-)
+from vllm_rbln.v1.worker.optimum_sampler_v2 import OptimumNPUSampler
 
 
 @pytest.mark.parametrize(
     ("decoder_batch_sizes", "expected_buckets", "bucket_size"),
     [(None, (1, 2, 4, 6), 4), ((6, 5, 2), (1, 2, 5, 6), 5)],
 )
-def test_rbln_sampler_buckets_reuse_logits(
-    decoder_batch_sizes, expected_buckets, bucket_size
+def test_npu_sampler_buckets_reuse_logits(
+    monkeypatch, decoder_batch_sizes, expected_buckets, bucket_size
 ):
-    buckets = RBLNSamplerBuckets(
-        max_num_seqs=6,
-        vocab_size=4,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-        decoder_batch_sizes=decoder_batch_sizes,
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", lambda graph, _: graph
     )
-    assert buckets.bucket_sizes == expected_buckets
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16, get_vocab_size=lambda: 4, dtype=torch.float32
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=6, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(use_custom_sampler=True),
+    )
+    runner = make_runner(config)
+    runner.load_model(model=Mock(model=None, decoder_batch_sizes=decoder_batch_sizes))
+    sampler = runner.sampler
+    assert isinstance(sampler, OptimumNPUSampler)
+    assert sampler._bucket_sizes == expected_buckets
     logits = torch.tensor(
         [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]]
     )
     single_logits = logits[:1]
-    assert buckets.prepare_logits(single_logits) is single_logits
+    assert sampler._prepare_logits(single_logits) is single_logits
 
-    padded_logits = buckets.prepare_logits(logits)
+    padded_logits = sampler._prepare_logits(logits)
     assert padded_logits.shape == (bucket_size, 4)
     torch.testing.assert_close(padded_logits[:3], logits)
     assert padded_logits[3:].count_nonzero().item() == 0
 
     padded_logits[3:].fill_(5.0)
     reordered_logits = logits.flip(0)
-    assert buckets.prepare_logits(reordered_logits) is padded_logits
+    assert sampler._prepare_logits(reordered_logits) is padded_logits
     torch.testing.assert_close(padded_logits[:3], reordered_logits)
     assert padded_logits[3:].count_nonzero().item() == 0
 
@@ -73,6 +78,9 @@ def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunnerV2:
         config.additional_config = OptimumRBLNConfig(use_custom_sampler=False)
     config.model_config.use_fp64_gumbel = getattr(
         config.model_config, "use_fp64_gumbel", False
+    )
+    config.model_config.logprobs_mode = getattr(
+        config.model_config, "logprobs_mode", "raw_logprobs"
     )
     return RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
 
@@ -120,10 +128,9 @@ def test_runner_samples_compact_requests_with_optional_buckets(
     runner.load_model(model=model)
     bucket_logits = None
     if use_custom_sampler:
-        assert isinstance(runner.sampler, OptimumRBLNSampler)
-        assert type(runner.sampler).sample is CPUSampler.sample
-        assert runner.sampler.buckets.bucket_sizes == (1, 2, 5, 6)
-        bucket_logits = runner.sampler.buckets.logits_buffers[5]
+        assert isinstance(runner.sampler, OptimumNPUSampler)
+        assert runner.sampler._bucket_sizes == (1, 2, 5, 6)
+        bucket_logits = runner.sampler._logits_buffers[5]
     output = RBLNSchedulerOutput.make_empty()
     output.scheduled_new_reqs = [
         NewRequestData(
@@ -167,10 +174,16 @@ def test_runner_samples_compact_requests_with_optional_buckets(
         assert runner.req_states.num_reqs == 0
 
     assert runner.execute_model(output) is None
-    with patch(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.gumbel_sample", wraps=gumbel_sample
-    ) as kernel:
+    with (
+        patch.object(
+            CPUSampler, "sample", autospec=True, side_effect=CPUSampler.sample
+        ) as upstream_sample,
+        patch(
+            "vllm_rbln.v1.worker.optimum_sampler_v2.gumbel_sample", wraps=gumbel_sample
+        ) as kernel,
+    ):
         sample = runner.sample_tokens(None)
+    upstream_sample.assert_called_once()
     assert sample is not None
     assert sample.req_ids == ["a", "b", "c"]
     assert sample.sampled_token_ids == [[7], [2], [4]]
@@ -205,6 +218,235 @@ def test_runner_samples_compact_requests_with_optional_buckets(
         kernel.assert_called_once()
         assert kernel.call_args.args[0].shape == (3, 8)
         assert not compiled
+
+
+@pytest.mark.parametrize(
+    (
+        "use_custom_sampler",
+        "use_fused_sampling",
+        "vocab_size",
+        "logprobs_mode",
+        "fused",
+    ),
+    [
+        (False, False, 4, "raw_logprobs", False),
+        (True, False, 8192, "raw_logprobs", False),
+        (True, True, 8192, "raw_logprobs", True),
+        (True, True, 8193, "raw_logprobs", False),
+        (True, True, 8192, "processed_logits", False),
+    ],
+)
+def test_min_p_filters_only_requests_that_enable_it(
+    monkeypatch,
+    use_custom_sampler,
+    use_fused_sampling,
+    vocab_size,
+    logprobs_mode,
+    fused,
+):
+    compiled = {}
+
+    def compile_graph(graph, _):
+        compiled[graph.__name__] = Mock(wraps=graph)
+        return compiled[graph.__name__]
+
+    npu_op = Mock(side_effect=lambda probs, top_k, top_p: probs.argmax(dim=-1))
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", compile_graph
+    )
+    monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", npu_op, raising=False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: vocab_size,
+            rswa_window=None,
+            dtype=torch.float32,
+            logprobs_mode=logprobs_mode,
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(
+            use_custom_sampler=use_custom_sampler,
+            use_fused_sampling=use_fused_sampling,
+        ),
+    )
+    runner = make_runner(config)
+    runner.load_model(model=torch.nn.Module())
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=[1],
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=0.5, min_p=min_p),
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=1,
+            lora_request=None,
+            prefill_token_ids=[1],
+        )
+        for req_id, min_p in [("unfiltered", 0.0), ("filtered", 0.5), ("other", 0.0)]
+    ]
+    output.num_scheduled_tokens = {"unfiltered": 1, "filtered": 1, "other": 1}
+    output.total_num_scheduled_tokens = 3
+    runner.add_requests(output)
+    batch_state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+    assert batch_state is not None
+    input_batch = runner.prepare_inputs(output, batch_state)
+    logits = torch.zeros(3, 1, vocab_size)
+    logits[:, 0, 1:3] = torch.tensor([2.0, 1.5])
+
+    with patch(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.gumbel_sample", wraps=gumbel_sample
+    ) as cpu_op:
+        sampled, _, _ = runner.sample(logits, input_batch, None)
+
+    assert sampled.sampled_token_ids[1].item() == 1
+    assert ("rbln_min_p_sample" in compiled) is fused
+    if use_custom_sampler:
+        cpu_op.assert_not_called()
+        candidates = npu_op.call_args.args[0] > 0.0
+    else:
+        npu_op.assert_not_called()
+        candidates = cpu_op.call_args.args[0].isfinite()
+    assert candidates[:3].sum(dim=1).tolist() == [vocab_size, 1, vocab_size]
+    if fused:
+        graph_logits, temperature, top_k, top_p, log_min_p = compiled[
+            "rbln_min_p_sample"
+        ].call_args.args
+        assert temperature is None
+        assert graph_logits[1, 2].item() == 3.0
+        assert top_k.tolist() == [vocab_size] * 4
+        assert top_p.tolist() == [1.0] * 4
+        torch.testing.assert_close(log_min_p, torch.tensor([0.0, 0.5, 0.0, 0.0]).log())
+
+
+@pytest.mark.parametrize(
+    ("custom", "fused", "vocab_size", "temperature", "min_p", "graphs"),
+    [
+        (False, False, 8, 0.0, 0.0, []),
+        (True, False, 8192, 0.0, 0.0, ["rbln_greedy_sample"]),
+        (True, True, 8193, 0.0, 0.0, ["rbln_greedy_sample"]),
+        (True, True, 8192, 0.0, 0.0, ["fused_greedy"]),
+        (True, True, 8192, 0.5, 0.0, ["fused_top_k_top_p"]),
+        (True, True, 8192, 0.5, 0.7, ["fused_penalize", "rbln_min_p_sample"]),
+    ],
+)
+def test_sampler_applies_bias_and_penalties_before_sampling(
+    monkeypatch, custom, fused, vocab_size, temperature, min_p, graphs
+):
+    calls = []
+
+    def compile_graph(graph, _):
+        def run(*args):
+            calls.append(graph.__name__)
+            return graph(*args)
+
+        return run
+
+    greedy_op = Mock(side_effect=lambda logits: logits.argmax(dim=-1))
+    random_op = Mock(side_effect=lambda probs, top_k, top_p: probs.argmax(dim=-1))
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", compile_graph
+    )
+    monkeypatch.setattr(torch.ops.rbln, "argmax", greedy_op, raising=False)
+    monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", random_op, raising=False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: vocab_size,
+            rswa_window=None,
+            dtype=torch.float32,
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(
+            use_custom_sampler=custom, use_fused_sampling=fused
+        ),
+    )
+    runner = make_runner(config)
+    runner.load_model(model=torch.nn.Module())
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=[1, 2],
+            mm_features=[],
+            sampling_params=params,
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=4,
+            lora_request=None,
+            prefill_token_ids=[1, 2, 3, 3],
+        )
+        for req_id, params in [
+            (
+                "penalized",
+                SamplingParams(
+                    temperature=temperature,
+                    min_p=min_p,
+                    repetition_penalty=2.0,
+                    frequency_penalty=0.75,
+                    presence_penalty=0.25,
+                    logit_bias={1: 3.0, 4: 1.5},
+                ),
+            ),
+            ("plain", SamplingParams(temperature=0)),
+            ("other", SamplingParams(temperature=0)),
+        ]
+    ]
+    output.num_scheduled_tokens = {req.req_id: 1 for req in output.scheduled_new_reqs}
+    output.total_num_scheduled_tokens = 3
+    runner.add_requests(output)
+    batch_state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+    assert batch_state is not None
+    input_batch = runner.prepare_inputs(output, batch_state)
+    logits = torch.zeros(3, 1, vocab_size)
+    logits[:, 0, :5] = torch.tensor([0.0, 3.0, -2.0, 5.0, 1.0])
+
+    sampler_output, num_sampled, num_rejected = runner.sample(logits, input_batch, None)
+
+    assert sampler_output.sampled_token_ids[:, 0].tolist() == [1, 3, 3]
+    assert [name.split("_4x", 1)[0] for name in calls] == graphs
+    expected_logits = logits[:, 0].clone()
+    expected_logits[0, :5] = torch.tensor([0.0, 3.0, -4.0, 0.75, 2.5])
+    if temperature:
+        expected_logits[0] /= temperature
+        if min_p:
+            expected_logits[0, torch.arange(vocab_size) != 1] = -torch.inf
+        probabilities = random_op.call_args.args[0]
+        torch.testing.assert_close(probabilities[:3], expected_logits.softmax(dim=-1))
+        assert probabilities[3].count_nonzero().item() == vocab_size
+    elif custom:
+        torch.testing.assert_close(greedy_op.call_args.args[0][:3], expected_logits)
+
+    if not custom or graphs == ["fused_greedy"]:
+        processed = runner.sampler.apply_sampling_params(
+            logits[:, 0],
+            input_batch.expanded_idx_mapping,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            input_batch.positions[input_batch.logits_indices],
+            input_batch.input_ids[input_batch.logits_indices],
+            input_batch.expanded_local_pos,
+            input_batch.seq_lens_cpu_upper_bound.numpy(),
+            skip_top_k_top_p=True,
+        )
+        torch.testing.assert_close(processed, expected_logits)
+
+    if graphs == ["fused_greedy"]:
+        runner.postprocess_sampled(
+            input_batch.idx_mapping,
+            sampler_output.sampled_token_ids,
+            num_sampled,
+            num_rejected,
+        )
+        batch_state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+        assert batch_state is not None
+        input_batch = runner.prepare_inputs(output, batch_state)
+        sampler_output, _, _ = runner.sample(logits, input_batch, None)
+        # Token 1 now pays output penalties, leaving token 4 as the best candidate.
+        assert sampler_output.sampled_token_ids[:, 0].tolist() == [4, 3, 3]
 
 
 def test_load_model_reads_batch_sort_from_language_graph():

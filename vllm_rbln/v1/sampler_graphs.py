@@ -24,6 +24,21 @@ if TYPE_CHECKING:
     import rebel
 
 
+CHUNK = 64
+_DROP = -1e4
+
+
+def k_cap(row_vocab: int) -> int:
+    """Most chunk slots a row can use. A graph with more fails to compile."""
+    # TODO: use the plain chunk count once the pinned compiler pads gather and
+    # scatter indices itself (rebel_compiler#15631).
+    return row_vocab // CHUNK // CHUNK * CHUNK
+
+
+def supports_vocab(vocab_size: int) -> bool:
+    return vocab_size % (2 * CHUNK) == 0 and k_cap(vocab_size // 2) > 0
+
+
 def rbln_top_k_top_p_sample(
     logits: torch.Tensor,
     temperature: torch.Tensor | None,
@@ -43,6 +58,31 @@ def rbln_top_k_top_p_sample(
     probs = torch.nn.functional.softmax(logits, dim=-1)
     sampled = torch.ops.rbln.top_k_top_p(probs, k, p)
     return sampled
+
+
+def apply_min_p(logits: torch.Tensor, log_min_p: torch.Tensor) -> torch.Tensor:
+    # Compare the gap to the max, not the logit to max + log(min_p): the gap
+    # rounds relative to itself, while a threshold near the max rounds by ~6%.
+    gap = logits - logits.amax(dim=-1, keepdim=True)
+    keep = gap >= log_min_p.to(logits.dtype).unsqueeze(1)
+    # An additive mask, not where(keep, logits, -inf): the latter fails to tile
+    # next to top_k_top_p at some batch sizes. Softmax still gives 0 there.
+    return logits + torch.where(keep, 0.0, _DROP).to(logits.dtype)
+
+
+def rbln_min_p_sample(
+    logits: torch.Tensor,
+    temperature: torch.Tensor | None,
+    k: torch.Tensor,
+    p: torch.Tensor,
+    log_min_p: torch.Tensor,
+) -> torch.Tensor:
+    """Temperature, min_p, then top-k top-p. `k` and `p` are never None here, so
+    one graph serves every filter combination."""
+    if temperature is not None:
+        logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
+    probs = torch.nn.functional.softmax(apply_min_p(logits, log_min_p), dim=-1)
+    return torch.ops.rbln.top_k_top_p(probs, k, p)
 
 
 def rbln_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
