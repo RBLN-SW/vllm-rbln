@@ -148,14 +148,10 @@ class RBLNInklingConvRing(_RBLNInklingCache):
     def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
         return RBLNBlockAuxSpec(self.owner, self.block_shape, torch.bfloat16)
 
-    def convolve(
-        self, xs: list[torch.Tensor], weights: list[torch.Tensor]
-    ) -> list[torch.Tensor]:
-        """`x + conv(x)` for each `[B, T, C]` stream; taps `[C, K]`, the last on
-        the current token."""
+    def conv(self, xs: list[torch.Tensor], weights: list[torch.Tensor]) -> torch.Tensor:
         metadata = get_forward_context().attn_metadata[self.owner]
         assert isinstance(metadata, RBLNInklingAttentionMetadata), type(metadata)
-        out = torch.ops.rbln_custom_ops.kda_conv(
+        return torch.ops.rbln_custom_ops.kda_conv(
             torch.stack(xs, dim=2),
             torch.stack(weights, dim=0),
             resolve_kv_cache(metadata, self.prefix),
@@ -167,6 +163,11 @@ class RBLNInklingConvRing(_RBLNInklingCache):
             store_index=metadata.conv_store_blocks,
             activation="identity",
         ).float()
+
+    def convolve(
+        self, xs: list[torch.Tensor], weights: list[torch.Tensor]
+    ) -> list[torch.Tensor]:
+        out = self.conv(xs, weights)
         return [(x.float() + out[:, :, i]).to(x.dtype) for i, x in enumerate(xs)]
 
 
