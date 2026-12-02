@@ -64,6 +64,7 @@ from vllm_rbln.v1.core.utils import (
     is_strict_kv_producer,
     num_base_tokens,
     should_defer_spec_step,
+    step_is_prefill,
     sub_block_size_in_use,
 )
 from vllm_rbln.v1.kv_cache import RBLNMambaManager
@@ -1664,3 +1665,20 @@ class RBLNAsyncScheduler(RBLNScheduler, AsyncScheduler):
             if request.use_structured_output and not request.num_output_placeholders:
                 request.spec_token_ids = []
         return super().schedule(throttle_prefills)
+
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        super()._update_after_schedule(scheduler_output)
+        # NOTE(RBLN): upstream has just given each request that samples here
+        # placeholders for a full set of drafts, but RBLNGemma4Proposer drafts
+        # nothing on a step the runner reads as a prefill, so the first decode
+        # after one verifies none, as under sync scheduling.
+        spec = self.vllm_config.speculative_config
+        if (
+            spec is not None
+            and spec.use_gemma4_mtp()
+            and step_is_prefill(
+                scheduler_output, strict_kv_producer=self._strict_kv_producer
+            )
+        ):
+            for req_id in scheduler_output.num_scheduled_tokens:
+                self.requests[req_id].spec_token_ids = []

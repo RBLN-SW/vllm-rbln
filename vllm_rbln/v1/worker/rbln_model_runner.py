@@ -767,8 +767,16 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         req_data = scheduler_output.scheduled_cached_reqs
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if self.use_async_spec_decode:
+            # NOTE(RBLN): the scheduler sizes these from the config, never from
+            # the drafter's output (RBLNAsyncScheduler._update_after_schedule).
+            drafts = self._draft_token_ids_by_req
+            for req_id, placeholders in scheduled_spec_tokens.items():
+                assert len(drafts.get(req_id, ())) >= len(placeholders), (
+                    f"{req_id}: {len(placeholders)} drafts scheduled, "
+                    f"{len(drafts.get(req_id, ()))} drafted"
+                )
             scheduled_spec_tokens = {
-                req_id: self._draft_token_ids_by_req[req_id][: len(placeholders)]
+                req_id: drafts[req_id][: len(placeholders)]
                 for req_id, placeholders in scheduled_spec_tokens.items()
             }
 
@@ -2454,7 +2462,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         if propose_drafts_after_bookkeeping:
             propose_draft_token_ids(valid_sampled_token_ids)
 
-        if self.use_async_spec_decode:
+        if self.use_async_spec_decode and not skip_prefill_draft:
             assert isinstance(self._draft_token_ids, torch.Tensor)
             self._draft_token_ids_by_req.update(
                 zip(
