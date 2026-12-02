@@ -111,6 +111,23 @@ def test_prepare_inputs_for_single_chunked_prefill(token_ids, next_prefill_token
     )
 
 
+def test_execute_model_rejects_dummy_run_before_updating_requests():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64, get_vocab_size=lambda: 64),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
+    )
+    runner = RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
+    runner.req_states.add_request("live", 1, [1], 1, 8)
+    output = RBLNSchedulerOutput.make_empty()
+    output.finished_req_ids = {"live"}
+
+    with pytest.raises(NotImplementedError, match="does not support dummy runs"):
+        runner.execute_model(output, dummy_run=True)
+
+    assert "live" in runner.req_states.req_id_to_index
+
+
 @pytest.mark.parametrize(
     ("enable_prefix_caching", "copy_error", "start"),
     [(False, None, 0), (True, None, 16), (True, KVCacheCopyError("copy failed"), 0)],

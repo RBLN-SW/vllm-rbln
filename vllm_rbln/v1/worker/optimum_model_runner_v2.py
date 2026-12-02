@@ -484,7 +484,10 @@ class RBLNOptimumModelRunnerV2:
         self,
         scheduler_output: "RBLNSchedulerOutput",
         intermediate_tensors: "IntermediateTensors | None" = None,
+        dummy_run: bool = False,
     ) -> ModelRunnerOutput | None:
+        if dummy_run:
+            raise NotImplementedError("Optimum V2 does not support dummy runs.")
         if self.execute_model_state is not None:
             raise RuntimeError(
                 "State error: sample_tokens() must be called "
