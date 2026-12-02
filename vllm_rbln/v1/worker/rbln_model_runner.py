@@ -517,6 +517,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # placeholders: each request's drafts from its last drafter run, which a
         # decode batch that sat out a prefill reads back in a new row order.
         self._draft_token_ids_by_req: dict[str, list[int]] = {}
+        # Under async scheduling with a drafter, the last step's draft tensor and
+        # its batch's request ids, until the next step reads them.
+        self._pending_draft_token_ids: tuple[list[str], torch.Tensor] | None = None
 
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
@@ -659,6 +662,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     def _update_states(self, scheduler_output: RBLNSchedulerOutput) -> None:
         """Update the cached states and the persistent batch with the scheduler
         output."""
+        if self.use_async_spec_decode:
+            self._resolve_async_spec_step()
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
@@ -772,6 +777,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         req_data = scheduler_output.scheduled_cached_reqs
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if self.use_async_spec_decode:
+            self._store_pending_draft_token_ids()
             # NOTE(RBLN): the scheduler sizes these from the config, never from
             # the drafter's output (RBLNAsyncScheduler._update_after_schedule).
             drafts = self._draft_token_ids_by_req
@@ -1870,6 +1876,34 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         return _depad_sampler_output(out, num_reqs)
 
+    def _resolve_async_spec_step(self) -> None:
+        """Record the last step's tokens under async scheduling with a drafter.
+
+        Its output reads them once, on whichever thread asks first; the runner
+        thread then records them, before anything of the next step reads them.
+        """
+        previous = self._prev_async_output
+        if previous is None:
+            return
+        # Nothing touches the batch between sample_tokens() and here.
+        assert self.input_batch.req_ids == previous.req_ids
+        sampled_token_ids, _ = previous.resolve()
+        self._record_sampled_token_ids(sampled_token_ids)
+        self._prev_async_output = None
+
+    def _store_pending_draft_token_ids(self) -> None:
+        """Keep the last drafter run's drafts by request."""
+        if self._pending_draft_token_ids is None:
+            return
+        req_ids, draft_token_ids = self._pending_draft_token_ids
+        self._pending_draft_token_ids = None
+        # A request finished since then keeps none.
+        self._draft_token_ids_by_req.update(
+            (req_id, drafts)
+            for req_id, drafts in zip(req_ids, draft_token_ids.tolist(), strict=True)
+            if req_id in self.requests
+        )
+
     def _repair_staged_input_ids(
         self,
         staged_model_inputs: StagedModelInputs | None = None,
@@ -1928,6 +1962,54 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # Release only after D2H completes; the output thread keeps its own ref.
         self._prev_async_output = None
 
+    def _record_sampled_token_ids(
+        self, sampled_token_ids: list[list[int]], placeholders: bool = False
+    ) -> None:
+        """Append each batch row's sampled tokens to its request.
+
+        With ``placeholders`` the rows hold a -1 for a token still on the device,
+        and where it landed is kept for the repair.
+        """
+        if self.replays_accepted_drafts and not placeholders:
+            for i, (req_id, ids) in enumerate(
+                zip(self.input_batch.req_ids, sampled_token_ids)
+            ):
+                num_accepted_tokens = max(len(ids), 1)
+                self.input_batch.num_accepted_tokens_cpu[i] = num_accepted_tokens
+                self.num_accepted_tokens_by_req[req_id] = num_accepted_tokens
+
+        # Cache the sampled tokens in the model runner, so that the scheduler
+        # doesn't need to send them back.
+        # NOTE(woosuk): As an exception, when using PP, the scheduler sends
+        # the sampled tokens back, because there's no direct communication
+        # between the first-stage worker and the last-stage worker.
+        req_ids = self.input_batch.req_ids
+        for req_idx, sampled_ids in enumerate(sampled_token_ids):
+            if not sampled_ids:
+                continue
+            num_sampled_ids = len(sampled_ids)
+
+            start_idx = self.input_batch.num_tokens_no_spec[req_idx]
+            end_idx = start_idx + num_sampled_ids
+            assert end_idx <= self.max_model_len, (
+                "Sampled token IDs exceed the max model length. "
+                f"Total number of tokens: {end_idx} > max_model_len: "
+                f"{self.max_model_len}"
+            )
+
+            self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
+            if placeholders:
+                assert num_sampled_ids == 1
+                # Remember where the placeholder landed. num_tokens_no_spec moves on
+                # every step, so the position cannot be re-derived later.
+                self._placeholder_pos[req_ids[req_idx]] = start_idx
+            self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
+            self.input_batch.num_tokens_no_spec[req_idx] = end_idx
+
+            req_id = req_ids[req_idx]
+            req_state = self.requests[req_id]
+            req_state.output_token_ids.extend(sampled_ids)
+
     def _bookkeeping_sync(
         self,
         scheduler_output: RBLNSchedulerOutput,
@@ -1969,10 +2051,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         invalid_req_indices: list[int] = []
         invalid_req_indices_set: set[int] = set()
 
-        sends_placeholders = (
-            self.use_async_scheduling and not self.use_async_spec_decode
-        )
-        if not sends_placeholders:
+        if not self.use_async_scheduling:
             # Get the valid generated tokens.
             max_gen_len = sampled_token_ids.shape[-1]
             if max_gen_len == 1:
@@ -1994,13 +2073,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         logprobs_tensors=logprobs_tensors,
                     )
                 )
-            if self.replays_accepted_drafts:
-                for i, (req_id, ids) in enumerate(
-                    zip(self.input_batch.req_ids, valid_sampled_token_ids)
-                ):
-                    num_accepted_tokens = max(len(ids), 1)
-                    self.input_batch.num_accepted_tokens_cpu[i] = num_accepted_tokens
-                    self.num_accepted_tokens_by_req[req_id] = num_accepted_tokens
+            self._record_sampled_token_ids(valid_sampled_token_ids)
         else:
             # The sampled tokens and the logprobs stay on device;
             # AsyncRBLNModelRunnerOutput copies them to the host.
@@ -2014,43 +2087,17 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             invalid_req_indices = discard_sampled_tokens_req_indices.tolist()
             invalid_req_indices_set = set(invalid_req_indices)
             self._placeholder_pos = {}
-
-        # Cache the sampled tokens in the model runner, so that the scheduler
-        # doesn't need to send them back.
-        # NOTE(woosuk): As an exception, when using PP, the scheduler sends
-        # the sampled tokens back, because there's no direct communication
-        # between the first-stage worker and the last-stage worker.
-        req_ids = self.input_batch.req_ids
-        for req_idx in range(num_sampled_tokens):
-            if sends_placeholders:
-                sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
-            else:
-                sampled_ids = valid_sampled_token_ids[req_idx]
-            num_sampled_ids: int = len(sampled_ids) if sampled_ids else 0
-
-            if not sampled_ids:
-                continue
-
-            start_idx = self.input_batch.num_tokens_no_spec[req_idx]
-            end_idx = start_idx + num_sampled_ids
-            assert end_idx <= self.max_model_len, (
-                "Sampled token IDs exceed the max model length. "
-                f"Total number of tokens: {end_idx} > max_model_len: "
-                f"{self.max_model_len}"
-            )
-
-            self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
-            if sends_placeholders:
-                assert num_sampled_ids == 1
-                # Remember where the placeholder landed. num_tokens_no_spec moves on
-                # every step, so the position cannot be re-derived later.
-                self._placeholder_pos[req_ids[req_idx]] = start_idx
-            self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
-            self.input_batch.num_tokens_no_spec[req_idx] = end_idx
-
-            req_id = req_ids[req_idx]
-            req_state = self.requests[req_id]
-            req_state.output_token_ids.extend(sampled_ids)
+            # NOTE(RBLN): with a drafter a step's length is its accepted count, so
+            # its tokens are recorded once read, before the next step uses them
+            # (_resolve_async_spec_step), not as a placeholder here.
+            if not self.use_async_spec_decode:
+                self._record_sampled_token_ids(
+                    [
+                        [-1] if i not in invalid_req_indices_set else []
+                        for i in range(num_sampled_tokens)
+                    ],
+                    placeholders=True,
+                )
 
         # Compute prompt logprobs if needed.
         prompt_logprobs_dict = self._get_prompt_logprobs_dict(
@@ -2520,13 +2567,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             propose_draft_token_ids(valid_sampled_token_ids)
 
         if self.use_async_spec_decode and not skip_prefill_draft:
+            # Read just before the next step writes them into its inputs
+            # (_store_pending_draft_token_ids), so the drafter can run meanwhile.
             assert isinstance(self._draft_token_ids, torch.Tensor)
-            self._draft_token_ids_by_req.update(
-                zip(
-                    self.input_batch.req_ids,
-                    self._draft_token_ids.tolist(),
-                    strict=True,
-                )
+            self._pending_draft_token_ids = (
+                list(self.input_batch.req_ids),
+                self._draft_token_ids,
             )
 
         # Finalize the KV connector after the draft model runs. With spec decode,
@@ -2573,7 +2619,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 ec_connector_output=ec_connector_output,
             )
 
-        if not self.use_async_scheduling or self.use_async_spec_decode:
+        if not self.use_async_scheduling:
             return output
 
         async_output = AsyncRBLNModelRunnerOutput(
@@ -2583,6 +2629,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             req_ids=list(self.input_batch.req_ids),
             placeholder_pos=dict(self._placeholder_pos),
             logprobs_tensors=self._async_logprobs_tensors,
+            vocab_size=self.input_batch.vocab_size,
             fail_fast=self.fail_fast,
             rank=self.parallel_config.rank,
             dp_rank=self.parallel_config.data_parallel_rank,
@@ -2603,6 +2650,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         if self.use_async_spec_decode:
             # The engine asks after the next step's execute_model, for the drafts
             # that step verifies; a request still in its prefill has none.
+            self._resolve_async_spec_step()
+            self._store_pending_draft_token_ids()
             return DraftTokenIds(
                 req_ids,
                 [
@@ -4123,9 +4172,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     @property
     def use_async_spec_decode(self) -> bool:
-        # NOTE(RBLN): the sampler graph call returns with its tokens on the host,
-        # so with a drafter an async step resolves them itself, as a sync step
-        # does, and sends the scheduler no placeholders.
+        # NOTE(RBLN): with a drafter an async step sends the scheduler no
+        # placeholders. Its tokens and drafts are read after sample_tokens()
+        # returns, and recorded before the next step (_resolve_async_spec_step).
         return self.use_async_scheduling and self.speculative_config is not None
 
     @property

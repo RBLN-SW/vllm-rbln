@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 import vllm_rbln.v1.worker.utils as worker_utils
+from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
 from vllm_rbln.v1.sample.rbln_sampler import compile_sampler, rbln_greedy_sample
 from vllm_rbln.v1.worker.async_output import AsyncRBLNModelRunnerOutput
 
@@ -70,6 +72,7 @@ def _async_output(
             else placeholder_pos
         ),
         logprobs_tensors=None,
+        vocab_size=32000,
         fail_fast=fail_fast,
         rank=rank,
         dp_rank=dp_rank,
@@ -234,3 +237,37 @@ class TestGetOutput:
             ids.clear()
         assert output.sampled_token_ids == [[], []]
         assert async_out.get_sampled_token_ids_cpu().tolist() == [[7], [8]]
+
+    def test_a_rejection_sampler_row_keeps_its_accepted_tokens(self):
+        # A row holds the accepted drafts and one more token, then placeholders.
+        async_out = _async_output(
+            torch.tensor(
+                [[7, 8, -1, -1], [9, -1, -1, -1], [5, 6, 4, 3]], dtype=torch.int32
+            ),
+            invalid_req_indices=[2],
+        )
+        assert async_out.get_output().sampled_token_ids == [[7, 8], [9], []]
+
+    def test_the_first_reader_reads_for_both_threads(self, monkeypatch):
+        # Under mp the output thread and the runner thread may ask at once.
+        parsed: list[None] = []
+        parse = RBLNRejectionSampler.parse_output
+
+        def slow_parse(*args, **kwargs):
+            parsed.append(None)
+            time.sleep(0.2)
+            return parse(*args, **kwargs)
+
+        monkeypatch.setattr(
+            RBLNRejectionSampler, "parse_output", staticmethod(slow_parse)
+        )
+        async_out = _async_output(
+            torch.tensor([[7, 8, -1], [9, -1, -1]], dtype=torch.int32)
+        )
+        with ThreadPoolExecutor(2) as pool:
+            from_output_thread = pool.submit(async_out.get_output)
+            from_runner_thread = pool.submit(async_out.resolve)
+            sampled = from_output_thread.result().sampled_token_ids
+            resolved, _ = from_runner_thread.result()
+        assert len(parsed) == 1
+        assert sampled == resolved == [[7, 8], [9]]

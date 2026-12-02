@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
-from vllm.v1.outputs import ModelRunnerOutput, SamplerOutput
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput, SamplerOutput
 from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
@@ -50,7 +50,9 @@ from tests.vllm.v1.worker.utils import (
     schedule_new,
 )
 from vllm_rbln.v1.core.utils import step_is_prefill
+from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
 from vllm_rbln.v1.spec_decode.gemma4 import RBLNGemma4Proposer
+from vllm_rbln.v1.worker.async_output import AsyncRBLNModelRunnerOutput
 
 pytestmark = pytest.mark.use_device
 
@@ -787,7 +789,9 @@ def _skip_prefill_drafts(runner, monkeypatch) -> None:
     monkeypatch.setattr(runner, "drafter", drafter)
 
 
-def _sample_step(runner, monkeypatch, scheduler_output, sampled, drafts):
+def _sample_step(
+    runner, monkeypatch, scheduler_output, sampled, drafts, drafts_type=torch.Tensor
+):
     """Run sample_tokens for a step whose sampler and drafter return these, each
     keyed by request: the batch decides the row order."""
     req_ids = runner.input_batch.req_ids
@@ -813,15 +817,19 @@ def _sample_step(runner, monkeypatch, scheduler_output, sampled, drafts):
         ),
     )
     monkeypatch.setattr(
-        runner, "propose_draft_token_ids", lambda *a, **kw: torch.tensor(drafts)
+        runner,
+        "propose_draft_token_ids",
+        lambda *a, **kw: torch.tensor(drafts).as_subclass(drafts_type),
     )
     return runner.sample_tokens(grammar_output=None)
 
 
 class TestAsyncSpecDecodeTokens:
-    def test_a_step_returns_its_real_tokens(self, make_model_runner, monkeypatch):
-        # The sampler call returns with the tokens on the host, so the step parses
-        # them itself: no placeholder for the scheduler, no output to copy later.
+    def test_a_step_hands_back_tokens_it_records_before_the_next(
+        self, make_model_runner, monkeypatch
+    ):
+        # sample_tokens() returns before its tokens are read. The engine reads them
+        # from the output; the runner records them before the next step runs.
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         scheduler_output = schedule_new("a")
         runner._update_states(scheduler_output)
@@ -830,13 +838,67 @@ class TestAsyncSpecDecodeTokens:
             runner, monkeypatch, scheduler_output, {"a": [7, 8]}, {"a": [11, 12, 13]}
         )
 
-        assert isinstance(output, ModelRunnerOutput)
-        assert output.sampled_token_ids == [[7, 8]]
+        assert isinstance(output, AsyncRBLNModelRunnerOutput)
+        assert runner.requests["a"].output_token_ids == []
+        runner._update_states(
+            schedule_cached(
+                req_ids=["a"],
+                num_computed_tokens=[len(DEFAULT_PROMPT) + 1],
+                num_output_tokens=[2],
+            )
+        )
         assert runner.requests["a"].output_token_ids == [7, 8]
         req_index = runner.input_batch.req_id_to_index["a"]
         assert runner.input_batch.num_tokens_no_spec[req_index] == (
             len(DEFAULT_PROMPT) + 2
         )
+        assert output.get_output().sampled_token_ids == [[7, 8]]
+
+    def test_the_next_step_reads_the_tokens_then_the_drafts_once(
+        self, make_model_runner, monkeypatch
+    ):
+        # Nothing the sampler or the drafter produced is read before the step
+        # returns. The drafts are read last, just before they become inputs.
+        reads: list[str] = []
+        parse = RBLNRejectionSampler.parse_output
+
+        def parse_output(*args, **kwargs):
+            reads.append("tokens")
+            return parse(*args, **kwargs)
+
+        class Drafts(torch.Tensor):
+            def tolist(self):
+                reads.append("drafts")
+                return super().tolist()
+
+        monkeypatch.setattr(
+            RBLNRejectionSampler, "parse_output", staticmethod(parse_output)
+        )
+        runner = _async_spec_runner(make_model_runner, monkeypatch)
+        scheduler_output = schedule_new("a")
+        runner._update_states(scheduler_output)
+
+        output = _sample_step(
+            runner,
+            monkeypatch,
+            scheduler_output,
+            {"a": [7, 8]},
+            {"a": [11, 12, 13]},
+            drafts_type=Drafts,
+        )
+        assert reads == []
+
+        runner._update_states(
+            schedule_cached(
+                req_ids=["a"],
+                num_computed_tokens=[len(DEFAULT_PROMPT) + 1],
+                num_output_tokens=[2],
+                num_scheduled_tokens={"a": 4},
+                spec_decode_tokens={"a": [-1, -1, -1]},
+            )
+        )
+        output.get_output()
+        assert reads == ["tokens", "drafts"]
 
 
 class TestAsyncSpecDecodeDrafts:
@@ -953,8 +1015,11 @@ class TestAsyncSpecDecodeDrafts:
 
 class TestAsyncSpecDecodePosition:
     @staticmethod
-    def _past_the_prompt(make_model_runner, monkeypatch, *req_ids, prompts=None):
-        """Requests whose prefill sampled token 50 and drafted [11, 12, 13]."""
+    def _past_the_prompt(
+        make_model_runner, monkeypatch, *req_ids, prompts=None, in_prompt=()
+    ):
+        """Requests whose prefill sampled token 50 and drafted [11, 12, 13];
+        those ``in_prompt`` are still in their prompt and sampled nothing."""
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         scheduler_output = schedule_new(*req_ids, prompt_token_ids=prompts)
         runner._update_states(scheduler_output)
@@ -962,7 +1027,7 @@ class TestAsyncSpecDecodePosition:
             runner,
             monkeypatch,
             scheduler_output,
-            dict.fromkeys(req_ids, [50]),
+            {r: [] if r in in_prompt else [50] for r in req_ids},
             dict.fromkeys(req_ids, [11, 12, 13]),
         )
         return runner
@@ -980,9 +1045,8 @@ class TestAsyncSpecDecodePosition:
             "b",
             "c",
             prompts=[None, None, [1, 2, 3, 4, 5]],
+            in_prompt={"c"},
         )
-        # "c" is still in its prompt: the first step sampled nothing for it.
-        del runner.requests["c"].output_token_ids[:]
         placeholders = {"a": [-1, -1, -1], "b": [-1, -1, -1]}
         first_decode = schedule_cached(
             req_ids=["a", "b"],
@@ -1072,7 +1136,7 @@ class _RunnerBehindTheScheduler(RunnerModel):
     """
 
     def __init__(self, accept, arrivals, runner, monkeypatch) -> None:
-        super().__init__(accept, arrivals)
+        super().__init__(accept, arrivals, late=True)
         self.real = runner
         self.monkeypatch = monkeypatch
         # What the stand-in drafter last proposed for each request.
@@ -1145,15 +1209,29 @@ class _RunnerBehindTheScheduler(RunnerModel):
             sample_hidden_states=torch.zeros((num_query_tokens, 4)),
             combined_hidden_states=None,
         )
+        recorded = [len(real.requests[r].output_token_ids) for r in req_ids]
         output = real.sample_tokens(grammar_output=None)
 
-        assert isinstance(output, ModelRunnerOutput)
-        for req_id, step in frame.ran.items():
+        assert isinstance(output, AsyncRBLNModelRunnerOutput)
+        assert [len(real.requests[r].output_token_ids) for r in req_ids] == recorded
+        frame.runner_output = _CheckedOutput(output, frame)
+        return frame
+
+
+class _CheckedOutput(AsyncModelRunnerOutput):
+    """The real runner's output, checked against the model's step when read."""
+
+    def __init__(self, output: AsyncModelRunnerOutput, frame) -> None:
+        self.output = output
+        self.frame = frame
+
+    def get_output(self) -> ModelRunnerOutput:
+        output = self.output.get_output()
+        for req_id, step in self.frame.ran.items():
             assert (
                 output.sampled_token_ids[output.req_id_to_index[req_id]] == step.sampled
             )
-        frame.runner_output = output
-        return frame
+        return output
 
 
 class TestAsyncSpecDecodeBehindTheScheduler:
