@@ -1113,7 +1113,10 @@ def set_omp_num_threads(
 
 
 def sync_numba_threads() -> None:
-    """Launch numba's threading layer on this thread, keeping torch's OpenMP state."""
+    """Launch numba's threading layer (once per process) at torch's thread count.
+
+    The calling thread keeps its torch thread count and OpenMP nesting state.
+    """
     # NOTE(RBLN): launching numba's threading layer also turns on OpenMP nested
     # parallelism, which makes torch CPU ops spawn extra threads on every call.
     # Save torch num thread and the nesting state of the OpenMP runtime torch uses

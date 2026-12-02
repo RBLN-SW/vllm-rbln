@@ -1168,16 +1168,16 @@ class TestSetOmpNumThreads:
 
 
 class TestSyncNumbaThreads:
-    # With NUMBA_NUM_THREADS=1 numba launches its layer, then rejects 2 threads
-    @pytest.mark.parametrize("numba_num_threads", [None, "1"])
-    def test_keeps_thread_count_and_openmp_nesting_state(self, numba_num_threads):
-        env = {
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join(sys.path),
-            "NUMBA_THREADING_LAYER": "omp",
-        }
-        if numba_num_threads is not None:
-            env["NUMBA_NUM_THREADS"] = numba_num_threads
+    # "success": NUMBA_NUM_THREADS differs from the requested count, so a skipped
+    # sync shows up. "out_of_range": numba launches its layer, then rejects the
+    # request, as on a worker whose numba thread limit is below its default.
+    @pytest.mark.parametrize(
+        "case, numba_num_threads, requested",
+        [("success", "4", 2), ("out_of_range", "2", 4)],
+    )
+    def test_keeps_thread_count_and_openmp_nesting_state(
+        self, case, numba_num_threads, requested
+    ):
         # numba's threading layer is launched only once per process,
         # so launch it in a child process
         result = subprocess.run(
@@ -1186,11 +1186,14 @@ class TestSyncNumbaThreads:
                 "-c",
                 textwrap.dedent("""
                     import ctypes
+                    import sys
 
+                    import numba
                     import torch
 
                     from vllm_rbln.v1.worker.utils import sync_numba_threads
 
+                    case, requested = sys.argv[1], int(sys.argv[2])
                     omp = ctypes.CDLL(None)
 
                     def state():
@@ -1202,28 +1205,35 @@ class TestSyncNumbaThreads:
 
                     # Start with nesting off, whatever OMP_NESTED says
                     omp.omp_set_nested(0)
-                    torch.set_num_threads(2)
+                    torch.set_num_threads(requested)
                     before = state()
+                    assert before[:2] == (requested, 0), before
                     try:
                         sync_numba_threads()
-                    except ValueError:
-                        pass
-                    print("numba-state", *before, *state())
+                    except ValueError as e:
+                        assert case == "out_of_range", e
+                        assert "between 1 and 2" in str(e), e
+                    else:
+                        assert case == "success", "expected a ValueError"
+                    after = state()
+                    assert after == before, (before, after)
+                    if case == "success":
+                        assert numba.get_num_threads() == requested
                 """),
+                case,
+                str(requested),
             ],
-            env=env,
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(sys.path),
+                "NUMBA_THREADING_LAYER": "omp",
+                "NUMBA_NUM_THREADS": numba_num_threads,
+            },
             capture_output=True,
             text=True,
             timeout=180,
         )
-        states = [
-            line.split()[1:]
-            for line in result.stdout.splitlines()
-            if line.startswith("numba-state ")
-        ]
-        assert len(states) == 1, result.stdout + result.stderr
-        before, after = states[0][:3], states[0][3:]
-        assert after == before
+        assert result.returncode == 0, result.stderr[-2000:]
 
 
 # ---------------------------------------------------------------------------
