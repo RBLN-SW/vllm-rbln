@@ -517,9 +517,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # placeholders: each request's drafts from its last drafter run, which a
         # decode batch that sat out a prefill reads back in a new row order.
         self._draft_token_ids_by_req: dict[str, list[int]] = {}
-        # Under async scheduling with a drafter, the last step's draft tensor and
-        # its batch's request ids, until the next step reads them.
-        self._pending_draft_token_ids: tuple[list[str], torch.Tensor] | None = None
+        # Under async scheduling with a drafter, the last step's drafter inputs and
+        # whether they fit the drafter, until the step is resolved.
+        self._pending_draft: tuple[ExecuteModelState, bool] | None = None
 
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
@@ -662,8 +662,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     def _update_states(self, scheduler_output: RBLNSchedulerOutput) -> None:
         """Update the cached states and the persistent batch with the scheduler
         output."""
-        if self.use_async_spec_decode:
-            self._resolve_async_spec_step()
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
@@ -777,7 +775,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         req_data = scheduler_output.scheduled_cached_reqs
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if self.use_async_spec_decode:
-            self._store_pending_draft_token_ids()
             # NOTE(RBLN): the scheduler sizes these from the config, never from
             # the drafter's output (RBLNAsyncScheduler._update_after_schedule).
             drafts = self._draft_token_ids_by_req
@@ -1877,10 +1874,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         return _depad_sampler_output(out, num_reqs)
 
     def _resolve_async_spec_step(self) -> None:
-        """Record the last step's tokens under async scheduling with a drafter.
+        """Finish the last step under async scheduling with a drafter.
 
-        Its output reads them once, on whichever thread asks first; the runner
-        thread then records them, before anything of the next step reads them.
+        Its output reads the tokens once, on whichever thread asks first. Here,
+        on the runner thread and before the next step changes anything the
+        drafter reads, the drafter runs for that step, then the tokens are
+        recorded, as in a sync step.
         """
         previous = self._prev_async_output
         if previous is None:
@@ -1888,21 +1887,30 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # Nothing touches the batch between sample_tokens() and here.
         assert self.input_batch.req_ids == previous.req_ids
         sampled_token_ids, _ = previous.resolve()
+        if self._pending_draft is not None:
+            state, input_fits_in_drafter = self._pending_draft
+            self._pending_draft = None
+            if input_fits_in_drafter:
+                with record_function_or_nullcontext("rbln_model_runner: draft"):
+                    drafted = self.propose_draft_token_ids(
+                        state.scheduler_output,
+                        previous.get_sampled_token_ids_cpu(),
+                        self.input_batch.sampling_metadata,
+                        state.hidden_states,
+                        state.sample_hidden_states,
+                        state.spec_decode_metadata,
+                        state.spec_decode_common_attn_metadata,
+                        state.combined_hidden_states,
+                    )
+                assert isinstance(drafted, torch.Tensor)
+                draft_token_ids = drafted.tolist()
+            else:
+                draft_token_ids = [[0] * self.num_spec_tokens for _ in previous.req_ids]
+            self._draft_token_ids_by_req.update(
+                zip(previous.req_ids, draft_token_ids, strict=True)
+            )
         self._record_sampled_token_ids(sampled_token_ids)
         self._prev_async_output = None
-
-    def _store_pending_draft_token_ids(self) -> None:
-        """Keep the last drafter run's drafts by request."""
-        if self._pending_draft_token_ids is None:
-            return
-        req_ids, draft_token_ids = self._pending_draft_token_ids
-        self._pending_draft_token_ids = None
-        # A request finished since then keeps none.
-        self._draft_token_ids_by_req.update(
-            (req_id, drafts)
-            for req_id, drafts in zip(req_ids, draft_token_ids.tolist(), strict=True)
-            if req_id in self.requests
-        )
 
     def _repair_staged_input_ids(
         self,
@@ -2198,6 +2206,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 "after execute_model() returns None."
             )
 
+        if self.use_async_spec_decode:
+            # The last step's drafter reads its phase and buffers.
+            self._resolve_async_spec_step()
+
         # Stamp the step's phase before any step logic reads it.
         self.is_prefill = step_is_prefill(
             scheduler_output, strict_kv_producer=self.is_strict_kv_producer
@@ -2460,6 +2472,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             return output
 
         # Unpack ephemeral state.
+        execute_model_state = self.execute_model_state
         (
             scheduler_output,
             logits,
@@ -2468,7 +2481,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             hidden_states,
             sample_hidden_states,
             combined_hidden_states,
-        ) = self.execute_model_state
+        ) = execute_model_state
         self.execute_model_state = None  # Clear ephemeral state
 
         # Nothing waits for the forward here. Its device work and the sampler's
@@ -2528,6 +2541,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 )
                 if skip_prefill_draft:
                     self._draft_token_ids = [[] for _ in self.input_batch.req_ids]
+                elif self.use_async_spec_decode:
+                    # NOTE(RBLN): the drafter call returns only once the target,
+                    # the sampler and every draft step are done; drafting when the
+                    # step is resolved (_resolve_async_spec_step) lets it return now.
+                    self._pending_draft = (execute_model_state, input_fits_in_drafter)
                 elif input_fits_in_drafter:
                     propose_draft_token_ids(sampler_output.sampled_token_ids)
             elif not self.is_strict_kv_producer:
@@ -2565,15 +2583,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         if propose_drafts_after_bookkeeping:
             propose_draft_token_ids(valid_sampled_token_ids)
-
-        if self.use_async_spec_decode and not skip_prefill_draft:
-            # Read just before the next step writes them into its inputs
-            # (_store_pending_draft_token_ids), so the drafter can run meanwhile.
-            assert isinstance(self._draft_token_ids, torch.Tensor)
-            self._pending_draft_token_ids = (
-                list(self.input_batch.req_ids),
-                self._draft_token_ids,
-            )
 
         # Finalize the KV connector after the draft model runs. With spec decode,
         # this was deferred from the target model forward so the draft model can
@@ -2651,7 +2660,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             # The engine asks after the next step's execute_model, for the drafts
             # that step verifies; a request still in its prefill has none.
             self._resolve_async_spec_step()
-            self._store_pending_draft_token_ids()
             return DraftTokenIds(
                 req_ids,
                 [
@@ -4173,8 +4181,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     @property
     def use_async_spec_decode(self) -> bool:
         # NOTE(RBLN): with a drafter an async step sends the scheduler no
-        # placeholders. Its tokens and drafts are read after sample_tokens()
-        # returns, and recorded before the next step (_resolve_async_spec_step).
+        # placeholders. It drafts and records its tokens once resolved, at the
+        # start of the next step (_resolve_async_spec_step).
         return self.use_async_scheduling and self.speculative_config is not None
 
     @property

@@ -219,16 +219,17 @@ def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill, use_async_schedulin
         # What async scheduling reads to hand the step back and to record it.
         requests={"r": None, "b": None},
         _record_sampled_token_ids=lambda *a: None,
-        _pending_draft_token_ids=None,
+        _pending_draft=None,
         _placeholder_pos={},
         _async_logprobs_tensors=None,
         fail_fast=False,
         parallel_config=SimpleNamespace(rank=0, data_parallel_rank=0),
     )
     runner.sample_tokens(None)
-
-    assert drafted == ([] if is_prefill else [True])
     drafts = runner.take_draft_token_ids()
+
+    # Under async scheduling the step is drafted when it is resolved.
+    assert drafted == ([] if is_prefill else [True])
     assert drafts.req_ids == ["r"]
     assert drafts.draft_token_ids == ([[]] if is_prefill else [[1, 2, 3, 4]])
     if use_async_scheduling:

@@ -789,9 +789,7 @@ def _skip_prefill_drafts(runner, monkeypatch) -> None:
     monkeypatch.setattr(runner, "drafter", drafter)
 
 
-def _sample_step(
-    runner, monkeypatch, scheduler_output, sampled, drafts, drafts_type=torch.Tensor
-):
+def _sample_step(runner, monkeypatch, scheduler_output, sampled, drafts):
     """Run sample_tokens for a step whose sampler and drafter return these, each
     keyed by request: the batch decides the row order."""
     req_ids = runner.input_batch.req_ids
@@ -817,11 +815,16 @@ def _sample_step(
         ),
     )
     monkeypatch.setattr(
-        runner,
-        "propose_draft_token_ids",
-        lambda *a, **kw: torch.tensor(drafts).as_subclass(drafts_type),
+        runner, "propose_draft_token_ids", lambda *a, **kw: torch.tensor(drafts)
     )
     return runner.sample_tokens(grammar_output=None)
+
+
+def _next_step(runner, scheduler_output) -> None:
+    """The next step's state update, after it resolves the last step as
+    execute_model() does first."""
+    runner._resolve_async_spec_step()
+    runner._update_states(scheduler_output)
 
 
 class TestAsyncSpecDecodeTokens:
@@ -832,7 +835,7 @@ class TestAsyncSpecDecodeTokens:
         # from the output; the runner records them before the next step runs.
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         scheduler_output = schedule_new("a")
-        runner._update_states(scheduler_output)
+        _next_step(runner, scheduler_output)
 
         output = _sample_step(
             runner, monkeypatch, scheduler_output, {"a": [7, 8]}, {"a": [11, 12, 13]}
@@ -840,12 +843,13 @@ class TestAsyncSpecDecodeTokens:
 
         assert isinstance(output, AsyncRBLNModelRunnerOutput)
         assert runner.requests["a"].output_token_ids == []
-        runner._update_states(
+        _next_step(
+            runner,
             schedule_cached(
                 req_ids=["a"],
                 num_computed_tokens=[len(DEFAULT_PROMPT) + 1],
                 num_output_tokens=[2],
-            )
+            ),
         )
         assert runner.requests["a"].output_token_ids == [7, 8]
         req_index = runner.input_batch.req_id_to_index["a"]
@@ -876,29 +880,74 @@ class TestAsyncSpecDecodeTokens:
         )
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         scheduler_output = schedule_new("a")
-        runner._update_states(scheduler_output)
+        _next_step(runner, scheduler_output)
 
         output = _sample_step(
-            runner,
-            monkeypatch,
-            scheduler_output,
-            {"a": [7, 8]},
-            {"a": [11, 12, 13]},
-            drafts_type=Drafts,
+            runner, monkeypatch, scheduler_output, {"a": [7, 8]}, {"a": [0, 0, 0]}
         )
+
+        def propose_draft_token_ids(*args):
+            reads.append("drafter")
+            return torch.tensor([[11, 12, 13]]).as_subclass(Drafts)
+
+        monkeypatch.setattr(runner, "propose_draft_token_ids", propose_draft_token_ids)
+        assert runner._draft_token_ids is None, "the step ran the drafter"
         assert reads == []
 
-        runner._update_states(
+        _next_step(
+            runner,
             schedule_cached(
                 req_ids=["a"],
                 num_computed_tokens=[len(DEFAULT_PROMPT) + 1],
                 num_output_tokens=[2],
                 num_scheduled_tokens={"a": 4},
                 spec_decode_tokens={"a": [-1, -1, -1]},
-            )
+            ),
         )
         output.get_output()
-        assert reads == ["tokens", "drafts"]
+        assert reads == ["tokens", "drafter", "drafts"]
+
+    def test_the_next_step_drafts_for_this_one_before_it_changes_anything(
+        self, make_model_runner, monkeypatch
+    ):
+        # The drafter call returns only once its graph is done, so the step that
+        # sampled leaves it to the next. That one runs it first, with the last
+        # step's inputs, phase and batch, from the tokens on the host.
+        class Drafted(Exception):
+            pass
+
+        seen: dict[str, object] = {}
+
+        def propose_draft_token_ids(scheduler_output, sampled_token_ids, *args):
+            seen.update(
+                scheduler_output=scheduler_output,
+                is_prefill=runner.is_prefill,
+                req_ids=list(runner.input_batch.req_ids),
+                device=sampled_token_ids.device.type,
+            )
+            raise Drafted
+
+        runner = _async_spec_runner(make_model_runner, monkeypatch)
+        decode = schedule_new("a")
+        runner._update_states(decode)
+        runner.is_prefill = False
+        _sample_step(runner, monkeypatch, decode, {"a": [7, 8]}, {"a": [11, 12, 13]})
+        monkeypatch.setattr(runner, "propose_draft_token_ids", propose_draft_token_ids)
+        monkeypatch.setattr(
+            runner,
+            "_update_states",
+            lambda out: pytest.fail("the next step changed its state before drafting"),
+        )
+
+        # The next step is another request's prefill: the decode batch sits out.
+        with pytest.raises(Drafted):
+            runner.execute_model(schedule_new("b"))
+        assert seen == {
+            "scheduler_output": decode,
+            "is_prefill": False,
+            "req_ids": ["a"],
+            "device": "cpu",
+        }
 
 
 class TestAsyncSpecDecodeDrafts:
@@ -907,7 +956,7 @@ class TestAsyncSpecDecodeDrafts:
         """ "a" and "b" after a step that sampled one token each and drafted."""
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         scheduler_output = schedule_new("a", "b")
-        runner._update_states(scheduler_output)
+        _next_step(runner, scheduler_output)
         _sample_step(
             runner,
             monkeypatch,
@@ -924,16 +973,17 @@ class TestAsyncSpecDecodeDrafts:
         # A prefill step evicts the decode batch, which then comes back in another
         # row order, and a window near max_model_len holds fewer than k drafts.
         runner = self._drafted(make_model_runner, monkeypatch)
-        runner._update_states(make_scheduler_output(num_scheduled_tokens={}))
+        _next_step(runner, make_scheduler_output(num_scheduled_tokens={}))
 
-        runner._update_states(
+        _next_step(
+            runner,
             schedule_cached(
                 req_ids=["b", "a"],
                 num_computed_tokens=[3, 3],
                 num_output_tokens=[1, 1],
                 num_scheduled_tokens={"b": 3, "a": 4},
                 spec_decode_tokens={"b": [-1, -1], "a": [-1, -1, -1]},
-            )
+            ),
         )
 
         batch = runner.input_batch
@@ -951,11 +1001,12 @@ class TestAsyncSpecDecodeDrafts:
         # Under async scheduling the engine asks only to validate a deferred
         # step's drafts against a grammar, after that step's execute_model.
         runner = self._drafted(make_model_runner, monkeypatch)
-        runner._update_states(make_scheduler_output(num_scheduled_tokens={}))
-        runner._update_states(
+        _next_step(runner, make_scheduler_output(num_scheduled_tokens={}))
+        _next_step(
+            runner,
             schedule_cached(
                 req_ids=["b", "a"], num_computed_tokens=[3, 3], num_output_tokens=[1, 1]
-            )
+            ),
         )
 
         drafts = runner.take_draft_token_ids()
@@ -974,7 +1025,7 @@ class TestAsyncSpecDecodeDrafts:
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         _skip_prefill_drafts(runner, monkeypatch)
         scheduler_output = schedule_new("a")
-        runner._update_states(scheduler_output)
+        _next_step(runner, scheduler_output)
         runner.is_prefill = True
         _sample_step(
             runner, monkeypatch, scheduler_output, {"a": [7]}, {"a": [11, 12, 13]}
@@ -982,33 +1033,35 @@ class TestAsyncSpecDecodeDrafts:
         assert not runner._draft_token_ids_by_req
 
         with pytest.raises(AssertionError, match="3 drafts scheduled, 0 drafted"):
-            runner._update_states(
+            _next_step(
+                runner,
                 schedule_cached(
                     req_ids=["a"],
                     num_computed_tokens=[len(DEFAULT_PROMPT)],
                     num_output_tokens=[1],
                     num_scheduled_tokens={"a": 4},
                     spec_decode_tokens={"a": [-1, -1, -1]},
-                )
+                ),
             )
 
     def test_a_finished_request_drops_its_drafts(self, make_model_runner, monkeypatch):
         runner = self._drafted(make_model_runner, monkeypatch)
-        runner._update_states(make_scheduler_output(finished_req_ids={"a"}))
+        _next_step(runner, make_scheduler_output(finished_req_ids={"a"}))
         assert list(runner._draft_token_ids_by_req) == ["b"]
 
     def test_a_resumed_request_drops_its_drafts(self, make_model_runner, monkeypatch):
         # Its prefill runs again and the last chunk drafts anew.
         runner = self._drafted(make_model_runner, monkeypatch)
-        runner._update_states(make_scheduler_output(num_scheduled_tokens={}))
-        runner._update_states(
+        _next_step(runner, make_scheduler_output(num_scheduled_tokens={}))
+        _next_step(
+            runner,
             schedule_cached(
                 req_ids=["a"],
                 num_computed_tokens=[0],
                 num_output_tokens=[1],
                 new_block_ids=[([7],)],
                 resumed_req_ids={"a"},
-            )
+            ),
         )
         assert list(runner._draft_token_ids_by_req) == ["b"]
 
@@ -1022,7 +1075,7 @@ class TestAsyncSpecDecodePosition:
         those ``in_prompt`` are still in their prompt and sampled nothing."""
         runner = _async_spec_runner(make_model_runner, monkeypatch)
         scheduler_output = schedule_new(*req_ids, prompt_token_ids=prompts)
-        runner._update_states(scheduler_output)
+        _next_step(runner, scheduler_output)
         _sample_step(
             runner,
             monkeypatch,
@@ -1055,7 +1108,7 @@ class TestAsyncSpecDecodePosition:
             num_scheduled_tokens={"a": 4, "b": 4},
             spec_decode_tokens=placeholders,
         )
-        runner._update_states(first_decode)
+        _next_step(runner, first_decode)
         _sample_step(
             runner,
             monkeypatch,
@@ -1071,7 +1124,7 @@ class TestAsyncSpecDecodePosition:
             num_scheduled_tokens={"a": 4, "b": 4, "c": 1},
             spec_decode_tokens=placeholders,
         )
-        runner._update_states(scheduler_output)
+        _next_step(runner, scheduler_output)
         runner._is_prefill_step = False
         batch = runner.input_batch
         runner._prepare_inputs(
@@ -1101,12 +1154,13 @@ class TestAsyncSpecDecodePosition:
     ):
         runner = self._past_the_prompt(make_model_runner, monkeypatch, "a")
         with pytest.raises(AssertionError, match="0 to 3 ahead"):
-            runner._update_states(
+            _next_step(
+                runner,
                 schedule_cached(
                     req_ids=["a"],
                     num_computed_tokens=[len(DEFAULT_PROMPT) + NUM_SPEC_TOKENS + 1],
                     num_output_tokens=[1],
-                )
+                ),
             )
 
     def test_drafts_for_a_request_behind_its_tail_are_refused(
@@ -1116,14 +1170,15 @@ class TestAsyncSpecDecodePosition:
         # prefill chunk, which carries none.
         runner = self._past_the_prompt(make_model_runner, monkeypatch, "a")
         with pytest.raises(AssertionError, match="0 to 3 ahead"):
-            runner._update_states(
+            _next_step(
+                runner,
                 schedule_cached(
                     req_ids=["a"],
                     num_computed_tokens=[1],
                     num_output_tokens=[1],
                     num_scheduled_tokens={"a": 4},
                     spec_decode_tokens={"a": [-1, -1, -1]},
-                )
+                ),
             )
 
 
@@ -1145,6 +1200,7 @@ class _RunnerBehindTheScheduler(RunnerModel):
     def execute(self, out):
         frame = super().execute(out)
         real = self.real
+        real._resolve_async_spec_step()
         real.is_prefill = step_is_prefill(out, strict_kv_producer=False)
         real._update_states(out)
         if not out.total_num_scheduled_tokens:
