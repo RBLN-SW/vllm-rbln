@@ -68,6 +68,7 @@ class _LogitBiasState(CPULogitBiasState):
             self.logit_bias,
             self.min_lens_np,
             self.num_stop_token_ids_np,
+            self.restore_when_all_masked_np,
             self.stop_token_ids,
         )
         return logits

@@ -37,6 +37,7 @@ from vllm.v1.worker.cpu.standalone_model_runner import (
     sort_batch_req_ids,
 )
 from vllm.v1.worker.cpu.states import CPURequestState
+from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
 from vllm.v1.worker.utils import get_uniform_decode_token_count, raise_if_nan_logits
 
 from vllm_rbln.logger import init_logger
@@ -101,6 +102,7 @@ class RBLNOptimumModelRunnerV2:
         self.is_pooling_model = self.model_config.runner_type == "pooling"
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
         self.pooling_runner: PoolingRunner | None = None
+        self.structured_outputs_worker: CPUStructuredOutputsWorker | None = None
         self.encoder_cache: EncoderCache | None = None
         self.execute_model_state: ExecuteModelState | None = None
 
@@ -211,6 +213,12 @@ class RBLNOptimumModelRunnerV2:
             req_states=self.req_states,
             logprobs_mode=self.model_config.logprobs_mode,
             use_fp64_gumbel=self.model_config.use_fp64_gumbel,
+        )
+        self.structured_outputs_worker = CPUStructuredOutputsWorker(
+            max_num_logits=self.max_num_reqs * self.decode_query_len,
+            vocab_size=self.vocab_size,
+            device=self.device,
+            mask_stride=self.decode_query_len,
         )
         if isinstance(self.sampler, OptimumNPUSampler):
             self.sampler.initialize_buckets(
@@ -366,8 +374,7 @@ class RBLNOptimumModelRunnerV2:
                     "RBLN sampling does not support per-request seeds."
                 )
             if sampling_params is not None and (
-                sampling_params.structured_outputs is not None
-                or sampling_params.thinking_token_budget is not None
+                sampling_params.thinking_token_budget is not None
                 or sampling_params.trace_decode_token_ids
                 or sampling_params.watermarking
             ):
@@ -916,15 +923,19 @@ class RBLNOptimumModelRunnerV2:
         input_batch: InputBatch,
         grammar_output: "GrammarOutput | None",
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        if grammar_output is not None:
-            raise NotImplementedError(
-                "Optimum V2 structured output is not implemented."
-            )
-
         # Optimum graphs can return logits for just the last position.
         logits = hidden_states.reshape(
             input_batch.num_reqs, -1, hidden_states.shape[-1]
         )[:, -1, : self.vocab_size]
+        if grammar_output is not None and logits.shape[0] > 0:
+            assert self.structured_outputs_worker is not None
+            self.structured_outputs_worker.apply_grammar_bitmask(
+                logits,
+                input_batch,
+                grammar_output.structured_output_request_ids,
+                grammar_output.grammar_bitmask,
+            )
+
         sampler_output = self.sampler(logits, input_batch)
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 

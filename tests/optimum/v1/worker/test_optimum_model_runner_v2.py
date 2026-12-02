@@ -17,6 +17,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import CacheConfig, PoolerConfig, set_current_vllm_config
@@ -30,8 +31,13 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.pooling_params import PoolingParams
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    GrammarOutput,
+    NewRequestData,
+    SchedulerOutput,
+)
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.cpu.sampler import CPUSampler
 
@@ -110,9 +116,19 @@ def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunnerV2:
     return RBLNOptimumModelRunnerV2(config, torch.device("cpu"))
 
 
-@pytest.mark.parametrize("sampling_mode", ["cpu", "greedy", "random", "mixed"])
+@pytest.mark.parametrize(
+    ("sampling_mode", "use_grammar"),
+    [
+        ("cpu", False),
+        ("greedy", False),
+        ("random", False),
+        ("mixed", False),
+        ("cpu", True),
+        ("mixed", True),
+    ],
+)
 def test_runner_samples_compact_requests_with_optional_buckets(
-    monkeypatch, sampling_mode
+    monkeypatch, sampling_mode, use_grammar
 ):
     use_custom_sampler = sampling_mode != "cpu"
     compiled = {}
@@ -170,6 +186,11 @@ def test_runner_samples_compact_requests_with_optional_buckets(
                 top_k=1 if sampling_mode != "mixed" else 0,
                 top_p=0.75 if sampling_mode == "mixed" else 1.0,
                 seed=None if use_custom_sampler else 42,
+                structured_outputs=StructuredOutputsParams(choice=["test"])
+                if use_grammar and req_id in ("a", "c")
+                else None,
+                min_tokens=2 if use_grammar and req_id == "c" else 0,
+                stop_token_ids=[5] if use_grammar and req_id == "c" else None,
             ),
             pooling_params=None,
             block_ids=([2 + row],),
@@ -183,6 +204,12 @@ def test_runner_samples_compact_requests_with_optional_buckets(
     output.dummy_block = 7
     output.num_scheduled_tokens = {"a": 1, "b": 1, "c": 1}
     output.total_num_scheduled_tokens = 3
+    output.has_structured_output_requests = use_grammar
+    grammar_output = (
+        GrammarOutput(["c", "a"], np.array([[1 << 5], [1 << 6]], dtype=np.int32))
+        if use_grammar
+        else None
+    )
 
     if sampling_mode == "random":
         seeded_output = replace(
@@ -207,11 +234,13 @@ def test_runner_samples_compact_requests_with_optional_buckets(
             "vllm_rbln.v1.worker.optimum_sampler_v2.gumbel_sample", wraps=gumbel_sample
         ) as kernel,
     ):
-        sample = runner.sample_tokens(None)
+        sample = runner.sample_tokens(grammar_output)
     upstream_sample.assert_called_once()
     assert sample is not None
     assert sample.req_ids == ["a", "b", "c"]
-    assert sample.sampled_token_ids == [[7], [2], [4]]
+    assert sample.sampled_token_ids == (
+        [[6], [2], [5]] if use_grammar else [[7], [2], [4]]
+    )
     if use_custom_sampler:
         kernel.assert_not_called()
         if sampling_mode == "greedy":
@@ -225,8 +254,9 @@ def test_runner_samples_compact_requests_with_optional_buckets(
             scaled_logits, temperature, top_k, top_p = graph.call_args.args
             assert temperature is None
             if sampling_mode == "mixed":
+                outer_max = 0.0 if use_grammar else 10.0
                 assert scaled_logits[:3].amax(dim=-1).tolist() == pytest.approx(
-                    [10.0, 10.0 / 0.7, 10.0]
+                    [outer_max, 10.0 / 0.7, outer_max]
                 )
                 assert top_k.tolist() == [1, 8, 1, 8, 8]
                 assert top_p.tolist() == [1.0, 0.75, 1.0, 1.0, 1.0]
