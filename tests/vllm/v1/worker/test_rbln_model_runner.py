@@ -2154,8 +2154,7 @@ class TestUsesFixedDecodeWindow:
 
 
 class TestAllocateKvCacheTensors:
-    # Device selection: self.device if device-tensor, else "meta". The
-    # mapping/validation logic is exercised on CPU.
+    # Exercise KV cache mapping and validation on CPU.
     LAYER_STRIDE = 32
 
     @classmethod
