@@ -19,9 +19,17 @@ and its subclasses call get_output() on the worker's async output thread, once
 the next forward is already in flight.
 """
 
-import torch
-from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
+import threading
 
+import torch
+from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
+    LogprobsLists,
+    LogprobsTensors,
+    ModelRunnerOutput,
+)
+
+from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
 from vllm_rbln.v1.worker.utils import worker_fail_fast
 
 
@@ -34,6 +42,7 @@ class AsyncRBLNModelRunnerOutput(AsyncModelRunnerOutput):
         req_ids: list[str],
         placeholder_pos: dict[str, int],
         logprobs_tensors: LogprobsTensors | None,
+        vocab_size: int,
         fail_fast: bool,
         rank: int | None = None,
         dp_rank: int | None = None,
@@ -69,6 +78,10 @@ class AsyncRBLNModelRunnerOutput(AsyncModelRunnerOutput):
         # tokens: the topk form indexes by the sampled ids, so building it pulls
         # them to the host mid-step and serialises what async just decoupled.
         self._logprobs_tensors = logprobs_tensors
+        self._vocab_size = vocab_size
+        # The output thread and the runner thread may both ask; the first reads.
+        self._resolve_lock = threading.Lock()
+        self._resolved: tuple[list[list[int]], LogprobsLists | None] | None = None
 
     def get_sampled_token_ids_cpu(self) -> torch.Tensor:
         """Wait for the snapshot shared by output handling and token feedback."""
@@ -78,20 +91,47 @@ class AsyncRBLNModelRunnerOutput(AsyncModelRunnerOutput):
         self._sampled_token_ids = None
         return self._sampled_token_ids_cpu
 
+    def resolve(self) -> tuple[list[list[int]], LogprobsLists | None]:
+        """Each row's valid tokens and the logprobs, read from the snapshot once.
+
+        A row of a rejection sampler output holds the accepted drafts and one more
+        token, then placeholders. The caller must not mutate the lists.
+        """
+        with self._resolve_lock:
+            if self._resolved is None:
+                tokens = self.get_sampled_token_ids_cpu()
+                if tokens.shape[-1] == 1:
+                    valid_sampled_token_ids = tokens.tolist()
+                    for i in self._invalid_req_indices:
+                        valid_sampled_token_ids[i].clear()
+                    # tolists() is where the logprobs D2H actually happens.
+                    logprobs = (
+                        None
+                        if self._logprobs_tensors is None
+                        else self._logprobs_tensors.tolists()
+                    )
+                else:
+                    valid_sampled_token_ids, logprobs = (
+                        RBLNRejectionSampler.parse_output(
+                            tokens,
+                            self._vocab_size,
+                            self._invalid_req_indices,
+                            logprobs_tensors=self._logprobs_tensors,
+                        )
+                    )
+                self._resolved = (valid_sampled_token_ids, logprobs)
+            return self._resolved
+
     @worker_fail_fast
     def get_output(self) -> ModelRunnerOutput:
         """Wait for the sampled tokens on the host and return a ModelRunnerOutput.
 
         Blocks until the copy finishes; the executor decides which thread calls it.
         """
-        valid_sampled_token_ids = self.get_sampled_token_ids_cpu().tolist()
-        for i in self._invalid_req_indices:
-            valid_sampled_token_ids[i].clear()
-
+        valid_sampled_token_ids, logprobs = self.resolve()
         output = self._model_runner_output
-        output.sampled_token_ids = valid_sampled_token_ids
-        if self._logprobs_tensors is not None:
-            # tolists() is where the logprobs D2H actually happens - on this
-            # thread, off the step's critical path.
-            output.logprobs = self._logprobs_tensors.tolists()
+        # The scheduler trims a stopped request's list in place.
+        output.sampled_token_ids = [list(ids) for ids in valid_sampled_token_ids]
+        if logprobs is not None:
+            output.logprobs = logprobs
         return output

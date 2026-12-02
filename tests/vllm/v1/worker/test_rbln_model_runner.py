@@ -211,9 +211,19 @@ def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill, use_async_schedulin
         _sample=lambda *a: SamplerOutput(torch.tensor([[7]]), None),
         _bookkeeping_sync=lambda *a: (0, None, [[7]], {}, ["r"], {"r": 0}, []),
         propose_draft_token_ids=propose,
-        input_batch=SimpleNamespace(sampling_metadata=None, req_ids=["r"]),
+        input_batch=SimpleNamespace(
+            sampling_metadata=None, req_ids=["r"], vocab_size=32000
+        ),
         num_spec_tokens=4,
         effective_drafter_max_model_len=100,
+        # What async scheduling reads to hand the step back and to record it.
+        requests={"r": None, "b": None},
+        _record_sampled_token_ids=lambda *a: None,
+        _pending_draft_token_ids=None,
+        _placeholder_pos={},
+        _async_logprobs_tensors=None,
+        fail_fast=False,
+        parallel_config=SimpleNamespace(rank=0, data_parallel_rank=0),
     )
     runner.sample_tokens(None)
 
