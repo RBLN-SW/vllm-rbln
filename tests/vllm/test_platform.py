@@ -440,7 +440,7 @@ class TestRejectedConfigs:
 
     @pytest.mark.parametrize("npu", ["RBLN-CR03", "RBLN-CR13"])
     def test_only_cr13_takes_a_step_longer_than_a_block(self, monkeypatch, npu):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: npu)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: npu)
         if npu == "RBLN-CR13":
             _build(block_size=127, max_num_batched_tokens=128)
             return
@@ -448,7 +448,7 @@ class TestRejectedConfigs:
             _build(block_size=127, max_num_batched_tokens=128)
 
     def test_a_step_within_a_block_does_not_ask_the_device(self, monkeypatch):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: None)
         _build(block_size=128, max_num_batched_tokens=128)
 
     @pytest.mark.parametrize(
@@ -462,9 +462,7 @@ class TestRejectedConfigs:
     def test_sparse_attention_keeps_a_step_within_a_block_on_cr13(
         self, monkeypatch, reconfigure, where, field, value
     ):
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
 
         def mutate(config):
             model_config = config.model_config
@@ -1589,17 +1587,17 @@ class TestDeviceName:
 
     def test_the_driver_answer_wins(self, monkeypatch):
         monkeypatch.setenv("RBLN_FORCE_NPU_NAME", "RBLN-FROM-ENV")
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: "RBLN-CR03")
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: "RBLN-CR03")
         assert RblnPlatform.get_device_name() == "RBLN-CR03"
 
     @pytest.mark.parametrize("env", ["RBLN_FORCE_NPU_NAME", "RBLN_TARGET_SOC"])
     def test_env_fallbacks_when_no_npu_is_mounted(self, monkeypatch, env):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: None)
         monkeypatch.setenv(env, "RBLN-CA25")
         assert RblnPlatform.get_device_name() == "RBLN-CA25"
 
     def test_no_npu_and_no_override_raises(self, monkeypatch):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: None)
         with pytest.raises(RuntimeError, match="RBLN_FORCE_NPU_NAME"):
             RblnPlatform.get_device_name()
 
@@ -1613,7 +1611,7 @@ class TestDeviceName:
         ],
     )
     def test_is_cr13_matches_the_exact_soc_name(self, monkeypatch, name, expected):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: name)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: name)
         assert RblnPlatform.is_cr13() is expected
 
     @pytest.mark.parametrize(
@@ -1628,7 +1626,7 @@ class TestDeviceName:
     )
     def test_is_ca_matches_the_soc_name_prefix(self, monkeypatch, name, expected):
         """A family, not one part: a new RBLN-CA* needs no code change here."""
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: name)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: name)
         assert RblnPlatform.is_ca() is expected
 
 
@@ -2191,9 +2189,7 @@ class TestModelImpl:
         """The wrapper resolves the path, so a disabled one fails here."""
         from vllm.engine.arg_utils import EngineArgs
 
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CA25")
         monkeypatch.setattr(
             EngineArgs, "create_engine_config", lambda self, *a, **k: None
         )
