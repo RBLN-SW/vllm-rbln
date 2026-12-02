@@ -16,6 +16,7 @@
 compiled and its image embeddings merged inside the compiled graph."""
 
 import math
+import os
 from collections.abc import Iterable
 
 import torch
@@ -98,6 +99,31 @@ def _head_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return x * norm.weight if norm.with_scale else x
 
 
+# The encoder's sandwich norms on the text model's token-cut residual ops: each
+# chiplet keeps its own patch rows between blocks, so the o_proj / down sums
+# reduce-scatter and every norm runs on a quarter of the rows (else the all-reduce
+# leaves the whole image on every chiplet, and the norms run four times).
+_VISION_TOKEN_CUT = os.environ.get("RBLN_TMP_G4V_TOKEN_CUT", "1") == "1"
+
+
+def _vision_read(norm: nn.Module, residual: torch.Tensor) -> torch.Tensor:
+    """The block input RMSNorm(residual) * weight."""
+    if _VISION_TOKEN_CUT:
+        return torch.ops.rbln_custom_ops.residual_read(residual, norm.weight, norm.eps)
+    return norm(residual)
+
+
+def _vision_write(
+    norm: nn.Module, residual: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """residual + RMSNorm(y) * weight."""
+    if _VISION_TOKEN_CUT:
+        return torch.ops.rbln_custom_ops.gemma4_dense_residual_write(
+            residual, y, norm.weight, norm.eps
+        )
+    return residual + norm(y)
+
+
 class _RBLNGemma4VisionEncoder(nn.Module):
     """Run Gemma4's vision tower and text projection in one static graph."""
 
@@ -164,7 +190,7 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         sin = rope[0, :, :, half:].flatten(-2)
         for layer in tower.encoder.layers:
             residual = hidden_states
-            hidden_states = layer.input_layernorm(hidden_states)
+            hidden_states = _vision_read(layer.input_layernorm, residual)
             attn = layer.self_attn
             shape = (*hidden_states.shape[:-1], -1, attn.head_dim)
             q = _head_rms_norm(attn.q_norm, attn.q_proj(hidden_states).view(shape))
@@ -187,11 +213,14 @@ class _RBLNGemma4VisionEncoder(nn.Module):
             # Merge the heads from the 4D layout: the 3D merge leaves a transpose
             # the following layernorm then runs behind.
             out = out.unsqueeze(0).transpose(1, 2).reshape(residual.shape)
-            hidden_states = residual + layer.post_attention_layernorm(attn.o_proj(out))
+            hidden_states = _vision_write(
+                layer.post_attention_layernorm, residual, attn.o_proj(out)
+            )
             residual = hidden_states
-            hidden_states = layer.pre_feedforward_layernorm(hidden_states)
-            hidden_states = layer.post_feedforward_layernorm(layer.mlp(hidden_states))
-            hidden_states = residual + hidden_states
+            hidden_states = _vision_read(layer.pre_feedforward_layernorm, hidden_states)
+            hidden_states = _vision_write(
+                layer.post_feedforward_layernorm, residual, layer.mlp(hidden_states)
+            )
 
         output_length = pixel_values.shape[1] // tower.config.pooling_kernel_size**2
         pooled, _ = tower.pooler(
