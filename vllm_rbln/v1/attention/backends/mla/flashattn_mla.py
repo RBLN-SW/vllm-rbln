@@ -34,10 +34,6 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_rbln.logger import init_logger
 
-from ...ops.flash_causal_mla_naive import (
-    paged_flash_causal_mla_naive_decode,
-    paged_flash_causal_mla_naive_prefill,
-)
 from ..flash_attention import (
     RBLNFlashAttentionMetadata,
     RBLNFlashAttentionMetadataBuilder,
@@ -179,7 +175,6 @@ class RBLNFlashAttnMLAImpl(MLAAttentionImpl[RBLNFlashAttentionMetadata]):
             )
 
         self.sliding_window = sliding_window
-        self.scale_tensor = torch.tensor(scale, device=self.device)
 
     # -- stubs required by MLAAttentionImpl interface -----------------------
     def forward_mha(
@@ -247,36 +242,24 @@ class RBLNFlashAttnMLAImpl(MLAAttentionImpl[RBLNFlashAttentionMetadata]):
             [decode_ql_nope, decode_q_pe], dim=-1
         )  # [B, H, S, lora_rank+rope]
 
+        # One op for dense and sparse MLA: topk_indices picks the DSA kernel; without
+        # it every causal key is attended.
+        seq_idx = attn_metadata.seq_lens
         if topk_indices is not None:
-            attn_output = torch.ops.rbln_custom_ops.sparse_attn_deepseek_mla(
-                q,
-                kv_c_normed,
-                k_pe,
-                kv_cache,
-                self.scale_tensor,
-                attn_metadata.seq_lens.to(torch.int32),
-                attn_metadata.block_tables,
-                topk_indices,
-                is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                null_block_id=NULL_BLOCK_ID,
-            )
-            return self._v_up_proj(attn_output, layer.W_UV)
-
-        # Dispatch to custom kernel
-        if attn_metadata.is_prefill:
-            kernel = paged_flash_causal_mla_naive_prefill
-        else:
-            kernel = paged_flash_causal_mla_naive_decode
-
-        attn_output = kernel(
+            # seq_lens is int32 only on the custom-kernel path (see
+            # RBLNFlashAttentionMetadata); the DSA kernel always took it as int32.
+            seq_idx = seq_idx.to(torch.int32)
+        attn_output = torch.ops.rbln_custom_ops.mla(
             q,
             kv_c_normed,
             k_pe,
             kv_cache,
-            attn_metadata.seq_lens,
+            seq_idx,
+            self.scale,
             attn_metadata.block_tables,
-            self.scale_tensor,
+            topk_index=topk_indices,
             is_prompt_sorted=attn_metadata.is_prompt_sorted,
+            null_block_id=NULL_BLOCK_ID,
         )
 
         # attn_output: [B, H, S, kv_lora_rank] → V-up projection → [B, S, H*v_head_dim]
