@@ -14,7 +14,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -294,3 +294,63 @@ def validate_shared_attention_kv_cache_contiguity(
             "Shared attention KV cache tensors must be contiguous. "
             f"Non-contiguous layers: {layer_summaries}"
         )
+
+
+ViewKey = tuple[torch.dtype, tuple[int, ...]]
+
+
+def tag_kv_view_layouts(
+    names: Sequence[str],
+    views: Sequence[torch.Tensor],
+    infos: Sequence[KVCacheViewInfo],
+    layouts: Mapping[ViewKey, Any],
+) -> set[str]:
+    """Tag each layer's view with the device layout its kernel writes.
+
+    Copies of a tagged view, and of every slice of it, then resolve bytes
+    through that layout. Returns the layers tagged.
+    """
+    tagged: set[str] = set()
+    for name, view, info in zip(names, views, infos, strict=True):
+        if info.view_shape is None:
+            continue
+        layout = layouts.get((info.view_dtype or view.dtype, tuple(info.view_shape)))
+        if layout is None:
+            continue
+        torch.rbln.set_view_layout(view, layout)
+        tagged.add(name)
+    return tagged
+
+
+def sub_block_copy_pairs(
+    kv_cache: torch.Tensor,
+    axis: int,
+    src: int,
+    dst: int,
+    num_tokens: int,
+    per_block: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """(dst, src) views of the first num_tokens rows of a manager block.
+
+    A manager block is per_block kernel blocks on `axis`: the leading whole
+    kernel blocks go as they are, the rest as the head rows of the next one.
+    """
+    kernel_rows = kv_cache.shape[-2]
+    whole, tail = divmod(num_tokens, kernel_rows)
+    whole = min(whole, per_block)
+    pairs = []
+    if whole:
+        pairs.append(
+            (
+                kv_cache.narrow(axis, dst * per_block, whole),
+                kv_cache.narrow(axis, src * per_block, whole),
+            )
+        )
+    if tail and whole < per_block:
+        pairs.append(
+            (
+                kv_cache.narrow(axis, dst * per_block + whole, 1)[..., :tail, :],
+                kv_cache.narrow(axis, src * per_block + whole, 1)[..., :tail, :],
+            )
+        )
+    return pairs
