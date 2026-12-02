@@ -1973,12 +1973,62 @@ class TestUpdateStates:
             prompt_token_arrays={},
             num_accepted_tokens_by_req={},
             state_pos_by_req={},
+            _evicted_rows={},
+            use_async_scheduling=False,
             is_pooling_model=False,
             sort_batch_by_length=False,
             kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
             rbln_config=RBLNConfig(),
             sampler=None,
         )
+
+    def test_a_row_evicted_by_a_prefill_step_is_re_added_from_its_stash(
+        self, monkeypatch
+    ):
+        # r0 decoded two tokens, then sat out a prefill-only step (evicted), then
+        # is re-added: the row must come back exactly, the batch must hold the
+        # request's own output list (logits processors append to it), and no
+        # stash may be left behind.
+        ib = _input_batch(1)
+        state = _cached_state("r0", num_computed=3)
+        state.output_token_ids = [7, 8]
+        ib.token_ids_cpu[0, 3:5] = [7, 8]
+        ib.num_tokens_no_spec[0] = 5
+        r = self._runner(monkeypatch, input_batch=ib, requests={"r0": state})
+        r._stash_evicted_row("r0")
+        assert r._evicted_rows["r0"].tolist() == [7, 8]
+        ib.remove_request("r0")
+        ib.condense()
+        ib.token_ids_cpu[0, :] = -1
+
+        index = r._add_request_to_batch(state)
+
+        assert ib.token_ids_cpu[index, :5].tolist() == [0, 1, 2, 7, 8]
+        assert ib.req_output_token_ids[index] is state.output_token_ids
+        assert state.output_token_ids == [7, 8]
+        assert isinstance(state.prompt_token_ids, list)
+        added = ib.batch_update_builder.added[-1]
+        assert added[2] is state.prompt_token_ids
+        assert added[3] is state.output_token_ids
+        assert r._evicted_rows == {}
+
+    def test_a_stash_that_no_longer_matches_the_request_is_ignored(
+        self, monkeypatch
+    ):
+        ib = _input_batch(1)
+        state = _cached_state("r0", num_computed=3)
+        state.output_token_ids = [7]
+        ib.token_ids_cpu[0, 3] = 7
+        r = self._runner(monkeypatch, input_batch=ib, requests={"r0": state})
+        r._stash_evicted_row("r0")
+        ib.remove_request("r0")
+        ib.condense()
+        state.output_token_ids.append(9)  # the request moved on; stash is stale
+
+        index = r._add_request_to_batch(state)
+
+        assert ib.token_ids_cpu[index, :5].tolist() == [0, 1, 2, 7, 9]
+        assert r._evicted_rows == {}
 
     def test_new_request_added(self, monkeypatch):
         r = self._runner(monkeypatch, input_batch=_input_batch(0))

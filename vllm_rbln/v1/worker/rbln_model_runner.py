@@ -510,6 +510,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         # Cached outputs.
         self._draft_token_ids: list[list[int]] | torch.Tensor | None = None
+        # Output tokens of the rows a prefill-only step evicted, as arrays, keyed
+        # by request id: what the re-add after it copies instead of the list.
+        self._evicted_rows: dict[str, np.ndarray] = {}
 
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
@@ -659,6 +662,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             self.prompt_token_arrays.pop(req_id, None)
             self.num_accepted_tokens_by_req.pop(req_id, None)
             self.state_pos_by_req.pop(req_id, None)
+            self._evicted_rows.pop(req_id, None)
 
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
             self.encoder_cache.pop(mm_hash, None)
@@ -697,6 +701,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # Remove the unscheduled requests from the persistent batch.
         unscheduled_req_ids = cached_req_ids - (scheduled_req_ids - resumed_req_ids)
         for req_id in unscheduled_req_ids:
+            self._stash_evicted_row(req_id)
             self.input_batch.remove_request(req_id)
 
         reqs_to_add: list[CachedRequestState] = []
@@ -877,27 +882,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
         for request in reqs_to_add:
-            # A prefill-only step evicts every decode request, so each one is re-added
-            # here once per prefill, and converting the prompt list is most of
-            # add_request. Fill the row from an array made on the first add, and give
-            # logits processors back the list.
-            prompt = request.prompt_token_ids
-            if prompt is not None:
-                array = self.prompt_token_arrays.get(request.req_id)
-                if array is None:
-                    array = np.asarray(prompt, dtype=np.int32)
-                    self.prompt_token_arrays[request.req_id] = array
-                request.prompt_token_ids = array
-            req_index = self.input_batch.add_request(request)
-            request.prompt_token_ids = prompt
-            if request.req_id in self.num_accepted_tokens_by_req:
-                self.input_batch.num_accepted_tokens_cpu[req_index] = (
-                    self.num_accepted_tokens_by_req[request.req_id]
-                )
-            if request.sampling_params:
-                added = self.input_batch.batch_update_builder.added
-                index, params, _, output_token_ids = added[-1]
-                added[-1] = (index, params, prompt, output_token_ids)
+            req_index = self._add_request_to_batch(request)
             self.input_batch.update_req_spec_token_ids(request, scheduled_spec_tokens)
 
         # Condense the batched states if there are gaps left by removed requests
@@ -906,6 +891,69 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self._may_reorder_batch(scheduler_output)
         # Refresh batch metadata with any pending updates.
         self.input_batch.refresh_metadata()
+
+    def _add_request_to_batch(self, request: CachedRequestState) -> int:
+        """Add `request` to the persistent batch from arrays, not lists.
+
+        A prefill-only step evicts every decode request, so each one is re-added
+        once per prefill, and add_request is mostly the conversion of its token
+        lists. The prompt comes from an array made on the first add; the output
+        tokens from the row stashed at eviction, which holds exactly them since
+        an evicted request generates nothing. Logits processors and the batch
+        get the lists back.
+        """
+        prompt = request.prompt_token_ids
+        if prompt is not None:
+            array = self.prompt_token_arrays.get(request.req_id)
+            if array is None:
+                array = np.asarray(prompt, dtype=np.int32)
+                self.prompt_token_arrays[request.req_id] = array
+            request.prompt_token_ids = array
+        output_token_ids = request.output_token_ids
+        stashed = self._evicted_rows.pop(request.req_id, None)
+        if (
+            stashed is not None
+            and len(stashed) == len(output_token_ids)
+            and (len(stashed) == 0 or stashed[-1] == output_token_ids[-1])
+        ):
+            request.output_token_ids = stashed  # type: ignore[assignment]
+        try:
+            req_index = self.input_batch.add_request(request)
+        finally:
+            request.prompt_token_ids = prompt
+            request.output_token_ids = output_token_ids
+        self.input_batch.req_output_token_ids[req_index] = output_token_ids
+        if request.req_id in self.num_accepted_tokens_by_req:
+            self.input_batch.num_accepted_tokens_cpu[req_index] = (
+                self.num_accepted_tokens_by_req[request.req_id]
+            )
+        if request.sampling_params:
+            added = self.input_batch.batch_update_builder.added
+            index, params, _, _ = added[-1]
+            added[-1] = (index, params, prompt, output_token_ids)
+        return req_index
+
+    def _stash_evicted_row(self, req_id: str) -> None:
+        """Keep the output tokens of a row about to leave the persistent batch.
+
+        Taken from the batch's own row, where bookkeeping already wrote them,
+        so no list is converted; the re-add checks the length and falls back
+        to the request's list if anything moved meanwhile.
+        """
+        # Under async scheduling the list still holds a placeholder that the
+        # output repair fills in before the re-add, and a rank that does not
+        # sample learns its tokens from the scheduler: the row would be stale.
+        if self.use_async_scheduling or not get_pp_group().is_last_rank:
+            return
+        req_index = self.input_batch.req_id_to_index.get(req_id)
+        req_state = self.requests.get(req_id)
+        if req_index is None or req_state is None:
+            return
+        start = int(self.input_batch.num_prompt_tokens[req_index])
+        end = start + len(req_state.output_token_ids)
+        self._evicted_rows[req_id] = self.input_batch.token_ids_cpu[
+            req_index, start:end
+        ].copy()
 
     def _update_streaming_request(
         self, req_id: str, new_req_data: NewRequestData
