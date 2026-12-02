@@ -19,8 +19,9 @@ import numpy as np
 import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.model_executor.models.interfaces import supports_transcription
+from vllm.model_executor.models.interfaces import SupportsMRoPE, supports_transcription
 from vllm.model_executor.models.interfaces_base import is_text_generation_model
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.sampling_params import SamplingParams
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -28,6 +29,8 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
+from vllm.v1.worker.cpu.encoder_cache import EncoderCache
+from vllm.v1.worker.cpu.encoder_runner import EncoderRunner
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
 from vllm.v1.worker.cpu.pooling_runner import PoolingRunner
 from vllm.v1.worker.cpu.sampler import CPUSampler, SamplerOutput
@@ -99,6 +102,8 @@ class RBLNOptimumModelRunnerV2:
         self.sampler: CPUSampler
         self.is_pooling_model = self.model_config.runner_type == "pooling"
         self.pooling_runner: PoolingRunner | None = None
+        self.encoder_cache: EncoderCache | None = None
+        self.encoder_runner: EncoderRunner | None = None
         self.execute_model_state: ExecuteModelState | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
@@ -158,6 +163,10 @@ class RBLNOptimumModelRunnerV2:
         return tuple(tasks)
 
     def load_model(self, *, model: torch.nn.Module | None = None) -> None:
+        from vllm_rbln.model_executor.models.optimum.model_base import (
+            RBLNOptimumMultimodalMixin,
+        )
+
         if model is None:
             from vllm_rbln.model_executor.model_loader.rbln_model_loader import (
                 get_optimum_model,
@@ -169,19 +178,29 @@ class RBLNOptimumModelRunnerV2:
         self.model = model
         if self.is_pooling_model:
             self.pooling_runner = PoolingRunner(model, self.vllm_config)
+            if isinstance(model, RBLNOptimumMultimodalMixin):
+                if self.model_config.uses_mrope:
+                    assert isinstance(model, SupportsMRoPE)
+                self.encoder_cache = EncoderCache()
+                self.encoder_runner = EncoderRunner(
+                    model=model,
+                    max_num_tokens=self.max_num_tokens,
+                    hidden_size=self.model_config.get_hidden_size(),
+                    encoder_cache=self.encoder_cache,
+                    dtype=self.model_config.dtype,
+                    device=self.device,
+                )
             return
 
         compiled_config = getattr(getattr(model, "model", None), "rbln_config", None)
         self.sort_batch_by_length = bool(
             getattr(compiled_config, "requires_batch_sort", False)
         )
-        if not self.sort_batch_by_length and hasattr(
-            type(model), "build_prefill_forward_inputs"
+        if not self.sort_batch_by_length and isinstance(
+            model, RBLNOptimumMultimodalMixin
         ):
             # Optimum multimodal wrappers expose a separate language graph.
-            language_model = cast(
-                "RBLNOptimumMultimodalMixin", model
-            ).get_language_model()
+            language_model = model.get_language_model()
             self.sort_batch_by_length = bool(
                 getattr(language_model.rbln_config, "requires_batch_sort", False)
             )
@@ -313,6 +332,8 @@ class RBLNOptimumModelRunnerV2:
             return False
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
+        if self.encoder_cache is not None:
+            self.encoder_cache.remove_request(req_id)
         sampler = getattr(self, "sampler", None)
         if isinstance(sampler, OptimumNPUSampler):
             sampler.forget_requests((req_id,))
@@ -328,14 +349,26 @@ class RBLNOptimumModelRunnerV2:
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
 
+    def free_states(self, scheduler_output: SchedulerOutput) -> None:
+        if self.encoder_cache is not None:
+            for mm_hash in scheduler_output.free_encoder_mm_hashes:
+                self.encoder_cache.free_encoder_cache(mm_hash)
+
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
             sampling_params = new_req_data.sampling_params
             if self.pooling_runner is not None and new_req_data.mm_features:
-                raise NotImplementedError(
-                    "Optimum V2 pooling does not support multimodal inputs."
-                )
+                mm_features = new_req_data.mm_features
+                if (
+                    self.encoder_cache is None
+                    or len(mm_features) != 1
+                    or mm_features[0].modality != "image"
+                ):
+                    raise NotImplementedError(
+                        "Optimum V2 multimodal pooling requires a compatible "
+                        "model and a single image."
+                    )
             if (
                 sampling_params is not None
                 and sampling_params.seed is not None
@@ -382,6 +415,8 @@ class RBLNOptimumModelRunnerV2:
                     new_req_data.pooling_params,
                     new_req_data.prompt_token_ids,
                 )
+            if self.encoder_cache is not None:
+                self.encoder_cache.add_request(req_id, new_req_data.mm_features)
             if self.block_tables is not None and new_req_data.block_ids:
                 self.block_tables.append_block_ids(
                     req_index, new_req_data.block_ids, overwrite=True
@@ -645,14 +680,60 @@ class RBLNOptimumModelRunnerV2:
                 is_padding=input_batch.is_padding[cached_tokens:],
             )
 
-        if hasattr(type(self.model), "build_prefill_forward_inputs"):
+        if self.encoder_cache is not None:
             multimodal_model = cast("RBLNOptimumMultimodalMixin", self.model)
-            if self.model_config.uses_mrope:
-                # Text uses the same absolute position on all three MRoPE axes.
-                positions = model_input.input_positions.to(torch.int64)
+            req_id = input_batch.req_ids[0]
+            mm_features = self.encoder_cache.mm_features[req_id]
+            start = int(model_input.input_positions[0, 0])
+            end = start + num_tokens
+            if mm_features:
+                assert self.encoder_runner is not None
+                # Optimum runs one prefill at a time and encodes only the
+                # images that overlap the tokens sent to its graph.
+                lo, hi = get_mm_features_in_window(mm_features, start, end)
+                mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
+                    {req_id: list(range(lo, hi))}
+                )
+                if mm_kwargs:
+                    outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+                    self.encoder_cache.encoder_outputs.update(
+                        zip(mm_hashes, outputs, strict=True)
+                    )
+                mm_embeds, is_mm_embed = self.encoder_runner.gather_mm_embeddings(
+                    input_batch.req_ids,
+                    input_batch.num_tokens,
+                    input_batch.num_scheduled_tokens,
+                    input_batch.query_start_loc_np,
+                    input_batch.prefill_len_np,
+                    input_batch.num_computed_tokens_np + cached_tokens,
+                )
                 model_input = replace(
                     model_input,
-                    mrope_positions=positions.unsqueeze(0).expand(3, -1, -1),
+                    mm_embeds=mm_embeds,
+                    is_mm_embed=is_mm_embed.unsqueeze(0),
+                )
+            if self.model_config.uses_mrope:
+                if mm_features:
+                    req_idx = int(input_batch.idx_mapping_np[0])
+                    prefill_len = int(input_batch.prefill_len_np[0])
+                    prompt_token_ids = self.req_states.all_token_ids[
+                        req_idx, :prefill_len
+                    ].tolist()
+                    mrope_model = cast(SupportsMRoPE, self.model)
+                    positions, _ = mrope_model.get_mrope_input_positions(
+                        prompt_token_ids, mm_features
+                    )
+                    positions = positions[:, start:end].unsqueeze(1)
+                else:
+                    # Text uses the same absolute position on all three axes.
+                    positions = (
+                        model_input.input_positions.to(torch.int64)
+                        .unsqueeze(0)
+                        .expand(3, -1, -1)
+                    )
+                model_input = replace(
+                    model_input,
+                    mrope_positions=positions,
                 )
             model_input = multimodal_model.build_prefill_forward_inputs(model_input)
 
@@ -778,6 +859,7 @@ class RBLNOptimumModelRunnerV2:
             )
 
         self.finish_requests(scheduler_output)
+        self.free_states(scheduler_output)
         self.add_requests(scheduler_output)
         self.update_requests(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens == 0:

@@ -22,6 +22,11 @@ import torch
 from vllm.config import CacheConfig, PoolerConfig, set_current_vllm_config
 from vllm.model_executor.layers.pooler.seqwise.methods import LastPool
 from vllm.model_executor.layers.pooler.tokwise.methods import AllPool
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
@@ -29,6 +34,9 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.cpu.sampler import CPUSampler
 
 from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.model_executor.models.optimum.model_base import (
+    RBLNOptimumMultimodalMixin,
+)
 from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.worker.optimum_cpu_ops import gumbel_sample, post_update
@@ -459,9 +467,7 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
 
 
 def test_load_model_reads_batch_sort_from_language_graph():
-    class MultimodalModel(torch.nn.Module):
-        build_prefill_forward_inputs = Mock()
-
+    class MultimodalModel(torch.nn.Module, RBLNOptimumMultimodalMixin):
         def get_language_model(self):
             return SimpleNamespace(
                 rbln_config=SimpleNamespace(requires_batch_sort=True)
@@ -536,20 +542,38 @@ def test_get_model_and_supported_tasks(
 
 
 @pytest.mark.parametrize(
-    ("task", "cached_tokens", "use_cached_tokens"),
-    [("embed", 0, False), ("embed", 4, True), ("token_embed", 4, False)],
+    ("task", "cached_tokens", "use_cached_tokens", "image_offset"),
+    [
+        ("embed", 0, False, None),
+        ("embed", 4, True, None),
+        ("token_embed", 4, False, None),
+        ("embed", 4, True, 2),
+        ("embed", 4, True, 4),
+    ],
 )
-def test_worker_pools_after_optimum_prefill(task, cached_tokens, use_cached_tokens):
-    class Model(torch.nn.Module):
+def test_worker_pools_after_optimum_prefill(
+    task, cached_tokens, use_cached_tokens, image_offset
+):
+    image_embedding = torch.tensor([[42.0]])
+    image_mrope = torch.arange(18).view(3, 6)
+
+    class Model(torch.nn.Module, RBLNOptimumMultimodalMixin):
         is_pooling_model = True
+        supports_mrope = True
 
         def __init__(self, vllm_config):
             super().__init__()
             self.pooler = LastPool() if task == "embed" else AllPool()
             self.copy_cached_kv_blocks = Mock()
+            self.embed_multimodal = Mock(return_value=[image_embedding])
+            self.get_mrope_input_positions = Mock(return_value=(image_mrope, 0))
 
         def embed_input_ids(self, input_ids):
             return input_ids
+
+        def build_prefill_forward_inputs(self, model_input):
+            self.prefill_input = model_input
+            return model_input
 
         def forward(self, model_input, **kwargs):
             return model_input.input_tokens[0, :, None].float()
@@ -558,10 +582,13 @@ def test_worker_pools_after_optimum_prefill(task, cached_tokens, use_cached_toke
         model_config=SimpleNamespace(
             max_model_len=16,
             get_vocab_size=lambda: 64,
+            get_hidden_size=lambda: 1,
             runner_type="pooling",
             get_pooling_task=lambda tasks: task,
             pooler_config=PoolerConfig(seq_pooling_type="LAST"),
             rswa_window=None,
+            uses_mrope=True,
+            dtype=torch.float32,
         ),
         cache_config=CacheConfig(
             block_size=4, enable_prefix_caching=bool(cached_tokens)
@@ -583,12 +610,22 @@ def test_worker_pools_after_optimum_prefill(task, cached_tokens, use_cached_toke
         model_runner=runner, annotate_profile=lambda _: nullcontext()
     )
     tokens = [1, 2, 3, 4, 5, 6]
+    mm_features = []
+    if image_offset is not None:
+        mm_features = [
+            MultiModalFeatureSpec(
+                data=MultiModalKwargsItem.dummy(),
+                modality="image",
+                identifier="image",
+                mm_position=PlaceholderRange(offset=image_offset, length=1),
+            )
+        ]
     output = RBLNSchedulerOutput.make_empty()
     output.scheduled_new_reqs = [
         NewRequestData(
             req_id="r0",
             prompt_token_ids=tokens,
-            mm_features=[],
+            mm_features=mm_features,
             sampling_params=None,
             pooling_params=PoolingParams(task=task),
             block_ids=([2],),
@@ -619,11 +656,31 @@ def test_worker_pools_after_optimum_prefill(task, cached_tokens, use_cached_toke
     req_index = runner.req_states.req_id_to_index["r0"]
     assert runner.req_states.num_computed_tokens_np[req_index] == len(tokens)
     assert model.copy_cached_kv_blocks.call_count == use_cached_tokens
+    if image_offset is not None:
+        model.get_mrope_input_positions.assert_called_once_with(tokens, mm_features)
+        torch.testing.assert_close(
+            model.prefill_input.mrope_positions, image_mrope[:, None, cached_tokens:]
+        )
+        has_image_in_suffix = image_offset >= cached_tokens
+        assert model.embed_multimodal.call_count == has_image_in_suffix
+        assert model.prefill_input.is_mm_embed.tolist() == [
+            [has_image_in_suffix, False]
+        ]
+        assert len(model.prefill_input.mm_embeds) == int(has_image_in_suffix)
+        if has_image_in_suffix:
+            torch.testing.assert_close(
+                model.prefill_input.mm_embeds[0], image_embedding
+            )
+
     finished = RBLNSchedulerOutput.make_empty()
     finished.finished_req_ids = {"r0"}
+    finished.free_encoder_mm_hashes = ["image"]
     RBLNOptimumWorker.execute_model(worker, finished)
     assert runner.pooling_runner is not None
     assert not runner.pooling_runner.pooling_params
+    assert runner.encoder_cache is not None
+    assert not runner.encoder_cache.mm_features
+    assert not runner.encoder_cache.encoder_outputs
 
 
 @pytest.mark.parametrize(
