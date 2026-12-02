@@ -588,6 +588,7 @@ def test_worker_pools_after_optimum_prefill(
             pooler_config=PoolerConfig(seq_pooling_type="LAST"),
             rswa_window=None,
             uses_mrope=True,
+            mrope_num_dims=3,
             dtype=torch.float32,
         ),
         cache_config=CacheConfig(
@@ -678,9 +679,128 @@ def test_worker_pools_after_optimum_prefill(
     RBLNOptimumWorker.execute_model(worker, finished)
     assert runner.pooling_runner is not None
     assert not runner.pooling_runner.pooling_params
-    assert runner.encoder_cache is not None
-    assert not runner.encoder_cache.mm_features
-    assert not runner.encoder_cache.encoder_outputs
+    encoder_cache = runner.encoder_cache
+    assert encoder_cache is not None
+    assert runner.model_state.encoder_cache is encoder_cache
+    encoder_runner = runner.model_state.encoder_runner
+    assert encoder_runner is not None
+    assert encoder_runner.encoder_cache is encoder_cache
+    assert not encoder_cache.mm_features
+    assert not encoder_cache.encoder_outputs
+
+
+def test_multimodal_generation_prepares_mrope_in_decode_graph_order():
+    class Model(torch.nn.Module, RBLNOptimumMultimodalMixin):
+        supports_mrope = True
+
+        def __init__(self):
+            super().__init__()
+            self.copy_cached_kv_blocks = Mock()
+            self.embed_multimodal = Mock(return_value=[torch.ones(1, 2)])
+
+        def get_language_model(self):
+            return SimpleNamespace(rbln_config=SimpleNamespace())
+
+        def get_mrope_input_positions(self, input_tokens, mm_features):
+            positions = torch.arange(len(input_tokens)).expand(3, -1)
+            return positions, -2 if mm_features else 0
+
+        def build_prefill_forward_inputs(self, model_input):
+            self.prefill_inputs = model_input
+            return model_input
+
+        def build_decode_forward_inputs(self, model_input):
+            self.decode_inputs = model_input
+            return model_input
+
+        def decode_layout(self, cache_slot_ids, block_tables):
+            return 4, cache_slot_ids.to(torch.long)
+
+        def forward(self, model_input):
+            logits = torch.zeros(model_input.padded_batch_size, 1, 8)
+            logits[:, :, 3] = 1
+            return logits
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: 8,
+            get_hidden_size=lambda: 2,
+            uses_mrope=True,
+            mrope_num_dims=3,
+            rswa_window=None,
+            dtype=torch.float32,
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=True),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(
+            attn_block_size=8, use_custom_sampler=False
+        ),
+    )
+    runner = make_runner(config)
+    model = Model()
+    runner.load_model(model=model)
+    image = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem.dummy(),
+        modality="image",
+        identifier="image",
+        mm_position=PlaceholderRange(offset=4, length=1),
+    )
+    block_table = torch.tensor([0, 0], dtype=torch.int16)
+    for req_id, prompt, slot, features in (
+        ("image", [1, 2, 3, 4, 5, 6], 3, [image]),
+        ("text", [1, 2, 3], 1, []),
+    ):
+        output = RBLNSchedulerOutput.make_empty()
+        output.scheduled_new_reqs = [
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=prompt,
+                mm_features=features,
+                sampling_params=SamplingParams(temperature=0),
+                pooling_params=None,
+                block_ids=([2],),
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=prompt,
+            )
+        ]
+        output.cache_slot_id_dict = {req_id: slot}
+        output.block_table_dict = {req_id: block_table}
+        output.num_scheduled_tokens = {req_id: len(prompt)}
+        output.total_num_scheduled_tokens = len(prompt)
+        if features:
+            output.cached_block_table = [3]
+            output.cached_length = [4]
+
+        assert runner.execute_model(output) is None
+        if features:
+            assert model.prefill_inputs.input_tokens.tolist() == [[5, 6]]
+            assert model.prefill_inputs.is_mm_embed.tolist() == [[True, False]]
+            assert model.prefill_inputs.mrope_positions.tolist() == [[[4, 5]]] * 3
+        assert runner.sample_tokens(None).sampled_token_ids == [[3]]
+        req_index = runner.req_states.req_id_to_index[req_id]
+        assert runner.req_states.num_computed_tokens_np[req_index] == len(prompt)
+
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["image", "text"],
+        new_token_ids=[],
+        new_block_ids=[None, None],
+        num_computed_tokens=[6, 3],
+        num_output_tokens=[1, 1],
+    )
+    output.num_scheduled_tokens = {"image": 1, "text": 1}
+    output.total_num_scheduled_tokens = 2
+    output.cache_slot_id_dict = {"image": 3, "text": 1}
+    output.block_table_dict = {"image": block_table, "text": block_table}
+    output.dummy_block = 7
+
+    assert runner.execute_model(output) is None
+    assert model.decode_inputs.input_positions[:, 0].tolist() == [0, 3, 0, 6]
+    assert model.decode_inputs.mrope_positions[:, :, 0].tolist() == [[0, 3, 0, 4]] * 3
+    assert runner.sample_tokens(None).sampled_token_ids == [[3], [3]]
+    assert model.embed_multimodal.call_count == 1
 
 
 @pytest.mark.parametrize(
