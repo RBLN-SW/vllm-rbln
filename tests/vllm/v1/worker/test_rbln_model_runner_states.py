@@ -1182,6 +1182,91 @@ class TestAsyncSpecDecodePosition:
             )
 
 
+class TestDecodeWindowLogits:
+    @pytest.mark.parametrize("structured", [False, True])
+    def test_a_partial_batch_hands_the_sampler_the_logits_as_written(
+        self, make_model_runner, monkeypatch, structured
+    ):
+        # Three of four requests, "c" without drafts: the rejection sampler's
+        # windowed graph takes the model's logits as they are. Under a grammar
+        # the bitmask needs one row per sampled token, so they are packed.
+        runner = TestAsyncSpecDecodePosition._past_the_prompt(
+            make_model_runner,
+            monkeypatch,
+            "a",
+            "b",
+            "c",
+            prompts=[None, None, [1, 2, 3, 4, 5]],
+            in_prompt={"c"},
+        )
+        placeholders = {"a": [-1, -1, -1], "b": [-1, -1, -1]}
+        first_decode = schedule_cached(
+            req_ids=["a", "b"],
+            num_computed_tokens=[3, 3],
+            num_output_tokens=[1, 1],
+            num_scheduled_tokens={"a": 4, "b": 4},
+            spec_decode_tokens=placeholders,
+        )
+        _next_step(runner, first_decode)
+        _sample_step(
+            runner,
+            monkeypatch,
+            first_decode,
+            {"a": [61, 62], "b": [71, 72, 73, 74]},
+            {"a": [31, 32, 33], "b": [41, 42, 43]},
+        )
+        scheduler_output = schedule_cached(
+            req_ids=["a", "b", "c"],
+            num_computed_tokens=[7, 7, 4],
+            num_output_tokens=[5, 5, 0],
+            num_scheduled_tokens={"a": 4, "b": 4, "c": 1},
+            spec_decode_tokens=placeholders,
+        )
+        scheduler_output.has_structured_output_requests = structured
+        monkeypatch.setattr(
+            mr,
+            "get_pp_group",
+            lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        )
+        monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: False)
+        window = NUM_SPEC_TOKENS + 1
+        assert runner.bucketing_manager.max_batch_size == 4
+        logits = torch.zeros(4 * window, 8)
+        monkeypatch.setattr(
+            runner,
+            "model_executable",
+            lambda **kw: (torch.zeros(4, window, 4), logits, None),
+            raising=False,
+        )
+        runner.execute_model(scheduler_output)
+        state = runner.execute_model_state
+        assert state is not None and state.spec_decode_metadata is not None
+
+        calls: list[tuple[str, torch.Tensor]] = []
+
+        def windowed(*args):
+            calls.append(("windowed", args[2]))
+            return torch.zeros(4, window)
+
+        def packed(*args, **kwargs):
+            calls.append(("packed", args[5]))
+            return torch.zeros(4, window)
+
+        impl = runner.rejection_sampler.impl
+        monkeypatch.setattr(impl, "rejection_sample_windowed", windowed)
+        monkeypatch.setattr(impl, "rejection_sample", packed)
+        # The earlier steps stubbed the instance's _sample.
+        mr.RBLNModelRunner._sample(runner, state.logits, state.spec_decode_metadata)
+
+        [(path, sampled_logits)] = calls
+        if structured:
+            assert path == "packed"
+            assert state.logits.shape[0] == 2 * window + 1
+        else:
+            assert path == "windowed"
+            assert sampled_logits is logits
+
+
 class _RunnerBehindTheScheduler(RunnerModel):
     """The simulation's runner model with the real runner's host half beside it.
 
