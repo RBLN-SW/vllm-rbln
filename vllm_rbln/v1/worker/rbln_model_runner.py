@@ -4402,6 +4402,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             if state is not None and supports_vocab(vocab_size)
             else []
         )
+        window_variants: list[tuple[dict, SamplingMetadata]] = []
         for config in WARM_UP_CONFIGS:
             metadata = dataclasses.replace(
                 dummy_sampling_metadata,
@@ -4418,6 +4419,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 ),
             )
             variants.append(({"bonus_logits": bonus_logits}, metadata))
+            window_variants.append((config, metadata))
             if (metadata.top_p, metadata.top_k) == (None, None):
                 # A plan fills unused filters, so these two configs cover it.
                 variants.extend(
@@ -4460,6 +4462,25 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 ),
                 bonus_logits=bonus_kwargs.get("bonus_logits"),
                 penalty=bonus_kwargs.get("penalty"),
+            )
+
+        if self.rejection_sampler.synthetic_mode:
+            return
+        # Logits in decode windows take one graph per top_k/top_p None-pattern. It
+        # reads the sampling parameters from the batch's host copy, empty here.
+        input_batch = self.input_batch
+        window_logits = torch.zeros(fused_shape, dtype=head_dtype, device=self.device)
+        host_draft_token_ids = torch.zeros(num_tokens, dtype=torch.int32)
+        for config, sampling_metadata in window_variants:
+            input_batch.temperature_cpu_tensor.fill_(config["temperature"])
+            input_batch.top_p_cpu_tensor.fill_(config.get("top_p", 1.0))
+            input_batch.top_k_cpu_tensor.fill_(config.get("top_k", vocab_size))
+            self.rejection_sampler.impl.rejection_sample_windowed(
+                host_draft_token_ids,
+                num_draft_tokens,
+                window_logits,
+                sampling_metadata,
+                input_batch,
             )
 
     def decode_graph_shapes(self) -> list[tuple[int, int, int | None]]:
