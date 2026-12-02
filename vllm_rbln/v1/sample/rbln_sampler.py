@@ -277,8 +277,7 @@ class RBLNSampler(VLLMSampler):
                 penalty = None
             if log_min_p is None:
                 # In place: a second logits-sized tensor costs more than the
-                # division. Padded rows carry temperature 1.0, see
-                # RBLNInputBatch._make_sampling_metadata_rbln.
+                # division. Padded rows use a neutral temperature of 1.0.
                 logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
                 temperature = torch.ones_like(temperature)
 
