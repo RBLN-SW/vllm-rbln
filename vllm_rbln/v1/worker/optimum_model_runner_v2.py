@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
+from vllm.v1.worker.cpu.pooling_runner import PoolingRunner
 from vllm.v1.worker.cpu.sampler import CPUSampler, SamplerOutput
 from vllm.v1.worker.cpu.standalone_model_runner import (
     ExecuteModelState,
@@ -96,6 +97,8 @@ class RBLNOptimumModelRunnerV2:
         self.device = device
         self.model: torch.nn.Module
         self.sampler: CPUSampler
+        self.is_pooling_model = self.model_config.runner_type == "pooling"
+        self.pooling_runner: PoolingRunner | None = None
         self.execute_model_state: ExecuteModelState | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
@@ -143,13 +146,16 @@ class RBLNOptimumModelRunnerV2:
         )
 
     def get_supported_tasks(self) -> tuple["SupportedTask", ...]:
-        if self.model_config.runner_type != "generate":
-            return ()
-
-        model = self.get_model()
-        if supports_transcription(model) and model.supports_transcription_only:
-            return ()
-        return ("generate",) if is_text_generation_model(model) else ()
+        tasks: list[SupportedTask] = []
+        if self.model_config.runner_type == "generate":
+            model = self.model
+            if not (
+                supports_transcription(model) and model.supports_transcription_only
+            ) and is_text_generation_model(model):
+                tasks.append("generate")
+        if self.is_pooling_model:
+            tasks.extend(PoolingRunner.get_supported_tasks(self.model))
+        return tuple(tasks)
 
     def load_model(self, *, model: torch.nn.Module | None = None) -> None:
         if model is None:
@@ -161,6 +167,10 @@ class RBLNOptimumModelRunnerV2:
                 model = get_optimum_model(vllm_config=self.vllm_config)
 
         self.model = model
+        if self.is_pooling_model:
+            self.pooling_runner = PoolingRunner(model, self.vllm_config)
+            return
+
         compiled_config = getattr(getattr(model, "model", None), "rbln_config", None)
         self.sort_batch_by_length = bool(
             getattr(compiled_config, "requires_batch_sort", False)
@@ -293,10 +303,16 @@ class RBLNOptimumModelRunnerV2:
             if num_reqs == self.max_num_reqs:
                 break
 
+    def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
+        if self.pooling_runner is not None:
+            self.pooling_runner.release_late_interaction_query_cache(query_keys)
+
     def _remove_request(self, req_id: str) -> bool:
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        if self.pooling_runner is not None:
+            self.pooling_runner.remove_request(req_idx)
         sampler = getattr(self, "sampler", None)
         if isinstance(sampler, OptimumNPUSampler):
             sampler.forget_requests((req_id,))
@@ -304,6 +320,8 @@ class RBLNOptimumModelRunnerV2:
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         finished_req_ids = scheduler_output.finished_req_ids
+        if self.pooling_runner is not None:
+            self.pooling_runner.on_requests_finished(finished_req_ids)
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
@@ -314,8 +332,10 @@ class RBLNOptimumModelRunnerV2:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
             sampling_params = new_req_data.sampling_params
-            if new_req_data.pooling_params is not None:
-                raise NotImplementedError("Optimum V2 pooling is not implemented.")
+            if self.pooling_runner is not None and new_req_data.mm_features:
+                raise NotImplementedError(
+                    "Optimum V2 pooling does not support multimodal inputs."
+                )
             if (
                 sampling_params is not None
                 and sampling_params.seed is not None
@@ -354,6 +374,14 @@ class RBLNOptimumModelRunnerV2:
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self.pooling_runner is not None:
+                assert new_req_data.pooling_params is not None
+                self.pooling_runner.add_request(
+                    req_id,
+                    req_index,
+                    new_req_data.pooling_params,
+                    new_req_data.prompt_token_ids,
+                )
             if self.block_tables is not None and new_req_data.block_ids:
                 self.block_tables.append_block_ids(
                     req_index, new_req_data.block_ids, overwrite=True
@@ -592,6 +620,44 @@ class RBLNOptimumModelRunnerV2:
             cache_slot_ids=cache_slot_ids,
         )
 
+    def _prepare_pooling_inputs(
+        self,
+        model_input: ModelInputForRBLN,
+        input_batch: InputBatch,
+    ) -> tuple[ModelInputForRBLN, InputBatch]:
+        # The pooler indexes only the tokens forwarded to the graph.
+        num_tokens = model_input.input_tokens.shape[1]
+        cached_tokens = input_batch.num_tokens - num_tokens
+        if cached_tokens:
+            query_start_loc = input_batch.query_start_loc.clone()
+            query_start_loc[-1] = num_tokens
+            query_start_loc_np = query_start_loc.numpy()
+            input_batch = replace(
+                input_batch,
+                num_tokens=num_tokens,
+                num_tokens_after_padding=num_tokens,
+                num_scheduled_tokens=np.diff(query_start_loc_np),
+                query_start_loc=query_start_loc,
+                query_start_loc_np=query_start_loc_np,
+                logits_indices=get_logits_indices(query_start_loc),
+                input_ids=input_batch.input_ids[cached_tokens:],
+                positions=input_batch.positions[cached_tokens:],
+                is_padding=input_batch.is_padding[cached_tokens:],
+            )
+
+        if hasattr(type(self.model), "build_prefill_forward_inputs"):
+            multimodal_model = cast("RBLNOptimumMultimodalMixin", self.model)
+            if self.model_config.uses_mrope:
+                # Text uses the same absolute position on all three MRoPE axes.
+                positions = model_input.input_positions.to(torch.int64)
+                model_input = replace(
+                    model_input,
+                    mrope_positions=positions.unsqueeze(0).expand(3, -1, -1),
+                )
+            model_input = multimodal_model.build_prefill_forward_inputs(model_input)
+
+        return model_input, input_batch
+
     def _prepare_decode_graph_inputs(
         self,
         scheduler_output: "RBLNSchedulerOutput",
@@ -703,7 +769,7 @@ class RBLNOptimumModelRunnerV2:
             raise NotImplementedError("Optimum V2 does not support dummy runs.")
         if self.execute_model_state is not None:
             raise RuntimeError(
-                "State error: sample_tokens() must be called "
+                "State error: sample_tokens() or pool() must be called "
                 "after execute_model() returns None."
             )
         if intermediate_tensors is not None:
@@ -727,10 +793,21 @@ class RBLNOptimumModelRunnerV2:
                 scheduler_output, input_batch
             )
             cached_tokens = 0
-            if (
-                self.cache_config.enable_prefix_caching
-                and scheduler_output.cached_block_table
-            ):
+            use_prefix_cache = self.cache_config.enable_prefix_caching and bool(
+                scheduler_output.cached_block_table
+            )
+            if use_prefix_cache and self.pooling_runner is not None:
+                # Token-wise pooling and non-LAST methods need every prompt state.
+                req_index = int(input_batch.idx_mapping_np[0])
+                pooling_params = self.pooling_runner.pooling_params[req_index]
+                pooler_config = self.model_config.pooler_config
+                use_prefix_cache = (
+                    pooling_params.task == "embed"
+                    and not pooling_params.skip_reading_prefix_cache
+                    and pooler_config is not None
+                    and pooler_config.seq_pooling_type == "LAST"
+                )
+            if use_prefix_cache:
                 cached_tokens = sum(scheduler_output.cached_length)
                 model = cast("RBLNOptimumPrefixCacheMixin", self.model)
                 try:
@@ -753,6 +830,10 @@ class RBLNOptimumModelRunnerV2:
                     input_tokens=model_input.input_tokens[:, cached_tokens:],
                     input_positions=model_input.input_positions[:, cached_tokens:],
                 )
+            if self.pooling_runner is not None:
+                model_input, input_batch = self._prepare_pooling_inputs(
+                    model_input, input_batch
+                )
         else:
             model_input = self._prepare_decode_graph_inputs(
                 scheduler_output, batch_req_state
@@ -769,6 +850,42 @@ class RBLNOptimumModelRunnerV2:
             ec_connector_output=None,
         )
         return None
+
+    def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
+        # Pooling query offsets can cover only a cache-miss suffix. The sequence
+        # lengths still count the cached prefix and are exact without speculation.
+        self.req_states.num_computed_tokens[input_batch.idx_mapping] = (
+            input_batch.seq_lens_cpu_upper_bound
+        )
+
+    @torch.inference_mode()
+    def pool(self) -> ModelRunnerOutput | None:
+        if self.execute_model_state is None:
+            return None
+
+        input_batch = self.execute_model_state.input_batch
+        hidden_states = self.execute_model_state.hidden_states
+        self.execute_model_state = None
+
+        assert hidden_states is not None
+        assert self.pooling_runner is not None
+        pooler_output, finished_mask = self.pooling_runner.pool(
+            hidden_states, input_batch, self.req_states
+        )
+        outputs = (
+            pooler_output.unbind()
+            if isinstance(pooler_output, torch.Tensor)
+            else pooler_output
+        )
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            pooler_output=[
+                None if output is None or not is_finished else output
+                for output, is_finished in zip(outputs, finished_mask, strict=True)
+            ],
+        )
+        self.postprocess_num_computed_tokens(input_batch)
+        return model_runner_output
 
     def sample(
         self,

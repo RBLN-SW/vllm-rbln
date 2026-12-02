@@ -229,6 +229,8 @@ class RBLNOptimumWorker(WorkerBase):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
+            if self.model_runner.is_pooling_model and output is None:
+                output = self.model_runner.pool()
             if isinstance(output, (ModelRunnerOutput, NoneType)):
                 return output
         return None

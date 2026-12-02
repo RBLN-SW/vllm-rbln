@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, PoolerConfig, set_current_vllm_config
+from vllm.model_executor.layers.pooler.seqwise.methods import LastPool
+from vllm.model_executor.layers.pooler.tokwise.methods import AllPool
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -30,6 +34,7 @@ from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.worker.optimum_cpu_ops import gumbel_sample, post_update
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
 from vllm_rbln.v1.worker.optimum_sampler_v2 import OptimumNPUSampler
+from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
 
 
 @pytest.mark.parametrize(
@@ -75,6 +80,9 @@ def test_npu_sampler_buckets_reuse_logits(
 
 def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunnerV2:
     config.reasoning_config = None
+    config.model_config.runner_type = getattr(
+        config.model_config, "runner_type", "generate"
+    )
     if not hasattr(config, "additional_config"):
         config.additional_config = OptimumRBLNConfig(use_custom_sampler=False)
     config.model_config.use_fp64_gumbel = getattr(
@@ -481,7 +489,12 @@ def test_load_model_reads_batch_sort_from_language_graph():
         ("generate", True, False, ("generate",)),
         ("generate", False, False, ()),
         ("generate", True, True, ()),
-        ("pooling", True, False, ()),
+        (
+            "pooling",
+            True,
+            False,
+            ("classify", "embed", "token_classify", "token_embed"),
+        ),
     ],
 )
 def test_get_model_and_supported_tasks(
@@ -493,6 +506,9 @@ def test_get_model_and_supported_tasks(
             self.compute_logits = Mock() if can_generate else None
             self.supports_transcription = transcription_only
             self.supports_transcription_only = transcription_only
+            self.is_pooling_model = runner_type == "pooling"
+            if self.is_pooling_model:
+                self.pooler = LastPool()
 
         def embed_input_ids(self, input_ids):
             return input_ids
@@ -502,7 +518,11 @@ def test_get_model_and_supported_tasks(
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(
-            max_model_len=64, get_vocab_size=lambda: 64, runner_type=runner_type
+            max_model_len=64,
+            get_vocab_size=lambda: 64,
+            runner_type=runner_type,
+            get_pooling_task=lambda tasks: "embed",
+            pooler_config=PoolerConfig(seq_pooling_type="LAST"),
         ),
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
@@ -513,6 +533,97 @@ def test_get_model_and_supported_tasks(
 
     assert runner.get_model() is model
     assert runner.get_supported_tasks() == expected_tasks
+
+
+@pytest.mark.parametrize(
+    ("task", "cached_tokens", "use_cached_tokens"),
+    [("embed", 0, False), ("embed", 4, True), ("token_embed", 4, False)],
+)
+def test_worker_pools_after_optimum_prefill(task, cached_tokens, use_cached_tokens):
+    class Model(torch.nn.Module):
+        is_pooling_model = True
+
+        def __init__(self, vllm_config):
+            super().__init__()
+            self.pooler = LastPool() if task == "embed" else AllPool()
+            self.copy_cached_kv_blocks = Mock()
+
+        def embed_input_ids(self, input_ids):
+            return input_ids
+
+        def forward(self, model_input, **kwargs):
+            return model_input.input_tokens[0, :, None].float()
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: 64,
+            runner_type="pooling",
+            get_pooling_task=lambda tasks: task,
+            pooler_config=PoolerConfig(seq_pooling_type="LAST"),
+            rswa_window=None,
+        ),
+        cache_config=CacheConfig(
+            block_size=4, enable_prefix_caching=bool(cached_tokens)
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=2,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=False,
+            async_scheduling=False,
+        ),
+        additional_config=OptimumRBLNConfig(attn_block_size=8, use_custom_sampler=True),
+    )
+    runner = make_runner(config)
+    with set_current_vllm_config(config):
+        model = Model(config)
+    runner.load_model(model=model)
+    assert not hasattr(runner, "sampler")
+    worker = SimpleNamespace(
+        model_runner=runner, annotate_profile=lambda _: nullcontext()
+    )
+    tokens = [1, 2, 3, 4, 5, 6]
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="r0",
+            prompt_token_ids=tokens,
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=PoolingParams(task=task),
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=tokens,
+        )
+    ]
+    output.num_scheduled_tokens = {"r0": len(tokens)}
+    output.total_num_scheduled_tokens = len(tokens)
+    output.cache_slot_id_dict = {"r0": 0}
+    if cached_tokens:
+        output.block_table_dict = {"r0": torch.tensor([0, 0], dtype=torch.int16)}
+        output.cached_block_table = [3]
+        output.cached_length = [cached_tokens]
+
+    result = RBLNOptimumWorker.execute_model(worker, output)
+
+    assert result is not None
+    assert result.req_ids == ["r0"]
+    expected = (
+        torch.tensor([6.0])
+        if task == "embed"
+        else torch.tensor(tokens).float()[:, None]
+    )
+    torch.testing.assert_close(result.pooler_output[0], expected)
+    assert runner.execute_model_state is None
+    req_index = runner.req_states.req_id_to_index["r0"]
+    assert runner.req_states.num_computed_tokens_np[req_index] == len(tokens)
+    assert model.copy_cached_kv_blocks.call_count == use_cached_tokens
+    finished = RBLNSchedulerOutput.make_empty()
+    finished.finished_req_ids = {"r0"}
+    RBLNOptimumWorker.execute_model(worker, finished)
+    assert runner.pooling_runner is not None
+    assert not runner.pooling_runner.pooling_params
 
 
 @pytest.mark.parametrize(
@@ -605,6 +716,8 @@ def test_dummy_sampler_run(
             get_vocab_size=lambda: vocab_size,
             dtype=torch.float16,
             runner_type=runner_type,
+            get_pooling_task=lambda tasks: "embed",
+            pooler_config=PoolerConfig(seq_pooling_type="LAST"),
         ),
         cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
@@ -614,7 +727,15 @@ def test_dummy_sampler_run(
     )
     runner = make_runner(config)
     with torch._dynamo.config.patch(recompile_limit=1, accumulated_recompile_limit=1):
-        runner.load_model(model=Mock(model=None, decoder_batch_sizes=(2, 5, 8)))
+        runner.load_model(
+            model=Mock(model=None, decoder_batch_sizes=(2, 5, 8), pooler=LastPool())
+        )
+        if runner.is_pooling_model:
+            assert torch._dynamo.config.recompile_limit == 1
+            assert torch._dynamo.config.accumulated_recompile_limit == 1
+            runner.dummy_sampler_run()
+            assert not hasattr(runner, "sampler")
+            return
         assert torch._dynamo.config.recompile_limit == (12 if use_custom_sampler else 1)
         assert torch._dynamo.config.accumulated_recompile_limit == (
             12 if use_custom_sampler else 1
