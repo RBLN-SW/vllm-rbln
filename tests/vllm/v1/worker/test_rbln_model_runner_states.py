@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput, SamplerOutput
 from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
 
@@ -1265,6 +1266,72 @@ class TestDecodeWindowLogits:
         else:
             assert path == "windowed"
             assert sampled_logits is logits
+
+    def test_a_grammar_masks_the_rows_the_sampler_reads(
+        self, make_model_runner, monkeypatch
+    ):
+        # "b" verifies one draft and "a" three, so a's rows sit past b's whole
+        # window in the model's logits, while the bitmask counts packed rows.
+        runner = TestAsyncSpecDecodePosition._past_the_prompt(
+            make_model_runner, monkeypatch, "b", "a"
+        )
+        first_decode = schedule_cached(
+            req_ids=["b", "a"],
+            num_computed_tokens=[3, 3],
+            num_output_tokens=[1, 1],
+            num_scheduled_tokens={"b": 4, "a": 4},
+            spec_decode_tokens={"b": [-1, -1, -1], "a": [-1, -1, -1]},
+        )
+        _next_step(runner, first_decode)
+        _sample_step(
+            runner,
+            monkeypatch,
+            first_decode,
+            {"b": [71, 72, 73, 74], "a": [61, 62]},
+            {"b": [41, 42, 43], "a": [31, 32, 33]},
+        )
+        scheduler_output = schedule_cached(
+            req_ids=["b", "a"],
+            num_computed_tokens=[7, 7],
+            num_output_tokens=[5, 5],
+            num_scheduled_tokens={"b": 2, "a": 4},
+            spec_decode_tokens={"b": [-1], "a": [-1, -1, -1]},
+        )
+        scheduler_output.has_structured_output_requests = True
+        monkeypatch.setattr(
+            mr,
+            "get_pp_group",
+            lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        )
+        monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: False)
+        window = NUM_SPEC_TOKENS + 1
+        monkeypatch.setattr(
+            runner,
+            "model_executable",
+            lambda **kw: (torch.zeros(4, window, 4), torch.zeros(4 * window, 8), None),
+            raising=False,
+        )
+        runner.execute_model(scheduler_output)
+        assert runner.input_batch.req_ids == ["b", "a"]
+
+        seen: dict = {}
+
+        def sample(logits, md):
+            seen.update(logits=logits, md=md)
+            return SamplerOutput(
+                sampled_token_ids=torch.zeros((2, window), dtype=torch.int32),
+                logprobs_tensors=None,
+            )
+
+        monkeypatch.setattr(runner, "_sample", sample)
+        # Only token 0 is allowed in a's rows.
+        bitmask = np.ones((window, 1), dtype=np.int32)
+        runner.sample_tokens(GrammarOutput(["a"], bitmask))
+
+        md = seen["md"]
+        rows = torch.cat([md.target_logits_indices[1:], md.bonus_logits_indices[1:2]])
+        assert len(rows) == window
+        assert torch.isinf(seen["logits"][rows, 1:]).all()
 
 
 class _RunnerBehindTheScheduler(RunnerModel):

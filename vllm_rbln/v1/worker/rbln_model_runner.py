@@ -2458,6 +2458,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 elif (
                     spec_decode_metadata is not None
                     and self.input_batch.sampling_metadata.max_num_logprobs is None
+                    # The grammar bitmask is laid out by packed rows.
+                    and not scheduler_output.has_structured_output_requests
                 ):
                     # The rejection sampler gathers its rows itself, so its indices
                     # take this step's and the whole-logits gather is skipped.
