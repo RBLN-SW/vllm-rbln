@@ -40,6 +40,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 import vllm_rbln.platform as platform
+from tests.vllm.utils import LAYERS_PINNABLE_ENV
 from tests.vllm.vllm_config import local_model_path
 from vllm_rbln.config import OptimumRBLNConfig, RBLNConfig
 from vllm_rbln.platform import (
@@ -1936,6 +1937,28 @@ class TestModelImpl:
         assert RblnPlatform.device_type == "rbln"
         assert os.environ[platform.envs.RESOLVED_MODEL_IMPL_ENV] == "vllm"
 
+    def test_legacy_device_tensor_off_requires_unsetting_it(
+        self, on_the_other_path, monkeypatch
+    ):
+        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
+
+        with pytest.raises(
+            ValueError, match="host-tensor.*Unset VLLM_RBLN_USE_DEVICE_TENSOR"
+        ):
+            _build(model_impl="vllm")
+
+    def test_legacy_device_tensor_on_warns_under_strict_validation(
+        self, on_the_other_path, monkeypatch, caplog
+    ):
+        monkeypatch.delenv(LAYERS_PINNABLE_ENV, raising=False)
+        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "1")
+        monkeypatch.setattr(platform.logger, "propagate", True)
+
+        config = _build(model_impl="vllm", fail_on_environ_validation=True)
+
+        assert isinstance(config.additional_config, RBLNConfig)
+        assert "VLLM_RBLN_USE_DEVICE_TENSOR is deprecated" in caplog.text
+
     def test_auto_reads_the_model_off_the_engine_args(self, monkeypatch):
         """The wrapper is the only place `auto` can be handed a model to read.
 
@@ -1945,10 +1968,12 @@ class TestModelImpl:
         """
         monkeypatch.setattr(platform.envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
+        monkeypatch.delenv(LAYERS_PINNABLE_ENV, raising=False)
+        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
         monkeypatch.setenv(platform.envs.RESOLVED_MODEL_IMPL_ENV, _UNTOUCHED)
         platform._apply_model_impl("vllm")
 
-        config = _build(max_num_batched_tokens=None)
+        config = _build(max_num_batched_tokens=None, fail_on_environ_validation=True)
 
         assert isinstance(config.additional_config, OptimumRBLNConfig)
         assert RblnPlatform.device_type == "cpu"

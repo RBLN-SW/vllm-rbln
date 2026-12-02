@@ -272,6 +272,19 @@ class RblnPlatform(Platform):
             model_impl = resolve_model_impl(
                 self.additional_config, self.model_impl, engine_args=self
             )
+            if (
+                model_impl == "vllm"
+                and (legacy := envs.VLLM_RBLN_USE_DEVICE_TENSOR) is not None
+            ):
+                if legacy.lower() not in ("true", "1"):
+                    raise ValueError(
+                        "The vllm model path no longer supports host-tensor execution. "
+                        "Unset VLLM_RBLN_USE_DEVICE_TENSOR to run with device tensors."
+                    )
+                logger.warning_once(
+                    "VLLM_RBLN_USE_DEVICE_TENSOR is deprecated. Unset it: "
+                    "the vllm model path always uses device tensors."
+                )
             # Upstream reads this field too, and there `transformers` means its
             # own Transformers backend, which refuses several of the models
             # optimum-rbln supports. Hand the default back so that resolution is

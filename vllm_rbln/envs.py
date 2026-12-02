@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     # ====================================================================
     # Read only when VLLM_RBLN_USE_VLLM_MODEL=True
     # ====================================================================
+    VLLM_RBLN_USE_DEVICE_TENSOR: str | None = None
     # --- COMPILE / RUNTIME ---
     VLLM_RBLN_COMPILE_STRICT_MODE: bool = True
     VLLM_RBLN_COMPILE_ONLY: bool = False
@@ -220,6 +221,10 @@ environment_variables = {
     # Read only when VLLM_RBLN_USE_VLLM_MODEL=True
     # ====================================================================
     # --- COMPILE / RUNTIME ---
+    # Recognized during migration from the removed host-tensor path.
+    "VLLM_RBLN_USE_DEVICE_TENSOR": lambda: os.environ.get(
+        "VLLM_RBLN_USE_DEVICE_TENSOR"
+    ),
     # If true, will compile models using strict mode.
     "VLLM_RBLN_COMPILE_STRICT_MODE": (
         lambda: (
@@ -365,6 +370,7 @@ RBLN_COMPILE_ENV = frozenset(
 
 RBLN_NON_COMPILE_ENV = frozenset(
     {
+        "VLLM_RBLN_USE_DEVICE_TENSOR",
         "VLLM_RBLN_DISABLE_WORKER_FAIL_FAST",
         # sampler graphs compile with use_cache=False, never enter the bundle
         "VLLM_RBLN_SAMPLER",
