@@ -18,13 +18,13 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import torch
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBatch, InputBuffers
-from vllm.v1.worker.cpu.sampler import SamplerOutput
+from vllm.v1.worker.cpu.sampler import CPUSampler, SamplerOutput
 from vllm.v1.worker.cpu.standalone_model_runner import (
     ExecuteModelState,
     sort_batch_req_ids,
@@ -46,14 +46,20 @@ from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
 )
-from vllm_rbln.v1.worker.optimum_sampler_v2 import OptimumCPUSampler
+from vllm_rbln.v1.worker.optimum_sampler_v2 import (
+    OptimumCPUSampler,
+    OptimumRBLNSampler,
+    RBLNSamplerBuckets,
+)
 
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import GrammarOutput
 
+    from vllm_rbln.config import OptimumRBLNConfig
     from vllm_rbln.model_executor.models.optimum.model_base import (
         RBLNOptimumDecoderMixin,
+        RBLNOptimumMultimodalMixin,
         RBLNOptimumPrefixCacheMixin,
     )
     from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
@@ -70,6 +76,7 @@ class RBLNOptimumModelRunnerV2:
 
         self.device = device
         self.model: torch.nn.Module
+        self.sampler: CPUSampler
         self.execute_model_state: ExecuteModelState | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
@@ -85,14 +92,6 @@ class RBLNOptimumModelRunnerV2:
             max_num_batched_tokens=self.max_num_tokens,
             vocab_size=self.vocab_size,
             device=self.device,
-        )
-        self.sampler = OptimumCPUSampler(
-            vllm_config=vllm_config,
-            max_num_reqs=self.max_num_reqs,
-            vocab_size=self.vocab_size,
-            device=self.device,
-            req_states=self.req_states,
-            use_fp64_gumbel=self.model_config.use_fp64_gumbel,
         )
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -124,6 +123,52 @@ class RBLNOptimumModelRunnerV2:
             self.max_num_reqs, dtype=torch.int16, device=device
         )
 
+    def load_model(self, *, model: torch.nn.Module | None = None) -> None:
+        if model is None:
+            from vllm_rbln.model_executor.model_loader.rbln_model_loader import (
+                get_optimum_model,
+            )
+
+            with set_current_vllm_config(self.vllm_config, check_compile=False):
+                model = get_optimum_model(vllm_config=self.vllm_config)
+
+        self.model = model
+        compiled_config = getattr(getattr(model, "model", None), "rbln_config", None)
+        self.sort_batch_by_length = bool(
+            getattr(compiled_config, "requires_batch_sort", False)
+        )
+        if not self.sort_batch_by_length and hasattr(
+            type(model), "build_prefill_forward_inputs"
+        ):
+            # Optimum multimodal wrappers expose a separate language graph.
+            language_model = cast(
+                "RBLNOptimumMultimodalMixin", model
+            ).get_language_model()
+            self.sort_batch_by_length = bool(
+                getattr(language_model.rbln_config, "requires_batch_sort", False)
+            )
+
+        rbln_config: OptimumRBLNConfig = self.vllm_config.additional_config
+        sampler_cls = (
+            OptimumRBLNSampler if rbln_config.use_custom_sampler else OptimumCPUSampler
+        )
+        self.sampler = sampler_cls(
+            vllm_config=self.vllm_config,
+            max_num_reqs=self.max_num_reqs,
+            vocab_size=self.vocab_size,
+            device=self.device,
+            req_states=self.req_states,
+            use_fp64_gumbel=self.model_config.use_fp64_gumbel,
+        )
+        if isinstance(self.sampler, OptimumRBLNSampler):
+            self.sampler.buckets = RBLNSamplerBuckets(
+                max_num_seqs=self.max_num_reqs,
+                vocab_size=self.vocab_size,
+                dtype=self.model_config.dtype,
+                device=self.device,
+                decoder_batch_sizes=getattr(model, "decoder_batch_sizes", None),
+            )
+
     def _remove_request(self, req_id: str) -> bool:
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:  # noqa: SIM103
@@ -144,6 +189,15 @@ class RBLNOptimumModelRunnerV2:
             sampling_params = new_req_data.sampling_params
             if new_req_data.pooling_params is not None:
                 raise NotImplementedError("Optimum V2 pooling is not implemented.")
+            if (
+                sampling_params is not None
+                and sampling_params.seed is not None
+                and sampling_params.temperature != 0.0
+                and isinstance(self.sampler, OptimumRBLNSampler)
+            ):
+                raise NotImplementedError(
+                    "RBLN sampling does not support per-request seeds."
+                )
             if sampling_params is not None and (
                 sampling_params.min_p != 0.0
                 or sampling_params.presence_penalty != 0.0

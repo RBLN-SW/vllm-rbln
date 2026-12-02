@@ -88,7 +88,7 @@ from vllm_rbln.model_executor.models.optimum.model_base import (
     RBLNOptimumPrefixCacheMixin,
 )
 from vllm_rbln.platform.optimum_impl import patch_upstream
-from vllm_rbln.utils.optimum.bucket import select_bucket_size
+from vllm_rbln.utils.optimum.bucket import get_sampler_bucket_sizes, select_bucket_size
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.metrics.performance import (
     PerformanceContext,
@@ -1491,31 +1491,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         # self.transfer_event.synchronize()
         return pinned.tolist()
 
-    @staticmethod
-    def get_bucket_sizes(max_num_seqs: int) -> list[int]:
-        """
-        Get bucket sizes for RBLN sampler.
-        NOTE:
-        We don't pad the logits when num_reqs is 1
-        to reduce the overhead of padding and unpadding.
-        But bucket_sizes must contain 1 to warm up the sampler.
-
-        NOTE:
-        When the number of scheduled requests is only one,
-        the input_batch is not refreshed.
-        But if selected bucket_size is greater than 1, there is an misalignment
-        between the logits and the sampling metadata.
-        """
-        bucket_sizes = [i for i in [1, 2, 4] if i <= max_num_seqs]
-        if max_num_seqs >= 8:
-            # Step size 8 for small batch sizes, up to 256(not included)
-            bucket_sizes += list(range(8, min(max_num_seqs + 1, 256), 8))
-        if max_num_seqs >= 256:
-            # Step size 16 for larger batch sizes
-            bucket_sizes += list(range(256, max_num_seqs + 1, 16))
-        if max_num_seqs not in bucket_sizes:
-            bucket_sizes.append(max_num_seqs)
-        return bucket_sizes
+    get_bucket_sizes = staticmethod(get_sampler_bucket_sizes)
 
     def prepare_rbln_sampler(self):
         # Set bucket sizes and pooled tensors for RBLN sampler

@@ -26,8 +26,7 @@ from vllm.v1.sample.ops.logprobs import batched_count_greater_than
 from vllm.v1.sample.sampler import Sampler as VLLMSampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-import vllm_rbln.envs as envs
-from vllm_rbln.compilation import compile, create_compile_context
+from vllm_rbln.compilation import create_compile_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.platform import use_device_tensor
 from vllm_rbln.v1.sample.ops.fused_penalty import (
@@ -40,29 +39,13 @@ from vllm_rbln.v1.sample.ops.fused_penalty import (
 )
 from vllm_rbln.v1.sample.ops.min_p import apply_min_p, graph_log_min_p
 from vllm_rbln.v1.sample.ops.top_k_top_p import build_op_top_k_top_p
+from vllm_rbln.v1.sampler_graphs import (
+    compile_sampler,
+    rbln_greedy_sample,
+    rbln_top_k_top_p_sample,
+)
 
 logger = init_logger(__name__)
-
-
-def rbln_top_k_top_p_sample(
-    logits: torch.Tensor,
-    temperature: torch.Tensor,
-    k: torch.Tensor | None,
-    p: torch.Tensor | None,
-) -> torch.Tensor:
-    """
-    Implementation of RBLN top-k top-p sampling with temperature scaling.
-    To avoid self parameter issues when torch.compile is used,
-    we define this as a static method.
-    """
-    # Apply temperature.
-    logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
-
-    # Apply top-k top-p sampling using RBLN custom op.
-    # It requires softmax prior to calling the op.
-    probs = torch.nn.functional.softmax(logits, dim=-1)
-    sampled = torch.ops.rbln.top_k_top_p(probs, k, p)
-    return sampled
 
 
 def rbln_min_p_sample(
@@ -77,16 +60,6 @@ def rbln_min_p_sample(
     logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
     probs = torch.nn.functional.softmax(apply_min_p(logits, log_min_p), dim=-1)
     return torch.ops.rbln.top_k_top_p(probs, k, p)
-
-
-def rbln_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
-    """Implementation of RBLN greedy sampling.
-
-    To avoid self parameter issues when torch.compile is used,
-    we define this as a static method.
-    """
-    # NOTE(RBLN): argmax op is registered in the compiler
-    return torch.ops.rbln.argmax(logits)
 
 
 FusedGraphKind = Literal["penalize", "greedy", "top_k_top_p"]
@@ -114,37 +87,6 @@ def _fused_graph_fn(
     # Dynamo caps compiled entries per code object, so each key gets its own.
     code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{row_vocab}_k{k}")
     return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
-
-
-def compile_sampler(
-    op: Callable[..., torch.Tensor],
-    compile_context: rebel.CompileContext | None,
-) -> Callable[..., torch.Tensor]:
-    compile_context = (
-        compile_context
-        or create_compile_context(
-            use_global_ctx=True,
-        )
-        if not use_device_tensor()
-        else None
-    )
-    return compile(
-        op,
-        dynamic=False,
-        fullgraph=True,
-        compile_context=compile_context,
-        num_devices=1 if use_device_tensor() else None,
-        model_trace_method="export" if use_device_tensor() else "",
-        mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
-        use_global_ctx=True if not use_device_tensor() else None,
-        global_device_id=0 if not use_device_tensor() else None,
-        # FIXME: Currently, sampler ops do not support caching.
-        # Reusing seed buffer is not supported when the compiled sampler is loaded.
-        use_cache=False,
-        # Batch-owned and step-made inference tensors differ in dispatch keys,
-        # which Dynamo's guards would recompile on.
-        use_direct_dispatch=True,
-    )
 
 
 class RBLNTopKTopPSampler(nn.Module):
