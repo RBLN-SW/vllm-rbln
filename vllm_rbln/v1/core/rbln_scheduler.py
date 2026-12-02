@@ -115,6 +115,16 @@ class RBLNSchedulerOutput(SchedulerOutput):
     kv_cache_copy_ops: list[KVCacheCopyOp] = field(default_factory=list)
 
 
+class _EveryRequest:
+    """Stands in for prev_step_scheduled_req_ids: every request id is in it."""
+
+    def __contains__(self, req_id: object) -> bool:
+        return True
+
+
+_EVERY_REQUEST = _EveryRequest()
+
+
 class RBLNScheduler(Scheduler):
     encoder_cache_manager: EncoderCacheManager
 
@@ -1355,13 +1365,23 @@ class RBLNScheduler(Scheduler):
         spec_decode_tokens: dict[str, list[int]],
         req_to_new_blocks: dict[str, KVCacheBlocks],
     ) -> CachedRequestData:
-        data = super()._make_cached_request_data(
-            running_reqs,
-            resumed_reqs,
-            num_scheduled_tokens,
-            spec_decode_tokens,
-            req_to_new_blocks,
-        )
+        # NOTE(RBLN): the RBLN model runner never reads
+        # CachedRequestData.all_token_ids, but upstream copies the whole token
+        # list of every request outside prev_step_scheduled_req_ids -- after a
+        # prefill-only step, that is every decode request. Make upstream see
+        # every request as scheduled last step so it skips the copies.
+        prev_step_scheduled_req_ids = self.prev_step_scheduled_req_ids
+        self.prev_step_scheduled_req_ids = _EVERY_REQUEST
+        try:
+            data = super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        finally:
+            self.prev_step_scheduled_req_ids = prev_step_scheduled_req_ids
         # NOTE(RBLN): multi-accept token propagation to the non-last PP rank
         # (sync scheduling). After a verify accepts k drafts, that rank's write
         # cursor lags num_computed by up to num_spec, so the base's base-length
@@ -1383,12 +1403,7 @@ class RBLNScheduler(Scheduler):
                 lo = max(0, req.num_computed_tokens - self.num_spec_tokens)
                 hi = req.num_computed_tokens + base
                 data.new_token_ids[idx] = req.all_token_ids[lo:hi]
-        # NOTE(RBLN): the RBLN model runner never reads
-        # CachedRequestData.all_token_ids. After a prefill-only step every decode
-        # request is outside prev_step_scheduled_req_ids, so upstream ships a full
-        # token copy for each of them, and under the mp executor the worker
-        # unpickles it on the critical path before the next decode.
-        data.all_token_ids.clear()
+        assert not data.all_token_ids
         return data
 
     def _free_request(
