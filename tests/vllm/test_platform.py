@@ -2381,3 +2381,30 @@ class TestModelImpl:
         )
         assert out.returncode == 0, out.stderr[-2000:]
         assert out.stdout.strip().endswith("None"), out.stdout
+
+
+def test_the_config_hooks_import_without_rebel():
+    """A process without rebel-compiler, such as a simulator that runs vLLM on its CPU
+    platform with no platform plugin and no torch backend autoload, imports the platform
+    and its vllm model path hooks. Blocking ``rebel`` in ``sys.modules`` makes every
+    ``import rebel`` fail, as an install without it does."""
+    probe = (
+        "import sys;"
+        "sys.modules['rebel'] = None;"
+        "from vllm_rbln.platform import vllm_impl;"
+        "print(callable(vllm_impl._wire))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "VLLM_PLUGINS": "",
+            "VLLM_TARGET_DEVICE": "cpu",
+        },
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().endswith("True"), out.stdout
