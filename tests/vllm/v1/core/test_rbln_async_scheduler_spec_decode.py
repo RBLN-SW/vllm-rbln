@@ -82,8 +82,8 @@ def _simulate_both(
 
 
 def test_the_shipped_scheduler_schedules_drafts():
-    # One request, one decode step: the step after the prefill has to carry
-    # SIM_NUM_SPEC drafts.
+    # One request: the step after the prefill carries no drafts, as the drafter
+    # skips a prefill step, and the step after that SIM_NUM_SPEC.
     _simulate(
         [Arrival(0, "a", random_prompt(0, 20), max_tokens=12)],
         accept_all,
