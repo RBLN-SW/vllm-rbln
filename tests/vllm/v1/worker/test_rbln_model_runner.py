@@ -1090,10 +1090,17 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
         ),
         max_num_reqs=8,
         input_batch=SimpleNamespace(
-            top_p=torch.ones(8), top_k=torch.ones(8, dtype=torch.int32)
+            top_p=torch.ones(8),
+            top_k=torch.ones(8, dtype=torch.int32),
+            temperature_cpu_tensor=torch.ones(8),
+            top_p_cpu_tensor=torch.ones(8),
+            top_k_cpu_tensor=torch.ones(8, dtype=torch.int32),
         ),
         rejection_sampler=SimpleNamespace(
-            impl=SimpleNamespace(rejection_sample=rejection_sample),
+            impl=SimpleNamespace(
+                rejection_sample=rejection_sample,
+                rejection_sample_windowed=MagicMock(),
+            ),
             synthetic_mode=False,
             synthetic_conditional_rates=None,
             penalty_state=None,
@@ -1142,6 +1149,56 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
             (True, False, False, False, False, False),  # random, top_k+top_p, cat
         ]
     )
+
+
+@pytest.mark.parametrize("step", ["greedy", "random"])
+def test_rejection_sampler_warmup_compiles_the_window_graph_a_step_uses(
+    monkeypatch, step
+):
+    """A step whose logits arrive in decode windows runs one graph; the warm-up
+    must have compiled that variant, or the first such step compiles it."""
+    from tests.vllm.v1.sample import test_rbln_rejection_sampler as t
+
+    sampler, graph, args, batch, _ = t.window_step(
+        monkeypatch, False, getattr(t, f"{step}_window_step")
+    )
+    monkeypatch.setattr(sampler.impl, "rejection_sample", MagicMock())
+    num_reqs = len(args[0].num_draft_tokens)
+    max_num_reqs = 8
+    runner = _make_runner_stub(
+        rbln_config=RBLNConfig(use_custom_sampler=True),
+        speculative_config=object(),
+        num_spec_tokens=t.NUM_SPEC_TOKENS,
+        is_pooling_model=False,
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: t.VOCAB_SIZE, head_dtype=args[2].dtype
+        ),
+        device=t.DEVICE,
+        bucketing_manager=SimpleNamespace(max_batch_size=num_reqs),
+        input_batch=SimpleNamespace(
+            num_reqs=0,
+            top_p=torch.ones(max_num_reqs),
+            top_k=torch.ones(max_num_reqs, dtype=torch.int32),
+            temperature_cpu_tensor=torch.empty(max_num_reqs),
+            top_p_cpu_tensor=torch.empty(max_num_reqs),
+            top_k_cpu_tensor=torch.empty(max_num_reqs, dtype=torch.int32),
+        ),
+        rejection_sampler=sampler,
+    )
+
+    runner._warmup_sampler_decode_batches()
+    warmed = len(graph.call_args_list)
+    sampler(*args, input_batch=batch)
+
+    def signature(call):
+        return tuple(
+            None if a is None else (tuple(a.shape), a.dtype) for a in call.args
+        )
+
+    assert len(graph.call_args_list) == warmed + 1
+    assert signature(graph.call_args_list[-1]) in {
+        signature(call) for call in graph.call_args_list[:warmed]
+    }
 
 
 class TestPredicates:
