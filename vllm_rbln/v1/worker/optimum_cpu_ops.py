@@ -64,11 +64,15 @@ def get_logits_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
 def apply_logit_bias(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
+    positions: np.ndarray,
     num_allowed_token_ids: np.ndarray,
     allowed_token_ids: torch.Tensor,
     num_logit_bias: np.ndarray,
     logit_bias_token_ids: torch.Tensor,
     logit_bias: torch.Tensor,
+    min_lens: np.ndarray,
+    num_stop_token_ids: np.ndarray,
+    stop_token_ids: torch.Tensor,
 ) -> None:
     for row, req_idx in enumerate(expanded_idx_mapping.tolist()):
         if req_idx >= 0:
@@ -81,6 +85,9 @@ def apply_logit_bias(
             count = num_logit_bias[req_idx]
             token_ids = logit_bias_token_ids[req_idx, :count].long()
             logits[row, token_ids] += logit_bias[req_idx, :count]
+            num_stop = num_stop_token_ids[req_idx]
+            if num_stop and positions[row] + 1 < min_lens[req_idx]:
+                logits[row, stop_token_ids[req_idx, :num_stop].long()] = -torch.inf
 
 
 def _murmur3_mix(hash_value: np.ndarray, key: np.ndarray) -> np.ndarray:

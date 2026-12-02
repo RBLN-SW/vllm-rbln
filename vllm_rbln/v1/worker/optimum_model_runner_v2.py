@@ -366,21 +366,21 @@ class RBLNOptimumModelRunnerV2:
                     "RBLN sampling does not support per-request seeds."
                 )
             if sampling_params is not None and (
-                sampling_params.min_tokens != 0
-                or (
-                    sampling_params.logprobs is not None and not self.is_encoder_decoder
-                )
-                or sampling_params.prompt_logprobs is not None
-                or sampling_params.logprob_token_ids
-                or sampling_params.prompt_logprob_token_ids
-                or sampling_params.bad_words
-                or sampling_params.structured_outputs is not None
+                sampling_params.structured_outputs is not None
                 or sampling_params.thinking_token_budget is not None
                 or sampling_params.trace_decode_token_ids
                 or sampling_params.watermarking
             ):
                 raise NotImplementedError(
                     "Optimum V2 does not support this sampling configuration."
+                )
+            if sampling_params is not None and (
+                sampling_params.prompt_logprobs is not None
+                or sampling_params.prompt_logprob_token_ids is not None
+            ):
+                raise NotImplementedError(
+                    "Optimum V2 does not support prompt_logprobs or "
+                    "prompt_logprob_token_ids."
                 )
 
             # A reused request ID needs a fresh state for the new prefill tokens.

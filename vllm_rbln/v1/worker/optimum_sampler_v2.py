@@ -19,9 +19,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from vllm.config import VllmConfig
-from vllm.config.model import LogprobsMode
+from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.worker.cpu.logits_processors import (
+    CPUBadWords,
     CPULogitBiasState,
     CPUPenalties,
     LogitsContext,
@@ -59,11 +60,15 @@ class _LogitBiasState(CPULogitBiasState):
         apply_logit_bias(
             logits,
             ctx.expanded_idx_mapping,
+            ctx.pos.numpy(),
             self.num_allowed_token_ids_np,
             self.allowed_token_ids,
             self.num_logit_bias_np,
             self.logit_bias_token_ids,
             self.logit_bias,
+            self.min_lens_np,
+            self.num_stop_token_ids_np,
+            self.stop_token_ids,
         )
         return logits
 
@@ -155,6 +160,9 @@ class OptimumNPUSampler(_SamplerBase):
             rbln_top_k_top_p_sample, None
         )
         self._fused_sampler: _FusedSampler | None = None
+        self._bad_words_state = next(
+            proc for proc in self.logits_processors if isinstance(proc, CPUBadWords)
+        )
         rbln_config: OptimumRBLNConfig = vllm_config.additional_config
         if (
             rbln_config.use_fused_sampling
@@ -213,10 +221,37 @@ class OptimumNPUSampler(_SamplerBase):
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+            processed_logits = self.apply_sampling_params(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                skip_top_k_top_p=True,
+            )
+            top_k, top_p, _ = self.sampling_states.get_top_k_top_p(
+                expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+            )
+            processed_logits = apply_top_k_top_p_pytorch(
+                processed_logits, top_k, top_p, allow_cpu_sync=True
+            ).to(dtype=self._logits_dtype)
+            return self._sample_random(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                top_k=None,
+                top_p=None,
+                has_topp_only_rows=False,
+                use_fused_sampler=False,
+            )
+
         penalty = None
-        if self._fused_sampler is not None and not np.any(
-            self._logit_bias_state.num_allowed_token_ids_np[idx_mapping_np]
-        ):
+        if self._fused_sampler is not None:
             penalty = self._fused_sampler.plan_penalties(
                 logits.shape,
                 idx_mapping_np,
@@ -224,6 +259,8 @@ class OptimumNPUSampler(_SamplerBase):
                 self.penalties_state,
                 self._logit_bias_state,
                 self._bucket_sizes,
+                seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+                bad_words_state=self._bad_words_state,
             )
         if penalty is None:
             return super().sample(
@@ -426,6 +463,8 @@ class _FusedSampler:
         penalties: CPUPenalties,
         bias_state: CPULogitBiasState,
         bucket_sizes: tuple[int, ...],
+        seq_lens_upper_bound_np: np.ndarray,
+        bad_words_state: CPUBadWords,
     ) -> FusedPenaltyPlan | None:
         rep = penalties.repetition_penalty.numpy()[idx_mapping_np]
         freq = penalties.frequency_penalty.numpy()[idx_mapping_np]
@@ -434,12 +473,23 @@ class _FusedSampler:
         if not np.any((rep != 1.0) | (freq != 0.0) | (pres != 0.0) | (bias_counts > 0)):
             return None
 
+        if np.any(bias_state.num_allowed_token_ids_np[idx_mapping_np]):
+            return None
+
+        has_stop_tokens = bias_state.num_stop_token_ids_np[idx_mapping_np] > 0
+        below_min_len = seq_lens_upper_bound_np < bias_state.min_lens_np[idx_mapping_np]
+        if np.any(has_stop_tokens & below_min_len):
+            return None
+
+        req_indices = idx_mapping_np.tolist()
+        if any(bad_words_state.bad_words[idx] for idx in req_indices):
+            return None
+
         token_ids = req_states.all_token_ids.numpy()
         prompt_lens = req_states.prompt_len_np
         total_lens = req_states.total_len.numpy()
         bias_ids = bias_state.logit_bias_token_ids.numpy()
         bias_values = bias_state.logit_bias.numpy()
-        req_indices = idx_mapping_np.tolist()
         biases = {
             row: dict(
                 zip(

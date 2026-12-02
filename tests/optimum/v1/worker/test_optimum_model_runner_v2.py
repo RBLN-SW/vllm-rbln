@@ -347,18 +347,23 @@ def test_min_p_filters_only_requests_that_enable_it(
 
 
 @pytest.mark.parametrize(
-    ("custom", "fused", "vocab_size", "temperature", "min_p", "graphs"),
+    ("custom", "fused", "vocab_size", "temperature", "min_p", "constraint", "graphs"),
     [
-        (False, False, 8, 0.0, 0.0, []),
-        (True, False, 8192, 0.0, 0.0, ["rbln_greedy_sample"]),
-        (True, True, 8193, 0.0, 0.0, ["rbln_greedy_sample"]),
-        (True, True, 8192, 0.0, 0.0, ["fused_greedy"]),
-        (True, True, 8192, 0.5, 0.0, ["fused_top_k_top_p"]),
-        (True, True, 8192, 0.5, 0.7, ["fused_penalize", "rbln_min_p_sample"]),
+        (False, False, 8, 0.0, 0.0, None, []),
+        (True, False, 8192, 0.0, 0.0, None, ["rbln_greedy_sample"]),
+        (True, True, 8193, 0.0, 0.0, None, ["rbln_greedy_sample"]),
+        (True, True, 8192, 0.0, 0.0, None, ["fused_greedy"]),
+        (True, True, 8192, 0.5, 0.0, None, ["fused_top_k_top_p"]),
+        (True, True, 8192, 0.5, 0.7, None, ["fused_penalize", "rbln_min_p_sample"]),
+        (False, False, 8, 0.0, 0.0, "min_tokens", []),
+        (True, True, 8192, 0.0, 0.0, "min_tokens", ["rbln_greedy_sample"]),
+        (True, True, 8192, 0.0, 0.0, "min_tokens_reached", ["fused_greedy"]),
+        (False, False, 8, 0.0, 0.0, "bad_words", []),
+        (True, True, 8192, 0.0, 0.0, "bad_words", ["rbln_greedy_sample"]),
     ],
 )
 def test_sampler_applies_bias_and_penalties_before_sampling(
-    monkeypatch, custom, fused, vocab_size, temperature, min_p, graphs
+    monkeypatch, custom, fused, vocab_size, temperature, min_p, constraint, graphs
 ):
     calls = []
 
@@ -391,6 +396,7 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
     )
     runner = make_runner(config)
     runner.load_model(model=torch.nn.Module())
+    min_tokens = {"min_tokens": 4, "min_tokens_reached": 3}.get(constraint, 0)
     output = RBLNSchedulerOutput.make_empty()
     output.scheduled_new_reqs = [
         NewRequestData(
@@ -410,6 +416,12 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
                 SamplingParams(
                     temperature=temperature,
                     min_p=min_p,
+                    min_tokens=min_tokens,
+                    stop_token_ids=[1] if min_tokens else None,
+                    bad_words=["test"] if constraint == "bad_words" else None,
+                    _bad_words_token_ids=[[3, 1]]
+                    if constraint == "bad_words"
+                    else None,
                     repetition_penalty=2.0,
                     frequency_penalty=0.75,
                     presence_penalty=0.25,
@@ -431,10 +443,17 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
 
     sampler_output, num_sampled, num_rejected = runner.sample(logits, input_batch, None)
 
-    assert sampler_output.sampled_token_ids[:, 0].tolist() == [1, 3, 3]
+    masks_token = constraint in ("min_tokens", "bad_words")
+    assert sampler_output.sampled_token_ids[:, 0].tolist() == [
+        4 if masks_token else 1,
+        3,
+        3,
+    ]
     assert [name.split("_4x", 1)[0] for name in calls] == graphs
     expected_logits = logits[:, 0].clone()
     expected_logits[0, :5] = torch.tensor([0.0, 3.0, -4.0, 0.75, 2.5])
+    if masks_token:
+        expected_logits[0, 1] = -torch.inf
     if temperature:
         expected_logits[0] /= temperature
         if min_p:
@@ -472,6 +491,95 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
         sampler_output, _, _ = runner.sample(logits, input_batch, None)
         # Token 1 now pays output penalties, leaving token 4 as the best candidate.
         assert sampler_output.sampled_token_ids[:, 0].tolist() == [4, 3, 3]
+
+
+@pytest.mark.parametrize(
+    ("use_custom_sampler", "logprobs_mode"),
+    [
+        (False, "raw_logprobs"),
+        (True, "raw_logits"),
+        (True, "processed_logprobs"),
+        (True, "processed_logits"),
+    ],
+)
+def test_runner_scores_output_tokens(monkeypatch, use_custom_sampler, logprobs_mode):
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", lambda graph, _: graph
+    )
+    random_op = Mock(side_effect=lambda probs, k, p: probs.argmax(dim=-1))
+    monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", random_op, raising=False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=8,
+            get_vocab_size=lambda: 5,
+            rswa_window=None,
+            dtype=torch.float32,
+            logprobs_mode=logprobs_mode,
+        ),
+        cache_config=CacheConfig(block_size=8, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        additional_config=OptimumRBLNConfig(use_custom_sampler=use_custom_sampler),
+    )
+    logits = torch.arange(15, 20, dtype=torch.float32).reshape(1, 1, 5)
+    model = Mock(return_value=logits, model=None, decoder_batch_sizes=None)
+    runner = make_runner(config)
+    runner.load_model(model=model)
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="prompt",
+            prompt_token_ids=[0, 1, 2, 3],
+            mm_features=[],
+            sampling_params=SamplingParams(
+                temperature=0.5,
+                top_k=1,
+                logprobs=1,
+                logprob_token_ids=[0],
+            ),
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=[0, 1, 2, 3],
+        )
+    ]
+    output.num_scheduled_tokens = {"prompt": 4}
+    output.total_num_scheduled_tokens = 4
+    output.cache_slot_id_dict = {"prompt": 0}
+
+    for params in (
+        SamplingParams(prompt_logprobs=0),
+        SamplingParams(prompt_logprob_token_ids=[[0], [0], [0]]),
+    ):
+        rejected_output = replace(
+            output,
+            scheduled_new_reqs=[
+                replace(output.scheduled_new_reqs[0], sampling_params=params)
+            ],
+        )
+        with pytest.raises(NotImplementedError, match="prompt_logprobs"):
+            runner.add_requests(rejected_output)
+        assert runner.req_states.num_reqs == 0
+
+    assert runner.execute_model(output) is None
+    result = runner.sample_tokens(None)
+    assert result.sampled_token_ids == [[4]]
+    assert result.logprobs.logprob_token_ids.tolist() == [[4, 0]]
+    if logprobs_mode == "processed_logits":
+        assert result.logprobs.logprobs.tolist() == [[38.0, -torch.inf]]
+    elif logprobs_mode == "processed_logprobs":
+        assert result.logprobs.logprobs.tolist() == [[0.0, -torch.inf]]
+    elif logprobs_mode == "raw_logits":
+        assert result.logprobs.logprobs.tolist() == [[19.0, 15.0]]
+    else:
+        torch.testing.assert_close(
+            torch.from_numpy(result.logprobs.logprobs),
+            logits[0, -1:].log_softmax(dim=-1)[:, [4, 0]],
+        )
+    if logprobs_mode.startswith("processed"):
+        probs, k, p = random_op.call_args.args
+        assert probs.tolist() == [[0.0, 0.0, 0.0, 0.0, 1.0]]
+        assert k is None and p is None
 
 
 def test_load_model_reads_batch_sort_from_language_graph():
