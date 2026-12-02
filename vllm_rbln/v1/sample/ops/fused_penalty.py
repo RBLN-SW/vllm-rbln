@@ -93,6 +93,20 @@ def keeps_logit_bias_order(sampling_metadata: SamplingMetadata) -> bool:
 class FusedPenaltyState(_FusedPenaltyState):
     """Adapt legacy sampler metadata to the shared penalty planner."""
 
+    def k_buckets(self, logits_shape: torch.Size) -> tuple[int, ...]:
+        """Every `k` a plan for `logits_shape` can take."""
+        return k_buckets(row_layout(*logits_shape)[1], self.base_buckets)
+
+    def identity_plan(
+        self, logits_shape: torch.Size, device: torch.device, k: int
+    ) -> FusedPenaltyPlan:
+        """A plan that changes nothing, at chunk-slot count `k`. Used for warm-up."""
+        num_rows, vocab_size = logits_shape
+        rows, row_vocab, k, cidx, lanes = self._copy_out(
+            [], vocab_size, num_rows, k, {}
+        )
+        return FusedPenaltyPlan(rows, row_vocab, k, cidx.to(device), lanes.to(device))
+
     def plan(
         self,
         sampling_metadata: SamplingMetadata,

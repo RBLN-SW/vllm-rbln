@@ -418,12 +418,8 @@ def test_mixed_sampling_params_with_padded_bucket(make_runner, dtype):
         assert _sampled_by_req(output) == expected
 
 
-@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-def test_penalties_and_logit_bias_with_padded_bucket(make_runner, fused):
-    """Fused and unfused sampling pick the same tokens for a batch that mixes
-    penalties and logit_bias per request, padding rows included."""
-    # opt-125m's vocab is not a multiple of 2 * CHUNK, which fused sampling needs.
-    runner = make_runner(4, vocab_size=50304, use_fused_sampling=fused)
+def test_penalties_and_logit_bias_with_padded_bucket(make_runner):
+    runner = make_runner(4)
     _rig_forward(runner, {TOP_TOKEN_ID: 10.0, RUNNER_UP_TOKEN_ID: 9.5}, base=-10.0)
 
     reqs = [
@@ -456,7 +452,6 @@ def test_penalties_and_logit_bias_with_padded_bucket(make_runner, fused):
         # Each pick costs its token 1 (presence) + 1 per use (frequency).
         "freq_pres": [top, runner_up, top, runner_up],
     }
-    assert bool(runner.sampler._fused_graphs) is fused
 
 
 def test_logprobs_with_padded_bucket(make_runner):

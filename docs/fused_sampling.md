@@ -19,13 +19,15 @@ right before temperature, softmax and top-k / top-p (or argmax).
 
 Key components:
 
-- `vllm_rbln.v1.sample.ops.fused_penalty` holds the per-request host state
-  (`FusedPenaltyState`), which turns a step's sampling metadata into a
-  `FusedPenaltyPlan`, and the device-side math (`apply_fused_penalty`).
-- `RBLNSampler` asks for a plan each step, hands upstream
-  `apply_logits_processors` the metadata without penalties and logit bias, and
-  passes the plan to `sample()`. Its `warm_up()` compiles the fused graphs with
-  the rest of the sampler.
+- `vllm_rbln.v1.fused_penalty` holds the shared request state, penalty plan,
+  and device-side math.
+- On the vLLM model path, `vllm_rbln.v1.sample.ops.fused_penalty` adapts
+  `SamplingMetadata` to the shared planner. `RBLNSampler` asks for a plan each
+  step, hands upstream `apply_logits_processors` the metadata without
+  penalties and logit bias, and passes the plan to `sample()`. Its `warm_up()`
+  compiles the fused graphs with the rest of the sampler.
+- The Optimum V2 sampler builds the shared plan from the runner's CPU request
+  state and sampling parameters.
 
 ## Enabling
 
@@ -33,8 +35,8 @@ Key components:
 | --- | --- | --- |
 | `--rbln-use-fused-sampling` | `False` | Run penalties, logit bias and min_p inside the sampling graph. Requires `use_custom_sampler`. |
 
-Fused sampling is disabled by default. Enable it on either model path with
-`--rbln-use-fused-sampling`, or pass
+Fused sampling is disabled by default. On the vLLM model path or with the
+Optimum V2 runner, enable it with `--rbln-use-fused-sampling`, or pass
 `additional_config={"use_fused_sampling": True}` to `LLM(...)`.
 
 Penalties and logit bias keep the existing path when a step runs a thinking

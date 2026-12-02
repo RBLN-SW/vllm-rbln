@@ -45,7 +45,7 @@ from vllm_rbln.v1.sampler_graphs import (
     rbln_top_k_top_p_sample,
     supports_vocab,
 )
-from vllm_rbln.v1.worker.optimum_input_batch_v2 import gumbel_sample
+from vllm_rbln.v1.worker.optimum_cpu_ops import apply_logit_bias, gumbel_sample
 
 if TYPE_CHECKING:
     from vllm_rbln.config import OptimumRBLNConfig
@@ -56,11 +56,13 @@ class _LogitBiasState(CPULogitBiasState):
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         if not np.any(self.num_logit_bias_np[ctx.idx_mapping_np]):
             return logits
-        for row, req_idx in enumerate(ctx.expanded_idx_mapping.tolist()):
-            if req_idx >= 0:
-                count = self.num_logit_bias_np[req_idx]
-                token_ids = self.logit_bias_token_ids[req_idx, :count].long()
-                logits[row, token_ids] += self.logit_bias[req_idx, :count]
+        apply_logit_bias(
+            logits,
+            ctx.expanded_idx_mapping,
+            self.num_logit_bias_np,
+            self.logit_bias_token_ids,
+            self.logit_bias,
+        )
         return logits
 
 

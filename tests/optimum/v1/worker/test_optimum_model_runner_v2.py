@@ -26,7 +26,7 @@ from vllm.v1.worker.cpu.sampler import CPUSampler
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
-from vllm_rbln.v1.worker.optimum_input_batch_v2 import gumbel_sample, post_update
+from vllm_rbln.v1.worker.optimum_cpu_ops import gumbel_sample, post_update
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
 from vllm_rbln.v1.worker.optimum_sampler_v2 import OptimumNPUSampler
 

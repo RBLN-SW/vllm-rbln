@@ -38,14 +38,14 @@ from vllm_rbln.model_executor.models.optimum_model_input import (
     ModelInputForRBLN,
 )
 from vllm_rbln.utils.optimum.block_size import get_attn_block_size
-from vllm_rbln.v1.worker.optimum_input_batch_v2 import (
-    GraphInputBuffers,
+from vllm_rbln.v1.worker.optimum_cpu_ops import (
     get_logits_indices,
     post_update,
     prepare_decode_inputs,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
 )
+from vllm_rbln.v1.worker.optimum_input_batch_v2 import GraphInputBuffers
 from vllm_rbln.v1.worker.optimum_sampler_v2 import (
     OptimumCPUSampler,
     OptimumNPUSampler,
