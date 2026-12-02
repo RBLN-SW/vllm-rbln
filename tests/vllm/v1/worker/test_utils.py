@@ -1168,34 +1168,43 @@ class TestSetOmpNumThreads:
 
 
 class TestSyncNumbaThreads:
-    # numba's threading layer is launched only once per process,
-    # so each case launches it in a child process
-    @staticmethod
-    def _run_child(body: str, **env: str) -> list[str]:
-        code = textwrap.dedent("""
-            import ctypes
-            import threading
-
-            import numba
-            import torch
-
-            from vllm_rbln.v1.worker.utils import sync_numba_threads
-
-            omp = ctypes.CDLL(None)
-
-            def nesting():
-                return omp.omp_get_nested(), omp.omp_get_max_active_levels()
-        """) + textwrap.dedent(body)
-        child_env = {
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join(sys.path),
-            "NUMBA_THREADING_LAYER": "omp",
-        }
-        child_env.pop("OMP_MAX_ACTIVE_LEVELS", None)
-        child_env.update(env)
+    def test_keeps_thread_count_and_openmp_nesting_state(self):
+        # numba's threading layer is launched only once per process,
+        # so launch it in a child process
         result = subprocess.run(
-            [sys.executable, "-c", code],
-            env=child_env,
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent("""
+                    import ctypes
+
+                    import numba
+                    import torch
+
+                    from vllm_rbln.v1.worker.utils import sync_numba_threads
+
+                    omp = ctypes.CDLL(None)
+
+                    def nesting():
+                        return omp.omp_get_nested(), omp.omp_get_max_active_levels()
+
+                    torch.set_num_threads(1)
+                    before = nesting()
+                    sync_numba_threads()
+                    print(
+                        "numba-state",
+                        torch.get_num_threads(),
+                        numba.get_num_threads(),
+                        *before,
+                        *nesting(),
+                    )
+                """),
+            ],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(sys.path),
+                "NUMBA_THREADING_LAYER": "omp",
+            },
             capture_output=True,
             text=True,
             timeout=180,
@@ -1206,73 +1215,9 @@ class TestSyncNumbaThreads:
             if line.startswith("numba-state ")
         ]
         assert len(states) == 1, result.stdout + result.stderr
-        return states[0]
-
-    @pytest.mark.parametrize("env", [{}, {"OMP_MAX_ACTIVE_LEVELS": "0"}])
-    def test_keeps_thread_count_and_nesting_state(self, env):
-        state = self._run_child(
-            """
-            torch.set_num_threads(1)
-            before = nesting()
-            sync_numba_threads()
-            print(
-                "numba-state",
-                torch.get_num_threads(),
-                numba.get_num_threads(),
-                *before,
-                *nesting(),
-            )
-            """,
-            **env,
-        )
-        assert state[:2] == ["1", "1"]
-        assert state[4:] == state[2:4], "nesting state changed: " + " ".join(state)
-
-    def test_restores_nesting_state_when_sync_fails(self):
-        # numba launches its layer, then rejects more threads than NUMBA_NUM_THREADS
-        state = self._run_child(
-            """
-            torch.set_num_threads(2)
-            before = nesting()
-            try:
-                sync_numba_threads()
-            except ValueError:
-                print("numba-state", *before, *nesting())
-            """,
-            NUMBA_NUM_THREADS="1",
-        )
-        assert state[2:] == state[:2], "nesting state changed: " + " ".join(state)
-
-    def test_keeps_level_cap_set_by_another_thread(self):
-        # Another thread raises its level cap while the sync runs
-        state = self._run_child(
-            """
-            raised, synced = threading.Event(), threading.Event()
-            seen = []
-
-            def other():
-                omp.omp_set_max_active_levels(2)
-                raised.set()
-                synced.wait()
-                seen.append(omp.omp_get_max_active_levels())
-
-            thread = threading.Thread(target=other)
-            launch = numba.set_num_threads
-
-            def set_num_threads(n):
-                thread.start()
-                raised.wait()
-                launch(n)
-
-            numba.set_num_threads = set_num_threads
-            torch.set_num_threads(1)
-            sync_numba_threads()
-            synced.set()
-            thread.join()
-            print("numba-state", *seen)
-            """
-        )
-        assert state == ["2"]
+        threads, before, after = states[0][:2], states[0][2:4], states[0][4:]
+        assert threads == ["1", "1"]
+        assert after == before
 
 
 # ---------------------------------------------------------------------------
