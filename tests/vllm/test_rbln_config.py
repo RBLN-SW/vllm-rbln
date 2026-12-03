@@ -381,6 +381,8 @@ def test_only_compile_fields_change_the_hash():
     assert hash_config(RBLNConfig(use_fused_sampling=False)) == base
     assert hash_config(RBLNConfig(enable_sub_block_cache=False)) == base
     assert hash_config(RBLNConfig(sub_block_size=64)) == base
+    # mega_cache keys on the host's NPU, which this follows.
+    assert hash_config(RBLNConfig(multi_block_store=True)) == base
     # mega_cache keys on the buckets the model resolves from this one.
     encoder_budgets = RBLNConfig(encoder_token_budgets=[256, 576])
     assert hash_config(encoder_budgets) == base

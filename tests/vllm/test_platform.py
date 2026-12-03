@@ -392,14 +392,30 @@ class TestRejectedConfigs:
                 max_num_batched_tokens=max_num_batched_tokens,
             )
 
-    @pytest.mark.parametrize("npu", ["RBLN-CR03", "RBLN-CR13"])
-    def test_only_cr13_takes_a_step_longer_than_a_block(self, monkeypatch, npu):
-        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: npu)
-        if npu == "RBLN-CR13":
-            _build(block_size=127, max_num_batched_tokens=128)
+    @pytest.mark.parametrize(
+        ("host", "given", "spans"),
+        [
+            ("RBLN-CR03", None, False),
+            ("RBLN-CR13", None, True),
+            ("RBLN-CR13", False, False),
+            ("RBLN-CR03", True, True),
+        ],
+    )
+    def test_only_the_multi_block_store_takes_a_step_longer_than_a_block(
+        self, monkeypatch, host, given, spans
+    ):
+        # The hook sets multi_block_store from the host's NPU unless it is given.
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: host)
+        args = dict(
+            block_size=127,
+            max_num_batched_tokens=128,
+            additional_config={"multi_block_store": given},
+        )
+        if spans:
+            _build(**args)
             return
         with pytest.raises(ValidationError, match="max_num_batched_tokens <= block"):
-            _build(block_size=127, max_num_batched_tokens=128)
+            _build(**args)
 
     def test_a_step_within_a_block_does_not_ask_the_device(self, monkeypatch):
         monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: None)
@@ -2404,3 +2420,27 @@ def test_the_config_hooks_import_without_rebel():
     )
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip().endswith("True"), out.stdout
+
+
+@pytest.mark.parametrize(
+    ("host", "given", "resolved"),
+    [
+        ("RBLN-CR13", None, True),
+        ("RBLN-CR03", None, False),
+        (None, None, False),
+        ("RBLN-CR03", True, True),
+        ("RBLN-CR13", False, False),
+    ],
+)
+def test_the_hook_sets_multi_block_store_from_the_host_unless_given(
+    monkeypatch, host, given, resolved
+):
+    """A host that cannot name its NPU (None) gets no CR13-only feature."""
+    from vllm_rbln.platform import vllm_impl
+
+    monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: host)
+    monkeypatch.delenv("RBLN_FORCE_NPU_NAME", raising=False)
+    monkeypatch.delenv("RBLN_TARGET_SOC", raising=False)
+    config = RBLNConfig(multi_block_store=given)
+    vllm_impl._resolve_npu_features(config)
+    assert config.multi_block_store is resolved
