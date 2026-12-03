@@ -138,7 +138,6 @@ class RBLNMoERunner(MoERunner):
         router: Callable[[torch.Tensor], torch.Tensor] | None = None,
         routing_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-
         assert (router is None) != (routing_weights is None)
         assert self._quant_method is not None
 
