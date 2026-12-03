@@ -827,7 +827,7 @@ def rbln_rejection_sample(
         )
         num_targets = target_logits.shape[0]
         target_logits, bonus_logits = logits[:num_targets], logits[num_targets:]
-    target_logits = target_logits / temperature.unsqueeze(-1)
+    target_logits = target_logits * (1.0 / temperature).unsqueeze(-1)
     target_probs = target_logits.softmax(dim=-1)
 
     # ------------------------------------------------------------------
@@ -857,7 +857,7 @@ def rbln_rejection_sample(
 
     if bonus_logits is not None and bonus_temperature is not None:
         bonus_probs = torch.softmax(
-            bonus_logits / bonus_temperature.unsqueeze(1), dim=-1
+            bonus_logits * (1.0 / bonus_temperature).unsqueeze(1), dim=-1
         )
         bonus = torch.ops.rbln.top_k_top_p(bonus_probs, top_k, top_p).reshape(-1, 1)
     elif bonus_logits is not None:
