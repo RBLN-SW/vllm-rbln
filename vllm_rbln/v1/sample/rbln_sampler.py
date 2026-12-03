@@ -28,7 +28,6 @@ from vllm.v1.worker.gpu_input_batch import InputBatch
 from vllm_rbln.compilation import create_compile_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.platform import use_device_tensor
-from vllm_rbln.v1.fused_penalty import FusedGraphKind, fused_graph_fn
 from vllm_rbln.v1.sample.ops.fused_penalty import (
     FusedPenaltyPlan,
     FusedPenaltyState,
@@ -39,7 +38,9 @@ from vllm_rbln.v1.sample.ops.fused_penalty import (
 from vllm_rbln.v1.sample.ops.min_p import graph_log_min_p
 from vllm_rbln.v1.sample.ops.top_k_top_p import build_op_top_k_top_p
 from vllm_rbln.v1.sampler_graphs import (
+    FusedGraphKind,
     compile_sampler,
+    fused_graph_fn,
     rbln_greedy_sample,
     rbln_min_p_sample,
     rbln_top_k_top_p_sample,

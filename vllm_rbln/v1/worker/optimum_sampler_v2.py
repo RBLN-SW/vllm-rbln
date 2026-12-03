@@ -33,18 +33,18 @@ from vllm.v1.worker.cpu.sampler import CPUSampler, CPUSamplingStates
 from vllm.v1.worker.cpu.states import CPURequestState
 
 from vllm_rbln.utils.optimum.bucket import get_sampler_bucket_sizes, select_bucket_size
-from vllm_rbln.v1.fused_penalty import (
-    FusedGraphKind,
+from vllm_rbln.v1.sample.ops.fused_penalty import (
     FusedPenaltyPlan,
     FusedPenaltyState,
-    fused_graph_fn,
+    supports_vocab,
 )
 from vllm_rbln.v1.sampler_graphs import (
+    FusedGraphKind,
     compile_sampler,
+    fused_graph_fn,
     rbln_greedy_sample,
     rbln_min_p_sample,
     rbln_top_k_top_p_sample,
-    supports_vocab,
 )
 from vllm_rbln.v1.worker.optimum_cpu_ops import apply_logit_bias, gumbel_sample
 

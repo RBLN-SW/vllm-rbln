@@ -13,30 +13,18 @@
 # limitations under the License.
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from types import FunctionType
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 import vllm_rbln.envs as envs
 from vllm_rbln.platform import use_device_tensor
+from vllm_rbln.v1.sample.ops.fused_penalty import apply_fused_penalty
+from vllm_rbln.v1.sample.ops.min_p import apply_min_p
 
 if TYPE_CHECKING:
     import rebel
-
-
-CHUNK = 64
-_DROP = -1e4
-
-
-def k_cap(row_vocab: int) -> int:
-    """Most chunk slots a row can use. A graph with more fails to compile."""
-    # TODO: use the plain chunk count once the pinned compiler pads gather and
-    # scatter indices itself (rebel_compiler#15631).
-    return row_vocab // CHUNK // CHUNK * CHUNK
-
-
-def supports_vocab(vocab_size: int) -> bool:
-    return vocab_size % (2 * CHUNK) == 0 and k_cap(vocab_size // 2) > 0
 
 
 def rbln_top_k_top_p_sample(
@@ -50,6 +38,7 @@ def rbln_top_k_top_p_sample(
     To avoid self parameter issues when torch.compile is used,
     we define this as a static method.
     """
+    # The CPU runner may have already applied temperature.
     if temperature is not None:
         logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
 
@@ -58,16 +47,6 @@ def rbln_top_k_top_p_sample(
     probs = torch.nn.functional.softmax(logits, dim=-1)
     sampled = torch.ops.rbln.top_k_top_p(probs, k, p)
     return sampled
-
-
-def apply_min_p(logits: torch.Tensor, log_min_p: torch.Tensor) -> torch.Tensor:
-    # Compare the gap to the max, not the logit to max + log(min_p): the gap
-    # rounds relative to itself, while a threshold near the max rounds by ~6%.
-    gap = logits - logits.amax(dim=-1, keepdim=True)
-    keep = gap >= log_min_p.to(logits.dtype).unsqueeze(1)
-    # An additive mask, not where(keep, logits, -inf): the latter fails to tile
-    # next to top_k_top_p at some batch sizes. Softmax still gives 0 there.
-    return logits + torch.where(keep, 0.0, _DROP).to(logits.dtype)
 
 
 def rbln_min_p_sample(
@@ -93,6 +72,33 @@ def rbln_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
     """
     # NOTE(RBLN): argmax op is registered in the compiler
     return torch.ops.rbln.argmax(logits)
+
+
+FusedGraphKind = Literal["penalize", "greedy", "top_k_top_p"]
+
+
+def fused_graph_fn(
+    kind: FusedGraphKind, rows: int, row_vocab: int, k: int
+) -> Callable[..., torch.Tensor]:
+    def penalize(logits, cidx, lanes):
+        return apply_fused_penalty(logits, cidx, lanes, rows, row_vocab, k)
+
+    def greedy(logits, cidx, lanes):
+        return rbln_greedy_sample(penalize(logits, cidx, lanes))
+
+    def top_k_top_p(logits, cidx, lanes, temperature, top_k, top_p):
+        logits = penalize(logits, cidx, lanes)
+        return rbln_top_k_top_p_sample(logits, temperature, top_k, top_p)
+
+    graphs: dict[str, Callable[..., torch.Tensor]] = {
+        "penalize": penalize,
+        "greedy": greedy,
+        "top_k_top_p": top_k_top_p,
+    }
+    fn = graphs[kind]
+    # Dynamo caps compiled entries per code object, so each key gets its own.
+    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{row_vocab}_k{k}")
+    return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
 
 
 def compile_sampler(
