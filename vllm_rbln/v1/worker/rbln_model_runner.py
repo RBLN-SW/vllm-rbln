@@ -3924,13 +3924,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             # storage and picks one layer per buffer. The DSA indexer scale cache
             # stays flat for the kernels (no squeeze on a dynamic input); connectors
             # get it as [num_blocks, block_size, 1], like the other RBLN MLA caches.
-            caches = dict(zip(self.kv_cache_names, self.kv_caches, strict=True))
+            named_caches = zip(self.kv_cache_names, self.kv_caches, strict=True)
             if self.block_state_transfer_layout is not None:
-                registered = self.block_state_transfer_layout.register_caches(caches)
+                registered = self.block_state_transfer_layout.register_caches(
+                    dict(named_caches)
+                )
             else:
                 registered = {
                     name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
-                    for name, cache in caches.items()
+                    for name, cache in named_caches
                 }
             kv_transfer_group.register_kv_caches(registered)
 
