@@ -1235,6 +1235,28 @@ class TestSyncNumbaThreads:
         )
         assert result.returncode == 0, result.stderr[-2000:]
 
+    def test_syncs_and_warns_when_openmp_symbols_are_hidden(self, monkeypatch):
+        # numba is stubbed: with the restore skipped, a real launch would leave
+        # nesting on in this process
+        synced: list[int] = []
+        warnings: list[tuple] = []
+        monkeypatch.setattr(worker_utils.ctypes, "CDLL", lambda name: SimpleNamespace())
+        monkeypatch.setattr(
+            worker_utils,
+            "numba",
+            SimpleNamespace(
+                set_num_threads=synced.append, get_num_threads=lambda: synced[-1]
+            ),
+        )
+        monkeypatch.setattr(
+            worker_utils.logger, "warning", lambda *a: warnings.append(a)
+        )
+
+        worker_utils.sync_numba_threads()
+
+        assert synced == [torch.get_num_threads()]
+        assert len(warnings) == 1
+
 
 # ---------------------------------------------------------------------------
 # chiplet replication factor

@@ -1123,8 +1123,17 @@ def sync_numba_threads() -> None:
     # here, and restore them after numba.set_num_threads below, even if that fails
     num_threads = torch.get_num_threads()
     omp = ctypes.CDLL(None)
-    max_active_levels = omp.omp_get_max_active_levels()
-    nested = omp.omp_get_nested()
+    # A torch build that does not load its OpenMP runtime globally hides these
+    # symbols, and numba then usually launches a runtime of its own
+    has_omp = hasattr(omp, "omp_get_nested")
+    if has_omp:
+        max_active_levels = omp.omp_get_max_active_levels()
+        nested = omp.omp_get_nested()
+    else:
+        logger.warning(
+            "OpenMP symbols are not visible, so whether launching numba's threading "
+            "layer turned on OpenMP nested parallelism cannot be checked"
+        )
     try:
         # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
         # however accessing numba thread settings somewhat affects torch
@@ -1146,11 +1155,12 @@ def sync_numba_threads() -> None:
         # it is per thread
         if torch.get_num_threads() != num_threads:
             torch.set_num_threads(num_threads)
-        per_thread_cap = hasattr(omp, "omp_get_supported_active_levels")
-        if per_thread_cap and omp.omp_get_max_active_levels() != max_active_levels:
-            omp.omp_set_max_active_levels(max_active_levels)
-        if omp.omp_get_nested() != nested:
-            omp.omp_set_nested(nested)
+        if has_omp:
+            per_thread_cap = hasattr(omp, "omp_get_supported_active_levels")
+            if per_thread_cap and omp.omp_get_max_active_levels() != max_active_levels:
+                omp.omp_set_max_active_levels(max_active_levels)
+            if omp.omp_get_nested() != nested:
+                omp.omp_set_nested(nested)
 
 
 def prepare_kernel_block_sizes(
