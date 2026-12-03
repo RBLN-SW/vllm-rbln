@@ -606,11 +606,6 @@ class RBLNInkling2ForConditionalGeneration(nn.Module):
                 "Inkling2 on RBLN keeps its KV cache in bf16 or unit-scale fp8 "
                 "e4m3, the dtypes upstream's Inkling2 supports"
             )
-        if vllm_config.cache_config.enable_prefix_caching:
-            raise NotImplementedError(
-                "Inkling2 on RBLN stores a short-convolution ring only in each "
-                "step's last block, so a prefix hit could resume a stale ring"
-            )
         if vllm_config.speculative_config is not None:
             raise NotImplementedError(
                 "Inkling2 on RBLN does not support speculative decoding: a "

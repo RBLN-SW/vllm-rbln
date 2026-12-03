@@ -978,7 +978,7 @@ class TestKvCopyStreamReserve:
                 cache_dtype="auto",
             ),
             vllm_config=SimpleNamespace(
-                model_config=SimpleNamespace(),
+                model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
                 additional_config=SimpleNamespace(
                     enable_sub_block_cache=sub_block_cache,
                     sub_block_size=sub_block_size,

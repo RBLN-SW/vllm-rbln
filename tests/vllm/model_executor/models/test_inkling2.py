@@ -140,7 +140,6 @@ def test_quant_config_reads_the_mxfp8_layers_from_hf_quant_config():
     [
         ({"world_size_across_dp": 2}, "one device"),
         ({"cache_dtype": "fp8_e5m2"}, "unit-scale fp8 e4m3"),
-        ({"enable_prefix_caching": True}, "prefix hit"),
         ({"speculative_config": SimpleNamespace(method="ngram")}, "speculative"),
         ({"loop_share_cache": True}, "one KV cache per pass"),
     ],

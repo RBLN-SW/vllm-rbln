@@ -258,6 +258,10 @@ def has_dsa_indexer(model_config) -> bool:
     )
 
 
+def has_short_conv_ring(model_config) -> bool:
+    return hasattr(model_config.hf_text_config, "sconv_kernel_size")
+
+
 def sub_block_size_in_use(
     *,
     enable_prefix_caching: bool,
@@ -292,6 +296,15 @@ def sub_block_size_in_use(
             raise ValueError(
                 f"sub_block_size={wanted} asks for sub-block prefix caching and "
                 f"{off}=False turns it off."
+            )
+        return None
+
+    if has_short_conv_ring(model_config):
+        if wanted:
+            raise ValueError(
+                f"sub_block_size={wanted} resumes a prefix inside a KV block, but "
+                "Inkling keeps one short-convolution ring a block, from the last "
+                "step that ended in it."
             )
         return None
 

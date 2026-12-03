@@ -594,11 +594,6 @@ class RBLNInklingForCausalLM(nn.Module):
             raise NotImplementedError(
                 "the relative-bias attention kernels read a 16-bit KV cache"
             )
-        if vllm_config.cache_config.enable_prefix_caching:
-            raise NotImplementedError(
-                "Inkling on RBLN stores a short-convolution ring only in each "
-                "step's last block, so a prefix hit could resume a stale ring"
-            )
         if vllm_config.speculative_config is not None:
             raise NotImplementedError(
                 "Inkling on RBLN does not support speculative decoding: a "
