@@ -562,6 +562,7 @@ class RBLNDeepseekV4Attention(nn.Module):
         kv, _ = self.rope(positions, self.kv_norm(kv))  # [B, L, 512]
 
         swa, swa_block_table, query_len, metadata = self.swa_cache.inputs()
+        assert metadata.cache_seq_lens is not None
         seq_idx = metadata.cache_seq_lens.to(torch.int32)
         common = (
             q.transpose(1, 2).contiguous(),

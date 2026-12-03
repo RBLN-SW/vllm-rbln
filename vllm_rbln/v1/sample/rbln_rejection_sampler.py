@@ -39,7 +39,6 @@ from vllm_rbln.v1.sample.ops.top_k_top_p import (
 from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler, compile_sampler
 
 if TYPE_CHECKING:
-    from rebel import CompileContext
     from vllm.config import SpeculativeConfig
 
 
@@ -56,7 +55,6 @@ class RBLNRejectionSampler(RejectionSampler):
     def __init__(
         self,
         sampler: Sampler,
-        compile_context: "CompileContext | None" = None,
         spec_config: "SpeculativeConfig | None" = None,
         device: torch.device | None = None,
         *,
@@ -78,7 +76,7 @@ class RBLNRejectionSampler(RejectionSampler):
             assert self.synthetic_conditional_rates.shape[0] == num_spec_tokens
             self.synthetic_conditional_rates = self.synthetic_conditional_rates.cpu()
         self.impl = (
-            RBLNRejectionSamplerImpl(compile_context, num_spec_tokens)
+            RBLNRejectionSamplerImpl(num_spec_tokens)
             if use_rbln_sampler
             else TorchRejectionSamplerImpl()
         )
@@ -358,15 +356,12 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
 
     def __init__(
         self,
-        compile_context: "CompileContext | None" = None,
         num_spec_tokens: int = 0,
     ):
         super().__init__()
         self.num_spec_tokens = num_spec_tokens or self.max_spec_len
 
-        self._compiled_rejection_sample = compile_sampler(
-            rbln_rejection_sample, compile_context
-        )
+        self._compiled_rejection_sample = compile_sampler(rbln_rejection_sample)
         # The graph's small inputs, one set per shape. The same tensors every
         # step keep the runtime's bindings; a fresh address is re-bound.
         self._graph_input_buffers: dict[tuple, dict[str, torch.Tensor]] = {}

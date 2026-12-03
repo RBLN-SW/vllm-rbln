@@ -597,6 +597,33 @@ class TestSamplerTiming:
 
 
 class TestModelExecutable:
+    @pytest.mark.parametrize(
+        "intermediate, expected",
+        [
+            pytest.param(True, 6 * MS, id="intermediate-chunk"),
+            pytest.param(False, 1 * MS, id="other-pass"),
+        ],
+    )
+    def test_only_an_intermediate_chunk_waits_for_the_device(
+        self, monkeypatch, clock, intermediate, expected
+    ):
+        # The call returns at submission; the wait carries the device time.
+        def fake_load_model(self, *args, **kwargs):
+            self.model_executable = lambda: clock.advance(1 * MS)
+
+        monkeypatch.setattr(pm, "_load_model", fake_load_model)
+        monkeypatch.setattr(torch.rbln, "synchronize", lambda: clock.advance(5 * MS))
+        runner = _Runner(is_intermediate_chunked_prefill=intermediate)
+        pm.load_model(runner)
+        ctx = wm.get_performance_context(runner)
+
+        runner.model_executable()  # warm-up
+        assert clock.now == pytest.approx(1 * MS)
+
+        ctx.start_pass()
+        runner.model_executable()
+        assert ctx._graph_latency == pytest.approx(expected)
+
     def test_the_executable_is_timed_only_inside_a_pass(self, monkeypatch):
         calls: list[dict] = []
 

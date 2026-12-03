@@ -68,19 +68,15 @@ def register_deepseek_v4_config() -> None:
         @classmethod
         def verify_and_update_config(cls, vllm_config) -> None:
             cache = vllm_config.cache_config
-            if cache.enable_prefix_caching:
-                from vllm_rbln.platform import use_device_tensor
-
-                if not use_device_tensor():
-                    raise ValueError(
-                        "DeepSeek-V4 prefix caching requires device tensors."
-                    )
-                if cache.prefix_cache_retention_interval is None:
-                    raise ValueError(
-                        "DeepSeek-V4 prefix_cache_retention_interval must be 0 "
-                        "or a positive interval; dense retention (None) is "
-                        "not supported."
-                    )
+            if (
+                cache.enable_prefix_caching
+                and cache.prefix_cache_retention_interval is None
+            ):
+                raise ValueError(
+                    "DeepSeek-V4 prefix_cache_retention_interval must be 0 "
+                    "or a positive interval; dense retention (None) is "
+                    "not supported."
+                )
             speculative = vllm_config.speculative_config
             if cache.enable_prefix_caching and speculative is not None:
                 speculative.disable_eagle_block_drop = True

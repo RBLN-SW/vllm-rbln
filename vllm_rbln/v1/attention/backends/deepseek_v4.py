@@ -55,17 +55,35 @@ class RBLNDeepseekV4MetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         positions: torch.Tensor,
         batch_pad: int,
         is_prefill: bool,
-        **kwargs,
+        skip_attn_masks: bool = False,
+        back_pad: torch.Tensor | None = None,
+        is_prompt_sorted: bool = False,
+        num_accepted: torch.Tensor | None = None,
+        state_load_pos: torch.Tensor | None = None,
+        mm_prefix_row_ends: torch.Tensor | None = None,
+        group_shared: dict[tuple, torch.Tensor] | None = None,
+        defer_staging: bool = False,
     ) -> RBLNFlashAttentionMetadata:
         metadata = super().build(
-            common_attn_metadata, positions, batch_pad, is_prefill, **kwargs
+            common_attn_metadata,
+            positions,
+            batch_pad,
+            is_prefill,
+            skip_attn_masks=skip_attn_masks,
+            back_pad=back_pad,
+            is_prompt_sorted=is_prompt_sorted,
+            num_accepted=num_accepted,
+            state_load_pos=state_load_pos,
+            mm_prefix_row_ends=mm_prefix_row_ends,
+            group_shared=group_shared,
+            defer_staging=defer_staging,
         )
         num_reqs = common_attn_metadata.num_reqs
         starts = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].view(-1, 1)
         query_lens = (starts[1 : num_reqs + 1] - starts[:num_reqs]).view(-1, 1)
         num_computed_tokens = seq_lens - query_lens
-        if (back_pad := kwargs.get("back_pad")) is not None:
+        if back_pad is not None:
             num_computed_tokens = num_computed_tokens + back_pad[:num_reqs].view(-1, 1)
         if not is_prefill:
             num_computed_tokens = rbln_utils.pad(num_computed_tokens, 0, batch_pad)
