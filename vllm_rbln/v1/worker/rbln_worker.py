@@ -99,6 +99,18 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
+def _has_mp_child(extra_config: dict) -> bool:
+    """Whether a MultiConnector config holds an LMCacheMPConnector at any depth."""
+    for child in extra_config.get("connectors", []):
+        if child["kv_connector"] == "LMCacheMPConnector":
+            return True
+        if child["kv_connector"] == "MultiConnector" and _has_mp_child(
+            child.get("kv_connector_extra_config", {})
+        ):
+            return True
+    return False
+
+
 class RBLNWorker(WorkerBase):
     """A worker class that executes the model on RBLN NPUs."""
 
@@ -486,9 +498,8 @@ class RBLNWorker(WorkerBase):
         if transfer is not None:
             aux_specs = discover_block_aux_specs(self.vllm_config)
             self.model_runner.block_aux_specs = aux_specs
-            shared_mp = transfer.kv_connector == "MultiConnector" and any(
-                child["kv_connector"] == "LMCacheMPConnector"
-                for child in transfer.kv_connector_extra_config.get("connectors", [])
+            shared_mp = transfer.kv_connector == "MultiConnector" and _has_mp_child(
+                transfer.kv_connector_extra_config
             )
             shared_mp_error = ValueError(
                 "LMCacheMPConnector block-state transfer requires its own "

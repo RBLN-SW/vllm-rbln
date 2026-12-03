@@ -448,3 +448,52 @@ def test_multi_connector_rejects_a_window_its_mp_child_cannot_take():
     )
     with pytest.raises(ValueError, match="cannot share a MultiConnector"):
         RBLNWorker.initialize_from_config(worker, native)
+
+
+def test_pp_group_gap_passes_when_nothing_is_projected():
+    config, native, _, _ = _inputs(pp=4)
+    config.compilation_config.static_forward_context = {}
+    window = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.float16,
+        sliding_window=16,
+    )
+    native = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                [],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16
+                ),
+            ),
+            KVCacheGroupSpec(["window"], window),
+        ],
+    )
+    layout = BlockStateTransferLayout(config, native, {})
+    assert not layout.projects
+
+
+def test_nested_multi_connector_rejects_a_window_its_mp_child_cannot_take():
+    config, native, _ = _paged_window_inputs(connector="MultiConnector")
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {
+                "kv_connector": "MultiConnector",
+                "kv_connector_extra_config": {
+                    "connectors": [{"kv_connector": "LMCacheMPConnector"}]
+                },
+            }
+        ]
+    }
+    worker = SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(),
+    )
+    with pytest.raises(ValueError, match="cannot share a MultiConnector"):
+        RBLNWorker.initialize_from_config(worker, native)

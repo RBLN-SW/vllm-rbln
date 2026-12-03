@@ -69,13 +69,14 @@ class BlockStateTransferLayout:
         projected_groups: list[dict[str, KVCacheSpec]] = []
         owners: dict[str, tuple[int, KVCacheSpec]] = {}
         missing_group = None
+        group_gap = None
         for index, group in enumerate(native_config.kv_cache_groups):
             spec = group.kv_cache_spec
             transferred = group.enable_kv_transfer and spec.prefix_cacheable
             if transferred and not group.layer_names:
                 missing_group = index if missing_group is None else missing_group
-            elif transferred and missing_group is not None:
-                raise ValueError(
+            elif transferred and missing_group is not None and group_gap is None:
+                group_gap = ValueError(
                     f"Pipeline stage has no layer of cache group {missing_group} "
                     f"before group {index}; MP object groups would be misnumbered"
                 )
@@ -187,6 +188,9 @@ class BlockStateTransferLayout:
             groups.append(
                 replace(group, layer_names=list(projected), kv_cache_spec=spec)
             )
+        # Only a projected config renumbers groups; a native one passes as is.
+        if group_gap is not None and self.projects:
+            raise group_gap
         if not any(group.layer_names for group in groups):
             raise ValueError(
                 "LMCache MP cannot register a stage with no transferable caches"
