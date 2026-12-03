@@ -15,6 +15,7 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -129,9 +130,17 @@ class RBLNRejectionSampler(RejectionSampler):
         # safe to update in place.
         assert logits is not None
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
-        raw_target_logits = torch.index_select(logits, 0, target_logits_indices)
-
         output_logprobs_requested = sampling_metadata.max_num_logprobs is not None
+        if (
+            isinstance(self.impl, RBLNRejectionSamplerImpl)
+            and not output_logprobs_requested
+        ):
+            raw_target_logits = self.impl.gather_target_logits(
+                logits, target_logits_indices, len(metadata.num_draft_tokens)
+            )
+        else:
+            raw_target_logits = torch.index_select(logits, 0, target_logits_indices)
+
         bonus_token_ids = None
 
         bonus_in_graph = (
@@ -366,6 +375,62 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         # step keep the runtime's bindings; a fresh address is re-bound.
         self._graph_input_buffers: dict[tuple, dict[str, torch.Tensor]] = {}
 
+    def _buffers(
+        self, batch_size: int, vocab_size: int, dtype: torch.dtype, device: torch.device
+    ) -> dict[str, torch.Tensor]:
+        key = (batch_size, vocab_size, dtype, device)
+        if (bufs := self._graph_input_buffers.get(key)) is None:
+            buf_len = batch_size * self.num_spec_tokens
+            bufs = self._graph_input_buffers[key] = {
+                "draft_token_ids": torch.zeros(
+                    buf_len, dtype=torch.int32, device=device
+                ),
+                "draft_per_batch": torch.full(
+                    (batch_size, self.num_spec_tokens),
+                    PLACEHOLDER_TOKEN_ID,
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                "temperature": torch.ones(buf_len, dtype=dtype, device=device),
+                "ones": torch.ones(buf_len, dtype=dtype, device=device),
+                "greedy_top_k": torch.full(
+                    (batch_size,), GREEDY_TOP_K, dtype=torch.int32, device=device
+                ),
+                "cu_num_draft_tokens": torch.zeros(
+                    batch_size, dtype=torch.int32, device=device
+                ),
+                "counts": torch.zeros(batch_size, dtype=torch.int32, device=device),
+                "bonus_temperature": torch.ones(batch_size, dtype=dtype, device=device),
+                "top_k": torch.zeros(batch_size, dtype=torch.int32, device=device),
+                "top_p": torch.ones(batch_size, dtype=torch.float32, device=device),
+                "synthetic_num_accepted": torch.zeros(
+                    batch_size, dtype=torch.int32, device=device
+                ),
+            }
+        return bufs
+
+    def gather_target_logits(
+        self, logits: torch.Tensor, target_logits_indices: torch.Tensor, batch_size: int
+    ) -> torch.Tensor:
+        """The op's target logits, gathered straight into the graph's [B*K, V] input.
+
+        A step with fewer than B*K drafts otherwise gathers into fresh storage and
+        copies it into the input once more. Rows past the gathered ones keep an
+        earlier step's values: the op reads them only into slots its acceptance
+        count clips."""
+        num_tokens = target_logits_indices.shape[0]
+        bufs = self._buffers(batch_size, logits.shape[-1], logits.dtype, logits.device)
+        if (buf := bufs.get("target_logits")) is None:
+            buf = bufs["target_logits"] = torch.zeros(
+                batch_size * self.num_spec_tokens,
+                logits.shape[-1],
+                dtype=logits.dtype,
+                device=logits.device,
+            )
+        out = buf[:num_tokens]
+        torch.index_select(logits, 0, target_logits_indices.to(logits.device), out=out)
+        return out
+
     def rejection_sample(
         self,
         draft_token_ids: torch.Tensor,
@@ -422,41 +487,14 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
 
         device = target_logits.device
         dtype = target_logits.dtype
-        key = (batch_size, vocab_size, dtype, device)
-        if (bufs := self._graph_input_buffers.get(key)) is None:
-            buf_len = batch_size * self.num_spec_tokens
-            bufs = self._graph_input_buffers[key] = {
-                "draft_token_ids": torch.zeros(
-                    buf_len, dtype=torch.int32, device=device
-                ),
-                "draft_per_batch": torch.full(
-                    (batch_size, self.num_spec_tokens),
-                    PLACEHOLDER_TOKEN_ID,
-                    dtype=torch.int32,
-                    device=device,
-                ),
-                "temperature": torch.ones(buf_len, dtype=dtype, device=device),
-                "ones": torch.ones(buf_len, dtype=dtype, device=device),
-                "greedy_top_k": torch.full(
-                    (batch_size,), GREEDY_TOP_K, dtype=torch.int32, device=device
-                ),
-                "cu_num_draft_tokens": torch.zeros(
-                    batch_size, dtype=torch.int32, device=device
-                ),
-                "counts": torch.zeros(batch_size, dtype=torch.int32, device=device),
-                "bonus_temperature": torch.ones(batch_size, dtype=dtype, device=device),
-                "top_k": torch.zeros(batch_size, dtype=torch.int32, device=device),
-                "top_p": torch.ones(batch_size, dtype=torch.float32, device=device),
-                "synthetic_num_accepted": torch.zeros(
-                    batch_size, dtype=torch.int32, device=device
-                ),
-            }
+        bufs = self._buffers(batch_size, vocab_size, dtype, device)
 
         # Pad the packed inputs to the fixed [B*K] length the op wants. Rows past
         # N keep an earlier step's values: the op reads them only into slots
         # its acceptance count clips.
         N = num_tokens  # = sum(num_draft_tokens)
         padded_len = batch_size * max_spec_len
+        counts = torch.tensor(num_draft_tokens, dtype=torch.int32)
         reshaped_draft_token_ids = bufs["draft_token_ids"]
         draft_per_batch = bufs["draft_per_batch"]
         if padded_len == N:
@@ -470,15 +508,26 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
                     padded_len, vocab_size, dtype=dtype, device=device
                 )
             reshaped_draft_token_ids[:N] = draft_token_ids
-            reshaped_target_logits[:N] = target_logits
+            if (
+                target_logits.untyped_storage().data_ptr()
+                != reshaped_target_logits.untyped_storage().data_ptr()
+            ):
+                reshaped_target_logits[:N] = target_logits
 
-            draft_per_batch.fill_(PLACEHOLDER_TOKEN_ID)
-            src_offset = 0
-            for i, n in enumerate(num_draft_tokens):
-                if n == 0:
-                    continue
-                draft_per_batch[i, :n] = draft_token_ids[src_offset : src_offset + n]
-                src_offset += n
+            # One host-side scatter and one copy, not a device write per request.
+            # Laid out from the counts alone, so the ids and the cumulative
+            # counts may live on either device.
+            ids = draft_token_ids
+            if ids.device.type != "cpu":
+                ids = ids.cpu()
+            counts_np = np.asarray(num_draft_tokens, dtype=np.int32)
+            per_batch = np.full(
+                (batch_size, max_spec_len), PLACEHOLDER_TOKEN_ID, dtype=np.int32
+            )
+            rows = np.repeat(np.arange(batch_size), counts_np)
+            cols = np.arange(N) - np.repeat(np.cumsum(counts_np) - counts_np, counts_np)
+            per_batch[rows, cols] = ids.numpy()
+            draft_per_batch.copy_(torch.from_numpy(per_batch))
 
         if sampling_metadata.all_greedy:
             top_k, top_p = bufs["greedy_top_k"], None
@@ -531,7 +580,6 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         cu_num_draft_tokens_t = bufs["cu_num_draft_tokens"]
         cu_num_draft_tokens_t.copy_(cu_num_draft_tokens)
         num_draft_tokens_t = bufs["counts"]
-        counts = torch.tensor(num_draft_tokens, dtype=torch.int32)
         num_draft_tokens_t.copy_(counts)
 
         synthetic_num_accepted = None
