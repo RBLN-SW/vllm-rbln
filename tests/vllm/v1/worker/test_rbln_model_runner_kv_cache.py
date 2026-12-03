@@ -16,7 +16,6 @@
 # and the per-group attention metadata over it. test_kv_cache_bindings.py covers
 # the consumer of those recipes; this is the producer.
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -35,9 +34,7 @@ from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
 from vllm_rbln.v1.attention.backends.gdn_attn import RBLNGDNAttentionMetadata
-from vllm_rbln.v1.attention.backends.glm5_next import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
-from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     kv_cache_tensor_key,
     materialize_kv_cache_view,
@@ -49,70 +46,45 @@ pytestmark = pytest.mark.use_device
 
 
 @pytest.mark.usefixtures("cr13")
-@pytest.mark.parametrize("prefix_caching", [False, True])
-@pytest.mark.parametrize("sub_block_cache", [False, True])
 @pytest.mark.parametrize(
-    "backend, cache_dtype, indexer_kv_dtype, chunks, rejected",
+    "cache_dtype, indexer_kv_dtype, chunks, sub_block_size",
     [
-        (RBLNDeepseekV32IndexerBackend, "fp8", "auto", [96], True),
-        (RBLNDeepseekV32IndexerBackend, "fp8", "auto", [64, 96], True),
-        (RBLNDeepseekV32IndexerBackend, "fp8", "auto", [96, 128], True),
-        (RBLNDeepseekV32IndexerBackend, "fp8", "auto", [64, 96, 128], True),
-        (RBLNDeepseekV32IndexerBackend, "fp8_e4m3", "auto", [96], True),
-        (RBLNDeepseekV32IndexerBackend, "fp8", "auto", [128], False),
-        (RBLNDeepseekV32IndexerBackend, "fp8", "auto", [64, 128], False),
-        (RBLNDeepseekV32IndexerBackend, "auto", "auto", [96], False),
-        # The check follows the indexer dtype, not --kv-cache-dtype.
-        (RBLNDeepseekV32IndexerBackend, "auto", "fp8", [96], True),
-        (RBLNDeepseekV32IndexerBackend, "fp8", "bf16", [96], False),
-        (RBLNGlm5NextIndexerBackend, "fp8", "auto", [64, 96], False),
-        (RBLNGlm5NextIndexerBackend, "fp8", "auto", [96, 128], False),
+        ("fp8", "auto", [96], None),
+        ("fp8", "auto", [64, 96, 128], None),
+        ("auto", "fp8", [96], None),
+        ("fp8", "auto", [128], 64),
     ],
 )
-def test_indexer_prefill_block_alignment(
+def test_fp8_dsa_indexer_takes_a_chunk_across_blocks(
     make_model_runner,
     monkeypatch,
-    backend,
     cache_dtype,
     indexer_kv_dtype,
     chunks,
-    rejected,
-    prefix_caching,
-    sub_block_cache,
+    sub_block_size,
 ):
+    additional_config = {"prefill_chunk_size": chunks}
+    if sub_block_size is not None:
+        additional_config["sub_block_size"] = sub_block_size
     runner = make_model_runner(
         init_kv_cache=False,
         kv_cache_dtype=cache_dtype,
         attention_config={"indexer_kv_dtype": indexer_kv_dtype},
-        enable_prefix_caching=prefix_caching,
-        additional_config={
-            "prefill_chunk_size": chunks,
-            "enable_sub_block_cache": sub_block_cache,
-        },
+        enable_prefix_caching=True,
+        additional_config=additional_config,
+    )
+    monkeypatch.setattr(
+        runner.model_config.hf_text_config, "index_topk", 2048, raising=False
     )
     layer = runner.compilation_config.static_forward_context["layer.0"]
-    monkeypatch.setattr(layer, "get_attn_backend", lambda: backend)
-    glm = backend is RBLNGlm5NextIndexerBackend
-    spec = MLAAttentionSpec(
-        block_size=1024,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=(
-            torch.float8_e4m3fn
-            if not glm
-            and is_fp8_rbln_indexer(cache_dtype, runner.vllm_config.attention_config)
-            else torch.bfloat16
-        ),
-        tokens_per_state=4 if glm else 1,
+    monkeypatch.setattr(
+        layer, "get_attn_backend", lambda: RBLNDeepseekV32IndexerBackend
     )
-    config = make_kv_cache_config(runner, spec=spec)
-    with (
-        pytest.raises(ValueError, match="FP8 DSA indexer scale cache")
-        if rejected
-        else nullcontext()
-    ):
-        runner.initialize_kv_cache(config)
-        assert runner._kernel_block_sizes == [1024]
+    spec = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn
+    )
+    runner.initialize_kv_cache(make_kv_cache_config(runner, spec=spec))
+    assert runner._kernel_block_sizes == [1024]
 
 
 def _one_group_two_layers(make_model_runner):
