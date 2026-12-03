@@ -50,7 +50,7 @@ def register_ops():
         from vllm_rbln.config import _reject_disabled_model_impl
 
         _reject_disabled_model_impl(
-            envs.INHERITED_MODEL_IMPL,
+            "vllm",
             envs.RESOLVED_MODEL_IMPL_ENV,
             "Start the parent process on the optimum model path.",
         )
