@@ -115,7 +115,7 @@ class RBLNSchedulerOutput(SchedulerOutput):
     kv_cache_copy_ops: list[KVCacheCopyOp] = field(default_factory=list)
 
 
-class _EveryRequest:
+class _EveryRequest(set[str]):
     """Stands in for prev_step_scheduled_req_ids: every request id is in it."""
 
     def __contains__(self, req_id: object) -> bool:
