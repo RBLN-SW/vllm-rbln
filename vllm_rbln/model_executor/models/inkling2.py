@@ -276,7 +276,8 @@ class RBLNInkling2Attention(nn.Module):
         v = v.to(xq.dtype)
         sinks, _ = self.sink_proj(xq)
 
-        kv_cache, metadata = self.kv_caches[pass_idx].inputs()
+        cache = self.kv_caches[pass_idx]
+        kv_cache, metadata = cache.inputs()
         block_tables = metadata.block_tables
         if block_tables.dim() == 1:
             block_tables = block_tables[None]
@@ -293,6 +294,7 @@ class RBLNInkling2Attention(nn.Module):
             "is_prompt_sorted": metadata.is_prompt_sorted,
             "rel_bias": _heads_first(rel, kv_heads, groups),
             "sinks": _heads_first(sinks[..., None], kv_heads, groups),
+            "cache_dtype": cache.cache_dtype,
         }
         if self.is_local:
             out = torch.ops.rbln_custom_ops.sliding_window_attention_v1(
@@ -594,10 +596,15 @@ class RBLNInkling2ForConditionalGeneration(nn.Module):
             raise NotImplementedError(
                 "Inkling2 on RBLN runs on one device: its experts run unsharded"
             )
-        if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"):
+        if vllm_config.cache_config.cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+        ):
             raise NotImplementedError(
-                "the sliding-window kernel takes per-query sinks on a 16-bit KV "
-                "cache only"
+                "Inkling2 on RBLN keeps its KV cache in bf16 or unit-scale fp8 "
+                "e4m3, the dtypes upstream's Inkling2 supports"
             )
         if vllm_config.cache_config.enable_prefix_caching:
             raise NotImplementedError(

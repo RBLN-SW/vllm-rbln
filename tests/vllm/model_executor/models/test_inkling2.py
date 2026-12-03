@@ -24,6 +24,7 @@ from vllm_rbln.model_executor.layers.quantization.inkling2 import (
     RBLNInkling2QuantConfig,
 )
 from vllm_rbln.model_executor.models.inkling2 import (
+    RBLNInkling2Attention,
     RBLNInkling2ForConditionalGeneration,
     RBLNInkling2MoE,
 )
@@ -138,7 +139,7 @@ def test_quant_config_reads_the_mxfp8_layers_from_hf_quant_config():
     ("change", "match"),
     [
         ({"world_size_across_dp": 2}, "one device"),
-        ({"cache_dtype": "fp8"}, "16-bit KV cache"),
+        ({"cache_dtype": "fp8_e5m2"}, "unit-scale fp8 e4m3"),
         ({"enable_prefix_caching": True}, "prefix hit"),
         ({"speculative_config": SimpleNamespace(method="ngram")}, "speculative"),
         ({"loop_share_cache": True}, "one KV cache per pass"),
@@ -163,3 +164,64 @@ def test_unsupported_serving_configs_are_refused(change, match):
     )
     with pytest.raises(NotImplementedError, match=match):
         RBLNInkling2ForConditionalGeneration(vllm_config=vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "container", "cache_dtype"),
+    [("auto", torch.bfloat16, None), ("fp8", torch.uint8, torch.float8_e4m3fn)],
+)
+@pytest.mark.parametrize("is_local", [True, False])
+def test_kv_cache_dtype_reaches_the_attention_kernel(
+    monkeypatch, kv_cache_dtype, container, cache_dtype, is_local
+):
+    import vllm.distributed.parallel_state as parallel_state
+    from vllm.config import set_current_vllm_config
+
+    from tests.vllm.vllm_config import make_vllm_config
+
+    batch, tokens, heads, kv_heads, dim = 1, 4, 4, 2, 64
+    config = SimpleNamespace(
+        hidden_size=128,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        head_dim=dim,
+        swa_num_attention_heads=heads,
+        swa_num_key_value_heads=kv_heads,
+        swa_head_dim=dim,
+        sconv_kernel_size=4,
+        sliding_window_size=64,
+        rel_extent=128,
+        d_rel=16,
+        qk_l2_clip_threshold=1.0,
+        rel_l2_clip_threshold=1.0,
+        rms_norm_eps=1e-6,
+        log_scaling_alpha=0.1,
+        log_scaling_n_floor=128,
+    )
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    vllm_config = make_vllm_config(block_size=128, kv_cache_dtype=kv_cache_dtype)
+    with set_current_vllm_config(vllm_config), set_default_torch_dtype(torch.bfloat16):
+        attn = RBLNInkling2Attention(config, 0, is_local, ["owner"], "attn")
+    for param in attn.parameters():
+        param.data.normal_()
+    cache = attn.kv_caches[0]
+    assert cache.get_kv_cache_spec(vllm_config).dtype == container
+
+    x = torch.randn(batch, tokens, config.hidden_size, dtype=torch.bfloat16)
+    kv = torch.randn(batch, tokens, kv_heads * dim, dtype=torch.bfloat16)
+    metadata = SimpleNamespace(
+        block_tables=torch.zeros(batch, 1, dtype=torch.int32),
+        seq_lens=torch.zeros(batch, 1, dtype=torch.int32),
+        is_prompt_sorted=False,
+    )
+    kernel = "sliding_window_attention_v1" if is_local else "gqa"
+    with (
+        patch.object(attn, "_short_convs", return_value=(kv, kv)),
+        patch.object(cache, "inputs", return_value=(torch.empty(0), metadata)),
+        patch.object(torch.ops.rbln_custom_ops, kernel) as op,
+    ):
+        op.return_value = torch.zeros(batch, kv_heads, heads // kv_heads, tokens, dim)
+        attn(torch.arange(tokens)[None], x, x, x, 0)
+    assert op.call_args.kwargs["cache_dtype"] == cache_dtype

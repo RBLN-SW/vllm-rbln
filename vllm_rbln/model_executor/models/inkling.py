@@ -96,6 +96,10 @@ class RBLNInklingKVCache(_RBLNInklingCache):
         self.num_kv_heads = num_kv_heads
         self.head_size = head_size
         self.sliding_window = sliding_window
+        cache_dtype = get_current_vllm_config().cache_config.cache_dtype
+        fp8 = cache_dtype in ("fp8", "fp8_e4m3")
+        self.cache_dtype = torch.float8_e4m3fn if fp8 else None
+        self.dtype = torch.uint8 if fp8 else torch.bfloat16
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         block_size = vllm_config.cache_config.block_size
@@ -104,14 +108,14 @@ class RBLNInklingKVCache(_RBLNInklingCache):
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
-                dtype=torch.bfloat16,
+                dtype=self.dtype,
                 sliding_window=self.sliding_window,
             )
         return FullAttentionSpec(
             block_size=block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
-            dtype=torch.bfloat16,
+            dtype=self.dtype,
         )
 
     def inputs(self) -> tuple[torch.Tensor, RBLNInklingAttentionMetadata]:
