@@ -332,10 +332,7 @@ class RBLNEagleProposer(EagleProposer):
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].tolist()
         req_ids = gpu_input_batch.req_ids
         self.backup_next_token_ids.np[:num_reqs] = np.array(
-            [
-                requests[req_ids[i]].get_token_id(seq_lens[i])
-                for i in range(num_reqs)
-            ],
+            [requests[req_ids[i]].get_token_id(seq_lens[i]) for i in range(num_reqs)],
             dtype=np.int32,
         )
         self.backup_next_token_ids.copy_to_gpu(num_reqs)
