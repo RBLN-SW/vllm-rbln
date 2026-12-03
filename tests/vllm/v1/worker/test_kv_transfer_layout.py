@@ -24,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
 )
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
@@ -355,3 +356,74 @@ def test_final_block_count_precedes_immediate_connector_registration(monkeypatch
     assert layout.kv_cache_config.num_blocks == 8
     assert received[0]["state.ring"].shape == (8, 1, aux.page_size_bytes)
     assert received[0]["state.ring"].data_ptr() == final["state.ring"].data_ptr()
+
+
+def _paged_window_inputs():
+    config, _, _, _ = _inputs()
+    config.compilation_config.static_forward_context = {}
+    window = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.float16,
+        sliding_window=4,
+    )
+    native = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16
+                ),
+            ),
+            KVCacheGroupSpec(["window"], window),
+        ],
+    )
+    caches = {
+        "attention": torch.zeros(4, 2, 1, 1, 16, 4, dtype=torch.float16),
+        "window": torch.arange(16 * 2 * 4 * 4, dtype=torch.float16).view(
+            16, 2, 1, 1, 4, 4
+        ),
+    }
+    return config, native, caches
+
+
+def test_sub_block_window_reports_whole_blocks_to_the_stock_connector(monkeypatch):
+    config, native, _ = _paged_window_inputs()
+    received: list = []
+    worker = SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(
+            initialize_kv_cache=lambda _: None,
+            register_kv_caches_with_connector=lambda: None,
+        ),
+        dynamic_kv=SimpleNamespace(
+            shrink_for_compile=lambda cfg: cfg, defers_kv_registration=False
+        ),
+    )
+    monkeypatch.setattr(
+        wm, "ensure_kv_transfer_initialized", lambda _, cfg: received.append(cfg)
+    )
+    RBLNWorker.initialize_from_config(worker, native)
+    assert worker.model_runner.block_state_transfer_layout is not None
+    assert received[0].kv_cache_groups[0] is native.kv_cache_groups[0]
+    assert received[0].kv_cache_groups[1].kv_cache_spec.sliding_window == 16
+    assert native.kv_cache_groups[1].kv_cache_spec.sliding_window == 4
+
+
+def test_window_kernel_pages_register_as_their_scheduler_blocks():
+    config, native, caches = _paged_window_inputs()
+    layout = BlockStateTransferLayout(config, native, {})
+    registered = layout.register_caches(caches)
+    window = caches["window"]
+    assert registered["window"].shape == (4, 2, 1, 1, 16, 4)
+    assert registered["window"].data_ptr() == window.data_ptr()
+    assert torch.equal(registered["window"][1].flatten(), window[4:8].flatten())
+    assert registered["attention"] is caches["attention"]
+    caches["window"] = window[:6]
+    with pytest.raises(ValueError, match="kernel pages tiling 4 blocks"):
+        layout.register_caches(caches)

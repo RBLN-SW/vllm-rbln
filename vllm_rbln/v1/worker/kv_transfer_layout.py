@@ -20,11 +20,13 @@ from math import prod
 
 import torch
 from vllm.config import VllmConfig
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -49,6 +51,11 @@ class BlockStateTransferLayout:
     The scheduler's groups and block ids are unchanged. Recurrent and auxiliary
     regions register as dense byte rows beside their owners; no buffer is copied
     or allocated. Native connectors continue to receive the kernel geometry.
+
+    A sliding window narrower than a scheduler block is served by kernel pages
+    of window size, several per block. The connector moves whole blocks: the
+    pages register as one block-sized view and the reported window rounds up to
+    whole blocks, which still covers every page the scheduler keeps.
     """
 
     def __init__(
@@ -57,13 +64,8 @@ class BlockStateTransferLayout:
         native_config: KVCacheConfig,
         aux_specs: dict[str, RBLNBlockAuxSpec],
     ) -> None:
-        extra = vllm_config.kv_transfer_config.kv_connector_extra_config
-        if extra.get("lmcache.mp.mp_transfer_mode", "auto") not in (
-            "auto",
-            "engine_driven",
-        ):
-            raise ValueError("RBLN block-state transfer requires engine_driven mode")
         self.block_states: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+        self.paged_windows: set[str] = set()
         projected_groups: list[dict[str, KVCacheSpec]] = []
         owners: dict[str, tuple[int, KVCacheSpec]] = {}
         missing_group = None
@@ -99,6 +101,15 @@ class BlockStateTransferLayout:
                         shapes=((width,),),
                         dtypes=(torch.int8,),
                         page_size_padded=None,
+                    )
+                elif (
+                    isinstance(layer_spec, SlidingWindowSpec)
+                    and layer_spec.sliding_window % layer_spec.block_size
+                ):
+                    self.paged_windows.add(name)
+                    window = cdiv(layer_spec.sliding_window, layer_spec.block_size)
+                    layer_spec = replace(
+                        layer_spec, sliding_window=window * layer_spec.block_size
                     )
                 projected[name] = layer_spec
             projected_groups.append(projected)
@@ -175,11 +186,21 @@ class BlockStateTransferLayout:
             raise ValueError(
                 "LMCache MP cannot register a stage with no transferable caches"
             )
+        extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+        if self.block_states and extra.get(
+            "lmcache.mp.mp_transfer_mode", "auto"
+        ) not in ("auto", "engine_driven"):
+            raise ValueError("RBLN block-state transfer requires engine_driven mode")
         self.kv_cache_config = replace(
             native_config,
             kv_cache_groups=groups,
             kv_cache_tensors=deepcopy(native_config.kv_cache_tensors),
         )
+
+    @property
+    def projects(self) -> bool:
+        """Whether any cache registers differently from the kernel geometry."""
+        return bool(self.block_states or self.paged_windows)
 
     def register_caches(
         self, caches: dict[str, torch.Tensor]
@@ -210,6 +231,17 @@ class BlockStateTransferLayout:
                             f"stride {cache.stride()}"
                         )
                     cache = cache.view(cache.shape[0], 1, prod(shape)).view(torch.int8)
+                elif name in self.paged_windows:
+                    blocks = self.kv_cache_config.num_blocks
+                    pages = cache.shape[0]
+                    if pages % blocks or not cache.is_contiguous():
+                        raise ValueError(
+                            f"{name}: expected contiguous kernel pages tiling "
+                            f"{blocks} blocks, got {tuple(cache.shape)} "
+                            f"stride {cache.stride()}"
+                        )
+                    *head, tokens, width = cache.shape[1:]
+                    cache = cache.view(blocks, *head, tokens * pages // blocks, width)
                 elif cache.dim() == 2:
                     cache = cache.unsqueeze(-1)
                 result[name] = cache
