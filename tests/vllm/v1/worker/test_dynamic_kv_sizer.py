@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.config import AttentionConfig
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_groups,
@@ -424,7 +425,6 @@ class TestModeResolution:
     the sizer branches on the mode instead of re-reading them."""
 
     def test_explicit_off_is_silent_in_the_worker(self, monkeypatch, caplog):
-        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "1")
         config = SimpleNamespace(
             cache_config=SimpleNamespace(
                 num_gpu_blocks_override=None,
@@ -946,6 +946,7 @@ class TestKvCopyStreamReserve:
                     kv_cache_config=kv_config,
                     model_config=model_config,
                     cache_dtype=cache_dtype,
+                    attention_config=AttentionConfig(),
                     sub_block_size=sub_block_size,
                 )
                 assert result == 512
@@ -979,6 +980,7 @@ class TestKvCopyStreamReserve:
             ),
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+                attention_config=AttentionConfig(),
                 additional_config=SimpleNamespace(
                     enable_sub_block_cache=sub_block_cache,
                     sub_block_size=sub_block_size,
