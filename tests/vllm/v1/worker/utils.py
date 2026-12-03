@@ -81,24 +81,23 @@ def make_kv_cache_config(
     groups: Sequence[Sequence[str]] = (("layer.0",),),
     num_blocks: int = NUM_BLOCKS,
     block_size: int = BLOCK_SIZE,
-    spec: KVCacheSpec | None = None,
     specs: Sequence[KVCacheSpec] | None = None,
 ) -> KVCacheConfig:
     """One group (and one tensor) per entry in ``groups``; each entry lists the
-    layer names sharing that group. The spec comes from ``runner`` unless given,
-    and ``specs`` gives each group its own (a hybrid model's groups)."""
-    if spec is None and specs is None:
-        assert runner is not None, "pass either a runner or an explicit spec"
+    layer names sharing that group. The spec comes from ``runner`` unless
+    ``specs`` gives each group its own (a hybrid model's groups)."""
+    if specs is None:
+        assert runner is not None, "pass either a runner or explicit specs"
         spec = FullAttentionSpec(
             block_size=block_size,
             num_kv_heads=runner.model_config.get_num_kv_heads(runner.parallel_config),
             head_size=runner.model_config.get_head_size(),
             dtype=runner.kv_cache_dtype,
         )
+        specs = [spec] * len(groups)
     # Layer-compact layout, as upstream's builder produces it: groups overlay
     # from byte 0 and the backing allocation is sized by the widest one, so
     # every tensor reports the same total size.
-    specs = specs or [spec] * len(groups)
     assert len({s.page_size_bytes for s in specs}) == 1, "one page size per config"
     page = specs[0].page_size_bytes
     layer_stride = page * num_blocks
