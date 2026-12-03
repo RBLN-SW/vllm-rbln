@@ -1044,6 +1044,35 @@ class TestAsyncSpecDecodeDrafts:
         }
         assert drafts.req_ids == runner.input_batch.req_ids
 
+    def test_a_row_the_drafter_dropped_verifies_zeros(
+        self, make_model_runner, monkeypatch
+    ):
+        # RBLNDFlashProposer answers with lists when it drops a step's drafts, an
+        # empty one for the row. The scheduler has given that row's next window
+        # its -1s already.
+        runner = self._drafted(make_model_runner, monkeypatch)
+        dropped = {"a": [], "b": [21, 22, 23]}
+        monkeypatch.setattr(
+            runner,
+            "propose_draft_token_ids",
+            lambda *a, **kw: [dropped[r] for r in runner.input_batch.req_ids],
+        )
+
+        _next_step(
+            runner,
+            schedule_cached(
+                req_ids=["a", "b"],
+                num_computed_tokens=[3, 3],
+                num_output_tokens=[1, 1],
+                num_scheduled_tokens={"a": 4, "b": 4},
+                spec_decode_tokens={"a": [-1, -1, -1], "b": [-1, -1, -1]},
+            ),
+        )
+
+        batch = runner.input_batch
+        assert batch.spec_token_ids[batch.req_id_to_index["a"]] == [0, 0, 0]
+        assert batch.spec_token_ids[batch.req_id_to_index["b"]] == [21, 22, 23]
+
     def test_drafts_its_prefill_step_did_not_draft_are_refused(
         self, make_model_runner, monkeypatch
     ):

@@ -1905,8 +1905,16 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         state.spec_decode_common_attn_metadata,
                         state.combined_hidden_states,
                     )
-                assert isinstance(drafted, torch.Tensor)
-                draft_token_ids = drafted.tolist()
+                if isinstance(drafted, torch.Tensor):
+                    draft_token_ids = drafted.tolist()
+                else:
+                    # NOTE(RBLN): RBLNDFlashProposer answers with lists when it
+                    # drops a step's drafts, an empty one per row. The scheduler
+                    # has sized the next window already, so such a row verifies
+                    # zeros, as one whose input does not fit the drafter.
+                    draft_token_ids = [
+                        row or [0] * self.num_spec_tokens for row in drafted
+                    ]
             else:
                 draft_token_ids = [[0] * self.num_spec_tokens for _ in previous.req_ids]
             self._draft_token_ids_by_req.update(
