@@ -3668,7 +3668,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         )
         self.drafter_keeps_no_kv = (
             drafter_shares_kv
-            and self.drafter._draft_attn_layer_names <= self.shared_kv_cache_layers.keys()
+            and self.drafter._draft_attn_layer_names
+            <= self.shared_kv_cache_layers.keys()
         )
         bound = (
             self._select_canonical_kv_layers_per_pool(
