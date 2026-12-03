@@ -22,6 +22,7 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 
 from vllm_rbln import envs
+from vllm_rbln.v1.attention.indexer_kv_dtype import resolve_rbln_indexer_kv_dtype
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -118,7 +119,10 @@ def _uses_gated_delta_net(model_config) -> bool:
     """A GatedDeltaNet model (Qwen3.5) by its HF text model type. GLM-5.3's KDA
     layers share the `linear_attention` layer type and stay out."""
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
-    return getattr(text_config, "model_type", None) == "qwen3_5_text"
+    return getattr(text_config, "model_type", None) in (
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+    )
 
 
 def _runs_gated_delta_net(vllm_config: "VllmConfig") -> bool:
@@ -136,6 +140,25 @@ def _keeps_recurrent_state(vllm_config: "VllmConfig") -> bool:
     text_config = vllm_config.model_config.hf_text_config
     return text_config.model_type == "glm5_next_text" or _runs_gated_delta_net(
         vllm_config
+    )
+
+
+def _quantizes_online(model_config) -> bool:
+    """Whether `--quantization` falls to upstream's online path at load time
+    though `model_config.quantization_config` stays None: `fp8` and `mxfp4` read
+    no quantization file, so they go online without a config.json
+    quantization_config; `mxfp8` also reads hf_quant_config.json (ModelOpt)."""
+    quantization = model_config.quantization
+    if quantization not in ("fp8", "mxfp4", "mxfp8"):
+        return False
+    if model_config.model_arch_config.quantization_config is not None:
+        return False
+    if quantization != "mxfp8":
+        return True
+    from vllm.transformers_utils.repo_utils import file_or_path_exists
+
+    return not file_or_path_exists(
+        model_config.model, "hf_quant_config.json", model_config.revision
     )
 
 
@@ -162,6 +185,35 @@ def _validate(vllm_config: "VllmConfig") -> None:
 
     if vllm_config.lora_config is not None:
         raise ValueError("LoRA is not supported on RBLN.")
+
+    # Upstream would attach its online quantization methods (CUDA/Triton GEMMs)
+    # to the layers the config names; RBLN implements none of them, so refuse
+    # here instead of failing at compile time.
+    if getattr(model_config, "quantization_config", None) is not None:
+        raise ValueError(
+            "--quantization-config (online quantization, or an online "
+            "--quantization shorthand such as fp8_per_channel) is not supported "
+            f"on RBLN; got {model_config.quantization_config}. Use a "
+            "pre-quantized checkpoint whose config.json quantization_config "
+            "RBLN supports."
+        )
+    if _quantizes_online(model_config):
+        raise ValueError(
+            f"--quantization {model_config.quantization} on a checkpoint "
+            "without quantization metadata is online quantization, which is "
+            "not supported on RBLN. Use a pre-quantized checkpoint."
+        )
+
+    from vllm_rbln.v1.core.utils import has_dsa_indexer
+
+    text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
+    # Upstream ignores the knob on a model without an indexer.
+    if has_dsa_indexer(model_config) or getattr(
+        text_config, "sparse_attention_config", None
+    ):
+        resolve_rbln_indexer_kv_dtype(
+            vllm_config.cache_config.cache_dtype, vllm_config.attention_config
+        )
 
     uses_gdn = _runs_gated_delta_net(vllm_config)
     if uses_gdn:
@@ -234,23 +286,13 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "parallelism on RBLN."
         )
 
-    text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
     if getattr(text_config, "model_type", None) == "qwen3_next":
         raise ValueError(
             "Qwen3-Next is not supported on the RBLN vLLM path yet: its "
             "GatedDeltaNet projections are interleaved by key head, a layout the "
             "RBLN layer does not read."
         )
-    if getattr(text_config, "model_type", None) == "qwen3_5_moe_text":
-        raise ValueError(
-            "Qwen3.5-MoE is not supported on the RBLN vLLM path yet: it builds "
-            "the RBLN GatedDeltaNet layer, whose weight regrouping and platform "
-            "rules cover the dense Qwen3.5 models only."
-        )
-    if (
-        model_config.uses_mrope
-        and getattr(text_config, "model_type", None) != "qwen3_5_text"
-    ):
+    if model_config.uses_mrope and not _uses_gated_delta_net(model_config):
         # The RBLN M-RoPE forward has run on Qwen3.5 only.
         raise ValueError(
             "M-RoPE models other than Qwen3.5 (e.g. the Qwen2-VL family) are not "
@@ -274,6 +316,14 @@ def _validate(vllm_config: "VllmConfig") -> None:
     ):
         raise ValueError(
             "GLM-5.3 needs an fp8 KV cache on RBLN; pass --kv-cache-dtype fp8."
+        )
+    if (
+        text_config.model_type == "glm5_next_text"
+        and vllm_config.attention_config.indexer_kv_dtype not in ("auto", "fp8")
+    ):
+        raise ValueError(
+            "The GLM-5.3 indexer keeps an fp8 key cache on RBLN; got "
+            f"indexer_kv_dtype={vllm_config.attention_config.indexer_kv_dtype!r}."
         )
 
     # GLM-5.3's kpool indexer tail ring holds 3 + K positions in at most 8
@@ -315,8 +365,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
         )
 
     from vllm.platforms import current_platform
-
-    from vllm_rbln.v1.core.utils import has_dsa_indexer
 
     # REBEL CR13 stores a step longer than a block across blocks, except in its
     # sparse attention kernels (DeepSeek-V3.2, GLM-5.3, MiniMax-M3).
@@ -693,17 +741,11 @@ def _wire(vllm_config: "VllmConfig") -> None:
 
     # The async refusals have to precede the scheduler_cls assignment below,
     # which reads the flag they clear.
-    if scheduler_config.async_scheduling and not (
-        envs.VLLM_RBLN_USE_DEVICE_TENSOR and rbln_config.use_custom_sampler
-    ):
+    if scheduler_config.async_scheduling and not rbln_config.use_custom_sampler:
         logger.warning(
-            "Disabling asynchronous scheduling: it requires "
-            "VLLM_RBLN_USE_DEVICE_TENSOR=1 (got %s), which carries the "
-            "in-flight sampled tokens, and --rbln-use-custom-sampler (got %s), "
-            "which puts the sampler on the device so those tokens never "
-            "reach the host mid-step. Running synchronously.",
-            int(envs.VLLM_RBLN_USE_DEVICE_TENSOR),
-            int(rbln_config.use_custom_sampler),
+            "Disabling asynchronous scheduling: --rbln-use-custom-sampler is "
+            "required to keep in-flight sampled tokens on the device. "
+            "Running synchronously."
         )
         scheduler_config.async_scheduling = False
 

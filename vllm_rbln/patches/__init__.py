@@ -53,6 +53,7 @@ from . import (
     models_utils,
     multi_connector,
     multiproc_executor,
+    muse_glimmer,
     nan_logprobs,
     oot,
     qwen2_moe,
