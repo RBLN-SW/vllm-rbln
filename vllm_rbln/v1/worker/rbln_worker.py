@@ -73,6 +73,10 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
+from vllm_rbln.v1.worker.kv_transfer_layout import (
+    BlockStateTransferLayout,
+    discover_block_aux_specs,
+)
 from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
 from vllm_rbln.v1.worker.utils import (
     RblnProfilerWrapper,
@@ -476,8 +480,32 @@ class RBLNWorker(WorkerBase):
         # NOTE(Kuntai): This need to be done before `initialize_kv_cache`,
         # because `initialize_kv_cache` will inject kv cache groups not
         # related to kv cache connector (e.g. kv cache sharing layers).
-        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        self.connector_kv_cache_config = kv_cache_config
+        connector_config = kv_cache_config
+        transfer = self.vllm_config.kv_transfer_config
+        self.model_runner.block_state_transfer_layout = None
+        if transfer is not None:
+            aux_specs = discover_block_aux_specs(self.vllm_config)
+            self.model_runner.block_aux_specs = aux_specs
+            if aux_specs or kv_cache_config.has_mamba_layers:
+                if transfer.kv_connector == "MultiConnector" and any(
+                    child["kv_connector"] == "LMCacheMPConnector"
+                    for child in transfer.kv_connector_extra_config.get(
+                        "connectors", []
+                    )
+                ):
+                    raise ValueError(
+                        "LMCacheMPConnector block-state transfer requires its own "
+                        "KV cache configuration and cannot share a MultiConnector "
+                        "with native cache representations"
+                    )
+                if transfer.kv_connector == "LMCacheMPConnector":
+                    layout = BlockStateTransferLayout(
+                        self.vllm_config, kv_cache_config, aux_specs
+                    )
+                    self.model_runner.block_state_transfer_layout = layout
+                    connector_config = layout.kv_cache_config
+        ensure_kv_transfer_initialized(self.vllm_config, connector_config)
+        self.connector_kv_cache_config = connector_config
 
         self.model_runner.initialize_kv_cache(
             self.dynamic_kv.shrink_for_compile(kv_cache_config)
@@ -504,6 +532,11 @@ class RBLNWorker(WorkerBase):
         with set_current_vllm_config(self.vllm_config, check_compile=False):
             applied = self.dynamic_kv.apply_num_blocks(n)
             if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
+                if (
+                    applied is not None
+                    and self.model_runner.block_state_transfer_layout is not None
+                ):
+                    rescale_kv_cache_config(self.connector_kv_cache_config, applied)
                 self.model_runner.register_kv_caches_with_connector()
                 finalize_kv_cache_registrations(get_kv_transfer_group())
             return applied

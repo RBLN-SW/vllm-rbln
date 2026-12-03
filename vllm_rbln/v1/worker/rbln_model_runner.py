@@ -190,6 +190,10 @@ from vllm_rbln.v1.worker.dp_utils import (
     determine_batch_execution_and_padding,
 )
 from vllm_rbln.v1.worker.input_stager import InputLayout, InputStager, StagedModelInputs
+from vllm_rbln.v1.worker.kv_transfer_layout import (
+    BlockStateTransferLayout,
+    discover_block_aux_specs,
+)
 from vllm_rbln.v1.worker.utils import (
     canonical_kv_layers,
     copy_host_device_kv_blocks,
@@ -352,6 +356,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_bases: list[torch.Tensor] = []
         self.kv_cache_view_infos: list[KVCacheViewInfo] = []
         self.aux_kv_cache_specs: dict[str, RBLNBlockAuxSpec] = {}
+        self.block_aux_specs: dict[str, RBLNBlockAuxSpec] | None = None
+        self.block_state_transfer_layout: BlockStateTransferLayout | None = None
         # Set in initialize_kv_cache: a recurrent state (a MambaSpec group) under
         # speculative decoding, whose verify step replays the accepted drafts.
         self.replays_accepted_drafts = False
@@ -3730,12 +3736,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         tensors: dict[tuple, torch.Tensor] = {}
         ordinals: defaultdict[tuple, int] = defaultdict(int)
         aux_specs: dict[str, RBLNBlockAuxSpec] = {}
-        forward_context = self.compilation_config.static_forward_context
-        for layer_name, module in forward_context.items():
-            get_aux_spec = getattr(module, "get_aux_cache_spec", None)
-            if get_aux_spec is None or (spec := get_aux_spec(self.vllm_config)) is None:
-                continue
-            assert isinstance(spec, RBLNBlockAuxSpec), spec
+        declared_specs = self.block_aux_specs
+        if declared_specs is None:
+            declared_specs = discover_block_aux_specs(self.vllm_config)
+        for layer_name, spec in declared_specs.items():
             assert spec.owner in extent_of, f"{layer_name}: no owner {spec.owner}"
             if spec.verify_only and self.is_strict_kv_producer:
                 # Strict KV producers skip allocating verification-only caches.
@@ -3857,7 +3861,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # Reinitialize need to after initialize_attn_backend
         self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
         self.initialize_kv_cache_tensors(kv_cache_config, kernel_block_sizes)
-        if self.aux_kv_cache_specs and has_kv_transfer_group():
+        if (
+            self.aux_kv_cache_specs
+            and has_kv_transfer_group()
+            and self.block_state_transfer_layout is None
+        ):
             connectors = list(iter_kv_connectors(get_kv_transfer_group()))
             unsupported = [
                 type(connector).__name__
@@ -3916,14 +3924,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             # storage and picks one layer per buffer. The DSA indexer scale cache
             # stays flat for the kernels (no squeeze on a dynamic input); connectors
             # get it as [num_blocks, block_size, 1], like the other RBLN MLA caches.
-            kv_transfer_group.register_kv_caches(
-                {
+            caches = dict(zip(self.kv_cache_names, self.kv_caches, strict=True))
+            if self.block_state_transfer_layout is not None:
+                registered = self.block_state_transfer_layout.register_caches(caches)
+            else:
+                registered = {
                     name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
-                    for name, cache in zip(
-                        self.kv_cache_names, self.kv_caches, strict=True
-                    )
+                    for name, cache in caches.items()
                 }
-            )
+            kv_transfer_group.register_kv_caches(registered)
 
         kv_transfer_group.set_host_xfer_buffer_ops(self._copy_host_device_kv_blocks)
 
