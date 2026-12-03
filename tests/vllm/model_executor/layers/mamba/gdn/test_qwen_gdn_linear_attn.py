@@ -38,6 +38,7 @@ from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
     RBLNQwenGatedDeltaNetAttention,
+    rbln_state_dtype,
 )
 from vllm_rbln.model_executor.models.qwen3_5 import RBLNQwen3_5ForConditionalGeneration
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
@@ -81,6 +82,10 @@ def _layer():
         conv_dim=CONV_DIM,
         num_spec=0,
         drafts=None,
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        cache_config=SimpleNamespace(
+            mamba_cache_dtype="auto", mamba_ssm_cache_dtype="auto"
+        ),
     )
     layer.in_proj_qkvz = _Proj(HIDDEN, CONV_DIM + VALUE_DIM, bias=False)
     layer.in_proj_ba = _Proj(HIDDEN, 2 * HEADS_V, bias=False)
@@ -491,6 +496,24 @@ class TestStateSpec:
         layer.cache_config.cache_dtype = cache_dtype
         assert layer.get_state_dtype() == (dtype,)
 
+    @pytest.mark.parametrize(
+        "mamba_cache_dtype, mamba_ssm_cache_dtype, state_dtype",
+        [
+            ("auto", "auto", "bfloat16"),
+            ("auto", "float16", "float16"),
+            ("auto", "float32", "float32"),
+            # An auto state follows the conv state's dtype, as upstream's does.
+            ("float32", "auto", "float32"),
+        ],
+    )
+    def test_kernel_state_dtype_resolves_as_upstream(
+        self, mamba_cache_dtype, mamba_ssm_cache_dtype, state_dtype
+    ):
+        layer = self._layer()
+        layer.cache_config.mamba_cache_dtype = mamba_cache_dtype
+        layer.cache_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+        assert rbln_state_dtype(layer.model_config, layer.cache_config) == state_dtype
+
     @pytest.mark.parametrize("num_kv_heads, rows", [(4, 256), (2, 128)])
     def test_spec_uses_full_attention_page(self, num_kv_heads, rows):
         # The page's bytes, [2, num_kv_heads, 1, 1024, 256], viewed by the 16 key
@@ -522,8 +545,12 @@ class TestStateSpec:
         # drafts in the layer's draft buffer instead.
         assert layer.get_kv_cache_spec(vllm_config).num_speculative_blocks == 0
 
-    def test_model_state_sizing_uses_valid_shape(self):
+    @pytest.mark.parametrize("cache_dtype", ["auto", "fp8"])
+    def test_model_state_sizing_uses_valid_shape(self, cache_dtype):
+        # Sizing counts the state's 16-bit values whatever holds them, an fp8
+        # page's uint8 container included.
         layer = self._layer()
+        layer.cache_config.cache_dtype = cache_dtype
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
                 dtype=torch.bfloat16,
@@ -540,9 +567,7 @@ class TestStateSpec:
         )
         model = RBLNQwen3_5ForConditionalGeneration
         assert model.get_mamba_state_shape_from_config(vllm_config) == ((48, 128, 128),)
-        assert model.get_mamba_state_dtype_from_config(vllm_config) == (
-            self._layer().get_state_dtype()
-        )
+        assert model.get_mamba_state_dtype_from_config(vllm_config) == (torch.bfloat16,)
 
 
 def test_gdn_aux_caches_sort_after_their_state(monkeypatch):

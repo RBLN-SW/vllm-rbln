@@ -25,6 +25,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -36,14 +37,13 @@ from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, register_kv_cache
 
 
-def rbln_state_dtype(cache_config) -> str:
-    # The kernels' state_dtype, in mamba_ssm_cache_dtype's names: "bfloat16"
-    # (the default) keeps the state as the activation dtype's values,
-    # "float16" / "float32" (--mamba-ssm-cache-dtype, as Qwen3.5's HF config
-    # asks for float32) as dlfloat16 bits, the closest the 16-bit cells hold
-    # to either, stored and computed without a cast.
-    ssm_dtype = getattr(cache_config, "mamba_ssm_cache_dtype", "auto")
-    return ssm_dtype if ssm_dtype in ("float16", "float32") else "bfloat16"
+def rbln_state_dtype(model_config, cache_config) -> str:
+    _, ssm_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        model_config.dtype,
+        cache_config.mamba_cache_dtype,
+        cache_config.mamba_ssm_cache_dtype,
+    )
+    return str(ssm_dtype).removeprefix("torch.")
 
 
 class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
@@ -191,6 +191,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         seq_len = num_tokens // batch
         state = resolve_kv_cache(metadata, self.prefix)
+        state_dtype = rbln_state_dtype(self.model_config, self.cache_config)
         ring = self.conv_ring.inputs()
         tp_size = self.tp_size
         num_k_heads = self.num_k_heads // tp_size
@@ -249,7 +250,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 metadata.load_blocks,
                 metadata.has_initial_state,
                 store_index=metadata.store_blocks,
-                state_dtype=rbln_state_dtype(getattr(self, "cache_config", None)),
+                state_dtype=state_dtype,
             )
         elif self.drafts is None:
             core = torch.ops.rbln_custom_ops.recurrent_gated_delta_rule(
@@ -261,7 +262,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 state,
                 metadata.load_blocks,
                 store_index=metadata.store_blocks,
-                state_dtype=rbln_state_dtype(getattr(self, "cache_config", None)),
+                state_dtype=state_dtype,
             )
         else:
             # The state cannot roll back: the verify stores it after token 0 and
@@ -282,7 +283,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 draft_index=metadata.load_blocks,
                 store_index=metadata.store_blocks,
                 draft_store_index=metadata.store_blocks,
-                state_dtype=rbln_state_dtype(getattr(self, "cache_config", None)),
+                state_dtype=state_dtype,
             )
         # [batch, num_k_heads, ratio, seq, 128] -> [batch, seq, num_v_heads, 128]
         core = core.permute(0, 3, 1, 2, 4).reshape(

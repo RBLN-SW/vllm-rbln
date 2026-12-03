@@ -773,12 +773,21 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="rbln-use-custom-kernel"):
             reconfigure(custom_kernel)
 
-    def test_gdn_models_refuse_another_16_bit_kv_cache(self, reconfigure, gdn):
+    @pytest.mark.parametrize(
+        "dtype, cache_dtype",
+        [
+            (torch.bfloat16, "float16"),
+            # The kernels take a 16-bit page's state beside bfloat16 activations.
+            (torch.float16, "auto"),
+        ],
+    )
+    def test_gdn_models_refuse_another_16_bit_kv_cache(
+        self, reconfigure, gdn, dtype, cache_dtype
+    ):
         def other_16_bit_cache(config):
             gdn(config)
-            config.cache_config.cache_dtype = (
-                "float16" if config.model_config.dtype == torch.bfloat16 else "bfloat16"
-            )
+            config.model_config.dtype = dtype
+            config.cache_config.cache_dtype = cache_dtype
 
         with pytest.raises(ValueError, match="kv-cache-dtype"):
             reconfigure(other_16_bit_cache)
