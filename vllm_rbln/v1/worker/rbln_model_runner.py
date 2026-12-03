@@ -3661,15 +3661,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # each. They bind the sliding-window shape then; a sub-block hit copies the
         # layers viewed otherwise as whole blocks, the only bytes both layouts
         # place alike.
-        drafter_shares_kv = isinstance(
-            self.drafter, DRAFT_MODEL_PROPOSERS
-        ) and not self.drafter._draft_attn_layer_names.isdisjoint(
-            self.shared_kv_cache_layers
+        drafter_layers = (
+            self.drafter._draft_attn_layer_names
+            if isinstance(self.drafter, DRAFT_MODEL_PROPOSERS)
+            else set()
         )
+        drafter_shares_kv = not drafter_layers.isdisjoint(self.shared_kv_cache_layers)
         self.drafter_keeps_no_kv = (
-            drafter_shares_kv
-            and self.drafter._draft_attn_layer_names
-            <= self.shared_kv_cache_layers.keys()
+            drafter_shares_kv and drafter_layers <= self.shared_kv_cache_layers.keys()
         )
         bound = (
             self._select_canonical_kv_layers_per_pool(
