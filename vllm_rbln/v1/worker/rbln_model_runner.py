@@ -3851,6 +3851,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_config=kv_cache_config,
             model_config=self.model_config,
             cache_dtype=self.cache_config.cache_dtype,
+            multi_block_store=self.rbln_config.multi_block_store,
             sub_block_size=self.rbln_config.sub_block_size,
             attention_config=self.vllm_config.attention_config,
         )

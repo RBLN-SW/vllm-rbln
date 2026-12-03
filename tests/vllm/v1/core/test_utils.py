@@ -25,6 +25,7 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.vllm.v1.core.utils import full_attention_spec, make_kv_cache_config
+from vllm_rbln.platform import RblnPlatform
 from vllm_rbln.v1.core.utils import (
     decode_batch_size,
     is_strict_kv_producer,
@@ -262,6 +263,8 @@ class TestSubBlockSizeInUse:
             model_config=SimpleNamespace(),
             cache_dtype="auto",
             attention_config=AttentionConfig(),
+            # As the platform's hook sets it, from the host the fixtures name.
+            multi_block_store=RblnPlatform.is_cr13(),
         )
         args.update(kw)
         return sub_block_size_in_use(**args)
@@ -337,17 +340,14 @@ class TestSubBlockSizeInUse:
         eligible(True)
         assert self._call(block_size=256, prefill_chunk_sizes=[512]) is None
 
-    def test_a_size_below_the_chunk_needs_cr13(self, eligible, monkeypatch):
+    def test_a_size_below_the_chunk_needs_cr13(self, eligible):
         # The multi-block store the decoupled size needs is CR13-only.
-        from vllm_rbln import platform
-
         eligible(True)
         with pytest.raises(ValueError, match="REBEL CR13"):
             self._call(sub_block_size=128)
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
-        )
-        assert self._call(sub_block_size=128) == 128
+        assert self._call(sub_block_size=128, multi_block_store=True) == 128
+        with pytest.raises(ValueError, match="REBEL CR13"):
+            self._call(sub_block_size=128, multi_block_store=None)
 
     @pytest.mark.parametrize("model_type", ["deepseek_v32", "axk2", "axk3"])
     @pytest.mark.parametrize("cache_dtype", ["auto", "fp8", "fp8_e4m3"])
