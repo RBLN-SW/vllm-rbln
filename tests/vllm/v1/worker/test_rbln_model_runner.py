@@ -902,7 +902,7 @@ def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(
 
 @pytest.mark.parametrize(
     ("strict_kv_producer", "sampled", "verifies"),
-    [(True, [1], False), (False, [1, 2, 4], True)],
+    [(True, [1], False), (False, [4, 2, 1], True)],
 )
 def test_a_producer_warms_the_sampler_at_one_request(
     monkeypatch, strict_kv_producer, sampled, verifies
