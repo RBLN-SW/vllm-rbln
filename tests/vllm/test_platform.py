@@ -1169,6 +1169,30 @@ class TestRejectedConfigs:
         assert RBLNConfig().use_moe_tokens_mask is True
 
 
+@pytest.mark.parametrize(
+    ("host", "given", "resolved"),
+    [
+        ("RBLN-CR13", None, True),
+        ("RBLN-CR03", None, False),
+        (None, None, False),
+        ("RBLN-CR03", True, True),
+        ("RBLN-CR13", False, False),
+    ],
+)
+def test_the_hook_sets_multi_block_store_from_the_host_unless_given(
+    monkeypatch, host, given, resolved
+):
+    """A host that cannot name its NPU (None) gets no CR13-only feature."""
+    from vllm_rbln.platform import vllm_impl
+
+    monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: host)
+    monkeypatch.delenv("RBLN_FORCE_NPU_NAME", raising=False)
+    monkeypatch.delenv("RBLN_TARGET_SOC", raising=False)
+    config = RBLNConfig(multi_block_store=given)
+    vllm_impl._resolve_npu_features(config)
+    assert config.multi_block_store is resolved
+
+
 def _aux_draft_under_pp(
     *,
     arch: str | None = None,
@@ -2280,27 +2304,3 @@ class TestModelImpl:
         )
         assert out.returncode == 0, out.stderr[-2000:]
         assert out.stdout.strip().endswith("True []"), out.stdout
-
-
-@pytest.mark.parametrize(
-    ("host", "given", "resolved"),
-    [
-        ("RBLN-CR13", None, True),
-        ("RBLN-CR03", None, False),
-        (None, None, False),
-        ("RBLN-CR03", True, True),
-        ("RBLN-CR13", False, False),
-    ],
-)
-def test_the_hook_sets_multi_block_store_from_the_host_unless_given(
-    monkeypatch, host, given, resolved
-):
-    """A host that cannot name its NPU (None) gets no CR13-only feature."""
-    from vllm_rbln.platform import vllm_impl
-
-    monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: host)
-    monkeypatch.delenv("RBLN_FORCE_NPU_NAME", raising=False)
-    monkeypatch.delenv("RBLN_TARGET_SOC", raising=False)
-    config = RBLNConfig(multi_block_store=given)
-    vllm_impl._resolve_npu_features(config)
-    assert config.multi_block_store is resolved
