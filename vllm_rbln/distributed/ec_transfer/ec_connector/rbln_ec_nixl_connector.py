@@ -402,10 +402,9 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             if not _probe_tcp(llm_host, llm_pull_port):
                 logger.warning(
                     "RblnECNixlConnector (encoder): LLM PULL port %s:%d is not "
-                    "accepting connections yet. Start the LLM first with "
-                    "`bash examples/optimum/ec_disagg/serve_ec_llm.sh` - "
-                    "ZMQ will still buffer messages and reconnect"
-                    "once the LLM is up, but tail latency for the earliest"
+                    "accepting connections yet. Start the EC consumer first. "
+                    "ZMQ will still buffer messages and reconnect "
+                    "once the LLM is up, but tail latency for the earliest "
                     "requests may be poor.",
                     llm_host,
                     llm_pull_port,
