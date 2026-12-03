@@ -18,7 +18,6 @@ import numpy as np
 import pytest
 import torch
 from vllm.platforms import current_platform
-from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -83,11 +82,17 @@ def _step(seed: int, batch_size: int):
     )
     if batch_size == BUCKET and seed % 2 == 0:
         num_draft[:] = NUM_SPEC_TOKENS  # the fast path: no padding at all
-    drafts, logits_indices, target_idx, bonus_idx, expected = [], [], [], [], []
+    drafts: list[list[int]] = []
+    logits_indices: list[int] = []
+    target_idx: list[int] = []
+    bonus_idx: list[int] = []
+    expected: list[list[int]] = []
     for i, n in enumerate(num_draft):
         base = i * (NUM_SPEC_TOKENS + 1)
         row_drafts = [
-            int(argmax[base + j]) if rng.random() < 0.7 else int(rng.integers(0, VOCAB_SIZE))
+            int(argmax[base + j])
+            if rng.random() < 0.7
+            else int(rng.integers(0, VOCAB_SIZE))
             for j in range(n)
         ]
         drafts.append(row_drafts)
@@ -142,7 +147,9 @@ def _run(sampler, metadata, logits, sampling_metadata, batch_size):
 @pytest.mark.parametrize("greedy", [True, False], ids=["greedy", "random-top1"])
 @pytest.mark.parametrize("batch_size", BATCH_SIZES)
 @pytest.mark.parametrize("seed", range(3))
-def test_both_gather_paths_sample_the_expected_tokens(sampler, seed, batch_size, greedy):
+def test_both_gather_paths_sample_the_expected_tokens(
+    sampler, seed, batch_size, greedy
+):
     device = torch.device(current_platform.device_type)
     logits, metadata, expected = _step(seed * 100 + batch_size, batch_size)
     logits = logits.to(device, torch.bfloat16)
@@ -153,8 +160,7 @@ def test_both_gather_paths_sample_the_expected_tokens(sampler, seed, batch_size,
     assert _run(sampler, metadata, gathered, sampling_metadata, batch_size) == expected
 
     # The hostopt path: the sampler's indices composed with the step's.
-    compose = getattr(runner_module, "_compose_sampler_indices", None)
-    if compose is None:
+    if not hasattr(runner_module, "_compose_sampler_indices"):
         pytest.skip("this tree gathers the logits before the sampler")
-    composed = compose(metadata, metadata.logits_indices)
+    composed = runner_module._compose_sampler_indices(metadata, metadata.logits_indices)
     assert _run(sampler, composed, logits, sampling_metadata, batch_size) == expected
