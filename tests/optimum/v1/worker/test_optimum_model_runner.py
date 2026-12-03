@@ -125,7 +125,7 @@ def model_runner(request):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_custom_sampler_follows_fused_sampling_flag(monkeypatch, enabled):
     monkeypatch.setattr(
-        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn, ctx: fn
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn: fn
     )
     config = get_vllm_config(use_fused_sampling=enabled)
     runner = RBLNOptimumModelRunner(config, DEVICE)
