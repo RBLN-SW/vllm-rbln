@@ -116,8 +116,17 @@ def sliding_window_attention_v1(
     *,
     attn_mask: torch.Tensor | None = None,
     is_prompt_sorted: bool = False,
+    query_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Without a mask the converter derives the causal window.
+    extra = {}
+    if query_lens is not None:
+        # A single-block ring prefill (use_swa_ring): query_lens is the chunk's
+        # valid tokens. The padded tail is no key and is not stored; the ring
+        # keeps the last block_size valid tokens. A mask has the ring's
+        # W + L - 1 keys; any other width takes the N-block body.
+        assert attn_mask is None or attn_mask.size(-1) == window_size + q.size(-2) - 1
+        extra = {"query_lens": query_lens}
     return torch.ops.rbln_custom_ops.sliding_window_attention_v1(
         q,
         k,
@@ -131,4 +140,5 @@ def sliding_window_attention_v1(
         attn_mask,
         sinks,
         is_prompt_sorted=is_prompt_sorted,
+        **extra,
     )

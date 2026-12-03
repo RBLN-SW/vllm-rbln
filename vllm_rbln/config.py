@@ -171,6 +171,13 @@ class RBLNConfig(RBLNConfigBase):
     """Opt in to W8A8. W8A16 runs on every RBLN NPU, W8A8 only on the ones
     whose kernels take an fp8 activation."""
 
+    use_swa_ring: bool = False
+    """Give every sliding-window layer one KV block per request on REBEL CR13,
+    kept as a ring (token p at row p % block_size) by the prefill and decode
+    kernels alike, with no host-side KV copy. Needs prefix caching off and a
+    block_size of at least sliding_window + num_speculative_tokens rows that
+    the window does not divide."""
+
     compile_dtype: CompileDtype = ""
     """dtype the compiled graphs run in on the device. Empty keeps the
     compiler's per-target default."""
