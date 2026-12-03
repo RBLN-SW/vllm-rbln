@@ -36,11 +36,9 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.model_executor.models import qwen3_5
-from vllm_rbln.model_executor.models.qwen3_5 import (
-    RBLNQwen3_5ForConditionalGeneration,
-    RBLNQwen3_5MultiModalProcessor,
-)
+from vllm_rbln.model_executor.models import qwen3_5, qwen3_vl
+from vllm_rbln.model_executor.models.qwen3_5 import RBLNQwen3_5ForConditionalGeneration
+from vllm_rbln.model_executor.models.qwen3_vl import RBLNQwen3VLMultiModalProcessor
 from vllm_rbln.utils import BufferedVisionEncoder
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
 
@@ -155,6 +153,7 @@ def test_video_buckets_follow_upstream_encoder_budget(monkeypatch, mm_processor_
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(image_token_id=0)
         self.visual = SimpleNamespace(spatial_merge_size=MERGE)
+        self.use_deepstack, self.visual_dim, self.multiscale_dim = False, 32, 0
 
     monkeypatch.setattr(qwen3_5.Qwen3_5ForConditionalGeneration, "__init__", init)
     model = RBLNQwen3_5ForConditionalGeneration(vllm_config=vllm_config)
@@ -176,11 +175,12 @@ def _build_with_token_budgets(
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(image_token_id=0)
         self.visual = SimpleNamespace(spatial_merge_size=MERGE)
+        self.use_deepstack, self.visual_dim, self.multiscale_dim = False, 32, 0
 
     monkeypatch.setattr(qwen3_5.Qwen3_5ForConditionalGeneration, "__init__", init)
     info = SimpleNamespace(get_mm_max_tokens_per_item=lambda **kwargs: bounds)
     monkeypatch.setattr(
-        qwen3_5.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
+        qwen3_vl.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
     )
     mm_config = SimpleNamespace(
         get_limit_per_prompt=lambda modality: int(modality in bounds),
@@ -259,7 +259,7 @@ def test_token_budgets_below_the_largest_image_are_refused(monkeypatch):
 def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
     # The engine starts with a limit of 256 output tokens for an image, 1024
     # patches, and of 64 for a video frame, 256 patches.
-    processor = RBLNQwen3_5MultiModalProcessor.__new__(RBLNQwen3_5MultiModalProcessor)
+    processor = RBLNQwen3VLMultiModalProcessor.__new__(RBLNQwen3VLMultiModalProcessor)
     processor.info = SimpleNamespace(
         ctx=SimpleNamespace(model_config=SimpleNamespace(max_model_len=8192)),
         get_mm_max_tokens_per_item=lambda **kwargs: {"image": 256, "video": 64},
@@ -272,7 +272,7 @@ def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
         "image_grid_thw": torch.tensor([[1, 32, 32]]),
     }
     monkeypatch.setattr(
-        qwen3_5.Qwen3VLMultiModalProcessor,
+        qwen3_vl.Qwen3VLMultiModalProcessor,
         "_apply_hf_processor_main",
         lambda self, mm_items, hf_kwargs: outputs,
     )
@@ -515,7 +515,7 @@ def test_vision_blocks_trace_as_regions_with_shared_weights(visual):
     from vllm_rbln.compilation.compiler import compile
 
     original_keys = list(visual.state_dict())
-    encoder = qwen3_5._RBLNQwen3VisionEncoder(visual).eval()
+    encoder = qwen3_vl._RBLNQwen3VisionEncoder(visual).eval()
     graphs = []
 
     def capture(graph, inputs, **kwargs):

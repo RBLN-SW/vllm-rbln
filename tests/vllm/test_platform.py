@@ -967,6 +967,16 @@ class TestRejectedConfigs:
 
         reconfigure(qwen3_5)
 
+    def test_mrope_is_allowed_for_qwen3_vl(self, reconfigure, monkeypatch):
+        from vllm.config import ModelConfig
+
+        monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
+
+        def qwen3_vl(config):
+            config.model_config.hf_text_config.model_type = "qwen3_vl_text"
+
+        reconfigure(qwen3_vl)
+
     @pytest.mark.parametrize(
         "model_type, uses",
         [("qwen3_5_text", True), ("qwen3_5_moe_text", True), ("qwen3_next", False)],
