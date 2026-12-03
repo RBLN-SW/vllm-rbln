@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.vllm.v1.core.utils import full_attention_spec, make_kv_cache_config
@@ -260,6 +261,7 @@ class TestSubBlockSizeInUse:
             kv_cache_config=object(),
             model_config=SimpleNamespace(),
             cache_dtype="auto",
+            attention_config=AttentionConfig(),
         )
         args.update(kw)
         return sub_block_size_in_use(**args)
@@ -459,8 +461,6 @@ class TestSubBlockSizeInUse:
     def test_fp8_scale_limit_follows_the_indexer_kv_dtype(
         self, cache_dtype, indexer_kv_dtype, rejected, cr13
     ):
-        from vllm.config import AttentionConfig
-
         args = dict(
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(model_type="axk3", index_topk=2048),

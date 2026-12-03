@@ -947,6 +947,7 @@ class TestKvCopyStreamReserve:
                     kv_cache_config=kv_config,
                     model_config=model_config,
                     cache_dtype=cache_dtype,
+                    attention_config=AttentionConfig(),
                     sub_block_size=sub_block_size,
                 )
                 assert result == 512
