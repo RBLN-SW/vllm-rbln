@@ -951,7 +951,7 @@ def rbln_rejection_sample_windowed(
     if temperature is None:
         drawn = torch.ops.rbln.argmax(logits)
     else:
-        probs = (logits / temperature.unsqueeze(-1)).softmax(dim=-1)
+        probs = (logits * (1.0 / temperature).unsqueeze(-1)).softmax(dim=-1)
         drawn = torch.ops.rbln.top_k_top_p(probs, top_k, top_p)
     drawn = drawn.reshape(batch_size, width)
 
