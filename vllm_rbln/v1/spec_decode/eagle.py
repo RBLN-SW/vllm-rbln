@@ -326,13 +326,12 @@ class RBLNEagleProposer(EagleProposer):
         discard_request_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_reqs = gpu_input_batch.num_reqs
+        # One host read for the batch: a per-row `.item()` costs a tensor
+        # indexing and a scalar conversion each, for every request every step.
+        seq_lens = common_attn_metadata.seq_lens[:num_reqs].tolist()
+        req_ids = gpu_input_batch.req_ids
         self.backup_next_token_ids.np[:num_reqs] = np.array(
-            [
-                requests[gpu_input_batch.req_ids[i]].get_token_id(
-                    common_attn_metadata.seq_lens[i].item()
-                )
-                for i in range(num_reqs)
-            ],
+            [requests[req_ids[i]].get_token_id(seq_lens[i]) for i in range(num_reqs)],
             dtype=np.int32,
         )
         self.backup_next_token_ids.copy_to_gpu(num_reqs)
