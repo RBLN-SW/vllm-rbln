@@ -708,7 +708,13 @@ def test_load_model_reads_batch_sort_from_language_graph():
             )
 
     config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=64, get_vocab_size=lambda: 64),
+        model_config=SimpleNamespace(
+            max_model_len=64,
+            get_vocab_size=lambda: 64,
+            get_hidden_size=lambda: 2,
+            uses_mrope=False,
+            dtype=torch.float32,
+        ),
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=64),
     )
@@ -1031,14 +1037,15 @@ def test_worker_pools_after_optimum_prefill(
 
 
 @pytest.mark.parametrize("cached_tokens", [0, 4])
+@pytest.mark.parametrize("uses_mrope", [False, True])
 @pytest.mark.parametrize(
     "modalities", [("image", "image"), ("video", "image"), ("video", "video")]
 )
-def test_multimodal_generation_prepares_mrope_in_decode_graph_order(
-    cached_tokens, modalities
+def test_multimodal_generation_prepares_inputs_in_decode_graph_order(
+    cached_tokens, modalities, uses_mrope
 ):
     class Model(torch.nn.Module, RBLNOptimumMultimodalMixin):
-        supports_mrope = True
+        supports_mrope = uses_mrope
 
         def __init__(self):
             super().__init__()
@@ -1075,7 +1082,7 @@ def test_multimodal_generation_prepares_mrope_in_decode_graph_order(
             max_model_len=16,
             get_vocab_size=lambda: 8,
             get_hidden_size=lambda: 2,
-            uses_mrope=True,
+            uses_mrope=uses_mrope,
             mrope_num_dims=3,
             rswa_window=None,
             dtype=torch.float32,
@@ -1145,10 +1152,13 @@ def test_multimodal_generation_prepares_mrope_in_decode_graph_order(
             assert [tensor.tolist() for tensor in model.prefill_inputs.mm_embeds] == [
                 [[float(offset)] * 2] for offset in (1, 4) if offset >= cached_tokens
             ]
-            assert (
-                model.prefill_inputs.mrope_positions.tolist()
-                == [[list(range(cached_tokens, len(prompt)))]] * 3
-            )
+            if uses_mrope:
+                assert (
+                    model.prefill_inputs.mrope_positions.tolist()
+                    == [[list(range(cached_tokens, len(prompt)))]] * 3
+                )
+            else:
+                assert model.prefill_inputs.mrope_positions is None
         assert runner.sample_tokens(None).sampled_token_ids == [[3]]
         req_index = runner.req_states.req_id_to_index[req_id]
         assert runner.req_states.num_computed_tokens_np[req_index] == len(prompt)
@@ -1169,7 +1179,12 @@ def test_multimodal_generation_prepares_mrope_in_decode_graph_order(
 
     assert runner.execute_model(output) is None
     assert model.decode_inputs.input_positions[:, 0].tolist() == [0, 3, 0, 6]
-    assert model.decode_inputs.mrope_positions[:, :, 0].tolist() == [[0, 3, 0, 4]] * 3
+    if uses_mrope:
+        assert (
+            model.decode_inputs.mrope_positions[:, :, 0].tolist() == [[0, 3, 0, 4]] * 3
+        )
+    else:
+        assert model.decode_inputs.mrope_positions is None
     assert runner.sample_tokens(None).sampled_token_ids == [[3], [3]]
     expected_calls = 1 if cached_tokens else len(set(modalities))
     assert model.embed_multimodal.call_count == expected_calls

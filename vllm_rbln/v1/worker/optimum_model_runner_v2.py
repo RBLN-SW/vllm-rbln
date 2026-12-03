@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.model_executor.models.interfaces import supports_mrope, supports_transcription
+from vllm.model_executor.models.interfaces import supports_transcription
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.utils.math_utils import cdiv
@@ -215,10 +215,7 @@ class RBLNOptimumModelRunnerV2:
         self.encoder_cache = (
             EncoderCache()
             if (self.is_encoder_decoder and supports_transcription(model))
-            or (
-                isinstance(model, RBLNOptimumMultimodalMixin)
-                and (self.is_pooling_model or supports_mrope(model))
-            )
+            or isinstance(model, RBLNOptimumMultimodalMixin)
             else None
         )
         self.model_state = OptimumModelState(

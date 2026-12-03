@@ -1500,7 +1500,7 @@ wheels = [
 [[package]]
 name = "optimum-rbln"
 version = "0.13.0a0+vllm034"
-source = { git = "https://github.com/rebel-eunji/optimum-rbln.git?rev=4f335e8b1594d34cf4cd86c26380fbdee52f5603#4f335e8b1594d34cf4cd86c26380fbdee52f5603" }
+source = { git = "https://github.com/rebel-eunji/optimum-rbln.git?rev=d238fb6bf7db1a13a66b3cc353eecac02bf65014#d238fb6bf7db1a13a66b3cc353eecac02bf65014" }
 dependencies = [
     { name = "accelerate" },
     { name = "diffusers" },
@@ -2954,7 +2954,7 @@ requires-dist = [
     { name = "huggingface-hub", marker = "extra == 'dev'" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", git = "https://github.com/rebel-eunji/optimum-rbln.git?rev=4f335e8b1594d34cf4cd86c26380fbdee52f5603" },
+    { name = "optimum-rbln", git = "https://github.com/rebel-eunji/optimum-rbln.git?rev=d238fb6bf7db1a13a66b3cc353eecac02bf65014" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },

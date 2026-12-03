@@ -217,7 +217,7 @@ torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 torchcodec = { index = "pytorch-cpu" }
-optimum-rbln = { git = "https://github.com/rebel-eunji/optimum-rbln.git", rev = "4f335e8b1594d34cf4cd86c26380fbdee52f5603" }
+optimum-rbln = { git = "https://github.com/rebel-eunji/optimum-rbln.git", rev = "d238fb6bf7db1a13a66b3cc353eecac02bf65014" }
 
 [tool.typos.default]
 binary = false
