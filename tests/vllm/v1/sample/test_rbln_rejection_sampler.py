@@ -81,9 +81,8 @@ def make_sampling_metadata(
 def impl(monkeypatch, request) -> RBLNRejectionSamplerImpl:
     compiled = getattr(request, "param", False)
     if not compiled:
-        monkeypatch.setattr(module, "compile_sampler", lambda target, _: target)
+        monkeypatch.setattr(module, "compile_sampler", lambda target: target)
     return RBLNRejectionSamplerImpl(
-        compile_context=None if compiled else Mock(),
         num_spec_tokens=NUM_SPEC_TOKENS,
     )
 

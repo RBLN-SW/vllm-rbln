@@ -121,7 +121,6 @@ from vllm_rbln import envs
 from vllm_rbln.compilation import (
     build_process_group_dict,
     compile,
-    create_compile_context,
     mark_decoder_regions,
     set_compile_stage,
 )
@@ -138,7 +137,6 @@ from vllm_rbln.model_executor.models.interfaces import (
     supports_rbln_mm_prefix,
     supports_rbln_multimodal,
 )
-from vllm_rbln.platform import use_device_tensor
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
     RBLNFlashAttentionMetadataBuilder,
@@ -148,6 +146,7 @@ from vllm_rbln.v1.attention.backends.gdn_attn import (
     RBLNGDNAttentionMetadataBuilder,
 )
 from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
+from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
     attach_kv_cache_bindings,
@@ -322,21 +321,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         self.encoder_cache: dict[str, torch.Tensor] = {}
 
-        # NOTE(RBLN): Compilation context for marking the KV cache address as static.
-        self.compile_context = (
-            create_compile_context(use_weight_sharing=True, use_global_ctx=True)
-            if not use_device_tensor()
-            else None
-        )
-        self.runtime_holder: list = []
-
         self.use_async_scheduling = self.scheduler_config.async_scheduling
 
         # Sampler
         if self.rbln_config.use_custom_sampler:
             self.sampler = RBLNSampler(
                 logprobs_mode=self.model_config.logprobs_mode,
-                compile_context=self.compile_context,
                 fused_sampling=self.rbln_config.use_fused_sampling,
             )
             logger.info("Using RBLN sampler.")
@@ -416,9 +406,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 )
             self.rejection_sampler = RBLNRejectionSampler(
                 self.sampler,
-                self.compile_context,
-                self.speculative_config,
-                self.device,
+                spec_config=self.speculative_config,
+                device=self.device,
                 use_rbln_sampler=self.rbln_config.use_custom_sampler,
             )
 
@@ -567,7 +556,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         )
 
         self.offload_context = nullcontext
-        if use_device_tensor() and not envs.VLLM_RBLN_DISABLE_OFFLOAD:
+        if not envs.VLLM_RBLN_DISABLE_OFFLOAD:
             self.offload_context = torch.rbln.offload
 
         # What this step's ranks reported. The draft decides its own shapes from
@@ -2607,14 +2596,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 target_token_ids = self.input_ids[:total_num_tokens]
                 target_positions = self.positions[:total_num_tokens]
 
-            draft_kwargs = {}
-            if isinstance(self.drafter, RBLNDFlashProposer):
+            drafter: RBLNEagleProposer | RBLNDFlashProposer = self.drafter
+            draft_kwargs: dict[str, Any] = {}
+            if isinstance(drafter, RBLNDFlashProposer):
                 draft_kwargs["block_tables"] = {
                     gid: self.input_batch.block_table[gid].get_cpu_tensor()[:num_reqs]
-                    for gid in self.drafter.draft_block_sizes
+                    for gid in drafter.draft_block_sizes
                 }
             mm_kwargs: dict[str, Any] = {}
-            if self.supports_mm_inputs and self.drafter.supports_mm_inputs:
+            if self.supports_mm_inputs and drafter.supports_mm_inputs:
                 if self.is_prefill:
                     mm_kwargs["mm_embed_inputs"] = self._gather_mm_embeddings(
                         scheduler_output,
@@ -2623,13 +2613,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                             self.vllm_config.num_prefill_lookahead_tokens
                         ),
                     )
-                if self.drafter.uses_mrope:
+                if drafter.uses_mrope:
                     assert self.mrope_positions is not None
                     mm_kwargs["target_mrope_positions"] = self.mrope_positions[
                         :, : target_token_ids.shape[0]
                     ]
 
-            draft_token_ids = self.drafter.propose(
+            draft_token_ids = drafter.propose(
                 target_token_ids=target_token_ids,
                 target_positions=target_positions,
                 target_hidden_states=target_hidden_states,
@@ -2766,12 +2756,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             model_wrapper,
             dynamic=False,
             fullgraph=True,
-            compile_context=self.compile_context,
             num_devices=1,
-            model_trace_method="export" if use_device_tensor() else "",
+            model_trace_method="export",
             process_group_dict=process_group_dict,
             guard_filter_fn=torch.compiler.keep_tensor_guards_unsafe,
-            runtime_holder=self.runtime_holder,
             mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
             # Logits are consumed by sampling within the same step, so the
             # output buffer can be reused across steps even under async scheduling.
@@ -2785,12 +2773,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     encoder,
                     dynamic=False,
                     fullgraph=True,
-                    compile_context=self.compile_context,
                     num_devices=1,
-                    model_trace_method="export" if use_device_tensor() else "",
+                    model_trace_method="export",
                     process_group_dict=process_group_dict,
                     guard_filter_fn=torch.compiler.keep_tensor_guards_unsafe,
-                    runtime_holder=self.runtime_holder,
                     mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
                     use_static_output=True,
                 )
@@ -3372,7 +3358,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # One buffer per extent, so the layers that alias one cache get one
         # tensor and the rest get their own. Not one pool the layers slice: a
         # graph input is a whole tensor, and dynamo refuses a slice's offset.
-        device = self.device if use_device_tensor() else "meta"
+        device = self.device
         extent_of = kv_cache_extents(kv_cache_config)
         buffers = {
             extent: torch.empty(extent[1], dtype=torch.int8, device=device)
@@ -3406,10 +3392,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
     ) -> set[str]:
         """Pick one layer to stand for each KV cache buffer.
 
-        Layers that share a buffer (`kv_cache_extents`) must be named once
-        for `mark_static_address` and bound once as a graph input, in that
-        layer's shape. A `KVCacheTensor` is not a buffer: it lists many
-        layers, each with its own.
+        Each buffer shared by layers on the same extent is bound once as a
+        graph input, using the selected layer's KV cache shape.
+        A `KVCacheTensor` describes one buffer per layer it lists.
         """
         layer_to_spec: dict[str, KVCacheSpec] = {
             layer_name: attn_group.kv_cache_spec
@@ -3698,16 +3683,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         for layer_name, kv_cache in kv_caches.items():
             forward_context[layer_name].kv_cache = kv_cache
 
-        if not use_device_tensor():
-            # `mark_static_address` is last-write-wins on storage->name. Pin to
-            # one canonical layer per pool so the runtime, the connector's host
-            # buffers, and the runtime copy path address the same name (and the
-            # same logical block_id space).
-            for name, kv_cache in kv_caches.items():
-                if name not in canonical:
-                    continue
-                self.compile_context.mark_static_address(kv_cache, name)
-
         return kv_caches
 
     def _allocate_aux_kv_caches(
@@ -3718,7 +3693,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         kv_cache_view_infos: dict[str, KVCacheViewInfo],
         block_axes: dict[str, int],
     ) -> None:
-        device = self.device if use_device_tensor() else "meta"
+        device = self.device
         num_blocks = kv_cache_config.num_blocks
         extent_of = kv_cache_extents(kv_cache_config)
         # Sized with the KV cache: the dynamic-KV resize reads their growth from
@@ -3814,7 +3789,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
         self.initialize_attn_backend(kv_cache_config)
         # NOTE(RBLN): FP8 DSA scale stores silently drop writes past a KV block.
-        if self.cache_config.cache_dtype.startswith("fp8"):
+        if is_fp8_rbln_indexer(
+            self.cache_config.cache_dtype, self.vllm_config.attention_config
+        ):
             for group in self._kv_cache_spec_attn_group_iterator():
                 if group.backend is RBLNDeepseekV32IndexerBackend:
                     block_size = group.kv_cache_spec.block_size
@@ -3846,6 +3823,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             model_config=self.model_config,
             cache_dtype=self.cache_config.cache_dtype,
             sub_block_size=self.rbln_config.sub_block_size,
+            attention_config=self.vllm_config.attention_config,
         )
 
         # create metadata builders
@@ -4398,7 +4376,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         block pool, so each cache copies the page; a page another group owns is
         unused by its own group there.
         """
-        assert use_device_tensor()
         dsts: list[torch.Tensor] = []
         srcs: list[torch.Tensor] = []
         seen: set[int] = set()
@@ -4429,14 +4406,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self,
         copy_ops: list[KVCacheCopyOp],
     ) -> None:
-        if not use_device_tensor():
-            # NOTE(RBLN): The runtime KV-copy interface is no longer actively maintained
-            # in this path (--model-impl vllm).
-            for op in copy_ops:
-                runtime = self.runtime_holder[0]
-                runtime._copy_kv_cache(op.src_block_id, op.dst_block_id, op.num_tokens)
-            return
-
         dsts: list[torch.Tensor] = []
         srcs: list[torch.Tensor] = []
         for op in copy_ops:
