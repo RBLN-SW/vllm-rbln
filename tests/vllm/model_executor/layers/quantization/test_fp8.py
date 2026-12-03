@@ -18,8 +18,10 @@ import pytest
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.config.quantization import QuantizationConfigArgs
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
+from vllm_rbln.model_executor.layers.quantization import fp8
 from vllm_rbln.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 
 EXPERTS, HIDDEN, INTER, TOKENS, BLOCK = 2, 128, 128, 8, 128
@@ -57,13 +59,15 @@ def _layer(swiglu_limit, activation="silu"):
         w2_weight=fp8(EXPERTS, HIDDEN, INTER),
         w13_weight_scale_inv=scale(EXPERTS, 2 * INTER // BLOCK, HIDDEN // BLOCK),
         w2_weight_scale_inv=scale(EXPERTS, HIDDEN // BLOCK, INTER // BLOCK),
-        activation=SimpleNamespace(value=activation),
+        activation=MoEActivation(activation),
         expert_map=None,
+        swiglu_alpha=None,
         swiglu_limit=swiglu_limit,
+        swiglu_beta=None,
     )
 
 
-def _reference(layer, x, routing, limit, act=torch.nn.functional.silu):
+def _reference(layer, x, routing, limit, act=torch.nn.functional.silu, beta=0.0):
     def deq(w, s):
         s = s.repeat_interleave(BLOCK, 1).repeat_interleave(BLOCK, 2)
         return w.float() * s
@@ -77,7 +81,7 @@ def _reference(layer, x, routing, limit, act=torch.nn.functional.silu):
         if limit:
             gate = gate.clamp(max=limit)
             up = up.clamp(min=-limit, max=limit)
-        out += (act(gate) * up @ w2[e].T) * routing[e, :, None]
+        out += (act(gate) * (up + beta) @ w2[e].T) * routing[e, :, None]
     return out
 
 
@@ -116,3 +120,65 @@ def test_w8a8_apply_clamps_the_swiglu():
     unclamped = _reference(layer, x, routing, None)
     # fp8 activations: closer to the clamped reference than to the unclamped one
     assert (out - clamped).norm() < 0.2 * (out - unclamped).norm()
+
+
+def test_apply_adds_the_beta_on_up():
+    """swiglu_beta reaches the op: act(gate.clamp(max=L)) * (up.clamp(+-L) + beta)."""
+    layer = _layer(0.25)
+    layer.swiglu_beta = 0.5
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(TOKENS, HIDDEN, generator=g)
+    routing = torch.softmax(torch.randn(EXPERTS, TOKENS, generator=g), dim=0)
+    out = _method(layer).apply(layer, x, routing).float()
+    expected = _reference(layer, x, routing, 0.25, beta=0.5)
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+    assert not torch.allclose(out, _reference(layer, x, routing, 0.25))
+
+
+def test_apply_refuses_an_interleaved_w13():
+    layer = _layer(None)
+    layer.activation = MoEActivation.SWIGLUOAI
+    x = torch.randn(TOKENS, HIDDEN)
+    routing = torch.softmax(torch.randn(EXPERTS, TOKENS), dim=0)
+    with pytest.raises(NotImplementedError, match="interleaves"):
+        _method(layer).apply(layer, x, routing)
+
+
+def test_apply_runs_a_non_gated_expert():
+    """relu2_no_mul (Nemotron-H): w13 and its block scale are up alone, and the
+    expert is relu(up)^2."""
+    layer = _layer(None, activation="relu2_no_mul")
+    layer.w13_weight = layer.w13_weight[:, :INTER]
+    layer.w13_weight_scale_inv = layer.w13_weight_scale_inv[:, : INTER // BLOCK]
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(TOKENS, HIDDEN, generator=g)
+    routing = torch.softmax(torch.randn(EXPERTS, TOKENS, generator=g), dim=0)
+    out = _method(layer).apply(layer, x, routing).float()
+
+    def deq(w, s):
+        return w.float() * s.repeat_interleave(BLOCK, 1).repeat_interleave(BLOCK, 2)
+
+    up_w = deq(layer.w13_weight, layer.w13_weight_scale_inv)
+    w2 = deq(layer.w2_weight, layer.w2_weight_scale_inv)
+    expected = torch.zeros(TOKENS, HIDDEN)
+    for e in range(EXPERTS):
+        up = x @ up_w[e].T
+        expected += (torch.relu(up) ** 2 @ w2[e].T) * routing[e, :, None]
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("shards", [2, 1])
+def test_create_weights_sizes_w13_by_its_shards(monkeypatch, shards):
+    """w13 and its block scale hold gate + up, or up alone when non-gated."""
+    monkeypatch.setattr(fp8, "get_tensor_model_parallel_world_size", lambda: 1)
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(w13_num_shards=shards)
+    _method(layer).create_weights(
+        layer, EXPERTS, HIDDEN, INTER, torch.bfloat16, weight_loader=None
+    )
+    assert layer.w13_weight.shape == (EXPERTS, shards * INTER, HIDDEN)
+    assert layer.w13_weight_scale_inv.shape == (
+        EXPERTS,
+        shards * INTER // BLOCK,
+        HIDDEN // BLOCK,
+    )

@@ -20,6 +20,8 @@
 
 import contextlib
 import json
+import subprocess
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -53,7 +55,6 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import (
     KVConnectorModelRunnerMixin,
 )
 
-import vllm_rbln.platform as platform
 import vllm_rbln.v1.worker.dp_utils as dp_utils
 import vllm_rbln.v1.worker.rbln_model_runner as mr
 import vllm_rbln.v1.worker.utils as worker_utils
@@ -114,6 +115,7 @@ def _make_runner_stub(**attrs):
     runner.mrope_positions = None
     runner.use_async_scheduling = False
     runner._prev_async_output = None
+    runner.kv_cache_whole_block_copy = set()
     for key, value in attrs.items():
         setattr(runner, key, value)
     return runner
@@ -379,7 +381,7 @@ class TestSamplePadding:
         import vllm_rbln.v1.sample.rbln_sampler as sampling
         from tests.vllm.v1.sample.utils import build_input_batch
 
-        monkeypatch.setattr(sampling, "compile_sampler", lambda fn, _: fn)
+        monkeypatch.setattr(sampling, "compile_sampler", lambda fn: fn)
         monkeypatch.setattr(sampling, "rbln_greedy_sample", lambda x: x.argmax(dim=-1))
         batch = build_input_batch(
             [("a", SamplingParams(temperature=0.0, repetition_penalty=1.2))],
@@ -808,16 +810,12 @@ class TestEcConsumer:
         runner = _make_runner_stub(
             load_config=None,
             vllm_config=SimpleNamespace(ec_transfer_config=ec_config),
-            model_config=SimpleNamespace(
-                model="m", enforce_eager=False, uses_mrope=False
-            ),
+            model_config=SimpleNamespace(model="m", uses_mrope=False),
             offload_context=nullcontext,
             _resolve_mm_support=lambda: True,
             drafter=None,
             use_aux_hidden_state_outputs=False,
             _make_weights_contiguous=lambda: None,
-            compile_context=None,
-            runtime_holder=None,
             rbln_config=SimpleNamespace(compile_dtype=None),
         )
 
@@ -933,13 +931,14 @@ def test_a_producer_warms_the_sampler_at_one_request(
     assert runner._warmup_sampler_decode_batches.called is verifies
 
 
-@pytest.mark.parametrize("num_reqs", [1, 2])
-def test_reference_sampler_warmup_finishes(num_reqs):
-    runner = _make_runner_stub(
+def _sampler_warmup_runner(sampler, num_reqs):
+    return _make_runner_stub(
         device=torch.device("cpu"),
-        dtype=torch.float32,
-        model_config=SimpleNamespace(get_vocab_size=lambda: 32),
-        sampler=mr.Sampler(),
+        dtype=torch.bfloat16,
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: 32, head_dtype=torch.float32
+        ),
+        sampler=sampler,
         input_batch=SimpleNamespace(
             temperature=torch.ones(num_reqs),
             top_p=torch.ones(num_reqs),
@@ -950,7 +949,26 @@ def test_reference_sampler_warmup_finishes(num_reqs):
         ),
     )
 
-    runner._dummy_sampler_run(num_reqs)
+
+def test_reference_sampler_skips_warmup():
+    sampler = MagicMock(spec=mr.Sampler)
+
+    _sampler_warmup_runner(sampler, 2)._dummy_sampler_run(2)
+
+    sampler.assert_not_called()
+
+
+@pytest.mark.parametrize("num_reqs", [1, 2])
+def test_rbln_sampler_warms_up_every_config(num_reqs):
+    from vllm_rbln.v1.sample import WARM_UP_CONFIGS
+
+    sampler = MagicMock(spec=mr.RBLNSampler)
+
+    _sampler_warmup_runner(sampler, num_reqs)._dummy_sampler_run(num_reqs)
+
+    assert sampler.warm_up.call_count == len(WARM_UP_CONFIGS)
+    for call in sampler.warm_up.call_args_list + sampler.call_args_list:
+        assert call.kwargs["logits"].dtype == torch.float32
 
 
 def test_rejection_sampler_warmup_asks_for_the_synthetic_variant():
@@ -964,7 +982,9 @@ def test_rejection_sampler_warmup_asks_for_the_synthetic_variant():
         speculative_config=object(),
         num_spec_tokens=2,
         is_pooling_model=False,
-        model_config=SimpleNamespace(get_vocab_size=lambda: 10),
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: 10, head_dtype=torch.bfloat16
+        ),
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
         bucketing_manager=SimpleNamespace(
@@ -978,6 +998,7 @@ def test_rejection_sampler_warmup_asks_for_the_synthetic_variant():
             impl=SimpleNamespace(rejection_sample=rejection_sample),
             synthetic_mode=True,
             synthetic_conditional_rates=rates,
+            penalty_state=None,
         ),
     )
 
@@ -989,14 +1010,15 @@ def test_rejection_sampler_warmup_asks_for_the_synthetic_variant():
         assert call.kwargs["synthetic_conditional_rates"] is rates
 
 
-def test_rejection_sampler_warmup_uses_per_stage_batch_bound():
+@pytest.mark.parametrize("head_dtype", [torch.bfloat16, torch.float32])
+def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
     rejection_sample = MagicMock()
     runner = _make_runner_stub(
         rbln_config=RBLNConfig(use_custom_sampler=True),
         speculative_config=object(),
         num_spec_tokens=2,
         is_pooling_model=False,
-        model_config=SimpleNamespace(get_vocab_size=lambda: 10),
+        model_config=SimpleNamespace(get_vocab_size=lambda: 10, head_dtype=head_dtype),
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
         bucketing_manager=SimpleNamespace(
@@ -1010,6 +1032,7 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound():
             impl=SimpleNamespace(rejection_sample=rejection_sample),
             synthetic_mode=False,
             synthetic_conditional_rates=None,
+            penalty_state=None,
         ),
     )
 
@@ -1023,7 +1046,13 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound():
     variants = []
     for call in rejection_sample.call_args_list:
         assert len(call.args[1]) == 4
+        assert call.args[5].dtype == head_dtype
+        if (bonus_logits := call.kwargs["bonus_logits"]) is not None:
+            assert bonus_logits.dtype == head_dtype
         metadata = call.args[7]
+        if not metadata.all_greedy:
+            assert metadata.temperature is not None
+            assert metadata.temperature.dtype == torch.float32
         filters = [t for t in (metadata.top_k, metadata.top_p) if t is not None]
         variants.append(
             (
@@ -1242,8 +1271,7 @@ def test_async_output_inherits_runner_fail_fast_policy(
     monkeypatch.setattr(mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
     config = make_runner_config(distributed_executor_backend=backend)
     config.parallel_config.rank = 2
-    # The CPU lane disables async scheduling at platform setup. Exercise the
-    # deferred output path with CPU tensors after that setup has completed.
+    # Exercise the deferred output path with CPU tensors.
     config.scheduler_config.async_scheduling = True
     runner = make_model_runner(vllm_config=config)
     scheduler_output = schedule_new("a")
@@ -1672,7 +1700,7 @@ class TestDummyRunFlushesTheDeferredLoad:
 
 
 def _copy_groups(*groups):
-    # One KV cache group per entry of layer names; the eager copy path reads
+    # One KV cache group per entry of layer names; the device tensor copy path reads
     # only a group's block_size and layer_names.
     return SimpleNamespace(
         kv_cache_groups=[
@@ -1685,15 +1713,12 @@ def _copy_groups(*groups):
 
 
 class TestProcessKvCacheCopyOps:
-    # Path selection: use_runtime = not USE_DEVICE_TENSOR and not enforce_eager.
-    # Forced deterministically.
     @pytest.mark.parametrize(
         "block_axis, shape",
         [(0, (4, 2, 1, 1, 8, 2)), (1, (2, 4, 1, 1, 8, 2))],
         ids=["blocks_first", "kv_first"],
     )
-    def test_eager_copy_non_mla(self, monkeypatch, block_axis, shape):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)  # -> eager path
+    def test_device_tensor_copy_non_mla(self, block_axis, shape):
         # The rbln_custom_ops and rbln_triton_ops layouts, in that order.
         kv = torch.zeros(shape)
         kv.select(block_axis, 1).fill_(5.0)  # source = block 1
@@ -1703,8 +1728,7 @@ class TestProcessKvCacheCopyOps:
             kv_cache_block_axes={"l0": block_axis},
             kv_cache_config=_copy_groups(["l0"]),
             _kernel_block_sizes=[8],
-            model_config=SimpleNamespace(use_mla=False, enforce_eager=True),
-            runtime_holder=[None],
+            model_config=SimpleNamespace(use_mla=False),
         )
         r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
         # First 3 token slots of dst block 2 now match src; the rest stay 0.
@@ -1714,8 +1738,43 @@ class TestProcessKvCacheCopyOps:
         assert (dst[..., :3, :] == 5.0).all()
         assert (dst[..., 3:, :] == 0.0).all()
 
-    def test_eager_copy_mla(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+    def test_a_window_group_copies_the_whole_manager_block(self):
+        # Kernel blocks of 2, four to a manager block of 8: manager block 1 is
+        # kernel blocks 4..7, and five tokens still take all four.
+        kv = torch.zeros(16, 2, 1, 1, 2, 2)
+        for kb in range(16):
+            kv[kb] = float(kb)
+        before = kv.clone()
+        r = _make_runner_stub(
+            kv_caches=[kv],
+            kv_cache_names=["sw"],
+            kv_cache_block_axes={"sw": 0},
+            kv_cache_config=_copy_groups(["sw"]),
+            _kernel_block_sizes=[2],
+            model_config=SimpleNamespace(use_mla=False),
+        )
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 5)])
+        assert torch.equal(kv[8:12], before[4:8])
+        assert torch.equal(kv[:8], before[:8]) and torch.equal(kv[12:], before[12:])
+
+    def test_a_layer_bound_in_another_shape_copies_the_whole_block(self):
+        kv = torch.zeros(4, 2, 1, 1, 8, 2)
+        kv[1] = 5.0
+        r = _make_runner_stub(
+            kv_caches=[kv],
+            kv_cache_names=["full"],
+            kv_cache_whole_block_copy={"full"},
+            kv_cache_block_axes={"full": 0},
+            kv_cache_config=_copy_groups(["full"]),
+            _kernel_block_sizes=[8],
+            model_config=SimpleNamespace(use_mla=False),
+        )
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
+        # Three tokens hit, yet all eight rows of block 2 take block 1's.
+        assert (kv[2] == 5.0).all()
+        assert (kv[0] == 0.0).all() and (kv[3] == 0.0).all()
+
+    def test_device_tensor_copy_mla(self):
         kv = torch.zeros(4, 8, 2)  # (num_blocks, block_tokens, dim)
         kv[1] = 7.0
         r = _make_runner_stub(
@@ -1724,15 +1783,13 @@ class TestProcessKvCacheCopyOps:
             kv_cache_block_axes={"l0": 0},
             kv_cache_config=_copy_groups(["l0"]),
             _kernel_block_sizes=[8],
-            model_config=SimpleNamespace(use_mla=True, enforce_eager=True),
-            runtime_holder=[None],
+            model_config=SimpleNamespace(use_mla=True),
         )
         r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
         assert (kv[2, :3, :] == 7.0).all()
         assert (kv[2, 3:, :] == 0.0).all()
 
-    def test_eager_copy_mla_indexer_scale(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+    def test_device_tensor_copy_mla_indexer_scale(self):
         latent = torch.zeros(4, 8, 768, dtype=torch.uint8)
         indexer = torch.zeros(4, 8, 128, dtype=torch.float8_e4m3fn)
         scale = torch.zeros(4, 8, dtype=torch.bfloat16)
@@ -1746,16 +1803,14 @@ class TestProcessKvCacheCopyOps:
             kv_cache_block_axes={"latent": 0, "indexer": 0, "scale": 0},
             kv_cache_config=_copy_groups(["latent", "indexer", "scale"]),
             _kernel_block_sizes=[8],
-            model_config=SimpleNamespace(use_mla=True, enforce_eager=True),
-            runtime_holder=[None],
+            model_config=SimpleNamespace(use_mla=True),
         )
         r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
         for cache in caches:
             assert torch.equal(cache[2, :3].float(), cache[1, :3].float())
             assert torch.count_nonzero(cache[2, 3:].float()) == 0
 
-    def test_only_the_op_group_is_copied(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+    def test_only_the_op_group_is_copied(self):
         # Two groups sharing a buffer keep their blocks apart by block id, so a
         # copy for one group must not touch the other group's layer.
         kv = torch.zeros(2, 4, 2, 1, 1, 8, 2)
@@ -1767,32 +1822,13 @@ class TestProcessKvCacheCopyOps:
             kv_cache_block_axes={"a": 0, "b": 0},
             kv_cache_config=_copy_groups(["a"], ["b"]),
             _kernel_block_sizes=[8, 8],
-            model_config=SimpleNamespace(use_mla=False, enforce_eager=True),
-            runtime_holder=[None],
+            model_config=SimpleNamespace(use_mla=False),
         )
         r._process_kv_cache_copy_ops([KVCacheCopyOp(1, 1, 2, 8)])
         assert (kv[0, 2] == 0.0).all()
         assert (kv[1, 2] == 6.0).all()
 
-    def test_runtime_copy_when_compiled_non_device_tensor(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
-        calls = []
-        runtime = SimpleNamespace(
-            _copy_kv_cache=lambda src, dst, nt: calls.append((src, dst, nt))
-        )
-        r = _make_runner_stub(
-            kv_caches=[],
-            kv_cache_names=[],
-            kv_cache_block_axes={},
-            model_config=SimpleNamespace(use_mla=False, enforce_eager=False),
-            runtime_holder=[runtime],
-            rbln_config=RBLNConfig(),
-        )
-        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 5, 6, 4)])
-        assert calls == [(5, 6, 4)]
-
-    def test_a_block_copy_moves_the_whole_page_of_every_cache(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+    def test_a_block_copy_moves_the_whole_page_of_every_cache(self):
         latent = torch.zeros(4, 8, 2)
         state = torch.zeros(3, 4, 5)  # blocks on axis 1
         latent[1] = 7.0
@@ -1801,7 +1837,7 @@ class TestProcessKvCacheCopyOps:
             kv_caches=[latent, state],
             kv_cache_names=["latent", "state"],
             kv_cache_block_axes={"latent": 0, "state": 1},
-            model_config=SimpleNamespace(use_mla=True, enforce_eager=True),
+            model_config=SimpleNamespace(use_mla=True),
         )
         r._copy_kv_cache_blocks([KVCacheBlockCopy(src_block_id=1, dst_block_id=2)])
         assert (latent[2] == 7.0).all()
@@ -2118,8 +2154,7 @@ class TestUsesFixedDecodeWindow:
 
 
 class TestAllocateKvCacheTensors:
-    # Device selection: self.device if device-tensor, else "meta". The
-    # mapping/validation logic is exercised on CPU.
+    # Exercise KV cache mapping and validation on CPU.
     LAYER_STRIDE = 32
 
     @classmethod
@@ -2155,38 +2190,26 @@ class TestAllocateKvCacheTensors:
             device=torch.device("cpu"), runner_only_attn_layers=set()
         )
 
-    def test_meta_without_device_tensor(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
-        raw = self._runner()._allocate_kv_cache_tensors(self._cfg())
-        assert set(raw) == {"l0", "l1", "l2"}
-        assert raw["l0"].device.type == "meta"
-
-    def test_each_layer_gets_one_layers_worth(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
+    def test_each_layer_gets_one_layers_worth(self):
         raw = self._runner()._allocate_kv_cache_tensors(self._cfg())
         assert all(t.numel() == self.LAYER_STRIDE for t in raw.values())
 
-    def test_groups_share_the_buffer_at_a_layer_position(self, monkeypatch):
+    def test_groups_share_the_buffer_at_a_layer_position(self):
         # A block costs the widest group, not the sum of them. l0 and l2 are
         # the first layer of their group, so they overlay.
-        # meta tensors all report data_ptr()==0, so compare identity.
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
         raw = self._runner()._allocate_kv_cache_tensors(self._cfg())
         assert id(raw["l0"].untyped_storage()) == id(raw["l2"].untyped_storage())
 
-    def test_layer_positions_do_not_share(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
+    def test_layer_positions_do_not_share(self):
         raw = self._runner()._allocate_kv_cache_tensors(self._cfg())
         assert id(raw["l0"].untyped_storage()) != id(raw["l1"].untyped_storage())
 
-    def test_every_layer_starts_at_byte_zero(self, monkeypatch):
+    def test_every_layer_starts_at_byte_zero(self):
         # The compiler refuses a graph input that carries a storage offset.
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
         raw = self._runner()._allocate_kv_cache_tensors(self._cfg())
         assert all(t.storage_offset() == 0 for t in raw.values())
 
-    def test_self_device_with_device_tensor(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
+    def test_allocates_on_the_runner_device(self):
         raw = self._runner()._allocate_kv_cache_tensors(self._cfg())
         assert raw["l0"].device.type == "cpu"  # self.device is cpu here
 
@@ -2362,7 +2385,7 @@ class TestRepairStagedInputIds:
         expected = [7 + i for i in range(batch_size)]
         logits = torch.zeros(batch_size, 201088, dtype=torch.float32)
         logits[torch.arange(batch_size), expected] = 20
-        greedy = compile_sampler(rbln_greedy_sample, None)
+        greedy = compile_sampler(rbln_greedy_sample)
         source = greedy(logits.to("rbln")).unsqueeze(-1)
         r = self._runner(
             prev_index={req_id: i for i, req_id in enumerate(req_ids)},
@@ -3054,3 +3077,20 @@ class TestDecodeGraphShapes:
         assert mr.RBLNModelRunner.decode_graph_shapes(runner) == []
         calls = self._dummies(runner)
         assert [args for args, _ in calls] == [(1, 128, True), (1, 256, True)]
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["vllm_rbln.v1.worker.rbln_model_runner", "vllm_rbln.v1.worker.rbln_worker"],
+)
+def test_worker_module_imports_before_patches(module):
+    # The runner is imported outside the platform plugin too (out-of-tree
+    # workers subclass it), so it must not depend on `vllm_rbln.patches`,
+    # whose `metrics` module imports the runner back.
+    out = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]

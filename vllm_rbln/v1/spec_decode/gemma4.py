@@ -16,7 +16,6 @@ import torch.nn as nn
 from vllm.config import get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
 
 from vllm_rbln.forward_context import set_forward_context
@@ -50,6 +49,34 @@ class RBLNGemma4Proposer(RBLNEagleProposer):
         split_gate_up_weights(self.model)
         self._setup_gemma4_kv_sharing(target_attn_layer_names)
 
+        num_steps = self.num_speculative_tokens
+
+        def draft_steps(
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+        ) -> torch.Tensor:
+            # Every step queries the same position through the same metadata,
+            # so the whole draft runs as one graph and only the ids leave it.
+            draft_ids = []
+            for _ in range(num_steps):
+                sample_hidden_states, next_hidden_states = self.model(
+                    input_ids=input_ids,
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    inputs_embeds=None,
+                )
+                logits = self.model.compute_logits(
+                    sample_hidden_states.view(-1, sample_hidden_states.shape[-1])
+                )
+                ids = torch.ops.rbln.argmax(logits)
+                draft_ids.append(ids)
+                input_ids = ids.view(input_ids.shape)
+                hidden_states = next_hidden_states.view(hidden_states.shape)
+            return torch.stack(draft_ids, dim=1)
+
+        self.model_executable = self._compile_drafter(draft_steps)
+
     def propose(
         self,
         target_token_ids: torch.Tensor,
@@ -79,34 +106,25 @@ class RBLNGemma4Proposer(RBLNEagleProposer):
         hidden_states = target_hidden_states.view(-1, self.hidden_size)[
             token_indices_to_sample
         ]
-        draft_token_ids = next_token_ids[:num_reqs]
-
         per_layer_attn_metadata, num_reqs_padded, forward_kwargs = (
             self._build_draft_step(num_reqs, positions)
         )
-        draft_token_ids_list = []
-        for _ in range(self.num_speculative_tokens):
-            self.input_ids[:num_reqs] = draft_token_ids.int()
-            input_ids, staged_positions, staged_hidden_states, _ = self._preprocess(
-                num_reqs,
-                num_reqs_padded,
-                num_reqs,
-                positions,
-                hidden_states,
-                is_prefill=False,
+        self.input_ids[:num_reqs] = next_token_ids[:num_reqs].int()
+        input_ids, staged_positions, staged_hidden_states, _ = self._preprocess(
+            num_reqs,
+            num_reqs_padded,
+            num_reqs,
+            positions,
+            hidden_states,
+            is_prefill=False,
+        )
+        with set_forward_context(per_layer_attn_metadata, **forward_kwargs):
+            draft_ids = self.model_executable(
+                input_ids=input_ids,
+                positions=staged_positions,
+                hidden_states=staged_hidden_states,
             )
-            with set_forward_context(per_layer_attn_metadata, **forward_kwargs):
-                hidden_states, draft_ids = self.model_executable(
-                    input_ids=input_ids,
-                    positions=staged_positions,
-                    hidden_states=staged_hidden_states,
-                    inputs_embeds=None,
-                    token_indices_to_sample=None,
-                )
-            hidden_states = hidden_states[:num_reqs]
-            draft_token_ids = self._to_target_token_ids(draft_ids[:num_reqs])
-            draft_token_ids_list.append(draft_token_ids)
-        return torch.stack(draft_token_ids_list, dim=1)
+        return self._to_target_token_ids(draft_ids[:num_reqs])
 
     @torch.inference_mode()
     def dummy_run(
@@ -134,8 +152,6 @@ class RBLNGemma4Proposer(RBLNEagleProposer):
                 input_ids=input_ids,
                 positions=staged_positions,
                 hidden_states=hidden_states,
-                inputs_embeds=None,
-                token_indices_to_sample=None,
             )
 
     def _build_draft_step(
@@ -144,16 +160,14 @@ class RBLNGemma4Proposer(RBLNEagleProposer):
         """The attention metadata every draft step of this batch shares.
 
         Each query sits at its request's last target position and sees the
-        keys up to it, within the window on a sliding layer. The op's write
-        position is one past it, where the zero K/V do no harm.
+        keys up to it, within the window on a sliding layer. The KV-shared
+        layers read the target's cache there and write nothing.
         """
         batch_desc, num_tokens_across_dp = self._determine_batch_execution_and_padding(
             num_reqs, num_reqs, False, first_pass=False
         )
         num_reqs_padded = batch_desc.num_reqs_padded
         query_start_loc = self.arange[: num_reqs + 1]
-        write_positions = positions + 1
-        assert torch.all(write_positions < self.max_model_len)
         per_layer_attn_metadata: dict[str, object] = {}
         for attn_group in self.draft_attn_groups:
             builder = attn_group.get_metadata_builder()
@@ -162,7 +176,7 @@ class RBLNGemma4Proposer(RBLNEagleProposer):
             common_attn_metadata = CommonAttentionMetadata(
                 query_start_loc=query_start_loc,
                 query_start_loc_cpu=query_start_loc,
-                seq_lens=write_positions + 1,
+                seq_lens=positions + 1,
                 num_reqs=num_reqs,
                 num_actual_tokens=num_reqs,
                 max_query_len=1,
@@ -172,38 +186,10 @@ class RBLNGemma4Proposer(RBLNEagleProposer):
             )
             attn_metadata = builder.build(
                 common_attn_metadata=common_attn_metadata,
-                positions=write_positions,
+                positions=positions,
                 is_prefill=False,
                 batch_pad=num_reqs_padded,
-                skip_attn_masks=True,
                 is_prompt_sorted=self.runner.sort_batch_by_length,
-            )
-            if isinstance(builder.kv_cache_spec, SlidingWindowSpec):
-                # sliding_window_attention_v1's key frame: the strip of
-                # blocks from the one holding the window's first key.
-                window = builder.kv_cache_spec.sliding_window
-                block_size = builder.block_size
-                num_blocks = (window + block_size) // block_size + 1
-                first_key = (
-                    torch.clamp(positions - window + 1, min=0)
-                    // block_size
-                    * block_size
-                )
-                keys = first_key[:, None] + torch.arange(num_blocks * block_size)
-                visible = (keys <= positions[:, None]) & (
-                    keys > positions[:, None] - window
-                )
-                masks = torch.zeros(num_reqs_padded, 1, 1, num_blocks * block_size)
-                masks[:num_reqs, 0, 0] = visible.to(masks.dtype)
-            else:
-                # gqa masks keys over the whole block table.
-                keys = torch.arange(block_table.shape[1] * builder.block_size)
-                visible = keys[None, :] <= positions[:, None]
-                masks = torch.zeros(num_reqs_padded, 1, 1, 1, keys.numel())
-                masks[:num_reqs, 0, 0, 0] = visible.to(masks.dtype)
-            attn_metadata.attn_masks = builder._stage(
-                masks.to(torch.float16 if builder.enforce_eager else torch.float32),
-                "attn_masks",
             )
             self.runner.bind_kv_cache_to_metadata(attn_metadata)
             for layer_name in attn_group.layer_names:

@@ -60,19 +60,6 @@ _ENGINE_ARGS = dict(
 
 # Modules that read the device flag. The DP launcher of vllm-rbln-executor
 # imports them before the model path is resolved.
-_DEVICE_FLAG_READERS = frozenset(
-    {
-        "vllm_rbln.patches.deepseek_mtp",
-        "vllm_rbln.platform.vllm_impl",
-        "vllm_rbln.v1.sample.rbln_rejection_sampler",
-        "vllm_rbln.v1.sample.rbln_sampler",
-        "vllm_rbln.v1.spec_decode.dflash",
-        "vllm_rbln.v1.spec_decode.eagle",
-        "vllm_rbln.v1.spec_decode.medusa",
-        "vllm_rbln.v1.worker.rbln_model_runner",
-    }
-)
-
 _STANDALONE = "RBLN_CTX_STANDALONE"
 # Means "the platform did not touch it". Set rather than deleted so monkeypatch
 # has recorded the key and can roll back the platform's direct os.environ write.
@@ -358,16 +345,7 @@ class TestPlatformIdentity:
             RblnPlatform.device_type,
             RblnPlatform.dist_backend,
         )
-        if platform.USE_DEVICE_TENSOR:
-            assert triple == ("rbln", "rbln", "rbln-ccl")
-        else:
-            assert triple == ("cpu", "cpu", "")
-
-    def test_device_tensor_needs_both_switches(self):
-        assert platform.USE_DEVICE_TENSOR is (
-            platform.envs.model_impl_from_env() == "vllm"
-            and platform.envs.VLLM_RBLN_USE_DEVICE_TENSOR
-        )
+        assert triple == ("rbln", "rbln", "rbln-ccl")
 
     @pytest.mark.parametrize(
         ("attribute", "expected"),
@@ -404,12 +382,7 @@ class TestPlatformIdentity:
         assert getattr(RblnPlatform, method)() == expected
 
     def test_nixl_supported_devices(self):
-        # Upstream rejects any kv_buffer_device not listed here, so both the
-        # host-bounce ("cpu") and D2D ("rbln") pairings must stay.
-        assert RblnPlatform.get_nixl_supported_devices() == {
-            "cpu": ("cpu", "rbln"),
-            "rbln": ("rbln", "cpu"),
-        }
+        assert RblnPlatform.get_nixl_supported_devices() == {"rbln": ("rbln", "cpu")}
 
 
 def _as_glm5_next(config: VllmConfig) -> None:
@@ -426,22 +399,55 @@ def _as_glm5_next(config: VllmConfig) -> None:
 class TestRejectedConfigs:
     @pytest.mark.parametrize(
         ("block_size", "max_num_batched_tokens", "invalid_block_size"),
-        [(128, 128, 127), (16384, 128, 16385), (16384, 16384, 16385)],
+        [(16384, 128, 16385), (16384, 16384, 16385)],
     )
     def test_block_size_range(
         self, block_size, max_num_batched_tokens, invalid_block_size
     ):
         _build(block_size=block_size, max_num_batched_tokens=max_num_batched_tokens)
-        with pytest.raises(
-            ValidationError,
-            match=(
-                "RBLN requires max_num_batched_tokens <= block_size <= max_block_size"
-            ),
-        ):
+        with pytest.raises(ValidationError, match="block_size <= max_block_size"):
             _build(
                 block_size=invalid_block_size,
                 max_num_batched_tokens=max_num_batched_tokens,
             )
+
+    @pytest.mark.parametrize("npu", ["RBLN-CR03", "RBLN-CR13"])
+    def test_only_cr13_takes_a_step_longer_than_a_block(self, monkeypatch, npu):
+        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: npu)
+        if npu == "RBLN-CR13":
+            _build(block_size=127, max_num_batched_tokens=128)
+            return
+        with pytest.raises(ValidationError, match="max_num_batched_tokens <= block"):
+            _build(block_size=127, max_num_batched_tokens=128)
+
+    def test_a_step_within_a_block_does_not_ask_the_device(self, monkeypatch):
+        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: None)
+        _build(block_size=128, max_num_batched_tokens=128)
+
+    @pytest.mark.parametrize(
+        ("where", "field", "value"),
+        [
+            ("hf_text_config", "index_topk", 2048),
+            ("hf_config", "index_topk", 2048),
+            ("hf_text_config", "sparse_attention_config", {"freq": [0, 1]}),
+        ],
+    )
+    def test_sparse_attention_keeps_a_step_within_a_block_on_cr13(
+        self, monkeypatch, reconfigure, where, field, value
+    ):
+        monkeypatch.setattr(
+            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
+        )
+
+        def mutate(config):
+            model_config = config.model_config
+            model_config.hf_config = copy.copy(model_config.hf_text_config)
+            setattr(getattr(model_config, where), field, value)
+            config.model_config.dtype = torch.bfloat16
+            config.cache_config.block_size = 64
+
+        with pytest.raises(ValueError, match="max_num_batched_tokens <= block"):
+            reconfigure(mutate)
 
     @pytest.mark.parametrize("max_num_batched_tokens", [16, 128, None])
     def test_block_size_must_be_explicit(self, max_num_batched_tokens):
@@ -511,15 +517,59 @@ class TestRejectedConfigs:
                 quantization_config={"linear": {"activation": "fp8_per_block_dynamic"}}
             )
 
-    @pytest.mark.parametrize("indexer_kv_dtype", ["mxfp4", "nvfp4"])
-    def test_indexer_kv_dtype_without_an_rbln_kernel(self, indexer_kv_dtype):
-        with pytest.raises(ValueError, match="indexer_kv_dtype"):
-            _build(attention_config={"indexer_kv_dtype": indexer_kv_dtype})
+    @pytest.mark.parametrize("quantization", ["fp8", "mxfp4", "mxfp8"])
+    def test_online_quantization_shorthand(self, reconfigure, tmp_path, quantization):
+        """`--quantization` on a checkpoint without quantization metadata leaves
+        quantization_config None and goes online at load time."""
 
-    @pytest.mark.parametrize("indexer_kv_dtype", ["auto", "bf16", "fp8"])
-    def test_indexer_kv_dtype_accepted(self, indexer_kv_dtype):
-        config = _build(attention_config={"indexer_kv_dtype": indexer_kv_dtype})
-        assert config.attention_config.indexer_kv_dtype == indexer_kv_dtype
+        def quantize(arch_config=None, model=None):
+            def mutate(config):
+                config.model_config.quantization = quantization
+                config.model_config.model_arch_config.quantization_config = arch_config
+                if model is not None:
+                    config.model_config.model = str(model)
+
+            return mutate
+
+        with pytest.raises(ValueError, match="online quantization"):
+            reconfigure(quantize())
+        reconfigure(quantize(arch_config={"quant_method": quantization}))
+        # A ModelOpt MXFP8 checkpoint may carry only hf_quant_config.json.
+        (tmp_path / "hf_quant_config.json").write_text("{}")
+        if quantization == "mxfp8":
+            reconfigure(quantize(model=tmp_path))
+        else:
+            with pytest.raises(ValueError, match="online quantization"):
+                reconfigure(quantize(model=tmp_path))
+
+    @pytest.mark.parametrize(
+        ("where", "field", "value"),
+        [
+            ("hf_text_config", "index_topk", 2048),
+            ("hf_config", "index_topk", 2048),
+            ("hf_text_config", "sparse_attention_config", {"freq": [0, 1]}),
+        ],
+    )
+    def test_indexer_kv_dtype(self, reconfigure, where, field, value):
+        def indexer(indexer_kv_dtype, *, sparse=True):
+            def mutate(config):
+                model_config = config.model_config
+                model_config.hf_config = copy.copy(model_config.hf_text_config)
+                if sparse:
+                    setattr(getattr(model_config, where), field, value)
+                model_config.dtype = torch.bfloat16
+                config.attention_config.indexer_kv_dtype = indexer_kv_dtype
+
+            return mutate
+
+        for indexer_kv_dtype in ("auto", "bf16", "fp8"):
+            config = reconfigure(indexer(indexer_kv_dtype))
+            assert config.attention_config.indexer_kv_dtype == indexer_kv_dtype
+        for indexer_kv_dtype in ("mxfp4", "nvfp4"):
+            with pytest.raises(ValueError, match="indexer_kv_dtype"):
+                reconfigure(indexer(indexer_kv_dtype))
+            # Upstream ignores the knob on a model without an indexer.
+            reconfigure(indexer(indexer_kv_dtype, sparse=False))
 
     def test_msa_models_need_bfloat16(self, reconfigure):
         def msa(dtype):
@@ -537,10 +587,13 @@ class TestRejectedConfigs:
         reconfigure(msa(torch.bfloat16))
 
     def test_glm5_next_configs(self, reconfigure):
-        def glm5_next(*, cache_dtype="fp8", spec=None, tp=1, **cache):
+        def glm5_next(
+            *, cache_dtype="fp8", spec=None, tp=1, indexer_kv_dtype="auto", **cache
+        ):
             def mutate(config):
                 _as_glm5_next(config)
                 config.cache_config.cache_dtype = cache_dtype
+                config.attention_config.indexer_kv_dtype = indexer_kv_dtype
                 config.speculative_config = spec
                 config.parallel_config.tensor_parallel_size = tp
                 for name, value in cache.items():
@@ -557,6 +610,10 @@ class TestRejectedConfigs:
         reconfigure(glm5_next(spec=spec("mtp", 5)))
         with pytest.raises(ValueError, match="--kv-cache-dtype fp8"):
             reconfigure(glm5_next(cache_dtype="auto"))
+        for indexer_kv_dtype in ("auto", "fp8"):
+            reconfigure(glm5_next(indexer_kv_dtype=indexer_kv_dtype))
+        with pytest.raises(ValueError, match="GLM-5.3 indexer keeps an fp8"):
+            reconfigure(glm5_next(indexer_kv_dtype="bf16"))
         for method, num_speculative_tokens in (("mtp", 6), ("ngram", 1)):
             with pytest.raises(ValueError, match="MTP head"):
                 reconfigure(glm5_next(spec=spec(method, num_speculative_tokens)))
@@ -601,15 +658,6 @@ class TestRejectedConfigs:
             )
 
         reconfigure(bf16_forced_to_fp32)
-        if platform.USE_DEVICE_TENSOR:
-
-            def fp32_forced_to_fp16(config):
-                glm5_next(block_size=8192)(config)
-                config.model_config.dtype = torch.float32
-                config.model_config.enforce_eager = True
-
-            with pytest.raises(ValueError, match="whole KDA head states"):
-                reconfigure(fp32_forced_to_fp16)
 
     def test_glm5_next_prefix_caching_with_mtp_needs_retention_0(self, reconfigure):
         # A KDA verify step leaves no state at the end of a block it crossed, so
@@ -632,6 +680,24 @@ class TestRejectedConfigs:
         assert not config.cache_config.enable_prefix_caching
         assert config.cache_config.mamba_cache_mode == "none"
         assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+
+    @pytest.mark.parametrize("gemma4_mtp", [True, False])
+    def test_gemma4_mtp_keeps_the_last_block_of_a_prefix_hit(
+        self, reconfigure, gemma4_mtp
+    ):
+        # Only the Gemma4 MTP assistant writes no KV of its own; another Gemma4
+        # drafter keeps the EAGLE block drop.
+        def gemma4(config):
+            config.model_config.hf_text_config.model_type = "gemma4_text"
+            config.speculative_config = SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=4,
+                use_gemma4_mtp=lambda: gemma4_mtp,
+                disable_eagle_block_drop=False,
+            )
+
+        config = reconfigure(gemma4)
+        assert config.speculative_config.disable_eagle_block_drop is gemma4_mtp
 
     def test_glm5_next_mtp_takes_16_bit_activations(self, reconfigure):
         def forced_to_fp32(config):
@@ -671,10 +737,7 @@ class TestRejectedConfigs:
 
         return mutate
 
-    @pytest.mark.parametrize(
-        "model_type, name",
-        [("qwen3_next", "Qwen3-Next"), ("qwen3_5_moe_text", "Qwen3.5-MoE")],
-    )
+    @pytest.mark.parametrize("model_type, name", [("qwen3_next", "Qwen3-Next")])
     def test_other_gdn_models_are_refused(self, reconfigure, model_type, name):
         def other_model(config):
             config.model_config.hf_text_config.model_type = model_type
@@ -869,16 +932,32 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="M-RoPE"):
             reconfigure(lambda config: None)
 
-    def test_mrope_is_allowed_for_qwen3_5(self, reconfigure, gdn, monkeypatch):
+    @pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+    def test_mrope_is_allowed_for_qwen3_5(
+        self, reconfigure, gdn, monkeypatch, model_type
+    ):
         from vllm.config import ModelConfig
 
         monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
 
         def qwen3_5(config):
             gdn(config)
-            config.model_config.hf_text_config.model_type = "qwen3_5_text"
+            config.model_config.hf_text_config.model_type = model_type
 
         reconfigure(qwen3_5)
+
+    @pytest.mark.parametrize(
+        "model_type, uses",
+        [("qwen3_5_text", True), ("qwen3_5_moe_text", True), ("qwen3_next", False)],
+    )
+    def test_dense_and_moe_qwen3_5_build_gated_delta_net(self, model_type, uses):
+        from vllm_rbln.platform.vllm_impl import _uses_gated_delta_net
+
+        text_config = SimpleNamespace(model_type=model_type)
+        model_config = SimpleNamespace(
+            hf_text_config=text_config, hf_config=text_config
+        )
+        assert _uses_gated_delta_net(model_config) is uses
 
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
@@ -1254,11 +1333,10 @@ class TestWorkerAndScheduler:
 
     def test_a_plain_build_lands_on_the_async_scheduler(self, monkeypatch):
         # Nobody passes --async-scheduling here: vLLM resolves the unset flag to
-        # True before this platform hook, and with both carriers on nothing
+        # True before this platform hook, and with the custom sampler on nothing
         # refuses it, so the vllm model path selects the async scheduler. This is
         # what the async support changed, and it went unasserted.
-        for name in ("VLLM_RBLN_USE_DEVICE_TENSOR", "VLLM_RBLN_SAMPLER"):
-            monkeypatch.setenv(name, "1")
+        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1")
         config = _build()
         assert config.scheduler_config.async_scheduling is True
         assert (
@@ -1319,22 +1397,8 @@ class TestSchedulerOverrides:
         monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1")
         assert _build(async_scheduling=True).scheduler_config.async_scheduling is True
 
-    @pytest.mark.parametrize(
-        "switched_off", ["VLLM_RBLN_USE_DEVICE_TENSOR", "VLLM_RBLN_SAMPLER"]
-    )
-    def test_async_scheduling_needs_the_device_token_carriers(
-        self, monkeypatch, switched_off
-    ):
-        """Either env var off means async has no way to carry its in-flight tokens.
-
-        VLLM_RBLN_USE_DEVICE_TENSOR gates the feedback scatter that replaces the
-        scheduler's -1 placeholders; VLLM_RBLN_SAMPLER gates the ring the output
-        thread reads. Without them the runner decodes from a token that was never
-        sampled and returns wrong text with no error raised, so the platform
-        downgrades to sync rather than run the combination.
-        """
-        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1")
-        monkeypatch.setenv(switched_off, "0")
+    def test_async_scheduling_needs_the_custom_sampler(self, monkeypatch):
+        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "0")
         config = _build(async_scheduling=True)
         assert config.scheduler_config.async_scheduling is False
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
@@ -1405,16 +1469,28 @@ class TestCacheOverrides:
 
 
 class TestEnforceEager:
-    def test_outcome_follows_the_device_lane(self, reconfigure):
-        mutate = lambda config: setattr(  # noqa: E731
-            config.model_config, "enforce_eager", True
-        )
-        if platform.USE_DEVICE_TENSOR:
-            # Eager needs real device tensors; dtype is forced to fp16 there.
-            assert reconfigure(mutate).model_config.dtype == torch.float16
-        else:
-            with pytest.raises(ValueError, match="VLLM_RBLN_USE_DEVICE_TENSOR"):
-                reconfigure(mutate)
+    def test_rejects_target_eager(self, reconfigure):
+        def mutate(config):
+            config.model_config.enforce_eager = True
+
+        with pytest.raises(
+            ValueError,
+            match="--enforce-eager is not supported on RBLN",
+        ):
+            reconfigure(mutate)
+
+    def test_rejects_draft_eager(self, reconfigure):
+        def mutate(config):
+            config.speculative_config = SimpleNamespace(
+                method="eagle", enforce_eager=True
+            )
+
+        with pytest.raises(
+            ValueError,
+            match=r"speculative_config\.enforce_eager is not supported "
+            "with the 'vllm' model impl",
+        ):
+            reconfigure(mutate)
 
 
 def _selector(*, use_mla: bool = False, use_sparse: bool = False) -> SimpleNamespace:
@@ -1782,6 +1858,89 @@ class TestStrictProducerRequests:
         self._validate("kv_producer", 4, kv_offloading_size=1)
 
 
+class TestMmPrefixRangeRequests:
+    """The frontend refuses an mm prefix range longer than the compiled graphs
+    hold, which the scheduler would otherwise assert on."""
+
+    @staticmethod
+    def _validate(monkeypatch, placeholders, **engine_kwargs):
+        from vllm.config import ModelConfig
+        from vllm.model_executor import model_loader
+        from vllm.sampling_params import SamplingParams
+
+        from vllm_rbln.model_executor.models.gemma4 import (
+            RBLNGemma4ForConditionalGeneration,
+        )
+
+        _build(**engine_kwargs)
+        monkeypatch.setattr(ModelConfig, "is_mm_prefix_lm", property(lambda self: True))
+        monkeypatch.setattr(
+            model_loader,
+            "get_model_architecture",
+            lambda model_config: (RBLNGemma4ForConditionalGeneration, "Gemma4"),
+        )
+        RblnPlatform.validate_request(
+            {"mm_placeholders": placeholders}, SamplingParams()
+        )
+
+    @staticmethod
+    def _image(length):
+        from vllm.multimodal.inputs import PlaceholderRange
+
+        return {"image": [PlaceholderRange(offset=4, length=length)]}
+
+    def test_an_image_at_the_largest_compiled_budget_is_taken(self, monkeypatch):
+        # A 128-token chunk compiles the 70 budget only.
+        self._validate(monkeypatch, self._image(70))
+
+    def test_an_image_above_the_largest_compiled_budget_is_refused(self, monkeypatch):
+        from vllm.exceptions import VLLMValidationError
+
+        with pytest.raises(VLLMValidationError, match="140 tokens is above 70"):
+            self._validate(monkeypatch, self._image(140))
+
+    @pytest.mark.parametrize("length, refused", [(560, False), (1120, True)])
+    def test_the_ceiling_follows_the_longest_chunk(self, monkeypatch, length, refused):
+        from vllm.exceptions import VLLMValidationError
+
+        # A 1024-token chunk compiles budgets up to 560; the check reads the
+        # compiled ceiling, never the engine's max_soft_tokens default.
+        def validate():
+            self._validate(
+                monkeypatch,
+                self._image(length),
+                max_num_batched_tokens=1024,
+                additional_config={"prefill_chunk_size": [128, 1024]},
+            )
+
+        if refused:
+            with pytest.raises(VLLMValidationError, match="1120 tokens is above 560"):
+                validate()
+        else:
+            validate()
+
+    def test_video_frames_are_checked_one_by_one(self, monkeypatch):
+        from vllm.multimodal.inputs import PlaceholderRange
+
+        # Three 70-token frames, each behind two timestamp tokens.
+        frame = [False, False] + [True] * 70
+        video = PlaceholderRange(
+            offset=4, length=3 * len(frame), is_embed=torch.tensor(frame * 3)
+        )
+        self._validate(monkeypatch, {"video": [video]})
+
+    def test_a_video_frame_above_the_ceiling_is_refused(self, monkeypatch):
+        from vllm.exceptions import VLLMValidationError
+        from vllm.multimodal.inputs import PlaceholderRange
+
+        frame = [False, False] + [True] * 140
+        video = PlaceholderRange(
+            offset=4, length=len(frame), is_embed=torch.tensor(frame)
+        )
+        with pytest.raises(VLLMValidationError, match="Video range of 140 tokens"):
+            self._validate(monkeypatch, {"video": [video]})
+
+
 # Resolving the vllm path reads the host's device now that RBLN-CA* refuses it,
 # so the chip is named here rather than inherited from whatever card ran this.
 @pytest.mark.usefixtures("cr13")
@@ -1846,10 +2005,40 @@ class TestModelImpl:
 
         assert isinstance(config.additional_config, RBLNConfig)
         assert RblnPlatform.device_type == "rbln"
-        assert platform.USE_DEVICE_TENSOR is True
         assert os.environ[platform.envs.RESOLVED_MODEL_IMPL_ENV] == "vllm"
 
-    def test_auto_reads_the_model_off_the_engine_args(self, monkeypatch):
+    def test_legacy_device_tensor_off_requires_unsetting_it(
+        self, on_the_other_path, monkeypatch
+    ):
+        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
+
+        with pytest.raises(
+            ValueError, match="host-tensor.*Unset VLLM_RBLN_USE_DEVICE_TENSOR"
+        ):
+            _build(model_impl="vllm")
+
+    @pytest.fixture
+    def clean_validation_env(self, monkeypatch):
+        from vllm.envs import environment_variables
+
+        for name in tuple(os.environ):
+            if name.startswith("VLLM_") and name not in environment_variables:
+                monkeypatch.delenv(name)
+
+    def test_legacy_device_tensor_on_warns_under_strict_validation(
+        self, on_the_other_path, clean_validation_env, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "1")
+        monkeypatch.setattr(platform.logger, "propagate", True)
+
+        config = _build(model_impl="vllm", fail_on_environ_validation=True)
+
+        assert isinstance(config.additional_config, RBLNConfig)
+        assert "VLLM_RBLN_USE_DEVICE_TENSOR is deprecated" in caplog.text
+
+    def test_auto_reads_the_model_off_the_engine_args(
+        self, clean_validation_env, monkeypatch
+    ):
         """The wrapper is the only place `auto` can be handed a model to read.
 
         Resolution takes the flag and the additional_config as arguments, and
@@ -1858,10 +2047,11 @@ class TestModelImpl:
         """
         monkeypatch.setattr(platform.envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
+        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
         monkeypatch.setenv(platform.envs.RESOLVED_MODEL_IMPL_ENV, _UNTOUCHED)
         platform._apply_model_impl("vllm")
 
-        config = _build(max_num_batched_tokens=None)
+        config = _build(max_num_batched_tokens=None, fail_on_environ_validation=True)
 
         assert isinstance(config.additional_config, OptimumRBLNConfig)
         assert RblnPlatform.device_type == "cpu"
@@ -2044,30 +2234,3 @@ class TestModelImpl:
         )
         assert out.returncode == 0, out.stderr[-2000:]
         assert out.stdout.strip().endswith("None"), out.stdout
-
-    def test_a_module_imported_before_resolution_reads_the_resolved_flag(self):
-        import subprocess
-        import sys
-
-        probe = (
-            "import importlib, sys;"
-            "from vllm.platforms import current_platform;"
-            "from vllm_rbln import platform;"
-            "mods = [importlib.import_module(m) for m in sorted(READERS)];"
-            "platform._apply_model_impl('vllm');"
-            "print(platform.USE_DEVICE_TENSOR,"
-            " [m.__name__ for m in mods if hasattr(m, 'USE_DEVICE_TENSOR')])"
-        ).replace("READERS", repr(_DEVICE_FLAG_READERS))
-        out = subprocess.run(
-            [sys.executable, "-c", probe],
-            capture_output=True,
-            text=True,
-            env={
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith("VLLM_RBLN")
-                and k != platform.envs.RESOLVED_MODEL_IMPL_ENV
-            },
-        )
-        assert out.returncode == 0, out.stderr[-2000:]
-        assert out.stdout.strip().endswith("True []"), out.stdout

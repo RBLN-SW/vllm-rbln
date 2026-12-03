@@ -13,10 +13,9 @@
 # limitations under the License.
 
 # compile()'s option-building contract (kwargs + env -> torch.compile options),
-# the RBLN dynamo settings, and conformance against rebel. The real compile needs
+# the RBLN dynamo settings. The real compile needs
 # an NPU and lives in the model-compile tests.
 
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -24,11 +23,7 @@ import torch
 from torch._dynamo.variables.invoke_subgraph import InvokeSubgraphHigherOrderVariable
 
 import vllm_rbln.compilation.compiler as compiler
-from vllm_rbln.compilation import (
-    build_process_group_dict,
-    compile,
-    create_compile_context,
-)
+from vllm_rbln.compilation import build_process_group_dict, compile
 from vllm_rbln.compilation.dispatch import Dispatcher
 
 
@@ -85,10 +80,6 @@ class TestCompileOptions:
             "model_trace_method",
             "process_group_dict",
             "guard_filter_fn",
-            "_runtime_holder",
-            "compile_context",
-            "global_device_id",
-            "use_global_ctx",
         ):
             assert key not in opts
 
@@ -98,13 +89,6 @@ class TestCompileOptions:
         opts = captured_compile["options"]
         assert opts["num_devices"] == 4
         assert opts["model_trace_method"] == "trace"
-
-    def test_runtime_holder_uses_underscore_key(self, captured_compile):
-        # runtime_holder maps to the "_runtime_holder" option key.
-        holder: list = []
-        compile(object(), runtime_holder=holder)
-        assert captured_compile["options"]["_runtime_holder"] is holder
-        assert "runtime_holder" not in captured_compile["options"]
 
     def test_dtype_is_forwarded(self, captured_compile):
         compile(object(), dtype="float16")
@@ -211,8 +195,15 @@ class TestCompileOptions:
 
 
 class TestEnsureTorchDynamoConfigured:
-    @pytest.mark.parametrize("nested", [False, True])
-    def test_sets_rbln_flags(self, monkeypatch, nested):
+    @pytest.mark.parametrize(
+        ("nested", "regions"),
+        [
+            pytest.param(None, True, id="unset"),
+            pytest.param(False, False, id="off"),
+            pytest.param(True, True, id="on"),
+        ],
+    )
+    def test_sets_rbln_flags(self, monkeypatch, nested, regions):
         # Applies the RBLN dynamo settings (nn.Module params must not become
         # graph inputs; larger cache size limit). Nested compile regions also
         # keep single-use regions and reject side effects inside a region.
@@ -227,8 +218,8 @@ class TestEnsureTorchDynamoConfigured:
         compiler._ensure_torch_dynamo_configured()
         assert torch._dynamo.config.inline_inbuilt_nn_modules is False
         assert torch._dynamo.config.cache_size_limit == 64
-        assert torch._dynamo.config.inline_single_use_invoke_subgraph is not nested
-        assert InvokeSubgraphHigherOrderVariable.allow_side_effects is not nested
+        assert torch._dynamo.config.inline_single_use_invoke_subgraph is not regions
+        assert InvokeSubgraphHigherOrderVariable.allow_side_effects is not regions
 
     def test_idempotent(self):
         # After the first call the guard makes further calls no-ops.
@@ -317,26 +308,3 @@ class TestBuildProcessGroupDict:
             "dp_d": [2],
             "dp_c": [2],
         }
-
-
-class TestCompilerConformance:
-    def test_create_compile_context_forwards_args(self, monkeypatch):
-        # create_compile_context forwards its two flags to rebel's CompileContext.
-        captured = {}
-
-        class FakeCtx:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
-
-        monkeypatch.setattr(compiler, "CompileContext", FakeCtx)
-        create_compile_context(use_weight_sharing=True, use_global_ctx=True)
-        assert captured == {"use_weight_sharing": True, "use_global_ctx": True}
-
-    def test_rebel_compile_context_signature(self):
-        # Drift alarm against the rebel dependency: the params
-        # create_compile_context forwards must still exist on CompileContext.
-        from rebel import CompileContext
-
-        params = inspect.signature(CompileContext).parameters
-        assert "use_weight_sharing" in params
-        assert "use_global_ctx" not in params  # deprecated kwargs

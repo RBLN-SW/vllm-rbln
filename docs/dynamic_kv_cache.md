@@ -25,9 +25,10 @@ compile-time cache, and after warm-up sizes the real cache from two measurements
   the physical shape, dtype and one shard per `(node, chiplet)`, with the dynamic
   dim left symbolic. The KV caches are the only dynamic inputs, so summing the
   shards' extents gives the per-chiplet slope exactly. A layer's dynamic dim is
-  its *kernel* block count -- a sliding-window layer splits each manager block
-  into `block_size / sliding_window` kernel blocks -- so each input's symbol is
-  scaled by its compiled extent over the compile hint. Programs that bind a
+  its *kernel* block count -- a sliding-window layer whose window divides its
+  block splits each manager block into `block_size / sliding_window` kernel
+  blocks -- so each input's symbol is scaled by its compiled extent over the
+  compile hint. Programs that bind a
   different set of KV tensors (a speculative drafter's) contribute their own
   slope on top of the target's. The fit counts the shards at what the runtime's
   caching allocator reserves for them, replayed the way it allocates: requests
@@ -72,9 +73,8 @@ from their shape rather than caching one. Nothing is registered
 early, so nothing has to be unregistered. Every other mode keeps the start-up
 order.
 
-> The dynamic path needs `--model-impl vllm` and `VLLM_RBLN_USE_DEVICE_TENSOR=1`,
-> and turns itself off without them. Only `DynamoRuntime` applies adaptive buffer
-> sizes; the other runtimes ignore them silently.
+> Dynamic KV sizing is available on the vllm model path.
+> `DynamoRuntime` applies the adaptive buffer sizes.
 
 Key components:
 
@@ -96,7 +96,6 @@ Key components:
 | `--rbln-use-dynamic-kv-cache` (`additional_config={"use_dynamic_kv_cache": ...}`) | unset | Size the KV cache from the compiled placement and the device. `--no-rbln-use-dynamic-kv-cache` goes back to the pre-compile estimate. Unset, a configuration the path cannot size turns it off on its own; set, such a configuration is refused at start-up. `VLLM_RBLN_USE_DYNAMIC_KV_CACHE` still sets it, with a deprecation warning, until 0.14.0. |
 
 ```bash
-export VLLM_RBLN_USE_DEVICE_TENSOR=1
 export VLLM_CACHE_ROOT=<a fresh directory>
 ```
 
@@ -134,7 +133,6 @@ feature is absent there rather than disabled.
 
 | Configuration | Why |
 | --- | --- |
-| `VLLM_RBLN_USE_DEVICE_TENSOR=0` | The artifact carries no dynamic KV dimension. |
 | `RBLN_USE_CUSTOM_KERNEL=1` | The `rbln_triton_ops` kernels go through the compiler's triton converter, so the KV input never reaches a whitelisted `paged_*` custom op. |
 | A DFlash drafter (`--speculative-config '{"method": "dflash", ...}'`) | The drafter is non-causal on RBLN, and its attention kernel does not accept a dynamic KV input. `use_non_causal` lives on the draft config only, so the method is the signal. |
 | `block_size == max_model_len` | This selects the normal-attention kernels, which do not accept a dynamic KV input. |
@@ -169,7 +167,7 @@ would serve from the pre-compile estimate this feature exists to replace.
 Three more cases warn and continue on the pre-compile estimate, because each is
 an explicit request from the caller:
 
-- Compile and warm-up are skipped (`--enforce-eager`, `VLLM_RBLN_ENABLE_WARM_UP=0`).
+- Compile and warm-up are skipped (`VLLM_RBLN_ENABLE_WARM_UP=0`).
   Nothing compiles, so no program carries a placement.
 - `--num-gpu-blocks-override` is set. The override pins the count and wins.
 - `RBLN_DUMMY_DEVICE` is set (a compile-only run). There is no device to
