@@ -496,8 +496,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # means this layer will perform attention using the keys and values
         # from the KV cache of `shared_kv_cache_layers[layer_name]`.
         self.shared_kv_cache_layers: dict[str, str] = {}
-        # Whether every attention layer of the drafter reads the target's KV, so
-        # the drafter writes no KV of its own (Gemma4's MTP assistant does this).
+        # True when every attention layer of the drafter reads the target's KV
+        # (Gemma4's MTP assistant), so the drafter writes none of its own.
         # Resolved with the KV cache, once the shared layers are known.
         self.drafter_keeps_no_kv = False
         self.kv_sharing_fast_prefill_eligible_layers: set[str] = set()
@@ -3666,9 +3666,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         ) and not self.drafter._draft_attn_layer_names.isdisjoint(
             self.shared_kv_cache_layers
         )
-        self.drafter_keeps_no_kv = drafter_shares_kv and set(
-            self.drafter._draft_attn_layer_names
-        ) <= self.shared_kv_cache_layers.keys()
+        self.drafter_keeps_no_kv = (
+            drafter_shares_kv
+            and self.drafter._draft_attn_layer_names <= self.shared_kv_cache_layers.keys()
+        )
         bound = (
             self._select_canonical_kv_layers_per_pool(
                 kv_cache_config, prefer=SlidingWindowSpec
