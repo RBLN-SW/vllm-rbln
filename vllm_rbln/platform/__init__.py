@@ -91,16 +91,13 @@ _MODEL_IMPL: "ModelImpl" = "optimum"
 
 
 def _impl():
-    """The module owning the selected model path.
-
-    Imported lazily so the path modules can read this module's constants at
-    their own import time, and one branch at a time so that neither path
-    imports the other's module.
-    """
+    """Load the platform hooks for the selected model path."""
     if _MODEL_IMPL == "vllm":
-        from vllm_rbln.platform import vllm_impl
+        from vllm_rbln.config import _reject_disabled_model_impl
 
-        return vllm_impl
+        _reject_disabled_model_impl(
+            _MODEL_IMPL, "the process configuration", "Select the optimum model path."
+        )
 
     from vllm_rbln.platform import optimum_impl
 

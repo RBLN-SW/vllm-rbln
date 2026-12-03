@@ -28,6 +28,7 @@ from vllm.v1.sample.rejection_sampler import RejectionSampler
 from vllm.v1.sample.sampler import Sampler
 
 import vllm_rbln.compilation.backends as backends
+from vllm_rbln.v1.sample.legacy_rbln_sampler import LegacyRBLNSampler
 from vllm_rbln.v1.sample.ops.fused_penalty import (
     K_BUCKETS,
     FusedPenaltyState,
@@ -36,7 +37,6 @@ from vllm_rbln.v1.sample.ops.fused_penalty import (
     keeps_logit_bias_order,
     row_layout,
 )
-from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 
 from .test_rbln_sampler import npu_top_k_top_p
 from .utils import (
@@ -231,8 +231,8 @@ def test_logit_bias_with_a_custom_processor_keeps_the_upstream_path():
 
 
 def test_warm_up_skips_fused_graphs_for_an_unsupported_vocab(monkeypatch):
-    monkeypatch.setattr(RBLNSampler, "__call__", lambda self, **kw: None)
-    sampler = object.__new__(RBLNSampler)
+    monkeypatch.setattr(LegacyRBLNSampler, "__call__", lambda self, **kw: None)
+    sampler = object.__new__(LegacyRBLNSampler)
     sampler._penalty_state = FusedPenaltyState()
     sampler._compiled_min_p_sample = MagicMock()
     sampler._filled_top_k_top_p = MagicMock(return_value=(None, None))
@@ -261,7 +261,7 @@ def _run_sampler(params, logits, fused: bool, expect_kinds: set[str]):
         prompt_token_ids=[11, 4000, 9000],
         output_token_ids=[4000, 77],
     )
-    sampler = RBLNSampler(fused_sampling=fused)
+    sampler = LegacyRBLNSampler(fused_sampling=fused)
     out = sampler(logits.clone().to(device), batch.sampling_metadata, input_batch=batch)
     # The fused run must take the fused graphs, not fall back to upstream.
     assert {key[0] for key in sampler._fused_graphs} == expect_kinds
@@ -333,7 +333,7 @@ def test_mixed_batch_reuses_the_warmed_fused_graph(min_p, monkeypatch):
         return compile_graph(graph, example_inputs, **kwargs)
 
     monkeypatch.setattr(backends, "rbln_torch_compile_backend", record)
-    sampler = RBLNSampler()
+    sampler = LegacyRBLNSampler()
     logits = _logits(4).to(device)
     with torch.inference_mode():
         sampler(logits.clone(), warm.sampling_metadata, input_batch=warm)
@@ -401,7 +401,7 @@ def test_sampled_distribution_matches_upstream(params, monkeypatch):
         prompt_token_ids=PROMPT,
         output_token_ids=OUTPUT,
     )
-    sampler = RBLNSampler(fused_sampling=True)
+    sampler = LegacyRBLNSampler(fused_sampling=True)
     logits = row.expand(ROWS, -1).contiguous().to(device)
     if params.min_p:
         # Only now: the reference above runs upstream's eager min_p.

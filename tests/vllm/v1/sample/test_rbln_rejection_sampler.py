@@ -24,6 +24,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_rbln.v1.sample import rbln_rejection_sampler as module
+from vllm_rbln.v1.sample.legacy_rbln_sampler import LegacyRBLNSampler
 from vllm_rbln.v1.sample.ops.top_k_top_p import (
     GREEDY_TOP_K,
     GREEDY_TOP_P,
@@ -35,7 +36,6 @@ from vllm_rbln.v1.sample.rbln_rejection_sampler import (
     RBLNRejectionSampler,
     RBLNRejectionSamplerImpl,
 )
-from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 
 from .utils import VOCAB_SIZE as LARGE_VOCAB_SIZE
 from .utils import build_input_batch
@@ -567,7 +567,7 @@ def test_fused_penalties_follow_the_drafts(method, temperature):
     metadata.bonus_logits_indices = torch.arange(3, 5, device=device)
 
     sampler = RBLNRejectionSampler(
-        RBLNSampler(fused_sampling=True),
+        LegacyRBLNSampler(fused_sampling=True),
         spec_config=SimpleNamespace(num_speculative_tokens=NUM_SPEC_TOKENS, **method),
         use_rbln_sampler=True,
     )

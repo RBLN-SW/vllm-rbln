@@ -421,29 +421,12 @@ _MODEL_IMPL_ALIASES: dict[str, ModelImpl | None] = {
 def _reject_disabled_model_impl(
     model_impl: ModelImpl, selected_by: str, remedy: str
 ) -> None:
-    """Refuse a model path that is disabled on this host's device.
-
-    A host that cannot name its NPU is left alone: a compile-only worker names
-    its target later.
-
-    Each input that can name the path is undone somewhere else, so the caller is
-    told which one named it and what to do about that one. Naming a flag they
-    never typed sends them to a refusal above this one instead.
-    """
-    if model_impl != "vllm":
-        return
-
-    from vllm_rbln.platform import RblnPlatform
-
-    try:
-        if not RblnPlatform.is_ca():
-            return
-    except RuntimeError:
-        return
-    raise ValueError(
-        "The vllm model path is not supported on "
-        f"{RblnPlatform.get_device_name()}; {selected_by} selected it. {remedy}"
-    )
+    # Re-enable after the vLLM model path is migrated to the 0.34 runner APIs.
+    if model_impl == "vllm":
+        raise ValueError(
+            "The vllm model path is temporarily disabled for vLLM 0.34; "
+            f"{selected_by} selected it. {remedy}"
+        )
 
 
 def _as_model_impl(value: Any) -> ModelImpl | None:

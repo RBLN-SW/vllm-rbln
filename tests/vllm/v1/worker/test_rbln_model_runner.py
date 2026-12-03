@@ -379,7 +379,7 @@ class TestSamplePadding:
     def test_custom_sampler_applies_fused_penalties_to_the_live_batch(
         self, monkeypatch
     ):
-        import vllm_rbln.v1.sample.rbln_sampler as sampling
+        import vllm_rbln.v1.sample.legacy_rbln_sampler as sampling
         from tests.vllm.v1.sample.utils import build_input_batch
 
         monkeypatch.setattr(sampling, "compile_sampler", lambda fn, _: fn)
@@ -389,7 +389,7 @@ class TestSamplePadding:
             vocab_size=16384,
             output_token_ids=[42],
         )
-        sampler = sampling.RBLNSampler(fused_sampling=True)
+        sampler = sampling.LegacyRBLNSampler(fused_sampling=True)
         runner = _make_runner_stub(
             sampler=sampler, input_batch=batch, _is_prefill_step=False
         )
@@ -963,9 +963,9 @@ def test_reference_sampler_skips_warmup():
 
 @pytest.mark.parametrize("num_reqs", [1, 2])
 def test_rbln_sampler_warms_up_every_config(num_reqs):
-    from vllm_rbln.v1.sample import WARM_UP_CONFIGS
+    from vllm_rbln.v1.sample.legacy_rbln_sampler import WARM_UP_CONFIGS
 
-    sampler = MagicMock(spec=mr.RBLNSampler)
+    sampler = MagicMock(spec=mr.LegacyRBLNSampler)
 
     _sampler_warmup_runner(sampler, num_reqs)._dummy_sampler_run(num_reqs)
 
@@ -1965,7 +1965,7 @@ class TestUpdateStates:
 
     def test_finished_request_forgets_fused_penalty_state(self, monkeypatch):
         # Only finishing drops it: a prefill step leaves decoding requests out.
-        sampler = object.__new__(mr.RBLNSampler)
+        sampler = object.__new__(mr.LegacyRBLNSampler)
         sampler.forget_requests = MagicMock()
         r = self._runner(
             monkeypatch,
@@ -1978,7 +1978,7 @@ class TestUpdateStates:
 
     def test_streaming_turn_forgets_fused_sampling_state(self, monkeypatch):
         # A new turn reuses the id with a new prompt and params.
-        sampler = object.__new__(mr.RBLNSampler)
+        sampler = object.__new__(mr.LegacyRBLNSampler)
         sampler.forget_requests = MagicMock()
         r = self._runner(
             monkeypatch,
@@ -2426,7 +2426,10 @@ class TestRepairStagedInputIds:
         from concurrent.futures import ThreadPoolExecutor
 
         from tests.vllm.v1.worker.test_async_output import _async_output
-        from vllm_rbln.v1.sample.rbln_sampler import compile_sampler, rbln_greedy_sample
+        from vllm_rbln.v1.sample.legacy_rbln_sampler import (
+            compile_sampler,
+            rbln_greedy_sample,
+        )
 
         req_ids = [f"r{i}" for i in range(batch_size)]
         expected = [7 + i for i in range(batch_size)]

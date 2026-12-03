@@ -65,7 +65,7 @@ _DEVICE_FLAG_READERS = frozenset(
         "vllm_rbln.patches.deepseek_mtp",
         "vllm_rbln.platform.vllm_impl",
         "vllm_rbln.v1.sample.rbln_rejection_sampler",
-        "vllm_rbln.v1.sample.rbln_sampler",
+        "vllm_rbln.v1.sample.legacy_rbln_sampler",
         "vllm_rbln.v1.spec_decode.dflash",
         "vllm_rbln.v1.spec_decode.eagle",
         "vllm_rbln.v1.spec_decode.medusa",

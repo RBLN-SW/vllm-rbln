@@ -165,10 +165,10 @@ from vllm_rbln.v1.core.utils import (
     sub_block_size_in_use,
 )
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.sample.legacy_rbln_sampler import WARM_UP_CONFIGS, LegacyRBLNSampler
 from vllm_rbln.v1.sample.ops.fused_penalty import supports_vocab
 from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
 from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
-from vllm_rbln.v1.sample.rbln_sampler import WARM_UP_CONFIGS, RBLNSampler
 from vllm_rbln.v1.spec_decode import DRAFT_MODEL_PROPOSERS
 from vllm_rbln.v1.spec_decode.dflash import RBLNDFlashProposer
 from vllm_rbln.v1.spec_decode.eagle import RBLNEagleProposer
@@ -330,7 +330,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         # Sampler
         if self.rbln_config.use_custom_sampler:
-            self.sampler = RBLNSampler(
+            self.sampler = LegacyRBLNSampler(
                 logprobs_mode=self.model_config.logprobs_mode,
                 compile_context=self.compile_context,
                 fused_sampling=self.rbln_config.use_fused_sampling,
@@ -666,7 +666,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # Remove the finished requests from the persistent batch.
         for req_id in scheduler_output.finished_req_ids:
             self.input_batch.remove_request(req_id)
-        if isinstance(self.sampler, RBLNSampler):
+        if isinstance(self.sampler, LegacyRBLNSampler):
             self.sampler.forget_requests(scheduler_output.finished_req_ids)
 
         scheduled_req_ids = scheduler_output.num_scheduled_tokens.keys()
@@ -920,7 +920,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # The prompt changes here, sometimes in place, so drop its cached array.
         self.prompt_token_arrays.pop(req_id, None)
         # Same id, new prompt and params: the fused-sampling state starts over.
-        if isinstance(self.sampler, RBLNSampler):
+        if isinstance(self.sampler, LegacyRBLNSampler):
             self.sampler.forget_requests([req_id])
 
         req_state.prompt_token_ids = new_req_data.prompt_token_ids
@@ -1761,7 +1761,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             bucket = logits.shape[0]
             extra = (
                 {"input_batch": self.input_batch}
-                if isinstance(self.sampler, RBLNSampler)
+                if isinstance(self.sampler, LegacyRBLNSampler)
                 else {}
             )
             out = self.sampler(
@@ -3133,10 +3133,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     @torch.inference_mode()
     def _dummy_sampler_run(self, num_reqs: int) -> None:
-        from vllm_rbln.v1.sample import WARM_UP_CONFIGS
+        from vllm_rbln.v1.sample.legacy_rbln_sampler import WARM_UP_CONFIGS
 
         sampler = self.sampler
-        if not isinstance(sampler, RBLNSampler):
+        if not isinstance(sampler, LegacyRBLNSampler):
             return
 
         logits = torch.randn(

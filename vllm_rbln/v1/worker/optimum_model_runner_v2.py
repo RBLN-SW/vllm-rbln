@@ -55,6 +55,10 @@ from vllm_rbln.v1.metrics.performance import (
     get_performance_context,
     metrics_enabled,
 )
+from vllm_rbln.v1.sample.rbln_sampler import (
+    OptimumCPUSampler,
+    RBLNSampler,
+)
 from vllm_rbln.v1.worker.optimum_cpu_ops import (
     get_logits_indices,
     post_update,
@@ -64,10 +68,6 @@ from vllm_rbln.v1.worker.optimum_cpu_ops import (
 )
 from vllm_rbln.v1.worker.optimum_input_batch_v2 import GraphInputBuffers
 from vllm_rbln.v1.worker.optimum_model_state import OptimumModelState
-from vllm_rbln.v1.worker.optimum_sampler_v2 import (
-    OptimumCPUSampler,
-    OptimumNPUSampler,
-)
 
 if TYPE_CHECKING:
     from optimum.rbln.transformers.models.decoderonly.configuration_lora import (
@@ -232,7 +232,7 @@ class RBLNOptimumModelRunnerV2:
         self.sort_batch_by_length = requires_batch_sort
         rbln_config: OptimumRBLNConfig = self.vllm_config.additional_config
         sampler_cls = (
-            OptimumNPUSampler if rbln_config.use_custom_sampler else OptimumCPUSampler
+            RBLNSampler if rbln_config.use_custom_sampler else OptimumCPUSampler
         )
         self.sampler = sampler_cls(
             vllm_config=self.vllm_config,
@@ -249,7 +249,7 @@ class RBLNOptimumModelRunnerV2:
             device=self.device,
             mask_stride=self.decode_query_len,
         )
-        if isinstance(self.sampler, OptimumNPUSampler):
+        if isinstance(self.sampler, RBLNSampler):
             self.sampler.initialize_buckets(
                 dtype=self.model_config.dtype,
                 decoder_batch_sizes=getattr(model, "decoder_batch_sizes", None),
@@ -355,7 +355,7 @@ class RBLNOptimumModelRunnerV2:
     def dummy_sampler_run(self) -> None:
         if (
             self.model_config.runner_type != "generate"
-            or not isinstance(self.sampler, OptimumNPUSampler)
+            or not isinstance(self.sampler, RBLNSampler)
             or self.req_states.num_reqs
         ):
             return
@@ -420,7 +420,7 @@ class RBLNOptimumModelRunnerV2:
         if self.encoder_cache is not None:
             self.encoder_cache.remove_request(req_id)
         sampler = getattr(self, "sampler", None)
-        if isinstance(sampler, OptimumNPUSampler):
+        if isinstance(sampler, RBLNSampler):
             sampler.forget_requests((req_id,))
         self.lora_state.remove_request(req_id)
         return True
@@ -454,7 +454,7 @@ class RBLNOptimumModelRunnerV2:
                 sampling_params is not None
                 and sampling_params.seed is not None
                 and sampling_params.temperature != 0.0
-                and isinstance(self.sampler, OptimumNPUSampler)
+                and isinstance(self.sampler, RBLNSampler)
             ):
                 raise NotImplementedError(
                     "RBLN sampling does not support per-request seeds."

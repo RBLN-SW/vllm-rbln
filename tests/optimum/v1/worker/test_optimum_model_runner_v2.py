@@ -52,9 +52,9 @@ from vllm_rbln.model_executor.models.optimum.whisper import (
 )
 from vllm_rbln.model_executor.models.optimum_model_input import KVCacheCopyError
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 from vllm_rbln.v1.worker.optimum_cpu_ops import gumbel_sample, post_update
 from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
-from vllm_rbln.v1.worker.optimum_sampler_v2 import OptimumNPUSampler
 from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
 
 
@@ -66,7 +66,7 @@ def test_npu_sampler_buckets_reuse_logits(
     monkeypatch, decoder_batch_sizes, expected_buckets, bucket_size
 ):
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", lambda graph, _: graph
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda graph, _: graph
     )
     config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -79,7 +79,7 @@ def test_npu_sampler_buckets_reuse_logits(
     runner = make_runner(config)
     runner.load_model(model=Mock(model=None, decoder_batch_sizes=decoder_batch_sizes))
     sampler = runner.sampler
-    assert isinstance(sampler, OptimumNPUSampler)
+    assert isinstance(sampler, RBLNSampler)
     assert sampler._bucket_sizes == expected_buckets
     logits = torch.tensor(
         [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]]
@@ -143,7 +143,7 @@ def test_runner_samples_compact_requests_with_optional_buckets(
     greedy_op = Mock(side_effect=lambda logits: logits.argmax(dim=-1))
     random_op = Mock(side_effect=lambda probs, top_k, top_p: probs.argmax(dim=-1))
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", compile_graph
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", compile_graph
     )
     monkeypatch.setattr(torch.ops.rbln, "argmax", greedy_op, raising=False)
     monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", random_op, raising=False)
@@ -172,7 +172,7 @@ def test_runner_samples_compact_requests_with_optional_buckets(
     runner.load_model(model=model)
     bucket_logits = None
     if use_custom_sampler:
-        assert isinstance(runner.sampler, OptimumNPUSampler)
+        assert isinstance(runner.sampler, RBLNSampler)
         assert runner.sampler._bucket_sizes == (1, 2, 5, 6)
         bucket_logits = runner.sampler._logits_buffers[5]
     output = RBLNSchedulerOutput.make_empty()
@@ -234,7 +234,7 @@ def test_runner_samples_compact_requests_with_optional_buckets(
             CPUSampler, "sample", autospec=True, side_effect=CPUSampler.sample
         ) as upstream_sample,
         patch(
-            "vllm_rbln.v1.worker.optimum_sampler_v2.gumbel_sample", wraps=gumbel_sample
+            "vllm_rbln.v1.sample.rbln_sampler.gumbel_sample", wraps=gumbel_sample
         ) as kernel,
     ):
         sample = runner.sample_tokens(grammar_output)
@@ -310,7 +310,7 @@ def test_min_p_filters_only_requests_that_enable_it(
 
     npu_op = Mock(side_effect=lambda probs, top_k, top_p: probs.argmax(dim=-1))
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", compile_graph
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", compile_graph
     )
     monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", npu_op, raising=False)
     config = SimpleNamespace(
@@ -355,7 +355,7 @@ def test_min_p_filters_only_requests_that_enable_it(
     logits[:, 0, 1:3] = torch.tensor([2.0, 1.5])
 
     with patch(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.gumbel_sample", wraps=gumbel_sample
+        "vllm_rbln.v1.sample.rbln_sampler.gumbel_sample", wraps=gumbel_sample
     ) as cpu_op:
         sampled, _, _ = runner.sample(logits, input_batch, None)
 
@@ -410,7 +410,7 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
     greedy_op = Mock(side_effect=lambda logits: logits.argmax(dim=-1))
     random_op = Mock(side_effect=lambda probs, top_k, top_p: probs.argmax(dim=-1))
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", compile_graph
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", compile_graph
     )
     monkeypatch.setattr(torch.ops.rbln, "argmax", greedy_op, raising=False)
     monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", random_op, raising=False)
@@ -537,7 +537,7 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
 )
 def test_runner_scores_output_tokens(monkeypatch, use_custom_sampler, logprobs_mode):
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", lambda graph, _: graph
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda graph, _: graph
     )
     random_op = Mock(side_effect=lambda probs, k, p: probs.argmax(dim=-1))
     monkeypatch.setattr(torch.ops.rbln, "top_k_top_p", random_op, raising=False)
@@ -780,7 +780,7 @@ def test_whisper_prefill_batches_audio_and_constrains_language_tokens(
     monkeypatch, use_custom_sampler
 ):
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler", lambda graph, _: graph
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda graph, _: graph
     )
     monkeypatch.setattr(
         torch.ops.rbln, "argmax", lambda logits: logits.argmax(dim=-1), raising=False
@@ -1255,7 +1255,7 @@ def test_dummy_sampler_run(
         return graphs[name.rsplit("_", 2)[0] if name.startswith("fused_") else name]
 
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.optimum_sampler_v2.compile_sampler",
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler",
         compile_graph,
     )
     vocab_size = 8192 if use_fused_sampling else 8

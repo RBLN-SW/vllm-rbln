@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Measure one RBLNSampler case, including completion and token transfer to CPU."""
+"""Measure the legacy sampler, including completion and token transfer to CPU."""
 
 from __future__ import annotations
 
@@ -557,7 +557,7 @@ def main() -> None:
             raise ValueError(
                 "compile-only and dummy-device execution cannot measure NPU performance"
             )
-        from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
+        from vllm_rbln.v1.sample.legacy_rbln_sampler import LegacyRBLNSampler
 
         device = torch.device("rbln:0")
         torch.rbln.set_device(device)
@@ -787,7 +787,7 @@ def main() -> None:
                         output_token_ids=output_ids[index],
                     )
                 )
-            sampler = RBLNSampler(fused_sampling=bool(args.use_fused_sampling))
+            sampler = LegacyRBLNSampler(fused_sampling=bool(args.use_fused_sampling))
 
             def restore() -> None:
                 work.copy_(pristine)
@@ -939,7 +939,7 @@ def main() -> None:
             result["measurement"] = {
                 "metric": "sampler call through result completion on CPU",
                 "includes": [
-                    "RBLNSampler.forward",
+                    "LegacyRBLNSampler.forward",
                     "sampled token transfer to CPU",
                     "device completion wait",
                 ],
