@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNSlidingWindowSpec
 
 
 def discover_block_aux_specs(vllm_config: VllmConfig) -> dict[str, RBLNBlockAuxSpec]:
@@ -101,6 +101,11 @@ class BlockStateTransferLayout:
                         shapes=((width,),),
                         dtypes=(torch.int8,),
                         page_size_padded=None,
+                    )
+                elif isinstance(layer_spec, RBLNSlidingWindowSpec):
+                    raise ValueError(
+                        f"{name}: a sliding window shifted in place inside one "
+                        "block has no per-chunk blocks for the MP connector"
                     )
                 elif (
                     isinstance(layer_spec, SlidingWindowSpec)

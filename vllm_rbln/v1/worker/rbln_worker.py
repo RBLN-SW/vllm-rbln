@@ -486,25 +486,23 @@ class RBLNWorker(WorkerBase):
         if transfer is not None:
             aux_specs = discover_block_aux_specs(self.vllm_config)
             self.model_runner.block_aux_specs = aux_specs
-            if (
-                (aux_specs or kv_cache_config.has_mamba_layers)
-                and transfer.kv_connector == "MultiConnector"
-                and any(
-                    child["kv_connector"] == "LMCacheMPConnector"
-                    for child in transfer.kv_connector_extra_config.get(
-                        "connectors", []
-                    )
-                )
-            ):
-                raise ValueError(
-                    "LMCacheMPConnector block-state transfer requires its own "
-                    "KV cache configuration and cannot share a MultiConnector "
-                    "with native cache representations"
-                )
-            if transfer.kv_connector == "LMCacheMPConnector":
+            shared_mp = transfer.kv_connector == "MultiConnector" and any(
+                child["kv_connector"] == "LMCacheMPConnector"
+                for child in transfer.kv_connector_extra_config.get("connectors", [])
+            )
+            shared_mp_error = ValueError(
+                "LMCacheMPConnector block-state transfer requires its own "
+                "KV cache configuration and cannot share a MultiConnector "
+                "with native cache representations"
+            )
+            if shared_mp and (aux_specs or kv_cache_config.has_mamba_layers):
+                raise shared_mp_error
+            if shared_mp or transfer.kv_connector == "LMCacheMPConnector":
                 layout = BlockStateTransferLayout(
                     self.vllm_config, kv_cache_config, aux_specs
                 )
+                if layout.projects and shared_mp:
+                    raise shared_mp_error
                 if layout.projects:
                     self.model_runner.block_state_transfer_layout = layout
                     connector_config = layout.kv_cache_config

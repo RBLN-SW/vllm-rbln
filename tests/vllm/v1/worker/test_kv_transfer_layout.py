@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import (
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
 import vllm_rbln.v1.worker.rbln_worker as wm
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNSlidingWindowSpec
 from vllm_rbln.v1.worker.kv_transfer_layout import BlockStateTransferLayout
 from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
 from vllm_rbln.v1.worker.rbln_worker import RBLNWorker
@@ -358,10 +358,10 @@ def test_final_block_count_precedes_immediate_connector_registration(monkeypatch
     assert received[0]["state.ring"].data_ptr() == final["state.ring"].data_ptr()
 
 
-def _paged_window_inputs():
-    config, _, _, _ = _inputs()
+def _paged_window_inputs(spec_cls=SlidingWindowSpec, connector="LMCacheMPConnector"):
+    config, _, _, _ = _inputs(connector=connector)
     config.compilation_config.static_forward_context = {}
-    window = SlidingWindowSpec(
+    window = spec_cls(
         block_size=16,
         num_kv_heads=1,
         head_size=4,
@@ -427,3 +427,24 @@ def test_window_kernel_pages_register_as_their_scheduler_blocks():
     caches["window"] = window[:6]
     with pytest.raises(ValueError, match="kernel pages tiling 4 blocks"):
         layout.register_caches(caches)
+
+
+def test_in_place_window_is_rejected_for_the_mp_connector():
+    config, native, _ = _paged_window_inputs(RBLNSlidingWindowSpec)
+    with pytest.raises(ValueError, match="shifted in place"):
+        BlockStateTransferLayout(config, native, {})
+
+
+def test_multi_connector_rejects_a_window_its_mp_child_cannot_take():
+    config, native, _ = _paged_window_inputs(connector="MultiConnector")
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [{"kv_connector": "LMCacheMPConnector"}]
+    }
+    worker = SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(),
+    )
+    with pytest.raises(ValueError, match="cannot share a MultiConnector"):
+        RBLNWorker.initialize_from_config(worker, native)
