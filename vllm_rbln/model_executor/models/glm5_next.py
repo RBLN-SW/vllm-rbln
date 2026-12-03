@@ -94,7 +94,9 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 import vllm_rbln.utils as rbln_utils
+from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
+from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
 from vllm_rbln.utils import is_prefill_step
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
@@ -110,6 +112,8 @@ from vllm_rbln.v1.attention.backends.glm5_next import (
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNMambaSpec
+
+logger = init_logger(__name__)
 
 SLOT_DSA_LATENT, SLOT_DSA_INDEX_KEY, SLOT_DSA_INDEX_SCALE, SLOT_DSA_INDEX_TAIL = range(
     4
@@ -1392,10 +1396,25 @@ class RBLNGlm5NextForConditionalGeneration(
                 for m in ("image", "video")
                 if mm_config.get_limit_per_prompt(m) > 0
             ]
-            budgets = sorted(
-                vllm_config.additional_config.encoder_token_budgets
-            ) or sorted(set(bounds))
             max_tokens = max(bounds)
+            merge = self.visual.spatial_merge_size
+            rbln_config = vllm_config.additional_config
+            # One compiled encoder shape per budget; a frame is padded to the
+            # smallest that holds its patches.
+            budgets = sorted(rbln_config.encoder_token_budgets)
+            if not budgets:
+                # Unset: powers of two from the default prefill chunk counted in
+                # patches up to the longest prefill chunk in output tokens (the
+                # default one at least).
+                default_chunk = RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
+                top = max(default_chunk, rbln_config.max_prefill_chunk_size)
+                budgets = [default_chunk // merge**2]
+                while budgets[-1] * 2 < top:
+                    budgets.append(budgets[-1] * 2)
+                budgets.append(top)
+                # No budget above the largest frame. Each modality's own bound
+                # is a budget: the image and video processors differ.
+                budgets = sorted({b for b in budgets if b < max_tokens} | set(bounds))
             if budgets[-1] < max_tokens:
                 raise ValueError(
                     f"encoder_token_budgets {budgets} must reach "
@@ -1403,8 +1422,11 @@ class RBLNGlm5NextForConditionalGeneration(
                     "for an image or temporal video frame. Add a budget that "
                     "large, or lower max_image_tokens in --mm-processor-kwargs."
                 )
-            merge = self.visual.spatial_merge_size
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+            logger.info(
+                "Vision encoder buckets: patches=%s",
+                self.mm_encoder_patch_buckets,
+            )
         else:
             self.visual = PPMissingLayer()
         self.config.image_token_index = hf_config.image_token_id
