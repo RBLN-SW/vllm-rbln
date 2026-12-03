@@ -21,15 +21,22 @@ NPU-dependent operations are replaced with test doubles.
 
 import types
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
+import optimum.rbln
 import pytest
 import torch
 from optimum.rbln import modeling_base as optimum_modeling_base
 from optimum.rbln.transformers.models.gpt_oss import modeling_gpt_oss
 from optimum.rbln.transformers.utils import rbln_quantization
 from safetensors.torch import save_file
-from transformers import Gemma4Config, GptOssConfig, LlamaConfig, PretrainedConfig
+from transformers import (
+    Gemma4Config,
+    GptOssConfig,
+    LlamaConfig,
+    PretrainedConfig,
+    Qwen3VLConfig,
+)
 
 from vllm_rbln.config import (
     OptimumRBLNCompileConfig,
@@ -37,7 +44,14 @@ from vllm_rbln.config import (
     OptimumWeightsIdentity,
 )
 from vllm_rbln.model_executor.models.optimum import model_base
+from vllm_rbln.model_executor.models.optimum.gemma4 import (
+    RBLNOptimumGemma4ForConditionalGeneration,
+)
 from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumModelBase
+from vllm_rbln.model_executor.models.optimum.qwen3_vl import (
+    RBLNOptimumQwen3VLForConditionalGeneration,
+    RBLNOptimumQwen3VLMoeForConditionalGeneration,
+)
 from vllm_rbln.utils.optimum.configuration.rbln_config import get_field
 
 
@@ -53,8 +67,9 @@ def _build_model(
     precompiled=False,
     hf_snapshot=None,
     weights_identity=None,
+    wrapper_cls=RBLNOptimumModelBase,
 ):
-    obj = RBLNOptimumModelBase.__new__(RBLNOptimumModelBase)
+    obj = wrapper_cls.__new__(wrapper_cls)
     obj.model_config = types.SimpleNamespace(
         hf_config=hf_config,
         model="repo",
@@ -306,3 +321,166 @@ def test_model_loading_preserves_the_sync_decision_and_source_id(
     assert passed["model"] == (str(tmp_path) if precompiled else "compile-source")
     if not precompiled:
         assert passed["saved_to"] == str(tmp_path)
+
+
+def test_qwen3_vl_disaggregation_compiles_on_cache_miss_only_for_consumer(
+    monkeypatch, tmp_path
+):
+    model_cls = optimum.rbln.RBLNQwen3VLForConditionalGeneration
+    obj = _build_model(
+        tmp_path,
+        Qwen3VLConfig(architectures=["Qwen3VLForConditionalGeneration"]),
+        model_cls=model_cls.__name__,
+        wrapper_cls=RBLNOptimumQwen3VLForConditionalGeneration,
+    )
+    model = Mock()
+    load_model = Mock(return_value=model)
+    monkeypatch.setattr(model_cls, "from_pretrained", load_model)
+    ec_config = types.SimpleNamespace(is_ec_producer=False, is_ec_consumer=True)
+    obj.vllm_config.ec_transfer_config = ec_config
+
+    obj.init_model()
+
+    assert obj.model is model
+    model.save_pretrained.assert_called_once_with(str(tmp_path))
+    ec_config.is_ec_producer = True
+    ec_config.is_ec_consumer = False
+    with pytest.raises(ValueError, match="requires a pre-compiled model"):
+        obj.init_model()
+    load_model.assert_called_once_with(
+        "compile-source",
+        rbln_config={"prefill_chunk_size": 256},
+        dtype=torch.bfloat16,
+        config=ANY,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "encoder_device"),
+    [
+        ({"device": [0, 1], "visual": {"device": 1}}, 1),
+        ({"device": [0, 1]}, [0, 1]),
+    ],
+    ids=["visual-device", "root-device"],
+)
+def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
+    monkeypatch, tmp_path, overrides, encoder_device
+):
+    architecture = "Qwen3VLForConditionalGeneration"
+    wrapper_cls = RBLNOptimumQwen3VLForConditionalGeneration
+    model_cls = optimum.rbln.RBLNQwen3VLForConditionalGeneration
+    obj = _build_model(
+        tmp_path,
+        ExternalConfig(architectures=[architecture]),
+        model_cls=model_cls.__name__,
+        precompiled=True,
+        wrapper_cls=wrapper_cls,
+    )
+    device_overrides = deepcopy(overrides)
+    obj.vllm_config.additional_config.optimum_overrides = device_overrides
+    path = tmp_path / "visual"
+    path.mkdir()
+    optimum.rbln.RBLNQwen3VLVisionModelConfig(max_seq_len=256).save(path)
+    PretrainedConfig(patch_size=16).save_pretrained(path)
+    encoder = Mock()
+    load_encoder = Mock(return_value=encoder)
+    load_visual_encoder = Mock(wraps=model_cls.load_visual_encoder)
+    load_model = Mock()
+    monkeypatch.setattr(
+        optimum.rbln.RBLNQwen3VLVisionModel, "from_pretrained", load_encoder
+    )
+    monkeypatch.setattr(model_cls, "load_visual_encoder", load_visual_encoder)
+    monkeypatch.setattr(model_cls, "from_pretrained", load_model)
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=True, is_ec_consumer=False
+    )
+
+    wrapper_cls.__init__(obj, obj.vllm_config)
+
+    load_encoder.assert_called_once_with(
+        str(tmp_path),
+        export=False,
+        subfolder="visual",
+        config=ANY,
+        rbln_config={"device": encoder_device},
+    )
+    load_visual_encoder.assert_called_once()
+    assert load_encoder.call_args.kwargs["config"].patch_size == 16
+    load_model.assert_not_called()
+    assert obj.model.visual is encoder
+    assert obj.kv_block_adapter is None
+
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=False, is_ec_consumer=True
+    )
+    obj.init_model()
+
+    load_model.assert_called_once_with(
+        str(tmp_path),
+        rbln_config={
+            **overrides,
+            "visual": {**overrides.get("visual", {}), "create_runtimes": False},
+        },
+    )
+    assert device_overrides == overrides
+
+
+@pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])
+def test_disaggregation_rejects_qwen3_vl_moe(tmp_path, producer_only):
+    architecture = "Qwen3VLMoeForConditionalGeneration"
+    obj = _build_model(
+        tmp_path,
+        ExternalConfig(architectures=[architecture]),
+        model_cls=f"RBLN{architecture}",
+        precompiled=True,
+        wrapper_cls=RBLNOptimumQwen3VLMoeForConditionalGeneration,
+    )
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=producer_only, is_ec_consumer=not producer_only
+    )
+
+    with pytest.raises(ValueError, match="Encoder disaggregation is not supported"):
+        obj.init_model()
+
+
+@pytest.mark.parametrize("producer_only", [True, False], ids=["producer", "consumer"])
+def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
+    monkeypatch, tmp_path, producer_only
+):
+    model_cls = optimum.rbln.RBLNGemma4ForConditionalGeneration
+    rbln_config_cls = model_cls.get_rbln_config_class()
+    rbln_config_cls(
+        vision_tower=optimum.rbln.RBLNGemma4VisionModelConfig(),
+        language_model=optimum.rbln.RBLNGemma4ForCausalLMConfig(use_inputs_embeds=True),
+    ).save(tmp_path)
+    wrapper_cls = RBLNOptimumGemma4ForConditionalGeneration
+    obj = _build_model(
+        tmp_path,
+        Gemma4Config(architectures=["Gemma4ForConditionalGeneration"]),
+        model_cls=model_cls.__name__,
+        precompiled=True,
+        wrapper_cls=wrapper_cls,
+    )
+    obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
+        is_ec_producer=producer_only, is_ec_consumer=not producer_only
+    )
+    overrides = {"vision_tower": {"device": 1}, "language_model": {"device": 2}}
+    obj.vllm_config.additional_config.optimum_overrides = overrides
+
+    def load_model(path, *, rbln_config):
+        return Mock(rbln_config=rbln_config_cls.from_pretrained(path, rbln_config))
+
+    monkeypatch.setattr(model_cls, "from_pretrained", load_model)
+    if producer_only:
+        wrapper_cls.__init__(obj, obj.vllm_config)
+        assert obj.kv_block_adapter is None
+    else:
+        obj.init_model()
+
+    config = obj.model.rbln_config
+    assert config.create_runtimes is producer_only  # embed_vision projector
+    assert config.vision_tower.create_runtimes is producer_only
+    assert config.language_model.create_runtimes is not producer_only
+    assert config.vision_tower.device == 1
+    assert config.language_model.device == 2
+    assert overrides == {"vision_tower": {"device": 1}, "language_model": {"device": 2}}
