@@ -2273,6 +2273,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 if int(logits_indices[-1]) == num_rows - 1:
                     # Ascending indices ending at num_rows - 1 are exactly 0..num_rows-1
                     logits = logits[:num_rows]
+                elif (
+                    spec_decode_metadata is not None
+                    and self.input_batch.sampling_metadata.max_num_logprobs is None
+                ):
+                    # The rejection sampler gathers its rows itself, so its indices
+                    # take this step's and the whole-logits gather is skipped.
+                    spec_decode_metadata = _compose_sampler_indices(
+                        spec_decode_metadata, logits_indices
+                    )
                 else:
                     logits = torch.index_select(logits, 0, logits_indices)
 
@@ -4466,6 +4475,21 @@ def _pad_rows(t: torch.Tensor | None, bucket: int) -> torch.Tensor | None:
         return t[:bucket]
     pad = t[-1:].expand(bucket - n, *t.shape[1:])
     return torch.cat([t, pad], dim=0)
+
+
+def _compose_sampler_indices(
+    md: SpecDecodeMetadata, logits_indices: torch.Tensor
+) -> SpecDecodeMetadata:
+    """Point the sampler's target and bonus rows at the model's logits directly.
+
+    `md` indexes the rows `logits_indices` would have gathered; the composed
+    indices select the same rows from the ungathered logits. `logits_indices`
+    itself is kept for the logprobs path, which still reads the gathered rows."""
+    return dataclasses.replace(
+        md,
+        target_logits_indices=logits_indices[md.target_logits_indices],
+        bonus_logits_indices=logits_indices[md.bonus_logits_indices],
+    )
 
 
 def _pad_spec_decode_metadata(
