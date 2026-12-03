@@ -1397,8 +1397,12 @@ class _RunnerBehindTheScheduler(RunnerModel):
     fed the real runner's output.
     """
 
-    def __init__(self, accept, arrivals, runner, monkeypatch) -> None:
-        super().__init__(accept, arrivals, late=True)
+    def __init__(
+        self, accept, arrivals, runner, monkeypatch, drafts_on_prefill
+    ) -> None:
+        super().__init__(
+            accept, arrivals, late=True, drafts_on_prefill=drafts_on_prefill
+        )
         self.real = runner
         self.monkeypatch = monkeypatch
         # What the stand-in drafter last proposed for each request.
@@ -1512,13 +1516,24 @@ class TestAsyncSpecDecodeBehindTheScheduler:
         ],
     )
     @pytest.mark.parametrize("accept", ACCEPTS)
+    @pytest.mark.parametrize(
+        "drafts_on_prefill", [False, True], ids=["skips_prefill", "drafts_on_prefill"]
+    )
     def test_every_step_runs_from_the_request_own_tokens_and_drafts(
-        self, make_model_runner, monkeypatch, arrivals, config, accept
+        self,
+        make_model_runner,
+        monkeypatch,
+        arrivals,
+        config,
+        accept,
+        drafts_on_prefill,
     ):
         # RBLNAsyncScheduler behind the engine's batch queue: each step is
         # scheduled before the previous one returns, with -1 for its drafts and a
         # position that takes the drafts in flight as accepted.
-        sched = create_sim_scheduler(async_scheduling=True, **config)
+        sched = create_sim_scheduler(
+            async_scheduling=True, drafts_on_prefill=drafts_on_prefill, **config
+        )
         runner = _async_spec_runner(
             make_model_runner,
             monkeypatch,
@@ -1533,10 +1548,11 @@ class TestAsyncSpecDecodeBehindTheScheduler:
                 block_size=SIM_BLOCK,
             )
         )
-        _skip_prefill_drafts(runner, monkeypatch)
+        if not drafts_on_prefill:
+            _skip_prefill_drafts(runner, monkeypatch)
         simulation = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
         simulation.runner = _RunnerBehindTheScheduler(
-            accept, simulation.runner.arrivals, runner, monkeypatch
+            accept, simulation.runner.arrivals, runner, monkeypatch, drafts_on_prefill
         )
 
         simulation.run(arrivals)

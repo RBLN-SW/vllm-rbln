@@ -745,11 +745,18 @@ class RunnerModel:
     """
 
     def __init__(
-        self, accept: Accept, arrivals: dict[str, Arrival], late: bool = False
+        self,
+        accept: Accept,
+        arrivals: dict[str, Arrival],
+        late: bool = False,
+        drafts_on_prefill: bool = False,
     ) -> None:
         self.accept = accept
         self.arrivals = arrivals
         self.late = late
+        # RBLNGemma4Proposer drafts nothing on a prefill step; the other
+        # drafters do.
+        self.drafts_on_prefill = drafts_on_prefill
         self.held: dict[str, _Held] = {}
         # (block id, offset) -> mark of the token prefix whose KV the slot holds.
         self.slots: dict[tuple[int, int], int | None] = {}
@@ -768,7 +775,7 @@ class RunnerModel:
             if held is None or not ran.sampled:
                 continue
             held.recorded = len(held.tokens)
-            held.drafting = not is_prefill_step
+            held.drafting = self.drafts_on_prefill or not is_prefill_step
 
     def will_draft(self, req_id: str) -> bool:
         """Whether the runner holds drafts for ``req_id`` once it records."""
@@ -776,7 +783,7 @@ class RunnerModel:
             frame, is_prefill_step = self.unrecorded
             ran = frame.ran.get(req_id)
             if ran is not None and ran.sampled:
-                return not is_prefill_step
+                return self.drafts_on_prefill or not is_prefill_step
         return self.held[req_id].drafting
 
     @staticmethod
@@ -855,7 +862,7 @@ class RunnerModel:
                     )
                 if not self.late:
                     held.recorded = len(held.tokens)
-                    held.drafting = not is_prefill_step
+                    held.drafting = self.drafts_on_prefill or not is_prefill_step
             held.kv_len = end + accepted
             ran[req_id] = _Ran(
                 num_scheduled, num_drafts, accepted, sampled, held.kv_len
@@ -900,7 +907,13 @@ class EngineSim:
     ) -> None:
         self.sched = sched
         self.is_async = isinstance(sched, RBLNAsyncScheduler)
-        self.runner = RunnerModel(accept, arrivals, late=self.is_async)
+        spec = sched.vllm_config.speculative_config
+        self.runner = RunnerModel(
+            accept,
+            arrivals,
+            late=self.is_async,
+            drafts_on_prefill=spec is not None and not spec.use_gemma4_mtp(),
+        )
         self.queue: deque[_Frame] = deque()
         # KV-valid tokens per request as of the outputs delivered so far.
         self.settled: dict[str, int] = {}
@@ -1188,7 +1201,9 @@ class EngineSim:
                 assert confirmed == held.kv_len, f"{state}; KV-valid {held.kv_len}"
 
 
-def create_sim_scheduler(*, async_scheduling: bool, **config) -> RBLNScheduler:
+def create_sim_scheduler(
+    *, async_scheduling: bool, drafts_on_prefill: bool = False, **config
+) -> RBLNScheduler:
     sched = create_rbln_scheduler(
         async_scheduling=async_scheduling,
         speculative_method="draft_model",
@@ -1200,9 +1215,9 @@ def create_sim_scheduler(*, async_scheduling: bool, **config) -> RBLNScheduler:
     )
     spec = sched.vllm_config.speculative_config
     if spec is not None:
-        # RunnerModel drafts as RBLNGemma4Proposer, the drafter the platform keeps
-        # async scheduling for, which opt-125m cannot build.
-        spec.use_gemma4_mtp = lambda: True
+        # RunnerModel drafts as RBLNGemma4Proposer, which skips a prefill step,
+        # or as the proposers that draft on one. opt-125m can build neither.
+        spec.use_gemma4_mtp = lambda: not drafts_on_prefill
     return sched
 
 

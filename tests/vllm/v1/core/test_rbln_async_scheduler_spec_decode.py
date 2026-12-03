@@ -30,6 +30,8 @@ request.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from tests.vllm.v1.core.utils import (
@@ -52,6 +54,17 @@ from tests.vllm.v1.core.utils import (
 )
 from vllm_rbln.v1.core.rbln_kv_cache_manager import RBLNKVCacheManager
 
+# Whether the simulated drafter drafts on a prefill step. RBLNGemma4Proposer does
+# not; the other proposers async scheduling runs with do.
+_drafts_on_prefill = False
+
+
+@pytest.fixture(
+    autouse=True, params=[False, True], ids=["skips_prefill", "drafts_on_prefill"]
+)
+def _drafter(request, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_drafts_on_prefill", request.param)
+
 
 def _simulate(
     arrivals: list[Arrival],
@@ -60,7 +73,11 @@ def _simulate(
     async_scheduling: bool,
     **config,
 ) -> EngineSim:
-    sched = create_sim_scheduler(async_scheduling=async_scheduling, **config)
+    sched = create_sim_scheduler(
+        async_scheduling=async_scheduling,
+        drafts_on_prefill=_drafts_on_prefill,
+        **config,
+    )
     sim = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
     sim.run(arrivals)
     return sim
@@ -82,8 +99,8 @@ def _simulate_both(
 
 
 def test_the_shipped_scheduler_schedules_drafts():
-    # One request: the step after the prefill carries no drafts, as the drafter
-    # skips a prefill step, and the step after that SIM_NUM_SPEC.
+    # One request: the step after the prefill carries no drafts from a drafter
+    # that skips a prefill step, and the step after that SIM_NUM_SPEC.
     _simulate(
         [Arrival(0, "a", random_prompt(0, 20), max_tokens=12)],
         accept_all,
