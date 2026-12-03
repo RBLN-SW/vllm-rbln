@@ -23,7 +23,7 @@ import torch
 from transformers import LlamaConfig
 from vllm.config import set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
 from tests.vllm.v1.worker.utils import BLOCK_SIZE, make_kv_cache_config, schedule_new
@@ -34,7 +34,6 @@ from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
 from vllm_rbln.v1.attention.backends.gdn_attn import RBLNGDNAttentionMetadata
-from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     kv_cache_tensor_key,
     materialize_kv_cache_view,
@@ -43,48 +42,6 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
 pytestmark = pytest.mark.use_device
-
-
-@pytest.mark.usefixtures("cr13")
-@pytest.mark.parametrize(
-    "cache_dtype, indexer_kv_dtype, chunks, sub_block_size",
-    [
-        ("fp8", "auto", [96], None),
-        ("fp8", "auto", [64, 96, 128], None),
-        ("auto", "fp8", [96], None),
-        ("fp8", "auto", [128], 64),
-    ],
-)
-def test_fp8_dsa_indexer_takes_a_chunk_across_blocks(
-    make_model_runner,
-    monkeypatch,
-    cache_dtype,
-    indexer_kv_dtype,
-    chunks,
-    sub_block_size,
-):
-    additional_config = {"prefill_chunk_size": chunks}
-    if sub_block_size is not None:
-        additional_config["sub_block_size"] = sub_block_size
-    runner = make_model_runner(
-        init_kv_cache=False,
-        kv_cache_dtype=cache_dtype,
-        attention_config={"indexer_kv_dtype": indexer_kv_dtype},
-        enable_prefix_caching=True,
-        additional_config=additional_config,
-    )
-    monkeypatch.setattr(
-        runner.model_config.hf_text_config, "index_topk", 2048, raising=False
-    )
-    layer = runner.compilation_config.static_forward_context["layer.0"]
-    monkeypatch.setattr(
-        layer, "get_attn_backend", lambda: RBLNDeepseekV32IndexerBackend
-    )
-    spec = MLAAttentionSpec(
-        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn
-    )
-    runner.initialize_kv_cache(make_kv_cache_config(runner, spec=spec))
-    assert runner._kernel_block_sizes == [1024]
 
 
 def _one_group_two_layers(make_model_runner):

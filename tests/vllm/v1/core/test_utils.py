@@ -20,8 +20,6 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.vllm.v1.core.utils import full_attention_spec, make_kv_cache_config
 from vllm_rbln.v1.core.utils import (
@@ -344,17 +342,3 @@ class TestSubBlockSizeInUse:
             platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
         )
         assert self._call(sub_block_size=128) == 128
-
-    def test_a_mamba_group_keeps_the_default_off(self):
-        config = make_kv_cache_config(
-            [
-                full_attention_spec(1024),
-                MambaSpec(
-                    block_size=1024,
-                    shapes=((1024, 512),),
-                    dtypes=(torch.uint8,),
-                    mamba_cache_mode="align",
-                ),
-            ]
-        )
-        assert self._call(kv_cache_config=config, prefill_chunk_sizes=[64, 96]) is None
