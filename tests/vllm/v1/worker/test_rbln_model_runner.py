@@ -1972,9 +1972,7 @@ class TestUpdateStates:
         assert added[3] is state.output_token_ids
         assert r._evicted_rows == {}
 
-    def test_a_stash_that_no_longer_matches_the_request_is_ignored(
-        self, monkeypatch
-    ):
+    def test_a_stash_that_no_longer_matches_the_request_is_ignored(self, monkeypatch):
         ib = _input_batch(1)
         state = _cached_state("r0", num_computed=3)
         state.output_token_ids = [7]
