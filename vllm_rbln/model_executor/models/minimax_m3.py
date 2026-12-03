@@ -110,6 +110,7 @@ from vllm_rbln.v1.attention.backends.minimax_m3 import (
     RBLNMiniMaxM3IndexerBackend,
     RBLNMiniMaxM3SparseBackend,
 )
+from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import register_kv_cache
 from vllm_rbln.v1.spec_decode.eagle3_pp import (
@@ -361,6 +362,12 @@ class RBLNMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.head_dim = head_dim
         vllm_config = get_current_vllm_config()
         cache_dtype = cache_config.cache_dtype if cache_config is not None else "auto"
+        # An explicit fp8 index cache is e4m3, as upstream's and the DSA one;
+        # "auto" under an fp8 K/V cache keeps that cache's fp8 format.
+        if not is_fp8_rbln_indexer(cache_dtype, vllm_config.attention_config):
+            cache_dtype = "auto"
+        elif vllm_config.attention_config.indexer_kv_dtype == "fp8":
+            cache_dtype = "fp8"
         self.fp8_dtype = _fp8_cache_dtype(cache_dtype)
         self.dtype = (
             kv_cache_dtype_str_to_dtype(cache_dtype, vllm_config.model_config)
@@ -1192,6 +1199,15 @@ class _RBLNMiniMaxM3VLDataParser(MultiModalDataParser):
         )
 
 
+def _rotary_tables(tower: nn.Module) -> tuple[rbln_utils.RotaryTable, ...]:
+    """One cos/sin table per 3D-RoPE axis of the vision tower."""
+    vm = tower.vision_model
+    return tuple(
+        rbln_utils.RotaryTable(inv_freq)
+        for inv_freq in (vm.inv_freq_t, vm.inv_freq_h, vm.inv_freq_w)
+    )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     _RBLNMiniMaxM3VLMultiModalProcessor,
     info=_RBLNMiniMaxM3VLProcessingInfo,
@@ -1282,6 +1298,7 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
 
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
+        self._rotary_tables: tuple[rbln_utils.RotaryTable, ...] | None = None
 
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
@@ -1359,6 +1376,7 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
             device=next(self.vision_tower.parameters()).device,
             dtype=self.vision_tower.dtype,
         )
+        self._rotary_tables = _rotary_tables(self.vision_tower)
 
     def _encoder_inputs(
         self,
@@ -1368,6 +1386,9 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         modality: str,
     ) -> list[torch.Tensor]:
         """Stage patches and host-built attention inputs for one image or segment.
+
+        The 3D RoPE layout is `[t, h, w, t, h, w]` in the rotary prefix
+        of each head. Time positions start at zero within each segment.
 
         See EncoderInputBuffers for the lifetime of the returned tensors.
         """
@@ -1394,20 +1415,28 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         t_ids = torch.arange(t).unsqueeze(1).expand(-1, h * w).flatten()
         h_ids = spatial_ids(torch.arange(h).unsqueeze(1).expand(-1, w))
         w_ids = spatial_ids(torch.arange(w).unsqueeze(0).expand(h, -1))
-        freqs = torch.cat(
-            [
-                torch.outer(t_ids.float(), vm.inv_freq_t.cpu()),
-                torch.outer(h_ids.float(), vm.inv_freq_h.cpu()),
-                torch.outer(w_ids.float(), vm.inv_freq_w.cpu()),
-            ],
-            dim=-1,
+        tables = self._rotary_tables
+        assert tables is not None, (
+            "Vision RoPE tables are uninitialized. Call compile_mm_encoder() first."
         )
-        half = freqs.shape[-1]
+        time_table, height_table, width_table = tables
+        time_cos, time_sin = time_table.rows(t)
+        height_cos, height_sin = height_table.rows(h)
+        width_cos, width_sin = width_table.rows(w)
+        cos_half = torch.cat(
+            [time_cos[t_ids], height_cos[h_ids], width_cos[w_ids]], dim=-1
+        )
+        sin_half = torch.cat(
+            [time_sin[t_ids], height_sin[h_ids], width_sin[w_ids]], dim=-1
+        )
+        rotary_half_dim = cos_half.shape[-1]
+        rotary_dim = 2 * rotary_half_dim
         head_dim = vm.encoder.layers[0].self_attn.head_dim
+        # An identity rotation preserves the remaining head channels.
         cos = torch.ones(num_patches, head_dim)
         sin = torch.zeros(num_patches, head_dim)
-        cos[:, :half] = cos[:, half : 2 * half] = freqs.cos()
-        sin[:, :half] = sin[:, half : 2 * half] = freqs.sin()
+        cos[:, :rotary_half_dim] = cos[:, rotary_half_dim:rotary_dim] = cos_half
+        sin[:, :rotary_half_dim] = sin[:, rotary_half_dim:rotary_dim] = sin_half
         key_bias = torch.zeros(1, 1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
         return buffered_encoder.input_buffers.stage(

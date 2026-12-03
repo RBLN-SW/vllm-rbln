@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     modular_kernel,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (  # noqa: E501
@@ -37,6 +38,10 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
 from vllm_rbln.logger import init_logger
+from vllm_rbln.model_executor.layers.fused_moe.utils import (
+    custom_moe_act,
+    split_gate_up,
+)
 
 logger = init_logger(__name__)
 
@@ -96,10 +101,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
 
         # WEIGHTS
+        # gate + up, or up alone for a non-gated activation (*_no_mul).
+        w13_num_shards = self.moe.w13_num_shards
         w13_weight = torch.nn.Parameter(
             torch.empty(
                 num_experts,
-                2 * intermediate_size_per_partition,
+                w13_num_shards * intermediate_size_per_partition,
                 hidden_size,
                 dtype=params_dtype,
             ),
@@ -136,7 +143,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w13_weight_scale = torch.nn.Parameter(
                 torch.ones(
                     num_experts,
-                    2 * ((intermediate_size_per_partition + block_n - 1) // block_n),
+                    w13_num_shards
+                    * ((intermediate_size_per_partition + block_n - 1) // block_n),
                     (hidden_size + block_k - 1) // block_k,
                     dtype=torch.float32,
                 ),
@@ -396,20 +404,25 @@ def _block_fp8_moe(
     block_k: int,
     use_w8a8: bool,
 ) -> torch.Tensor:
-    """custom_moe over block-fp8 experts; w13 stacks gate then up."""
+    """custom_moe over block-fp8 experts."""
     orig_shape = x.shape
     num_tokens = orig_shape[:-1].numel()
     hidden_states = x.reshape(num_tokens, -1)
-    intermediate_size = layer.w2_weight.shape[-1]
 
-    gate_proj_weight = layer.w13_weight[:, :intermediate_size, :]
-    up_proj_weight = layer.w13_weight[:, intermediate_size:, :]
+    if layer.activation == MoEActivation.SWIGLUOAI:
+        # Interleaved gate/up rows share one 128-row block scale, so the
+        # block-quantized w13 cannot be split into gate and up.
+        raise NotImplementedError(
+            "RBLN fp8 block MoE takes gate/up stacked in w13; "
+            f"{layer.activation} interleaves them"
+        )
+
+    act = layer.activation
+    gate_proj_weight, up_proj_weight = split_gate_up(layer.w13_weight, act)
     down_proj_weight = layer.w2_weight
 
-    # w13_scale: [E, 2 * scale_intermediate, scale_hidden]
-    scale_intermediate_size = w13_scale.shape[1] // 2
-    gate_proj_weight_scale = w13_scale[:, :scale_intermediate_size, :]
-    up_proj_weight_scale = w13_scale[:, scale_intermediate_size:, :]
+    # w13_scale: [E, w13_num_shards * scale_intermediate, scale_hidden]
+    gate_proj_weight_scale, up_proj_weight_scale = split_gate_up(w13_scale, act)
     swiglu_limit = layer.swiglu_limit or None
 
     if use_w8a8:
@@ -428,7 +441,7 @@ def _block_fp8_moe(
             up_proj_weight,
             down_proj_weight,
             masked_routing_weights,
-            layer.activation.value,
+            custom_moe_act(layer.activation),
             gate_proj_scale=gate_proj_weight_scale,
             up_proj_scale=up_proj_weight_scale,
             down_proj_scale=w2_scale,
@@ -436,7 +449,9 @@ def _block_fp8_moe(
             hidden_states_scale=hs_scale,
             out_dtype=compute_dtype,
             expert_map=layer.expert_map,
+            swiglu_alpha=layer.swiglu_alpha,
             swiglu_limit=swiglu_limit,
+            swiglu_beta=layer.swiglu_beta,
         )
     else:
         final_hidden_states = torch.ops.rbln_custom_ops.custom_moe(
@@ -445,13 +460,15 @@ def _block_fp8_moe(
             up_proj_weight,
             down_proj_weight,
             masked_routing_weights,
-            layer.activation.value,
+            custom_moe_act(layer.activation),
             gate_proj_scale=gate_proj_weight_scale,
             up_proj_scale=up_proj_weight_scale,
             down_proj_scale=w2_scale,
             group_size=block_k,
             expert_map=layer.expert_map,
+            swiglu_alpha=layer.swiglu_alpha,
             swiglu_limit=swiglu_limit,
+            swiglu_beta=layer.swiglu_beta,
         )
 
     return final_hidden_states.reshape(orig_shape)

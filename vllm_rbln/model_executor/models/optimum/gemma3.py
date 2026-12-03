@@ -118,6 +118,8 @@ class RBLNOptimumGemma3ForConditionalGeneration(
         vllm_config: VllmConfig,
     ) -> None:
         super().__init__(vllm_config=vllm_config)
+        if self._is_ec_producer_only():
+            return
         # NOTE:
         # model_config.vocab_size != tokenizer.vocab_size in Gemma3
         assert self.kv_block_adapter is not None
@@ -141,13 +143,7 @@ class RBLNOptimumGemma3ForConditionalGeneration(
 
         if model_input.is_prompt:
             input_ids = model_input.input_tokens
-            # token_type_ids model_input != token_type_ids of gemma3
-            # https://github.com/huggingface/transformers/blob/d0c9c66d1c09df3cd70bf036e813d88337b20d4c/src/transformers/models/gemma3/processing_gemma3.py#L143
-            token_type_ids = torch.zeros_like(input_ids)
-            # `_image_token_id()` resolves the placeholder id per model: Gemma3Config
-            # has `image_token_index`, Gemma4Config (which inherits this forward) has
-            # `image_token_id`. Subclasses override `_image_token_id()` accordingly.
-            token_type_ids[input_ids == self._image_token_id()] = 1
+            token_type_ids = self._multimodal_token_type_ids(input_ids)
 
             # Not an input of the compiled graph: optimum-rbln only uses this
             # mask to drop padding from the prefill inputs.
@@ -200,6 +196,9 @@ class RBLNOptimumGemma3ForConditionalGeneration(
     def get_language_model(self):
         return self.model.language_model
 
+    def _multimodal_token_type_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return (input_ids == self._image_token_id()).to(input_ids.dtype)
+
     def _process_image_input(
         self, image_input: Gemma3ImageInputs
     ) -> list[torch.Tensor]:
@@ -218,12 +217,9 @@ class RBLNOptimumGemma3ForConditionalGeneration(
     def _embed_text_tokens(
         self, input_ids: torch.Tensor, is_multimodal: torch.Tensor
     ) -> torch.Tensor:
-        # Gemma3's image token can be OOV; PAD-mask those positions before the
-        # text embedding lookup (mirrors optimum-rbln's _preprocess_prefill).
-        # `_image_token_id()` resolves per model (Gemma3 `image_token_index` /
-        # Gemma4 `image_token_id`).
-        if self._image_token_id() >= self.model.vocab_size:
-            input_ids = input_ids.masked_fill(is_multimodal, PAD_TOKEN_ID)
+        input_ids = input_ids.masked_fill(
+            is_multimodal & (input_ids >= self.model.vocab_size), PAD_TOKEN_ID
+        )
         return self.model.get_input_embeddings()(input_ids)
 
     def _parse_and_validate_image_input(
