@@ -37,7 +37,7 @@ dependencies = [
     "setuptools-scm>=8",
     "pyyaml",
     "datasets>=4.0.0",
-    "vllm==0.31.0+empty",
+    "vllm==0.34.0+empty",
     "torch",
     "torchvision",
     "torchaudio",
@@ -79,7 +79,7 @@ runtime = [
 ]
 kv_connectors = [
     "nixl-rbln>=0.13.0.dev0,<0.13.1",
-    "lmcache-rbln>=0.13.0.dev0,<0.13.1",
+    # Restore lmcache-rbln when it supports the OpenTelemetry version in vLLM 0.34.
 ]
 
 
@@ -217,7 +217,7 @@ torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 torchcodec = { index = "pytorch-cpu" }
-optimum-rbln = { index = "pypi" }
+optimum-rbln = { git = "https://github.com/rebel-eunji/optimum-rbln.git", rev = "4f335e8b1594d34cf4cd86c26380fbdee52f5603" }
 
 [tool.typos.default]
 binary = false
