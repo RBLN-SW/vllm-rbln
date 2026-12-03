@@ -64,6 +64,7 @@ from vllm_rbln.v1.core.utils import (
     is_strict_kv_producer,
     num_base_tokens,
     should_defer_spec_step,
+    step_is_prefill,
     sub_block_size_in_use,
 )
 from vllm_rbln.v1.kv_cache import RBLNMambaManager
@@ -1311,6 +1312,10 @@ class RBLNScheduler(Scheduler):
             new_block_ids_to_zero=new_block_ids_to_zero,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=kv_cache_block_copies or None,
+            # NOTE(RBLN): AsyncScheduler sizes the next step's draft placeholders
+            # from this. Always the configured count: the runner drafts that many
+            # and takes no per-step count.
+            num_spec_tokens_to_schedule=self.num_spec_tokens,
         )
 
         # Drain pending copy ops from the KV cache manager.
@@ -1660,7 +1665,35 @@ class RBLNAsyncScheduler(RBLNScheduler, AsyncScheduler):
     all_reduce only run after step N's output. AsyncScheduler fixes this by
     bumping num_output_placeholders at schedule time.
 
-    Empty by design: RBLNScheduler defines neither _update_after_schedule nor
+    RBLNScheduler defines neither _update_after_schedule nor
     _update_request_with_output, so both resolve to AsyncScheduler via the MRO
     RBLNAsyncScheduler -> RBLNScheduler -> AsyncScheduler -> Scheduler.
     """
+
+    def schedule(self, throttle_prefills: bool = False) -> RBLNSchedulerOutput:
+        # NOTE(RBLN): the engine builds a structured request's bitmask from the
+        # drafts the runner holds only in a step it defers, which takes such a
+        # request with an output in flight; otherwise every row after the first -1
+        # placeholder allows every token. A request with nothing in flight, as after
+        # sitting out a prefill step, therefore decodes one token without drafts.
+        for request in self.running:
+            if request.use_structured_output and not request.num_output_placeholders:
+                request.spec_token_ids = []
+        return super().schedule(throttle_prefills)
+
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        super()._update_after_schedule(scheduler_output)
+        # NOTE(RBLN): upstream has just given each request that samples here
+        # placeholders for a full set of drafts, but RBLNGemma4Proposer drafts
+        # nothing on a step the runner reads as a prefill, so the first decode
+        # after one verifies none, as under sync scheduling.
+        spec = self.vllm_config.speculative_config
+        if (
+            spec is not None
+            and spec.use_gemma4_mtp()
+            and step_is_prefill(
+                scheduler_output, strict_kv_producer=self._strict_kv_producer
+            )
+        ):
+            for req_id in scheduler_output.num_scheduled_tokens:
+                self.requests[req_id].spec_token_ids = []

@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_rbln.v1.sample import rbln_rejection_sampler as module
@@ -29,6 +30,7 @@ from vllm_rbln.v1.sample.ops.top_k_top_p import (
     GREEDY_TOP_P,
     build_op_top_k_top_p,
 )
+from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
 from vllm_rbln.v1.sample.rbln_rejection_sampler import (
     GREEDY_TEMPERATURE,
     PLACEHOLDER_TOKEN_ID,
@@ -36,6 +38,7 @@ from vllm_rbln.v1.sample.rbln_rejection_sampler import (
     RBLNRejectionSamplerImpl,
 )
 from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
+from vllm_rbln.v1.worker.rbln_model_runner import _pad_sampling_metadata
 
 from .utils import VOCAB_SIZE as LARGE_VOCAB_SIZE
 from .utils import build_input_batch
@@ -874,3 +877,142 @@ def test_a_padded_step_packs_the_drafts_with_one_write(impl, monkeypatch):
         [2, PLACEHOLDER_TOKEN_ID],
     ]
     assert bufs["counts"].tolist() == [2, 0, 1]
+
+
+# ---------------------------------------------------------------------------
+# Decode windows: request r's rows start at r * (K+1), its bonus row after its
+# drafts, so the logits reach the graph as the model returned them.
+# ---------------------------------------------------------------------------
+
+WINDOW = NUM_SPEC_TOKENS + 1
+
+
+def greedy_window_step(vocab_size: int) -> dict:
+    """Greedy requests whose drafts hit the edge cases of the accept count.
+
+    `drawn` is the token each window row puts all its mass on. Draft id 0 is
+    accepted and rejected, an id outside the vocab never matches, and a draw
+    past a request's last draft, here the token id 0, must not extend its run.
+    The last request drafted nothing.
+    """
+    return dict(
+        params=[SamplingParams(temperature=0.0)] * 6,
+        drafts=[[0, 5], [3, 0], [-1, 2], [vocab_size, 2], [0], []],
+        drawn=[[0, 5, 6], [3, 4, 0], [7, 2, 1], [1, 2, 3], [0, 0, 0], [0, 0, 0]],
+        expected=[
+            [0, 5, 6],
+            [3, 4, PLACEHOLDER_TOKEN_ID],
+            [7, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID],
+            [1, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID],
+            [0, 0, PLACEHOLDER_TOKEN_ID],
+            [0, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID],
+        ],
+    )
+
+
+def random_window_step(vocab_size: int) -> dict:
+    """A greedy request among random ones with top_k and top_p, then a padding
+    request past the live ones. The third request matches its second draft
+    only after missing its first, which must not count."""
+    return dict(
+        params=[
+            SamplingParams(temperature=0.0),
+            SamplingParams(temperature=0.7, top_k=3),
+            SamplingParams(temperature=1.0, top_p=0.9),
+        ],
+        drafts=[[2, 3], [4, 0], [vocab_size, 6], []],
+        drawn=[[2, 3, 7], [4, 5, 0], [0, 6, 1], [3, 0, 0]],
+        expected=[
+            [2, 3, 7],
+            [4, 5, PLACEHOLDER_TOKEN_ID],
+            [0, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID],
+            [3, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID],
+        ],
+    )
+
+
+def window_step(monkeypatch, on_device: bool, step) -> tuple:
+    """The sampler with its graph wrapped in a Mock, and `step`'s arguments."""
+    if on_device:
+        device, vocab_size = (
+            torch.device(current_platform.device_type),
+            LARGE_VOCAB_SIZE,
+        )
+    else:
+        monkeypatch.setattr(module, "compile_sampler", lambda target, _: target)
+        device, vocab_size = DEVICE, VOCAB_SIZE
+    case = step(vocab_size)
+    drafts = case["drafts"]
+    batch = build_input_batch(
+        [(str(i), p) for i, p in enumerate(case["params"])],
+        vocab_size=vocab_size,
+        device=device,
+        # A spec-decode engine builds min_tokens alone.
+        build=lambda config, *args: build_rbln_logitsprocs(
+            SimpleNamespace(
+                scheduler_config=config.scheduler_config, speculative_config=True
+            ),
+            *args,
+        ),
+    )
+    metadata = SpecDecodeMetadata.make_dummy(drafts, DEVICE)
+    metadata.target_logits_indices = torch.tensor(
+        [r * WINDOW + j for r, ids in enumerate(drafts) for j in range(len(ids))]
+    )
+    metadata.bonus_logits_indices = torch.tensor(
+        [r * WINDOW + len(ids) for r, ids in enumerate(drafts)]
+    )
+    logits = torch.full((len(drafts) * WINDOW, vocab_size), -1e4)
+    for row, token_id in enumerate(t for ids in case["drawn"] for t in ids):
+        logits[row, token_id] = 0.0
+    logits = logits.to(device, torch.bfloat16)
+    sampler = RBLNRejectionSampler(
+        Sampler(),
+        spec_config=SimpleNamespace(
+            num_speculative_tokens=NUM_SPEC_TOKENS, rejection_sample_method="standard"
+        ),
+        use_rbln_sampler=True,
+    )
+    graph = Mock(wraps=sampler.impl._compiled_rejection_sample_windowed)
+    sampler.impl._compiled_rejection_sample_windowed = graph
+    args = (
+        metadata,
+        None,
+        logits,
+        _pad_sampling_metadata(batch.sampling_metadata, len(drafts)),
+    )
+    return sampler, graph, args, batch, case["expected"]
+
+
+@pytest.mark.parametrize(
+    "on_device",
+    [False, pytest.param(True, marks=pytest.mark.use_device)],
+    ids=["cpu", "device"],
+)
+@pytest.mark.parametrize(
+    "step", [greedy_window_step, random_window_step], ids=["greedy", "random"]
+)
+def test_window_step_accepts_drafts_up_to_the_first_miss(monkeypatch, on_device, step):
+    """A step in decode windows hands the graph the logits as they came."""
+    sampler, graph, args, batch, expected = window_step(monkeypatch, on_device, step)
+
+    output = sampler(*args, input_batch=batch)
+
+    assert graph.call_args.args[1] is args[2]
+    assert output.sampled_token_ids.cpu().tolist() == expected
+
+
+def test_window_step_reuses_sampling_params_while_they_repeat(monkeypatch):
+    """The graph gets the same parameter tensors while their values repeat, so
+    the runtime has nothing to copy over, and new ones once a value changes."""
+    sampler, graph, args, batch, _ = window_step(monkeypatch, False, random_window_step)
+
+    sampler(*args, input_batch=batch)
+    sampler(*args, input_batch=batch)
+    batch.temperature_cpu_tensor[1] = 0.5
+    sampler(*args, input_batch=batch)
+
+    first, second, third = (call.args[2:] for call in graph.call_args_list)
+    assert all(a is b for a, b in zip(first, second))
+    assert third[0] is not second[0]
+    assert third[0][WINDOW : 2 * WINDOW].tolist() == [0.5] * WINDOW

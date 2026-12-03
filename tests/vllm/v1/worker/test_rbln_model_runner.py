@@ -181,8 +181,9 @@ def test_sample_tokens_collects_deferred_store_in_the_same_output(
     assert events.aggregate().get_all_events() == [event]
 
 
+@pytest.mark.parametrize("use_async_scheduling", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("is_prefill", [True, False])
-def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill):
+def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill, use_async_scheduling):
     drafted = []
 
     def propose(*args):
@@ -202,21 +203,41 @@ def test_gemma4_drafts_nothing_on_a_prefill_step(is_prefill):
         kv_connector_output=None,
         ec_connector_output=None,
         _is_prefill_step=is_prefill,
+        use_async_scheduling=use_async_scheduling,
+        # Under async scheduling, the drafts of a decode request sitting the step
+        # out, which it verifies when it returns.
+        _draft_token_ids_by_req={"b": [5, 6, 7, 8]},
         drafter=object.__new__(RBLNGemma4Proposer),
         speculative_config=SimpleNamespace(use_eagle=lambda: True),
         _sample=lambda *a: SamplerOutput(torch.tensor([[7]]), None),
         _bookkeeping_sync=lambda *a: (0, None, [[7]], {}, ["r"], {"r": 0}, []),
         propose_draft_token_ids=propose,
-        input_batch=SimpleNamespace(sampling_metadata=None, req_ids=["r"]),
+        input_batch=SimpleNamespace(
+            sampling_metadata=None, req_ids=["r"], vocab_size=32000
+        ),
         num_spec_tokens=4,
         effective_drafter_max_model_len=100,
+        # What async scheduling reads to hand the step back and to record it.
+        requests={"r": None, "b": None},
+        _record_sampled_token_ids=lambda *a: None,
+        _pending_draft=None,
+        _placeholder_pos={},
+        _async_logprobs_tensors=None,
+        fail_fast=False,
+        parallel_config=SimpleNamespace(rank=0, data_parallel_rank=0),
     )
     runner.sample_tokens(None)
-
-    assert drafted == ([] if is_prefill else [True])
     drafts = runner.take_draft_token_ids()
+
+    # Under async scheduling the step is drafted when it is resolved.
+    assert drafted == ([] if is_prefill else [True])
     assert drafts.req_ids == ["r"]
     assert drafts.draft_token_ids == ([[]] if is_prefill else [[1, 2, 3, 4]])
+    if use_async_scheduling:
+        assert runner._draft_token_ids_by_req == {
+            "b": [5, 6, 7, 8],
+            **({} if is_prefill else {"r": [1, 2, 3, 4]}),
+        }
 
 
 def _sampling_metadata(
@@ -1070,10 +1091,17 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
         ),
         max_num_reqs=8,
         input_batch=SimpleNamespace(
-            top_p=torch.ones(8), top_k=torch.ones(8, dtype=torch.int32)
+            top_p=torch.ones(8),
+            top_k=torch.ones(8, dtype=torch.int32),
+            temperature_cpu_tensor=torch.ones(8),
+            top_p_cpu_tensor=torch.ones(8),
+            top_k_cpu_tensor=torch.ones(8, dtype=torch.int32),
         ),
         rejection_sampler=SimpleNamespace(
-            impl=SimpleNamespace(rejection_sample=rejection_sample),
+            impl=SimpleNamespace(
+                rejection_sample=rejection_sample,
+                rejection_sample_windowed=MagicMock(),
+            ),
             synthetic_mode=False,
             synthetic_conditional_rates=None,
             penalty_state=None,
@@ -1122,6 +1150,56 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
             (True, False, False, False, False, False),  # random, top_k+top_p, cat
         ]
     )
+
+
+@pytest.mark.parametrize("step", ["greedy", "random"])
+def test_rejection_sampler_warmup_compiles_the_window_graph_a_step_uses(
+    monkeypatch, step
+):
+    """A step whose logits arrive in decode windows runs one graph; the warm-up
+    must have compiled that variant, or the first such step compiles it."""
+    from tests.vllm.v1.sample import test_rbln_rejection_sampler as t
+
+    sampler, graph, args, batch, _ = t.window_step(
+        monkeypatch, False, getattr(t, f"{step}_window_step")
+    )
+    monkeypatch.setattr(sampler.impl, "rejection_sample", MagicMock())
+    num_reqs = len(args[0].num_draft_tokens)
+    max_num_reqs = 8
+    runner = _make_runner_stub(
+        rbln_config=RBLNConfig(use_custom_sampler=True),
+        speculative_config=object(),
+        num_spec_tokens=t.NUM_SPEC_TOKENS,
+        is_pooling_model=False,
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: t.VOCAB_SIZE, head_dtype=args[2].dtype
+        ),
+        device=t.DEVICE,
+        bucketing_manager=SimpleNamespace(max_batch_size=num_reqs),
+        input_batch=SimpleNamespace(
+            num_reqs=0,
+            top_p=torch.ones(max_num_reqs),
+            top_k=torch.ones(max_num_reqs, dtype=torch.int32),
+            temperature_cpu_tensor=torch.empty(max_num_reqs),
+            top_p_cpu_tensor=torch.empty(max_num_reqs),
+            top_k_cpu_tensor=torch.empty(max_num_reqs, dtype=torch.int32),
+        ),
+        rejection_sampler=sampler,
+    )
+
+    runner._warmup_sampler_decode_batches()
+    warmed = len(graph.call_args_list)
+    sampler(*args, input_batch=batch)
+
+    def signature(call):
+        return tuple(
+            None if a is None else (tuple(a.shape), a.dtype) for a in call.args
+        )
+
+    assert len(graph.call_args_list) == warmed + 1
+    assert signature(graph.call_args_list[-1]) in {
+        signature(call) for call in graph.call_args_list[:warmed]
+    }
 
 
 class TestPredicates:
@@ -1993,6 +2071,7 @@ class TestUpdateStates:
             state_pos_by_req={},
             _evicted_rows={},
             use_async_scheduling=False,
+            _draft_token_ids_by_req={},
             is_pooling_model=False,
             sort_batch_by_length=False,
             kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
