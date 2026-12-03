@@ -29,7 +29,7 @@ import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 import vllm_rbln.v1.worker.utils as worker_utils
-from vllm_rbln.v1.sample.rbln_sampler import compile_sampler, rbln_greedy_sample
+from vllm_rbln.v1.sample.legacy_rbln_sampler import compile_sampler, rbln_greedy_sample
 from vllm_rbln.v1.worker.async_output import AsyncRBLNModelRunnerOutput
 
 pytestmark = pytest.mark.use_device

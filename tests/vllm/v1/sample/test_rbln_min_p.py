@@ -21,9 +21,9 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
+from vllm_rbln.v1.sample.legacy_rbln_sampler import LegacyRBLNSampler
 from vllm_rbln.v1.sample.ops.fused_penalty import active_argmax_invariant
 from vllm_rbln.v1.sample.ops.min_p import apply_min_p, graph_log_min_p
-from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 
 from .utils import build_input_batch
 
@@ -69,10 +69,10 @@ def test_other_argmax_invariant_processors_keep_the_eager_path():
 
 def test_keep_all_buffers_live_with_the_sampler(monkeypatch):
     monkeypatch.setattr(
-        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn, ctx: fn
+        "vllm_rbln.v1.sample.legacy_rbln_sampler.compile_sampler", lambda fn, ctx: fn
     )
-    sampler = RBLNSampler()
-    other = RBLNSampler()
+    sampler = LegacyRBLNSampler()
+    other = LegacyRBLNSampler()
     with torch.inference_mode():
         k, p = sampler._filled_top_k_top_p(None, None, 4, 128, torch.device("cpu"))
         again_k, again_p = sampler._filled_top_k_top_p(
@@ -92,9 +92,9 @@ def test_keep_all_buffers_live_with_the_sampler(monkeypatch):
 
 def test_unaligned_vocab_keeps_the_eager_min_p(monkeypatch):
     monkeypatch.setattr(
-        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn, ctx: fn
+        "vllm_rbln.v1.sample.legacy_rbln_sampler.compile_sampler", lambda fn, ctx: fn
     )
-    sampler = RBLNSampler()
+    sampler = LegacyRBLNSampler()
     sampler._compiled_min_p_sample = MagicMock()
     top_k_top_p = MagicMock(return_value=(torch.zeros(2), None))
     monkeypatch.setattr(sampler.topk_topp_sampler, "forward", top_k_top_p)

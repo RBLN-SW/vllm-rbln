@@ -39,16 +39,15 @@ def _dynamo_isolation():
     cfg = torch._dynamo.config
     saved = (
         cfg.inline_inbuilt_nn_modules,
-        cfg.cache_size_limit,
         compiler._DYNAMO_CONFIGURED,
         cfg.inline_single_use_invoke_subgraph,
         InvokeSubgraphHigherOrderVariable.allow_side_effects,
     )
     yield
-    cfg.inline_inbuilt_nn_modules, cfg.cache_size_limit = saved[0], saved[1]
-    compiler._DYNAMO_CONFIGURED = saved[2]
-    cfg.inline_single_use_invoke_subgraph = saved[3]
-    InvokeSubgraphHigherOrderVariable.allow_side_effects = saved[4]
+    cfg.inline_inbuilt_nn_modules = saved[0]
+    compiler._DYNAMO_CONFIGURED = saved[1]
+    cfg.inline_single_use_invoke_subgraph = saved[2]
+    InvokeSubgraphHigherOrderVariable.allow_side_effects = saved[3]
 
 
 @pytest.fixture
@@ -221,19 +220,22 @@ class TestEnsureTorchDynamoConfigured:
     )
     def test_sets_rbln_flags(self, monkeypatch, nested, regions):
         # Applies the RBLN dynamo settings (nn.Module params must not become
-        # graph inputs; larger cache size limit). Nested compile regions also
+        # graph inputs). Nested compile regions also
         # keep single-use regions and reject side effects inside a region.
         monkeypatch.setattr(
             compiler.envs, "VLLM_RBLN_USE_NESTED_COMPILE_REGION", nested
         )
         compiler._DYNAMO_CONFIGURED = False
         torch._dynamo.config.inline_inbuilt_nn_modules = True
-        torch._dynamo.config.cache_size_limit = 8
         torch._dynamo.config.inline_single_use_invoke_subgraph = True
         InvokeSubgraphHigherOrderVariable.allow_side_effects = True
-        compiler._ensure_torch_dynamo_configured()
+        with torch._dynamo.config.patch(
+            recompile_limit=8, accumulated_recompile_limit=256
+        ):
+            compiler._ensure_torch_dynamo_configured()
+            assert torch._dynamo.config.recompile_limit == 8
+            assert torch._dynamo.config.accumulated_recompile_limit == 256
         assert torch._dynamo.config.inline_inbuilt_nn_modules is False
-        assert torch._dynamo.config.cache_size_limit == 64
         assert torch._dynamo.config.inline_single_use_invoke_subgraph is not regions
         assert InvokeSubgraphHigherOrderVariable.allow_side_effects is not regions
 

@@ -23,7 +23,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 _DROP = -1e4
 
@@ -33,6 +32,8 @@ def graph_log_min_p(
 ) -> torch.Tensor | None:
     """log(min_p) per row for the sampling graph, or None when the step keeps the
     eager argmax-invariant processors. `active` is `active_argmax_invariant()`."""
+    from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
+
     if len(active) != 1 or not isinstance(active[0], MinPLogitsProcessor):
         return None
     proc = active[0]

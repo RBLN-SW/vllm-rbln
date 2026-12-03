@@ -22,7 +22,7 @@ from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_rbln.v1.metrics.performance import PerformanceContext, Phase
-from vllm_rbln.v1.sample import WARM_UP_CONFIGS, RBLNSampler
+from vllm_rbln.v1.sample.legacy_rbln_sampler import WARM_UP_CONFIGS, LegacyRBLNSampler
 
 MAX_NUM_PROMPT_TOKENS = 64
 
@@ -177,7 +177,7 @@ def run_benchmark(
     # At a fixed batch size the compiled ops need at most four dynamo entries
     # each (the (top_k, top_p) None/tensor combinations), which every default
     # recompile_limit already covers.
-    sampler = RBLNSampler()
+    sampler = LegacyRBLNSampler()
     sampler_metrics = PerformanceContext("SAMPLER")
 
     reference_logits = _create_logits(batch_size, vocab_size)

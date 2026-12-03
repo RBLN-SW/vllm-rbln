@@ -31,7 +31,7 @@ from vllm.distributed.ec_transfer import ensure_ec_transfer_initialized
 from vllm.lora.request import LoRARequest
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.core.kv_cache_utils import get_uniform_page_size
+from vllm.v1.core.kv_cache_planning import get_uniform_page_size
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
@@ -43,7 +43,7 @@ from vllm_rbln.utils.optimum.configuration.runtime_config import (
     resolve_runtime_num_blocks,
     update_num_blocks,
 )
-from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
+from vllm_rbln.v1.worker.optimum_model_runner_v2 import RBLNOptimumModelRunnerV2
 from vllm_rbln.v1.worker.utils import (
     RblnProfilerWrapper,
     get_cgroup_cpu_quota,
@@ -151,7 +151,7 @@ class RBLNOptimumWorker(WorkerBase):
         # so that encoder-only instances can skip KV cache allocation).
         ensure_ec_transfer_initialized(self.vllm_config)
 
-        self.model_runner = RBLNOptimumModelRunner(self.vllm_config, self.device)
+        self.model_runner = RBLNOptimumModelRunnerV2(self.vllm_config, self.device)
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -229,6 +229,8 @@ class RBLNOptimumWorker(WorkerBase):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
+            if self.model_runner.is_pooling_model and output is None:
+                output = self.model_runner.pool()
             if isinstance(output, (ModelRunnerOutput, NoneType)):
                 return output
         return None
@@ -299,21 +301,14 @@ class RBLNOptimumWorker(WorkerBase):
         raise NotImplementedError
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
-        raise RuntimeError("It is not required in vLLM RBLN.")
+        self.model_runner.validate_lora_request(lora_request)
+        return True
 
     def remove_lora(self, lora_id: int) -> bool:
         raise RuntimeError("It is not required in vLLM RBLN.")
 
     def list_loras(self) -> set[int]:
-        rbln_cfg = getattr(self.model_runner.model.model, "rbln_config", None)
-        lora_cfg = getattr(rbln_cfg, "lora_config", None)
-        if lora_cfg is None:
-            raise ValueError("The model is not compiled with LoRA.")
-
-        lora_adapters = getattr(lora_cfg, "adapters", [])
-
-        adapter_ids = set(a.lora_int_id for a in lora_adapters)
-        return adapter_ids
+        return self.model_runner.list_loras()
 
     def pin_lora(self, lora_id: int) -> bool:
         raise RuntimeError("It is not required in vLLM RBLN.")

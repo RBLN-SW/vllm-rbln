@@ -64,8 +64,15 @@ def test_quantized_linears_alone_keep_prefix_caching(model_id):
 @pytest.mark.parametrize("model_id", HYBRID)
 def test_hybrid_disables_prefix_caching(model_id):
     vllm_config = _vllm_config(model_id)
+    vllm_config.cache_config.mamba_block_size = 4096
+    vllm_config.cache_config.mamba_cache_mode = "align"
     disable_unsupported_prefix_caching(vllm_config)
     assert vllm_config.cache_config.enable_prefix_caching is False
+    assert vllm_config.cache_config.mamba_cache_mode == "none"
+    assert (
+        vllm_config.cache_config.mamba_block_size
+        == vllm_config.model_config.max_model_len
+    )
 
 
 @pytest.mark.parametrize("model_id", HYBRID)

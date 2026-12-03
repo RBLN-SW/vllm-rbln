@@ -41,20 +41,16 @@ def register_ops():
     from vllm_rbln import envs
     from vllm_rbln.platform import RblnPlatform
 
-    RblnPlatform._use_v1_model_runner()
-
     # Both `vllm serve` and `LLM(...)` load the plugins before they build a
     # config, and only the first of them parses arguments, so this is the one
     # point early enough to see every `create_engine_config` call.
     RblnPlatform._capture_model_impl()
 
-    # Only the path a parent already resolved can be acted on here: this runs
-    # before the arguments are parsed, so in the process that parses them there
-    # is none, and the platform hook applies the same set afterwards. A patch
-    # applied on what the deprecated variable guesses would outlive a flag that
-    # disagrees with it.
     if envs.INHERITED_MODEL_IMPL == "vllm":
-        from vllm_rbln.patches import apply_registered_patches, apply_registrations
+        from vllm_rbln.config import _reject_disabled_model_impl
 
-        apply_registrations()
-        apply_registered_patches()
+        _reject_disabled_model_impl(
+            "vllm",
+            envs.RESOLVED_MODEL_IMPL_ENV,
+            "Start the parent process on the optimum model path.",
+        )

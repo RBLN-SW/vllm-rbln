@@ -26,19 +26,18 @@ Invariants the scatter relies on:
 See docs/fused_sampling.md.
 """
 
+from __future__ import annotations
+
 import dataclasses
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.logits_processor.builtin import (
-    LogitBiasLogitsProcessor,
-    MinTokensLogitsProcessor,
-)
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.worker.gpu_input_batch import InputBatch
+
+if TYPE_CHECKING:
+    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm.v1.worker.gpu_input_batch import InputBatch
 
 CHUNK = 64
 K_BUCKETS = (256, 512, 1024)
@@ -101,6 +100,9 @@ def without_penalties_and_logit_bias(
 ) -> SamplingMetadata:
     """The metadata upstream `apply_logits_processors` should see when penalties
     and logit bias run in the sampling graph instead."""
+    from vllm.v1.sample.logits_processor import LogitsProcessors
+    from vllm.v1.sample.logits_processor.builtin import LogitBiasLogitsProcessor
+
     return dataclasses.replace(
         sampling_metadata,
         no_penalties=True,
@@ -116,6 +118,11 @@ def keeps_logit_bias_order(sampling_metadata: SamplingMetadata) -> bool:
     """Whether running logit bias in the graph, after the eager processors, keeps
     upstream's order. Upstream applies it before custom non-argmax-invariant
     processors, which may read the biased logits."""
+    from vllm.v1.sample.logits_processor.builtin import (
+        LogitBiasLogitsProcessor,
+        MinTokensLogitsProcessor,
+    )
+
     return all(
         isinstance(p, (LogitBiasLogitsProcessor, MinTokensLogitsProcessor))
         for p in sampling_metadata.logitsprocs.non_argmax_invariant
@@ -283,6 +290,8 @@ class FusedPenaltyState:
             and presence penalty per request, and the logit bias per request
             index. None when the step keeps the upstream path.
         """
+        from vllm.v1.sample.logits_processor.builtin import LogitBiasLogitsProcessor
+
         holder = sampling_metadata.thinking_budget_state_holder
         if not supports_vocab(vocab_size) or (
             holder is not None and holder.has_tracked_requests()

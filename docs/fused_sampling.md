@@ -22,10 +22,9 @@ Key components:
 - `vllm_rbln.v1.sample.ops.fused_penalty` holds the per-request host state
   (`FusedPenaltyState`), which turns a step's sampling metadata into a
   `FusedPenaltyPlan`, and the device-side math (`apply_fused_penalty`).
-- `RBLNSampler` asks for a plan each step, hands upstream
-  `apply_logits_processors` the metadata without penalties and logit bias, and
-  passes the plan to `sample()`. Its `warm_up()` compiles the fused graphs with
-  the rest of the sampler.
+- The Optimum V2 `RBLNSampler` builds a plan from the runner's request state.
+  When a plan is available, the NPU graph applies penalties and logit bias.
+  The runner warms up the graphs through `dummy_sampler_run()`.
 
 ## Enabling
 
@@ -33,7 +32,7 @@ Key components:
 | --- | --- | --- |
 | `--rbln-use-fused-sampling` | `False` | Run penalties, logit bias and min_p inside the sampling graph. Requires `use_custom_sampler`. |
 
-Fused sampling is disabled by default. Enable it on either model path with
+Fused sampling is disabled by default. Enable it on the Optimum model path with
 `--rbln-use-fused-sampling`, or pass
 `additional_config={"use_fused_sampling": True}` to `LLM(...)`.
 

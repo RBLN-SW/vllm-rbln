@@ -68,6 +68,27 @@ class TestSync:
         ):
             check_and_update(cfg)
 
+    def test_platform_rejects_kv_sharing_fast_prefill(self):
+        from vllm.config import CacheConfig
+
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(
+            speculative_config=None,
+            cache_config=CacheConfig(kv_sharing_fast_prefill=True),
+        )
+        with pytest.raises(
+            ValueError, match="--kv-sharing-fast-prefill is not supported"
+        ):
+            check_and_update(cfg)
+
+    def test_platform_rejects_ec_transfer(self):
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(ec_transfer_config=SimpleNamespace())
+        with pytest.raises(ValueError, match="--ec-transfer-config is not supported"):
+            check_and_update(cfg)
+
     @pytest.mark.parametrize("block_source", ["vllm", "optimum"])
     @pytest.mark.parametrize(
         "architecture", ["LlamaForCausalLM", "Gemma3ForConditionalGeneration"]
@@ -360,6 +381,7 @@ class TestSync:
                 gpu_memory_utilization=0.9,
                 user_specified_block_size=True,
                 enable_prefix_caching=runner == "pooling",
+                kv_sharing_fast_prefill=False,
                 num_gpu_blocks_override=None,
                 user_specified_mamba_block_size=False,
                 mamba_block_size=None,
@@ -448,6 +470,7 @@ class TestSync:
                 gpu_memory_utilization=0.9,
                 user_specified_block_size=True,
                 enable_prefix_caching=True,
+                kv_sharing_fast_prefill=False,
                 num_gpu_blocks_override=None,
                 user_specified_mamba_block_size=False,
                 mamba_block_size=None,

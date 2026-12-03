@@ -26,6 +26,27 @@ ORIGINAL_MAX_NUM_SEQS = 256
 MODES = ["0"]
 
 
+@pytest.mark.parametrize("selected_by", ["flag", "additional_config", "legacy_env"])
+def test_engine_args_reject_disabled_vllm_model_impl(monkeypatch, selected_by):
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_rbln.config import RBLNConfig
+    from vllm_rbln.platform import RblnPlatform
+
+    monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
+    args = EngineArgs()
+    if selected_by == "flag":
+        args.model_impl = "vllm"
+    elif selected_by == "additional_config":
+        args.additional_config = RBLNConfig()
+    else:
+        monkeypatch.setenv("VLLM_RBLN_USE_VLLM_MODEL", "1")
+
+    RblnPlatform._capture_model_impl()
+    with pytest.raises(ValueError, match="vllm model path is temporarily disabled"):
+        args.create_engine_config()
+
+
 def _load_max_num_seqs(monkeypatch, mode: str, **llm_kwargs) -> int:
     monkeypatch.setenv("VLLM_RBLN_USE_VLLM_MODEL", mode)
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")

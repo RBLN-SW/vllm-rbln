@@ -1,4 +1,4 @@
-# Copyright 2025 Rebellions Inc. All rights reserved.
+# Copyright 2026 Rebellions Inc. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,588 +11,528 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 from collections.abc import Callable, Iterable
-from types import FunctionType
-from typing import Any, Literal
+from typing import TYPE_CHECKING
 
-import rebel
+import numpy as np
 import torch
-import torch.nn as nn
-from vllm.config.model import LogprobsMode
-from vllm.sampling_params import _SAMPLING_EPS
-from vllm.v1.outputs import LogprobsTensors, SamplerOutput
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.ops.logprobs import batched_count_greater_than
-from vllm.v1.sample.sampler import Sampler as VLLMSampler
-from vllm.v1.worker.gpu_input_batch import InputBatch
+import torch.nn.functional as F
+from vllm.config import VllmConfig
+from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+from vllm.v1.worker.cpu.logits_processors import (
+    CPUBadWords,
+    CPULogitBiasState,
+    CPUPenalties,
+    LogitsContext,
+    LogitsProcessor,
+    LogitsProcRequestState,
+)
+from vllm.v1.worker.cpu.sampler import CPUSampler, CPUSamplingStates
+from vllm.v1.worker.cpu.states import CPURequestState
 
-import vllm_rbln.envs as envs
-from vllm_rbln.compilation import compile, create_compile_context
-from vllm_rbln.logger import init_logger
-from vllm_rbln.platform import use_device_tensor
+from vllm_rbln.utils.optimum.bucket import get_sampler_bucket_sizes, select_bucket_size
 from vllm_rbln.v1.sample.ops.fused_penalty import (
     FusedPenaltyPlan,
     FusedPenaltyState,
-    active_argmax_invariant,
-    apply_fused_penalty,
     supports_vocab,
-    without_penalties_and_logit_bias,
 )
-from vllm_rbln.v1.sample.ops.min_p import apply_min_p, graph_log_min_p
-from vllm_rbln.v1.sample.ops.top_k_top_p import build_op_top_k_top_p
+from vllm_rbln.v1.sampler_graphs import (
+    FusedGraphKind,
+    compile_sampler,
+    fused_graph_fn,
+    rbln_greedy_sample,
+    rbln_min_p_sample,
+    rbln_top_k_top_p_sample,
+)
+from vllm_rbln.v1.worker.optimum_cpu_ops import apply_logit_bias, gumbel_sample
 
-logger = init_logger(__name__)
-
-
-def rbln_top_k_top_p_sample(
-    logits: torch.Tensor,
-    temperature: torch.Tensor,
-    k: torch.Tensor | None,
-    p: torch.Tensor | None,
-) -> torch.Tensor:
-    """
-    Implementation of RBLN top-k top-p sampling with temperature scaling.
-    To avoid self parameter issues when torch.compile is used,
-    we define this as a static method.
-    """
-    # Apply temperature.
-    logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
-
-    # Apply top-k top-p sampling using RBLN custom op.
-    # It requires softmax prior to calling the op.
-    probs = torch.nn.functional.softmax(logits, dim=-1)
-    sampled = torch.ops.rbln.top_k_top_p(probs, k, p)
-    return sampled
+if TYPE_CHECKING:
+    from vllm_rbln.config import OptimumRBLNConfig
 
 
-def rbln_min_p_sample(
-    logits: torch.Tensor,
-    temperature: torch.Tensor,
-    k: torch.Tensor,
-    p: torch.Tensor,
-    log_min_p: torch.Tensor,
-) -> torch.Tensor:
-    """Temperature, min_p, then top-k top-p. `k` and `p` are never None here, so
-    one graph serves every filter combination."""
-    logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
-    probs = torch.nn.functional.softmax(apply_min_p(logits, log_min_p), dim=-1)
-    return torch.ops.rbln.top_k_top_p(probs, k, p)
-
-
-def rbln_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
-    """Implementation of RBLN greedy sampling.
-
-    To avoid self parameter issues when torch.compile is used,
-    we define this as a static method.
-    """
-    # NOTE(RBLN): argmax op is registered in the compiler
-    return torch.ops.rbln.argmax(logits)
-
-
-FusedGraphKind = Literal["penalize", "greedy", "top_k_top_p"]
-
-
-def _fused_graph_fn(
-    kind: FusedGraphKind, rows: int, row_vocab: int, k: int
-) -> Callable[..., torch.Tensor]:
-    def penalize(logits, cidx, lanes):
-        return apply_fused_penalty(logits, cidx, lanes, rows, row_vocab, k)
-
-    def greedy(logits, cidx, lanes):
-        return rbln_greedy_sample(penalize(logits, cidx, lanes))
-
-    def top_k_top_p(logits, cidx, lanes, temperature, top_k, top_p):
-        logits = penalize(logits, cidx, lanes)
-        return rbln_top_k_top_p_sample(logits, temperature, top_k, top_p)
-
-    graphs: dict[str, Callable[..., torch.Tensor]] = {
-        "penalize": penalize,
-        "greedy": greedy,
-        "top_k_top_p": top_k_top_p,
-    }
-    fn = graphs[kind]
-    # Dynamo caps compiled entries per code object, so each key gets its own.
-    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{row_vocab}_k{k}")
-    return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
-
-
-def compile_sampler(
-    op: Callable[..., torch.Tensor],
-    compile_context: rebel.CompileContext | None,
-) -> Callable[..., torch.Tensor]:
-    compile_context = (
-        compile_context
-        or create_compile_context(
-            use_global_ctx=True,
+class _LogitBiasState(CPULogitBiasState):
+    # vLLM's +empty build omits apply_logit_bias_cpu.
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        if not np.any(self.use_logit_bias[ctx.idx_mapping_np]):
+            return logits
+        apply_logit_bias(
+            logits,
+            ctx.expanded_idx_mapping,
+            ctx.pos.numpy(),
+            self.num_allowed_token_ids_np,
+            self.allowed_token_ids,
+            self.num_logit_bias_np,
+            self.logit_bias_token_ids,
+            self.logit_bias,
+            self.min_lens_np,
+            self.num_stop_token_ids_np,
+            self.restore_when_all_masked_np,
+            self.stop_token_ids,
         )
-        if not use_device_tensor()
-        else None
-    )
-    return compile(
-        op,
-        dynamic=False,
-        fullgraph=True,
-        compile_context=compile_context,
-        num_devices=1 if use_device_tensor() else None,
-        model_trace_method="export" if use_device_tensor() else "",
-        mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
-        use_global_ctx=True if not use_device_tensor() else None,
-        global_device_id=0 if not use_device_tensor() else None,
-        # FIXME: Currently, sampler ops do not support caching.
-        # Reusing seed buffer is not supported when the compiled sampler is loaded.
-        use_cache=False,
-        # Batch-owned and step-made inference tensors differ in dispatch keys,
-        # which Dynamo's guards would recompile on.
-        use_direct_dispatch=True,
-    )
+        return logits
 
 
-class RBLNTopKTopPSampler(nn.Module):
+class _SamplerBase(CPUSampler):
+    logits_processors: list[LogitsProcessor]
+
     def __init__(
         self,
-        logprobs_mode: LogprobsMode = "raw_logprobs",
-        compile_context: rebel.CompileContext | None = None,
-    ):
-        # TODO(rbln): Merge more ops to rbln context.
-        #       Currently, we only have softmax in rbln context.
-        super().__init__()
-        self.logprobs_mode = logprobs_mode
-
-        assert self.logprobs_mode not in ("processed_logits", "processed_logprobs"), (
-            "RBLN Sampling does not support returning logits/logprobs"
-        )
-
-        self._compiled_rbln_topk_topp_sampler = compile_sampler(
-            rbln_top_k_top_p_sample, compile_context
-        )
-
-    def forward(
-        self,
-        logits: torch.Tensor,
-        generators: dict[int, torch.Generator],
-        temperature: torch.Tensor,
-        k: torch.Tensor | None,
-        p: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """More optimized implementation for top-k and top-p sampling.
-
-        Unlike upstream `TopKTopPSampler`, `temperature` is applied here.
-        """
-        if generators:
-            logger.debug_once(
-                "RBLN Sampling does not support "
-                "per-request generators. Ignoring generators."
-            )
-
-        out = self._compiled_rbln_topk_topp_sampler(logits, temperature, k, p)
-        return out, None
-
-
-class RBLNSampler(VLLMSampler):
-    def __init__(
-        self,
+        vllm_config: VllmConfig,
+        max_num_reqs: int,
+        vocab_size: int,
+        device: torch.device,
+        req_states: CPURequestState,
         logprobs_mode: LogprobsMode = "raw_logprobs",
         use_fp64_gumbel: bool = False,
-        compile_context: rebel.CompileContext | None = None,
-        fused_sampling: bool = True,
-    ):
-        super().__init__(logprobs_mode=logprobs_mode, use_fp64_gumbel=use_fp64_gumbel)
-
-        compile_context = (
-            compile_context
-            or create_compile_context(
-                use_global_ctx=True,
-            )
-            if not use_device_tensor()
-            else None
+    ) -> None:
+        super().__init__(
+            vllm_config,
+            max_num_reqs,
+            vocab_size,
+            device,
+            req_states,
+            logprobs_mode=logprobs_mode,
+            use_fp64_gumbel=use_fp64_gumbel,
         )
-        if logprobs_mode in ("raw_logprobs", "raw_logits"):
-            self.topk_topp_sampler = RBLNTopKTopPSampler(
-                logprobs_mode=logprobs_mode, compile_context=compile_context
+        self._logit_bias_state = _LogitBiasState(
+            vllm_config, LogitsProcRequestState.from_request_state(req_states)
+        )
+        self.logits_processors = [
+            self._logit_bias_state if isinstance(proc, CPULogitBiasState) else proc
+            for proc in self.logits_processors
+        ]
+
+
+class OptimumCPUSampler(_SamplerBase):
+    def _sample_random(
+        self,
+        processed_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        has_topp_only_rows: bool,
+        use_fused_sampler: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert not use_fused_sampler
+        if not np.any(self.sampling_states.temperature_np[idx_mapping_np]):
+            return processed_logits.argmax(dim=-1), processed_logits
+
+        processed_logits = apply_top_k_top_p_pytorch(
+            processed_logits.float(), top_k, top_p, allow_cpu_sync=True
+        )
+        sampled = gumbel_sample(
+            processed_logits,
+            expanded_idx_mapping,
+            self.sampling_states.temperature,
+            self.sampling_states.seeds,
+            pos,
+            use_fp64=self.use_fp64_gumbel,
+        )
+        return sampled, processed_logits
+
+
+class RBLNSampler(_SamplerBase):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        max_num_reqs: int,
+        vocab_size: int,
+        device: torch.device,
+        req_states: CPURequestState,
+        logprobs_mode: LogprobsMode = "raw_logprobs",
+        use_fp64_gumbel: bool = False,
+    ) -> None:
+        if use_fp64_gumbel:
+            raise NotImplementedError("RBLN sampling does not support FP64 Gumbel.")
+        super().__init__(
+            vllm_config,
+            max_num_reqs,
+            vocab_size,
+            device,
+            req_states,
+            logprobs_mode=logprobs_mode,
+        )
+        self._compiled_greedy_sample = compile_sampler(rbln_greedy_sample, None)
+        self._compiled_top_k_top_p_sample = compile_sampler(
+            rbln_top_k_top_p_sample, None
+        )
+        self._fused_sampler: _FusedSampler | None = None
+        self._bad_words_state = next(
+            proc for proc in self.logits_processors if isinstance(proc, CPUBadWords)
+        )
+        rbln_config: OptimumRBLNConfig = vllm_config.additional_config
+        if (
+            rbln_config.use_fused_sampling
+            and logprobs_mode in ("raw_logprobs", "raw_logits")
+            and supports_vocab(vocab_size)
+        ):
+            self.sampling_states = _DeferredMinPSamplingStates(
+                max_num_reqs, vocab_size, device
+            )
+            self._fused_sampler = _FusedSampler()
+
+    def initialize_buckets(
+        self,
+        dtype: torch.dtype,
+        decoder_batch_sizes: tuple[int, ...] | None,
+    ) -> None:
+        self._logits_dtype = dtype
+        req_states = self.req_states
+        if decoder_batch_sizes is None:
+            self._bucket_sizes = tuple(
+                get_sampler_bucket_sizes(req_states.max_num_reqs)
             )
         else:
-            logger.warning_once(
-                f"RBLN Sampling does not support logprobs_mode: {logprobs_mode}. "
-                "Using the upstream sampler instead."
+            self._bucket_sizes = tuple(sorted({1, *decoder_batch_sizes}))
+        self._logits_buffers = {
+            bucket_size: torch.empty(
+                (bucket_size, req_states.vocab_size),
+                dtype=dtype,
+                device=req_states.device,
             )
+            for bucket_size in self._bucket_sizes
+            if bucket_size > 1
+        }
 
-        self._compiled_greedy_sample = compile_sampler(
-            rbln_greedy_sample, compile_context
-        )
+    @property
+    def bucket_sizes(self) -> tuple[int, ...]:
+        return self._bucket_sizes
 
-        self._compile_context = compile_context
-        self._penalty_state = (
-            FusedPenaltyState()
-            if fused_sampling and logprobs_mode in ("raw_logprobs", "raw_logits")
-            else None
-        )
-        self._fused_graphs: dict[tuple, Callable[..., torch.Tensor]] = {}
-        self._keep_all: dict[
-            tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
-        ] = {}
-        self._compiled_min_p_sample = (
-            compile_sampler(rbln_min_p_sample, compile_context)
-            if self._penalty_state is not None
-            else None
-        )
-
-    def _filled_top_k_top_p(
-        self,
-        k: torch.Tensor | None,
-        p: torch.Tensor | None,
-        rows: int,
-        vocab: int,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`k` and `p` with an unused filter spelled as keep-everything."""
-        if k is None or p is None:
-            key = (rows, vocab, device)
-            if key not in self._keep_all:
-                self._keep_all[key] = (
-                    torch.full((rows,), vocab, dtype=torch.int32, device=device),
-                    torch.ones((rows,), dtype=torch.float32, device=device),
-                )
-            keep_k, keep_p = self._keep_all[key]
-            k = keep_k if k is None else k
-            p = keep_p if p is None else p
-        return k, p
-
-    def _fused_graph(
-        self, kind: FusedGraphKind, plan: FusedPenaltyPlan
-    ) -> Callable[..., torch.Tensor]:
-        key = (kind, plan.rows, plan.row_vocab, plan.k)
-        fn = self._fused_graphs.get(key)
-        if fn is None:
-            fn = self._fused_graphs[key] = compile_sampler(
-                _fused_graph_fn(*key), self._compile_context
-            )
-        return fn
+    @property
+    def fused_sampling_enabled(self) -> bool:
+        return self._fused_sampler is not None
 
     def forget_requests(self, req_ids: Iterable[str]) -> None:
-        """Drop the fused-penalty state of finished requests."""
-        if self._penalty_state is not None:
-            self._penalty_state.forget(req_ids)
-
-    def warm_up(
-        self, logits: torch.Tensor, sampling_metadata: SamplingMetadata
-    ) -> None:
-        """Compile the graphs `sampling_metadata` reaches, fused ones at every k."""
-        _ = self(logits=logits, sampling_metadata=sampling_metadata)
-        state = self._penalty_state
-        if state is None:
-            return
-        min_p_sample = self._compiled_min_p_sample
-        temperature = sampling_metadata.temperature
-        if (
-            min_p_sample is not None
-            and temperature is not None
-            and not sampling_metadata.all_greedy
-            and supports_vocab(logits.shape[-1])
-        ):
-            rows, vocab = logits.shape
-            top_k, top_p = self._filled_top_k_top_p(
-                None, None, rows, vocab, logits.device
-            )
-            min_p_sample(
-                logits.clone(),
-                temperature,
-                top_k,
-                top_p,
-                torch.full((rows,), float("-inf"), device=logits.device),
-            )
-        if not supports_vocab(logits.shape[-1]):
-            return
-        for k in state.k_buckets(logits.shape):
-            plan = state.identity_plan(logits.shape, logits.device, k)
-            self.sample(logits.clone(), sampling_metadata, penalty=plan)
-            if not sampling_metadata.all_greedy:
-                # Steps with min_p or other argmax-invariant processors
-                # penalize first.
-                self._fused_graph("penalize", plan)(
-                    logits.clone(), plan.cidx, plan.lanes
-                )
-
-    def greedy_sample(self, logits: torch.Tensor) -> torch.Tensor:
-        return self._compiled_greedy_sample(logits)
+        if self._fused_sampler is not None:
+            self._fused_sampler.forget_requests(req_ids)
 
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-        logprobs_mode_override: LogprobsMode | None = None,
-        penalty: FusedPenaltyPlan | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Sample logits based on sampling metadata.
-
-        The various logits processing functions called in this method
-        may update the logits tensor in-place.
-        """
-
-        logprobs_mode = logprobs_mode_override or self.logprobs_mode
-        assert not (sampling_metadata.all_greedy and sampling_metadata.all_random)
-        if sampling_metadata.all_greedy:
-            # Upstream vLLM keeps this result to merge with the random one via
-            # `torch.where`. vLLM RBLN has no merge step: a mixed batch sends its
-            # greedy rows through the random-sampling path with top_k=1, so the op
-            # can only draw their argmax.
-            processed_logprobs = None
-            if (
-                sampling_metadata.max_num_logprobs is not None
-                or sampling_metadata.logprob_token_ids
-            ):
-                if logprobs_mode == "processed_logits":
-                    processed_logprobs = logits
-                elif logprobs_mode == "processed_logprobs":
-                    processed_logprobs = self.compute_logprobs(logits)
-            if penalty is not None:
-                out = self._fused_graph("greedy", penalty)(
-                    logits, penalty.cidx, penalty.lanes
-                )
-                return out, processed_logprobs
-            return self.greedy_sample(logits), processed_logprobs
-
-        assert sampling_metadata.temperature is not None
-
-        temperature = sampling_metadata.temperature
-        if not sampling_metadata.all_random:
-            temperature = torch.where(temperature < _SAMPLING_EPS, 1.0, temperature)
-
-        min_p_sample = self._compiled_min_p_sample
-        active = active_argmax_invariant(sampling_metadata)
-        # TODO(rbln): drop the vocab check once x - amax(x) is correct for a last
-        # dim that is not a multiple of 64 (the reduction reads the padding).
-        log_min_p = (
-            graph_log_min_p(active, logits.shape[0], logits.device)
-            if min_p_sample is not None and supports_vocab(logits.shape[-1])
-            else None
-        )
-        argmax_invariant = sampling_metadata.logitsprocs.argmax_invariant
-        if active:
-            if penalty is not None:
-                # min_p and friends read the penalized logits.
-                logits = self._fused_graph("penalize", penalty)(
-                    logits, penalty.cidx, penalty.lanes
-                )
-                penalty = None
-            if log_min_p is None:
-                # In place: a second logits-sized tensor costs more than the
-                # division. Padded rows carry temperature 1.0, see
-                # RBLNInputBatch._make_sampling_metadata_rbln.
-                logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
-                temperature = torch.ones_like(temperature)
-
-        if log_min_p is None:
-            for processor in argmax_invariant:
-                logits = processor.apply(logits)
-
-        rows, vocab = logits.shape
-        k, p = build_op_top_k_top_p(sampling_metadata, rows, vocab, logits.device)
-        processed_logprobs = None
-        if log_min_p is not None:
-            assert min_p_sample is not None
-            k, p = self._filled_top_k_top_p(k, p, rows, vocab, logits.device)
-            out = min_p_sample(logits, temperature, k, p, log_min_p)
-        elif penalty is not None:
-            # Keep-everything: one graph for every filter combination.
-            k, p = self._filled_top_k_top_p(k, p, rows, vocab, logits.device)
-            out = self._fused_graph("top_k_top_p", penalty)(
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        input_ids: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        seq_lens_upper_bound_np: np.ndarray,
+        return_logprobs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+            processed_logits = self.apply_sampling_params(
                 logits,
-                penalty.cidx,
-                penalty.lanes,
-                temperature,
-                k,
-                p,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                skip_top_k_top_p=True,
             )
-        else:
-            out, processed_logprobs = self.topk_topp_sampler(
-                logits,
-                sampling_metadata.generators,
-                temperature,
-                k,
-                p,
+            top_k, top_p, _ = self.sampling_states.get_top_k_top_p(
+                expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
             )
-        return out, processed_logprobs
-
-    def forward(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-        predict_bonus_token: bool = False,
-        logprobs_mode_override: LogprobsMode | None = None,
-        input_batch: InputBatch | None = None,
-    ) -> SamplerOutput:
-        logprobs_mode = logprobs_mode_override or self.logprobs_mode
-        # NOTE(woosuk): Use the original logits (before any penalties or
-        # temperature scaling) for the top-k logprobs.
-        # This is different from the V0 sampler, which uses the logits that
-        # is used for sampling (after penalties and temperature scaling).
-        num_logprobs = sampling_metadata.max_num_logprobs
-        raw_logprobs: torch.Tensor | None = None
-        if num_logprobs is not None or sampling_metadata.logprob_token_ids:
-            if logprobs_mode == "raw_logprobs":
-                raw_logprobs = self.compute_logprobs(logits)
-            elif logprobs_mode == "raw_logits":
-                if logits.dtype == torch.float32:
-                    raw_logprobs = logits.clone()
-                else:
-                    raw_logprobs = logits.to(torch.float32)
-
-        # NOTE(eunji.lee) To reduce the copy overhead, we turned off type casting.
-        # Use float32 for the logits.
-        # logits = logits.to(torch.float32)
+            processed_logits = apply_top_k_top_p_pytorch(
+                processed_logits, top_k, top_p, allow_cpu_sync=True
+            ).to(dtype=self._logits_dtype)
+            return self._sample_random(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                top_k=None,
+                top_p=None,
+                has_topp_only_rows=False,
+                use_fused_sampler=False,
+            )
 
         penalty = None
-        if (
-            self._penalty_state is not None
-            and input_batch is not None
-            and not predict_bonus_token
-        ):
-            penalty = self._penalty_state.plan(
-                sampling_metadata, input_batch, logits.shape, logits.device
+        if self._fused_sampler is not None:
+            penalty = self._fused_sampler.plan_penalties(
+                logits.shape,
+                idx_mapping_np,
+                self.req_states,
+                self.penalties_state,
+                self._logit_bias_state,
+                self._bucket_sizes,
+                seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+                bad_words_state=self._bad_words_state,
             )
-        logits = self.apply_logits_processors(
+        if penalty is None:
+            return super().sample(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                return_logprobs=return_logprobs,
+            )
+
+        # The graph applies bias, penalties, and temperature to the raw logits.
+        top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+        )
+        return self._sample_random(
             logits,
-            sampling_metadata
-            if penalty is None
-            else without_penalties_and_logit_bias(sampling_metadata),
-            predict_bonus_token,
+            expanded_idx_mapping,
+            idx_mapping_np,
+            pos,
+            top_k,
+            top_p,
+            has_topp_only_rows,
+            use_fused_sampler=False,
+            penalty=penalty,
         )
-        # Sample the next token.
-        sampled, processed_logprobs = self.sample(
-            logits, sampling_metadata, penalty=penalty
-        )
-        if processed_logprobs is not None:
-            raw_logprobs = processed_logprobs
 
-        logprob_token_ids_tensors = None
-        if sampling_metadata.logprob_token_ids:
-            assert raw_logprobs is not None
-            logprob_token_ids_tensors = self.gather_specific_token_logprobs(
-                raw_logprobs, sampling_metadata.logprob_token_ids, sampled.long()
+    def _sample_random(
+        self,
+        processed_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        has_topp_only_rows: bool,
+        use_fused_sampler: bool,
+        *,
+        penalty: FusedPenaltyPlan | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert not use_fused_sampler
+        num_rows, vocab_size = processed_logits.shape
+        padded_logits = self._prepare_logits(processed_logits)
+        if not np.any(self.sampling_states.temperature_np[idx_mapping_np]):
+            if penalty is None:
+                sampled = self._compiled_greedy_sample(padded_logits)
+            else:
+                assert self._fused_sampler is not None
+                sampled = self._fused_sampler.sample_greedy(padded_logits, penalty)
+            return sampled[:num_rows], processed_logits
+
+        if self.sampling_states.any_greedy(idx_mapping_np):
+            is_greedy = self.sampling_states.temperature[expanded_idx_mapping] == 0.0
+            if top_k is None:
+                top_k = torch.full_like(
+                    expanded_idx_mapping, vocab_size, dtype=torch.int32
+                )
+            top_k.masked_fill_(is_greedy, 1)
+
+        num_padding = padded_logits.shape[0] - num_rows
+        if num_padding:
+            padding = (0, num_padding)
+            if top_k is not None:
+                top_k = F.pad(top_k, padding, value=vocab_size)
+            if top_p is not None:
+                top_p = F.pad(top_p, padding, value=1.0)
+
+        sampled = None
+        if self._fused_sampler is not None:
+            sampled = self._fused_sampler.try_sample_random(
+                padded_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                top_k,
+                top_p,
+                penalty,
+                sampling_states=self.sampling_states,
+                num_padding=num_padding,
+            )
+        if sampled is None:
+            sampled = self._compiled_top_k_top_p_sample(
+                padded_logits, None, top_k, top_p
+            )
+        return sampled[:num_rows], processed_logits
+
+    def _prepare_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        num_reqs = logits.shape[0]
+        if num_reqs == 1:
+            return logits.to(dtype=self._logits_dtype).contiguous()
+
+        bucket_size = select_bucket_size(num_reqs, self._bucket_sizes)
+        padded_logits = self._logits_buffers[bucket_size]
+        padded_logits[:num_reqs].copy_(logits)
+        padded_logits[num_reqs:].zero_()
+        return padded_logits
+
+
+class _DeferredMinPSamplingStates(CPUSamplingStates):
+    def apply_min_p(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+    ) -> None:
+        # The NPU sampling graph applies min_p after upstream scales logits.
+        return
+
+
+class _FusedSampler:
+    def __init__(self) -> None:
+        self._penalty_state = FusedPenaltyState()
+        self._compiled_min_p_sample = compile_sampler(rbln_min_p_sample, None)
+        self._fused_graphs: dict[
+            tuple[FusedGraphKind, int, int, int], Callable[..., torch.Tensor]
+        ] = {}
+
+    def forget_requests(self, req_ids: Iterable[str]) -> None:
+        self._penalty_state.forget(req_ids)
+
+    def sample_greedy(
+        self, padded_logits: torch.Tensor, penalty: FusedPenaltyPlan
+    ) -> torch.Tensor:
+        sample_greedy = self._get_or_compile_fused_graph(
+            "greedy",
+            rows=penalty.rows,
+            row_vocab=penalty.row_vocab,
+            k=penalty.k,
+        )
+        return sample_greedy(padded_logits, penalty.cidx, penalty.lanes)
+
+    def try_sample_random(
+        self,
+        padded_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        penalty: FusedPenaltyPlan | None,
+        *,
+        sampling_states: CPUSamplingStates,
+        num_padding: int,
+    ) -> torch.Tensor | None:
+        has_min_p = np.any(sampling_states.min_p_np[idx_mapping_np])
+        if penalty is None and not has_min_p:
+            return None
+
+        # With a fused penalty plan the graph applies temperature after penalties.
+        temperature = None
+        if penalty is not None:
+            temperature = sampling_states.temperature[expanded_idx_mapping]
+            temperature.masked_fill_(temperature == 0.0, 1.0)
+            if num_padding:
+                temperature = F.pad(temperature, (0, num_padding), value=1.0)
+
+        bucket_size, vocab_size = padded_logits.shape
+        if top_k is None:
+            top_k = expanded_idx_mapping.new_full(
+                (bucket_size,), vocab_size, dtype=torch.int32
+            )
+        if top_p is None:
+            top_p = padded_logits.new_ones(bucket_size, dtype=torch.float32)
+
+        if has_min_p:
+            log_min_p = sampling_states.min_p[expanded_idx_mapping].log()
+            if num_padding:
+                log_min_p = F.pad(log_min_p, (0, num_padding), value=-float("inf"))
+            if penalty is not None:
+                apply_penalties = self._get_or_compile_fused_graph(
+                    "penalize",
+                    rows=penalty.rows,
+                    row_vocab=penalty.row_vocab,
+                    k=penalty.k,
+                )
+                padded_logits = apply_penalties(
+                    padded_logits, penalty.cidx, penalty.lanes
+                )
+            return self._compiled_min_p_sample(
+                padded_logits, temperature, top_k, top_p, log_min_p
             )
 
-        if num_logprobs is None:
-            logprobs_tensors = logprob_token_ids_tensors
-        elif num_logprobs == -1:
-            # Return the full unsorted and unranked logprobs.
-            logprobs_tensors = LogprobsTensors(
-                torch.empty(0), raw_logprobs, torch.empty(0)
-            )
-        else:
-            # Gather the logprobs and ranks of the topk and sampled token.
-            logprobs_tensors = self.gather_logprobs(
-                raw_logprobs, num_logprobs, token_ids=sampled.long()
-            )
-
-        # If we have both num_logprobs and logprob_token_ids, prefer
-        # logprob_token_ids as it's more specific
-        if logprob_token_ids_tensors is not None and num_logprobs is not None:
-            logprobs_tensors = logprob_token_ids_tensors
-
-        # These are GPU tensors.
-        sampler_output = SamplerOutput(
-            # The sampled tokens are expanded to 2D tensor with shape
-            # [num_requests, 1], where each row represents one generated
-            # token per request.
-            sampled_token_ids=sampled.unsqueeze(-1),
-            logprobs_tensors=logprobs_tensors,
+        assert penalty is not None
+        sample_top_k_top_p = self._get_or_compile_fused_graph(
+            "top_k_top_p",
+            rows=penalty.rows,
+            row_vocab=penalty.row_vocab,
+            k=penalty.k,
         )
-        return sampler_output
+        return sample_top_k_top_p(
+            padded_logits, penalty.cidx, penalty.lanes, temperature, top_k, top_p
+        )
 
-    @staticmethod
-    def gather_logprobs(
-        logprobs: torch.Tensor,
-        num_logprobs: int,
-        token_ids: torch.Tensor,
-    ) -> LogprobsTensors:
-        """
-        Gather logprobs for topk and sampled/prompt token.
+    def plan_penalties(
+        self,
+        logits_shape: torch.Size,
+        idx_mapping_np: np.ndarray,
+        req_states: CPURequestState,
+        penalties: CPUPenalties,
+        bias_state: CPULogitBiasState,
+        bucket_sizes: tuple[int, ...],
+        seq_lens_upper_bound_np: np.ndarray,
+        bad_words_state: CPUBadWords,
+    ) -> FusedPenaltyPlan | None:
+        rep = penalties.repetition_penalty.numpy()[idx_mapping_np]
+        freq = penalties.frequency_penalty.numpy()[idx_mapping_np]
+        pres = penalties.presence_penalty.numpy()[idx_mapping_np]
+        bias_counts = bias_state.num_logit_bias_np[idx_mapping_np]
+        if not np.any((rep != 1.0) | (freq != 0.0) | (pres != 0.0) | (bias_counts > 0)):
+            return None
 
-        Args:
-          logprobs: (num tokens) x (vocab) tensor
-          num_logprobs: maximum number of logprobs to
-                        retain per token
-          token_ids: prompt tokens (if prompt logprobs)
-                     or sampled tokens (if sampled
-                     logprobs); 1D token ID tensor
-                     with (num tokens) elements
-                     Must be int64.
+        if np.any(bias_state.num_allowed_token_ids_np[idx_mapping_np]):
+            return None
 
-        Returns:
-          Top-k int indices tensor, (num tokens) x (num_logprobs + 1)
-          Top-k float logprobs tensor, (num tokens) x (num_logprobs + 1)
-          Sampled token rank tensor, (num tokens)
-        """
-        assert token_ids.dtype == torch.int64
-        # Find the topK values.
-        topk_logprobs, topk_indices = torch.topk(logprobs, num_logprobs, dim=-1)
+        has_stop_tokens = bias_state.num_stop_token_ids_np[idx_mapping_np] > 0
+        below_min_len = seq_lens_upper_bound_np < bias_state.min_lens_np[idx_mapping_np]
+        if np.any(has_stop_tokens & below_min_len):
+            return None
 
-        # Get with the logprob of the prompt or sampled token.
-        token_ids = token_ids.unsqueeze(-1)
-        token_logprobs = logprobs.gather(-1, token_ids)
+        req_indices = idx_mapping_np.tolist()
+        if any(bad_words_state.bad_words[idx] for idx in req_indices):
+            return None
 
-        # Compute the ranks of the actual token.
-        token_ranks = batched_count_greater_than(logprobs, token_logprobs)
+        token_ids = req_states.all_token_ids.numpy()
+        prompt_lens = req_states.prompt_len_np
+        total_lens = req_states.total_len.numpy()
+        bias_ids = bias_state.logit_bias_token_ids.numpy()
+        bias_values = bias_state.logit_bias.numpy()
+        biases = {
+            row: dict(
+                zip(
+                    bias_ids[req_idx, :count].tolist(),
+                    bias_values[req_idx, :count].tolist(),
+                    strict=True,
+                )
+            )
+            for row, (req_idx, count) in enumerate(
+                zip(req_indices, bias_counts, strict=True)
+            )
+            if count
+        }
 
-        # Concatenate together with the topk.
-        indices = torch.cat((token_ids, topk_indices), dim=1)
-        logprobs = torch.cat((token_logprobs, topk_logprobs), dim=1)
+        def prompt_tokens(row: int) -> np.ndarray:
+            req_idx = req_indices[row]
+            return token_ids[req_idx, : prompt_lens[req_idx]]
 
-        # Use int32 to reduce the tensor size.
-        indices = indices.to(torch.int32)
+        num_rows, vocab_size = logits_shape
+        step = self._penalty_state.update(
+            [req_states.index_to_req_id[req_idx] for req_idx in req_indices],
+            prompt_tokens,
+            [
+                token_ids[req_idx, prompt_lens[req_idx] : total_lens[req_idx]]
+                for req_idx in req_indices
+            ],
+            rep,
+            freq,
+            pres,
+            biases,
+            vocab_size,
+            select_bucket_size(num_rows, bucket_sizes),
+        )
+        return FusedPenaltyPlan(*step) if step is not None else None
 
-        return LogprobsTensors(indices, logprobs, token_ranks)
-
-
-# Each config is designed to trigger exactly one dynamo specialization, so the
-# number of compiled sampler graphs per batch size equals len(WARM_UP_CONFIGS).
-# `dynamic=False` makes dynamo specialize on whether `k` and `p` are None, so
-# each row below is its own graph:
-#
-#   compiled function          inputs                       warm-up config
-#   rbln_greedy_sample         logits                       greedy
-#   rbln_top_k_top_p_sample    logits, temperature          multinomial
-#   rbln_top_k_top_p_sample    logits, temperature, p       topp
-#   rbln_top_k_top_p_sample    logits, temperature, k       topk
-#   rbln_top_k_top_p_sample    logits, temperature, k, p    topp_topk
-WARM_UP_CONFIGS: list[dict[str, Any]] = [
-    {
-        "name": "greedy",
-        "no_penalties": True,
-        "all_greedy": True,
-        "all_random": False,
-        "temperature": 0.0,
-    },
-    {
-        "name": "random",
-        "no_penalties": True,
-        "all_greedy": False,
-        "all_random": True,
-        "temperature": 0.5,
-    },
-    {
-        "name": "topp",
-        "no_penalties": True,
-        "all_greedy": False,
-        "all_random": True,
-        "top_p": 0.9,
-        "temperature": 0.5,
-    },
-    {
-        "name": "topk",
-        "no_penalties": True,
-        "all_greedy": False,
-        "all_random": True,
-        "top_k": 1.0,
-        "temperature": 0.5,
-    },
-    {
-        "name": "topp_topk",
-        "no_penalties": True,
-        "all_greedy": False,
-        "all_random": True,
-        "top_p": 0.9,
-        "top_k": 1.0,
-        "temperature": 0.5,
-    },
-]
+    def _get_or_compile_fused_graph(
+        self, kind: FusedGraphKind, *, rows: int, row_vocab: int, k: int
+    ) -> Callable[..., torch.Tensor]:
+        key = (kind, rows, row_vocab, k)
+        graph = self._fused_graphs.get(key)
+        if graph is None:
+            graph = self._fused_graphs[key] = compile_sampler(
+                fused_graph_fn(*key), None
+            )
+        return graph

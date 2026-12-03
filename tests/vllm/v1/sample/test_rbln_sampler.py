@@ -22,7 +22,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 
-from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
+from vllm_rbln.v1.sample.legacy_rbln_sampler import LegacyRBLNSampler
 from vllm_rbln.v1.worker.rbln_model_runner import (
     _depad_sampler_output,
     _pad_sampling_metadata,
@@ -44,8 +44,8 @@ FUSED_MODES = {"fused": True, "unfused": False}
 
 
 @pytest.fixture
-def sampler() -> RBLNSampler:
-    return RBLNSampler()
+def sampler() -> LegacyRBLNSampler:
+    return LegacyRBLNSampler()
 
 
 @pytest.fixture
@@ -124,7 +124,7 @@ def sample(
         **request_kwargs,
     ).sampling_metadata
     logits = logits.contiguous().to(device)
-    sampler = sampler or RBLNSampler()
+    sampler = sampler or LegacyRBLNSampler()
     # A fresh copy per launch, since the sampler scales `logits` in place.
     return torch.stack(
         [
@@ -265,7 +265,7 @@ def test_sampled_distribution(params, request_kwargs, dtype, fused):
     samples = sample(
         logits=row.expand(ROWS, -1),
         params=[params] * ROWS,
-        sampler=RBLNSampler(fused_sampling=fused),
+        sampler=LegacyRBLNSampler(fused_sampling=fused),
         **request_kwargs,
     )
 
@@ -372,7 +372,7 @@ def test_mixed_batch_keeps_each_row_to_its_own_params(dtype, fused):
     samples = sample(
         logits=logits,
         params=params,
-        sampler=RBLNSampler(fused_sampling=fused),
+        sampler=LegacyRBLNSampler(fused_sampling=fused),
         **history,
     )
 
@@ -408,7 +408,7 @@ def test_padded_bucket_keeps_live_rows_to_their_params():
         params=[p for _, p in groups],
     )
 
-    sampler = RBLNSampler()
+    sampler = LegacyRBLNSampler()
 
     def padded(logits, metadata):
         out = sampler(logits, _pad_sampling_metadata(metadata, ROWS))

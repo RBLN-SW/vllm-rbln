@@ -91,16 +91,13 @@ _MODEL_IMPL: "ModelImpl" = "optimum"
 
 
 def _impl():
-    """The module owning the selected model path.
-
-    Imported lazily so the path modules can read this module's constants at
-    their own import time, and one branch at a time so that neither path
-    imports the other's module.
-    """
+    """Load the platform hooks for the selected model path."""
     if _MODEL_IMPL == "vllm":
-        from vllm_rbln.platform import vllm_impl
+        from vllm_rbln.config import _reject_disabled_model_impl
 
-        return vllm_impl
+        _reject_disabled_model_impl(
+            _MODEL_IMPL, "the process configuration", "Select the optimum model path."
+        )
 
     from vllm_rbln.platform import optimum_impl
 
@@ -230,33 +227,6 @@ class RblnPlatform(Platform):
         EngineArgs._rbln_max_num_seqs_patched = True
 
     @classmethod
-    def _use_v1_model_runner(cls) -> None:
-        """Fix runner selection before either model path builds its config.
-
-        Upstream has no platform hook for this property. The registry only
-        reaches the vllm model path, while both RBLN runners need V1 semantics.
-        """
-        from vllm.config import VllmConfig
-        from vllm.platforms import current_platform
-
-        if not isinstance(current_platform, cls):
-            return
-        if getattr(VllmConfig, "_rbln_runner_patched", False):
-            return
-
-        original_getter = vars(VllmConfig)["use_v2_model_runner"].fget
-
-        def use_v2_model_runner(config):
-            if original_getter(config):
-                logger.warning_once(
-                    "RBLN uses its own model runner; V2 selection is ignored."
-                )
-            return False
-
-        VllmConfig.use_v2_model_runner = property(use_v2_model_runner)
-        VllmConfig._rbln_runner_patched = True
-
-    @classmethod
     def _capture_model_impl(cls) -> None:
         """Adopt the model path as soon as the arguments name it.
 
@@ -345,7 +315,6 @@ class RblnPlatform(Platform):
     def pre_register_and_update(
         cls, parser: "FlexibleArgumentParser | None" = None
     ) -> None:
-        cls._use_v1_model_runner()
         # Early enough that vLLM has read neither the device-control env var nor
         # max_num_seqs, which is still None here.
         cls._adopt_deprecated_device_control_env_var()

@@ -28,7 +28,6 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
-from vllm.v1.sample.metadata import SamplingMetadata
 
 import optimum.rbln
 from optimum.rbln.transformers.models.decoderonly import (
@@ -36,6 +35,9 @@ from optimum.rbln.transformers.models.decoderonly import (
 )
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.logger import init_logger
+from vllm_rbln.model_executor.models.optimum_model_input import (
+    KVCacheCopyError as KVCacheCopyError,
+)
 from vllm_rbln.utils.optimum.block_size import get_attn_block_size
 from vllm_rbln.utils.optimum.bucket import select_bucket_size
 from vllm_rbln.utils.optimum.configuration.rbln_config import has_packed_kv_cache
@@ -45,15 +47,6 @@ from .base import ModelInputForRBLN
 from .ec_disaggregation import is_ec_producer_only, load_ec_model
 
 logger = init_logger(__name__)
-
-
-class KVCacheCopyError(RuntimeError):
-    """Raised when copying prefix-cached KV blocks fails (e.g. device OOM).
-
-    The copy is a pure optimization: the caller can always recover by
-    running a full prefill without the cached-prefix trim, so this error
-    must be caught at the copy call site instead of killing the engine.
-    """
 
 
 class KVCacheBlockAdapter:
@@ -196,7 +189,6 @@ class RBLNOptimumModelBase(nn.Module):
                 "compile config must be resolved before loading"
             )
             hf_config = deepcopy(compile_config.hf_config)
-            _, model_cls_name = get_rbln_model_info(hf_config)
             model_cls = getattr(optimum.rbln, compile_config.model_cls)
             logger.info(
                 "Compiling %s via optimum-rbln (%s) with rbln_config:\n%s",
@@ -235,10 +227,6 @@ class RBLNOptimumModelBase(nn.Module):
                 **load_kwargs,
             )
             model.save_pretrained(artifact_path)  # type: ignore[attr-defined]
-
-        self.supports_transcription_only = (
-            model_cls_name == "RBLNOptimumWhisperForConditionalGeneration"
-        )
 
         self.model = model
         self.rbln_model_config = model.rbln_config
@@ -368,11 +356,8 @@ class RBLNOptimumDecoderMixin(RBLNOptimumPrefixCacheMixin, VllmModelForTextGener
         )
         return padded_batch_size, slice(0, num_reqs)
 
-    # It is required for decoder models in openai api server
-    def compute_logits(
-        self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata
-    ) -> torch.Tensor:
-        return self.logits_processor(None, hidden_states, sampling_metadata)
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(None, hidden_states)
 
 
 class RBLNOptimumMultimodalMixin(SupportsMultiModal):

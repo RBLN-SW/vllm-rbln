@@ -25,6 +25,7 @@ from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.sample.legacy_rbln_sampler import LegacyRBLNSampler, compile_sampler
 from vllm_rbln.v1.sample.ops.fused_penalty import (
     FusedPenaltyPlan,
     active_argmax_invariant,
@@ -36,7 +37,6 @@ from vllm_rbln.v1.sample.ops.top_k_top_p import (
     GREEDY_TOP_K,
     build_op_top_k_top_p,
 )
-from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler, compile_sampler
 
 if TYPE_CHECKING:
     from rebel import CompileContext
@@ -84,7 +84,7 @@ class RBLNRejectionSampler(RejectionSampler):
         )
         self.penalty_state = (
             sampler._penalty_state
-            if use_rbln_sampler and isinstance(sampler, RBLNSampler)
+            if use_rbln_sampler and isinstance(sampler, LegacyRBLNSampler)
             else None
         )
 

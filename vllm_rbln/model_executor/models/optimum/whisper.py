@@ -200,7 +200,7 @@ class RBLNOptimumWhisperForConditionalGeneration(
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=False,
             default_batch_size=self.scheduler_config.max_num_seqs,
             decoder_batch_sizes=[self.batch_size],
@@ -219,11 +219,10 @@ class RBLNOptimumWhisperForConditionalGeneration(
         is_prompt = model_input.is_prompt
 
         if is_prompt:
-            if model_input.multi_modal_kwargs:
-                audio_input = self._parse_and_validate_audio_input(
-                    **model_input.multi_modal_kwargs
-                )
-                input_features = audio_input["input_features"]
+            audio_input = self._parse_and_validate_audio_input(
+                **(model_input.multi_modal_kwargs or {})
+            )
+            input_features = audio_input["input_features"]
             if input_features is None:
                 raise ValueError("Whisper requires `input_features` as an input.")
             _ = self.model.encoder(
