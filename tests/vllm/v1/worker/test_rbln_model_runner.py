@@ -66,6 +66,7 @@ from tests.vllm.v1.worker.utils import (
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 from vllm_rbln.v1.spec_decode.eagle import RBLNEagleProposer
+from vllm_rbln.v1.spec_decode.gemma4 import RBLNGemma4Proposer
 from vllm_rbln.v1.spec_decode.utils import eagle_prepare_inputs_padded
 from vllm_rbln.v1.worker.bucketing.exponential_bucketing_manager import (
     ExponentialBucketingManager,
@@ -116,6 +117,7 @@ def _make_runner_stub(**attrs):
     runner.use_async_scheduling = False
     runner._prev_async_output = None
     runner.kv_cache_whole_block_copy = set()
+    runner.drafter_keeps_no_kv = False
     for key, value in attrs.items():
         setattr(runner, key, value)
     return runner
@@ -175,6 +177,45 @@ def test_sample_tokens_collects_deferred_store_in_the_same_output(
     events = output.kv_connector_output.kv_cache_events
     assert events.get_number_of_workers() == 1
     assert events.aggregate().get_all_events() == [event]
+
+
+@pytest.mark.parametrize("is_prefill", [True, False])
+def test_a_drafter_without_its_own_kv_drafts_nothing_on_a_prefill_step(is_prefill):
+    drafted = []
+
+    def propose(*args):
+        drafted.append(True)
+        return torch.tensor([[1, 2, 3, 4]])
+
+    runner = _make_runner_stub(
+        execute_model_state=ExecuteModelState(
+            SimpleNamespace(total_num_scheduled_tokens=1),
+            None,
+            None,
+            SimpleNamespace(max_seq_len=1),
+            None,
+            None,
+            None,
+        ),
+        kv_connector_output=None,
+        ec_connector_output=None,
+        _is_prefill_step=is_prefill,
+        drafter=object.__new__(RBLNGemma4Proposer),
+        drafter_keeps_no_kv=True,
+        speculative_config=SimpleNamespace(use_eagle=lambda: True),
+        _sample=lambda *a: SamplerOutput(torch.tensor([[7]]), None),
+        _bookkeeping_sync=lambda *a: (0, None, [[7]], {}, ["r"], {"r": 0}, []),
+        propose_draft_token_ids=propose,
+        input_batch=SimpleNamespace(sampling_metadata=None, req_ids=["r"]),
+        num_spec_tokens=4,
+        effective_drafter_max_model_len=100,
+    )
+    runner.sample_tokens(None)
+
+    assert drafted == ([] if is_prefill else [True])
+    drafts = runner.take_draft_token_ids()
+    assert drafts.req_ids == ["r"]
+    assert drafts.draft_token_ids == ([[]] if is_prefill else [[1, 2, 3, 4]])
 
 
 def _sampling_metadata(
