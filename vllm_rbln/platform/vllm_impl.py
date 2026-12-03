@@ -795,26 +795,20 @@ def _wire(vllm_config: "VllmConfig") -> None:
         )
         scheduler_config.async_scheduling = False
 
-    # TODO(yskim): Support other drafters and model parallelism under async
-    # scheduling.
-    spec = vllm_config.speculative_config
+    # NOTE(RBLN): under async scheduling the runner drafts a step when the next
+    # one starts, after the KV connector has finalized that step's saves, which
+    # a drafter's own KV would then miss.
+    # TODO(yskim): Finalize the KV connector after that drafter.
     if (
         scheduler_config.async_scheduling
-        and spec is not None
-        and not (
-            spec.use_gemma4_mtp()
-            and parallel_config.tensor_parallel_size == 1
-            and parallel_config.data_parallel_size == 1
-        )
+        and vllm_config.speculative_config is not None
+        and vllm_config.kv_transfer_config is not None
     ):
         logger.warning(
             "Disabling asynchronous scheduling: with speculative decoding it "
-            "runs on RBLN only for the Gemma4 MTP drafter at tensor and data "
-            "parallel size 1 (got method %s, TP %d, DP %d). Running "
+            "runs on RBLN without a KV connector only (got %s). Running "
             "synchronously.",
-            spec.method,
-            parallel_config.tensor_parallel_size,
-            parallel_config.data_parallel_size,
+            vllm_config.kv_transfer_config.kv_connector,
         )
         scheduler_config.async_scheduling = False
 

@@ -1376,49 +1376,39 @@ class TestSchedulerOverrides:
         assert config.scheduler_config.async_scheduling is False
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 
-    def test_async_scheduling_is_refused_with_speculative_decoding(self, reconfigure):
-        """Only the Gemma4 MTP drafter has run under async scheduling on RBLN.
-
-        vLLM allows async with eagle / ngram / draft_model, so without this the
-        combination reaches a runner that was never run with those drafters.
-        """
-
-        def mutate(config: VllmConfig) -> None:
-            config.scheduler_config.async_scheduling = True
-            # eagle is a method vLLM does allow async scheduling with.
-            config.speculative_config = SimpleNamespace(
-                method="eagle", use_gemma4_mtp=lambda: False
-            )
-
-        config = reconfigure(mutate)
-        assert config.scheduler_config.async_scheduling is False
-        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
-
-    def test_gemma4_mtp_keeps_async_scheduling_on_a_single_rank(self, reconfigure):
-        # One test, so that the refusals beside the kept case are not tests that
+    def test_async_scheduling_is_kept_with_a_drafter_without_a_kv_connector(
+        self, reconfigure
+    ):
+        # One test, so that the refusal beside the kept cases is not a test that
         # would pass under a gate refusing every drafter.
-        def gemma4_mtp(*widen):
+        def eagle(*more):
             def mutate(config: VllmConfig) -> None:
                 config.scheduler_config.async_scheduling = True
-                config.model_config.hf_text_config.model_type = "gemma4_text"
                 config.speculative_config = SimpleNamespace(
-                    method="mtp",
-                    num_speculative_tokens=4,
-                    use_gemma4_mtp=lambda: True,
-                    disable_eagle_block_drop=False,
+                    method="eagle", use_gemma4_mtp=lambda: False
                 )
-                for ranks in widen:
-                    ranks(config)
+                for change in more:
+                    change(config)
 
             return mutate
 
-        config = reconfigure(gemma4_mtp())
-        assert config.scheduler_config.async_scheduling is True
-        assert config.scheduler_config.scheduler_cls.endswith("RBLNAsyncScheduler")
+        for ranks in (
+            (),
+            (_ranks(tensor_parallel_size=2),),
+            (_ranks(data_parallel_size=2),),
+        ):
+            config = reconfigure(eagle(*ranks))
+            assert config.scheduler_config.async_scheduling is True
+            assert config.scheduler_config.scheduler_cls.endswith("RBLNAsyncScheduler")
 
-        for ranks in (_ranks(tensor_parallel_size=2), _ranks(data_parallel_size=2)):
-            config = reconfigure(gemma4_mtp(ranks))
-            assert config.scheduler_config.async_scheduling is False
+        def kv_connector(config: VllmConfig) -> None:
+            config.kv_transfer_config = SimpleNamespace(
+                kv_connector="RblnNixlConnector"
+            )
+
+        config = reconfigure(eagle(kv_connector))
+        assert config.scheduler_config.async_scheduling is False
+        assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 
     def test_async_scheduling_is_refused_under_pipeline_parallelism(self, reconfigure):
         """Under PP the scheduler stops shipping the sampled tokens.
