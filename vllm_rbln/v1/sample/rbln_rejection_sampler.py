@@ -15,6 +15,7 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -519,15 +520,19 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
                 reshaped_target_logits[:N] = target_logits
 
             # One host-side scatter and one copy, not a device write per request.
-            per_batch = torch.full(
-                (batch_size, max_spec_len), PLACEHOLDER_TOKEN_ID, dtype=torch.int32
+            # Laid out from the counts alone, so the ids and the cumulative
+            # counts may live on either device.
+            ids = draft_token_ids
+            if ids.device.type != "cpu":
+                ids = ids.cpu()
+            counts_np = np.asarray(num_draft_tokens, dtype=np.int32)
+            per_batch = np.full(
+                (batch_size, max_spec_len), PLACEHOLDER_TOKEN_ID, dtype=np.int32
             )
-            rows = torch.repeat_interleave(torch.arange(batch_size), counts)
-            cols = torch.arange(N) - torch.repeat_interleave(
-                cu_num_draft_tokens - counts, counts
-            )
-            per_batch[rows, cols] = draft_token_ids.to(torch.int32)
-            draft_per_batch.copy_(per_batch)
+            rows = np.repeat(np.arange(batch_size), counts_np)
+            cols = np.arange(N) - np.repeat(np.cumsum(counts_np) - counts_np, counts_np)
+            per_batch[rows, cols] = ids.numpy()
+            draft_per_batch.copy_(torch.from_numpy(per_batch))
 
         if sampling_metadata.all_greedy:
             top_k, top_p = bufs["greedy_top_k"], None
