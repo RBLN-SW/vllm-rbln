@@ -111,7 +111,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         model_config = vllm_config.model_config
         self.num_kv_heads = model_config.get_num_kv_heads(vllm_config.parallel_config)
         self.kv_head_size = model_config.get_head_size()
-        # One ring a block, in kda_conv's stacked form [W, 1, C / 64, 64]: a
+        # One ring a block, in causal_conv1d's stacked form [W, 1, C / 64, 64]: a
         # reshape of the unstacked form cannot carry the dynamic block count.
         # W holds the taps before a step's first token and its MTP drafts.
         channels = self.conv_dim // self.tp_size
@@ -126,7 +126,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             ),
             dtype=model_config.dtype,
         )
-        # gdn_verify's draft buffer, [Hk, 2R + 1, K, D] a state block: a step's
+        # The gdn verify step's draft buffer, [Hk, 2R + 1, K, D] a state block: a step's
         # drafts as (k, v, g, beta) records, which the next step replays. A
         # prefix resuming at a block boundary has none to replay.
         self.drafts = None
@@ -199,7 +199,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         b, a = gates.chunk(2, dim=-1)
 
         # One conv over q | k | v in key-head order (grouped_qkv_rows).
-        convolved = torch.ops.rbln_custom_ops.kda_conv(
+        convolved = torch.ops.rbln_custom_ops.causal_conv1d(
             qkv.reshape(batch, seq_len, 1, channels),
             self.conv1d.weight.view(1, channels, kernel),
             ring,
@@ -229,7 +229,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             valid_mask = metadata.valid_mask[..., :seq_len]
             g = g * valid_mask
             beta = beta * valid_mask.to(beta.dtype)
-            core = torch.ops.rbln_custom_ops.chunk_gated_delta_rule(
+            core = torch.ops.rbln_custom_ops.gdn(
                 query,
                 key,
                 value,
@@ -241,7 +241,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 store_index=metadata.store_blocks,
             )
         elif self.drafts is None:
-            core = torch.ops.rbln_custom_ops.recurrent_gated_delta_rule(
+            core = torch.ops.rbln_custom_ops.gdn(
                 query,
                 key,
                 value,
@@ -257,16 +257,16 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             # were accepted.
             assert seq_len == self.num_spec + 1, seq_len
             assert metadata.num_accepted is not None, self.prefix
-            core = torch.ops.rbln_custom_ops.gdn_verify(
+            core = torch.ops.rbln_custom_ops.gdn(
                 query,
                 key,
                 value,
                 g.contiguous(),
                 beta.contiguous(),
                 state,
-                self.drafts.inputs(),
                 metadata.load_blocks,
-                metadata.num_accepted,
+                draft=self.drafts.inputs(),
+                num_accepted=metadata.num_accepted,
                 draft_index=metadata.load_blocks,
                 store_index=metadata.store_blocks,
                 draft_store_index=metadata.store_blocks,

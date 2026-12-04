@@ -131,7 +131,7 @@ class RBLNInklingConvRing(_RBLNInklingCache):
     ) -> None:
         super().__init__(prefix)
         assert channels % CONV_LANES == 0, (
-            f"kda_conv takes channels in blocks of {CONV_LANES}, got {channels}"
+            f"causal_conv1d takes channels in blocks of {CONV_LANES}, got {channels}"
         )
         self.owner = owner
         self.width = kernel_size - 1
@@ -155,7 +155,7 @@ class RBLNInklingConvRing(_RBLNInklingCache):
         the current token."""
         metadata = get_forward_context().attn_metadata[self.owner]
         assert isinstance(metadata, RBLNInklingAttentionMetadata), type(metadata)
-        out = torch.ops.rbln_custom_ops.kda_conv(
+        out = torch.ops.rbln_custom_ops.causal_conv1d(
             torch.stack(xs, dim=2),
             torch.stack(weights, dim=0),
             resolve_kv_cache(metadata, self.prefix),

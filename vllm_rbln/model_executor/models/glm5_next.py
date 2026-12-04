@@ -494,7 +494,7 @@ class RBLNGlm5NextKDA(nn.Module):
             for j in range(self.num_groups)
         ]
         inputs = [x[..., c] for c in group for x in (q, k)] + [v[..., c] for c in group]
-        convolved = torch.ops.rbln_custom_ops.kda_conv(
+        convolved = torch.ops.rbln_custom_ops.causal_conv1d(
             torch.stack(inputs, dim=2),
             self.conv_weight,
             self.conv_state.inputs(),
@@ -561,29 +561,36 @@ class RBLNGlm5NextKDA(nn.Module):
                 qj, kj, vj, gj = (F.pad(x, (0, 0, 0, pad)) for x in (qj, kj, vj, gj))
                 bj = F.pad(bj, (0, pad))
             if metadata.is_prefill:
-                o = torch.ops.rbln_custom_ops.kda_prefill(
-                    qj, kj, vj, gj, bj, state, load, has_initial_state, None, store
-                )[:, :, :tokens]
-            elif self.drafts is None:
-                o = torch.ops.rbln_custom_ops.kda_decode(
-                    qj, kj, vj, gj, bj, state, load, None, store
-                )
-            else:
-                assert tokens == self.num_drafts + 1, tokens
-                o = torch.ops.rbln_custom_ops.kda_verify(
+                o = torch.ops.rbln_custom_ops.kda(
                     qj,
                     kj,
                     vj,
                     gj,
                     bj,
                     state,
-                    self.drafts[j].inputs(),
                     load,
-                    metadata.num_accepted.view(-1),
-                    None,
+                    has_initial_state,
+                    store_index=store,
+                )[:, :, :tokens]
+            elif self.drafts is None:
+                o = torch.ops.rbln_custom_ops.kda(
+                    qj, kj, vj, gj, bj, state, load, store_index=store
+                )
+            else:
+                assert tokens == self.num_drafts + 1, tokens
+                o = torch.ops.rbln_custom_ops.kda(
+                    qj,
+                    kj,
+                    vj,
+                    gj,
+                    bj,
+                    state,
                     load,
-                    store,
-                    store,
+                    draft=self.drafts[j].inputs(),
+                    num_accepted=metadata.num_accepted.view(-1),
+                    draft_index=load,
+                    store_index=store,
+                    draft_store_index=store,
                 )
             o = o.transpose(1, 2)  # [B, T, h, D]
             o = self.o_norm(o) * torch.sigmoid(gate[:, :, heads].float()).to(o.dtype)
