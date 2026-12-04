@@ -309,7 +309,7 @@ def test_encoder_buckets_are_initialized_and_warmed(
     build_encoder.assert_called_once_with(model.visual, torch.bfloat16)
     compile_fn.assert_called_once_with(encoder)
     assert encoder.call_count == len(buckets)
-    for call, bucket in zip(encoder.call_args_list, buckets, strict=True):
+    for call, bucket in zip(encoder.call_args_list, reversed(buckets), strict=True):
         for actual, expected in zip(
             call.args,
             (

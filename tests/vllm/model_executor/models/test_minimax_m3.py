@@ -874,7 +874,7 @@ def test_shared_bucket_is_warmed_once(vision_encoder_model):
 
     model.warmup_mm_encoder()
 
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [16, 64, 128]
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [128, 64, 16]
 
 
 @pytest.mark.parametrize("video_first", [False, True])
@@ -990,7 +990,7 @@ def test_warmup_runs_every_patch_bucket(
     )
     model.warmup_mm_encoder()
 
-    assert warmed == buckets
+    assert warmed == buckets[::-1]
     # The non-square request must use an already warmed shape, even though the
     # upstream dummy builder clips its width from 700 to 672.
     outputs = model.embed_multimodal(
@@ -1228,17 +1228,56 @@ def test_text_config_loads_from_local_checkpoint(tmp_path):
 
 
 def test_minimax_m3_indexer_cache_registers_its_name():
-    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.config import AttentionConfig, CompilationConfig, set_current_vllm_config
 
     from vllm_rbln.model_executor.models.minimax_m3 import RBLNMiniMaxM3IndexerCache
 
-    config = SimpleNamespace(compilation_config=CompilationConfig())
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(), attention_config=AttentionConfig()
+    )
     with set_current_vllm_config(config):
         cache = RBLNMiniMaxM3IndexerCache(
             head_dim=128, prefix="model.layers.0.self_attn.attn.indexer"
         )
 
     assert config.compilation_config.static_forward_context[cache.prefix] is cache
+
+
+@pytest.mark.parametrize(
+    "kv_cache_dtype, indexer_kv_dtype, fp8_dtype",
+    [
+        ("auto", "auto", None),
+        ("fp8", "auto", torch.float8_e4m3fn),
+        ("fp8_e5m2", "auto", torch.float8_e5m2),
+        ("auto", "fp8", torch.float8_e4m3fn),
+        ("fp8", "bf16", None),
+        ("fp8_e5m2", "fp8", torch.float8_e4m3fn),
+    ],
+)
+def test_minimax_m3_index_cache_follows_indexer_kv_dtype(
+    kv_cache_dtype, indexer_kv_dtype, fp8_dtype
+):
+    from vllm.config import AttentionConfig, CompilationConfig, set_current_vllm_config
+
+    from vllm_rbln.model_executor.models.minimax_m3 import RBLNMiniMaxM3IndexerCache
+
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        attention_config=AttentionConfig(indexer_kv_dtype=indexer_kv_dtype),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    with set_current_vllm_config(config):
+        cache = RBLNMiniMaxM3IndexerCache(
+            head_dim=128,
+            prefix="model.layers.0.self_attn.attn.indexer",
+            cache_config=SimpleNamespace(cache_dtype=kv_cache_dtype),
+        )
+
+    assert cache.fp8_dtype == fp8_dtype
+    if fp8_dtype is None:
+        assert cache.dtype == torch.bfloat16
+    else:
+        assert cache.dtype != torch.bfloat16
 
 
 def test_pp_ranks_report_the_same_kv_cache_layouts():
