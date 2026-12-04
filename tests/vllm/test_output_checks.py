@@ -116,7 +116,22 @@ def test_almost_equal_rejects_a_pick_outside_the_leading_pair():
         )
 
 
-@pytest.mark.parametrize("gap", [0.15, 0.3, 0.49])
+def test_almost_equal_accepts_the_mtp_divergence():
+    """Qwen3.5-4B truncated to 8 layers, mtp e2e, generated index 14: fp32 puts
+    9525 0.102 nats ahead of 319, the reference rated the pair a literal tie and
+    the spec run's 4-token verify rated it 0.1875. Only the gaps are measured;
+    the shared logprob level is a placeholder."""
+    tie = -5.6875
+    lhs = [([319], "", [{319: tie, 9525: tie}])]
+    rhs = [([9525], "", [{9525: tie, 319: tie - 0.1875}])]
+
+    with pytest.warns(NearTieWarning):
+        check_outputs_almost_equal(
+            outputs_0_lst=lhs, outputs_1_lst=rhs, name_0="reference", name_1="spec"
+        )
+
+
+@pytest.mark.parametrize("gap", [0.3, 0.49])
 def test_almost_equal_rejects_gaps_check_logprobs_close_allows(gap):
     """The band between the two thresholds: tolerated as a near-tie, rejected as
     almost equal."""
