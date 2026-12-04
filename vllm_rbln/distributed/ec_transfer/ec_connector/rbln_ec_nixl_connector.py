@@ -71,6 +71,7 @@ Configuration example
       ec_connector_extra_config={
           "llm_host": "127.0.0.1",
           "llm_pull_port": 16100,
+          "read_grant_port": 0,  # Set a fixed producer port when needed.
           "backends": ["UCX"],
       },
   )
@@ -496,9 +497,14 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             if self._read_grants:
                 self._read_grant_sock = self._zmq_ctx.socket(zmq.REP)
                 self._read_grant_sock.setsockopt(zmq.LINGER, 0)
-                self._read_grant_port = self._read_grant_sock.bind_to_random_port(
-                    f"tcp://{self._ack_host}"
-                )
+                grant_port: int = ec_cfg.get_from_extra_config("read_grant_port", 0)
+                if grant_port:
+                    self._read_grant_sock.bind(f"tcp://{self._ack_host}:{grant_port}")
+                    self._read_grant_port = grant_port
+                else:
+                    self._read_grant_port = self._read_grant_sock.bind_to_random_port(
+                        f"tcp://{self._ack_host}"
+                    )
             self._ack_receiver_thread = threading.Thread(
                 target=self._ack_receiver_loop,
                 daemon=True,
