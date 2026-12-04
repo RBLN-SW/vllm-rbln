@@ -86,6 +86,18 @@ def iter_kv_connectors(
         yield connector
 
 
+def iter_kv_connector_names(name: str, extra_config: dict) -> Iterator[str]:
+    """Yield the leaf connector names of a transfer config, expanding
+    ``MultiConnector`` children recursively, before any connector is built."""
+    if name == "MultiConnector":
+        for child in extra_config.get("connectors", []):
+            yield from iter_kv_connector_names(
+                child["kv_connector"], child.get("kv_connector_extra_config", {})
+            )
+    else:
+        yield name
+
+
 def finalize_kv_cache_registrations(connector: KVConnectorBase_V1) -> None:
     """Finalize KV-cache registration on every connector that supports it.
 
