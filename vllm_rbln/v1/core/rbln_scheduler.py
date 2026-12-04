@@ -272,8 +272,8 @@ class RBLNScheduler(Scheduler):
 
         # NOTE(RBLN): the sparse-attention ops (DSA MLA / indexer, MiniMax-M3
         # MSA / indexer, GLM5 MLA / indexer) and the dense in-memory ones
-        # (flash_causal_attention_naive, flash_attention_naive,
-        # paged_flash_causal_mla_naive) get NULL_BLOCK_ID as null_block_id and
+        # (flash_causal_attention_naive, flash_attention_naive, dense mla)
+        # get NULL_BLOCK_ID as null_block_id and
         # write their context-parallel cache store's unowned rows there, so the
         # block the pool reserves has to be that one. Checked once the KV cache
         # manager is final (it may be swapped above).
