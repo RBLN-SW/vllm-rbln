@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 Rebellions Inc. All rights reserved.
 #
-# Start EC disaggregation encoder(s) using RblnECCPUConnector.
+# Start EC disaggregation encoder(s) using RblnECNixlConnector.
 #
 # Usage:
 #   NUM_ENCODERS=2 bash serve_ec_encoder.sh
 #
-# Each encoder registers a CPU cache that the LLM can read via NIXL.
+# Each encoder gets 1 device and connects to the llm's PULL port.
+# Start the llm FIRST with: bash serve_ec_llm.sh
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 if [ -f "$REPO_ROOT/.venv/bin/activate" ]; then
@@ -19,7 +20,9 @@ BASE_PORT="${2:-8100}"
 BASE_DEVICE="${BASE_DEVICE:-20}"
 NUM_ENCODERS="${NUM_ENCODERS:-2}"
 
-EC_CPU_BYTES="${EC_CPU_BYTES:-1073741824}"
+# LLM PULL endpoint (where encoders push metadata)
+LLM_HOST="${LLM_HOST:-127.0.0.1}"
+LLM_PULL_PORT="${LLM_PULL_PORT:-16100}"
 
 # Device list: either explicit or auto-generated
 if [ -n "$RBLN_DEVICE_LIST" ]; then
@@ -37,16 +40,16 @@ launch_encoder() {
     local device=${DEVICES[$idx]}
     local port=$((BASE_PORT + idx))
 
-    echo "Starting encoder $idx (device=$device, port=$port)"
+    echo "Starting encoder $idx (device=$device, port=$port, push→$LLM_HOST:$LLM_PULL_PORT)"
     RBLN_VISIBLE_DEVICES=$device vllm serve "$MODEL_ID" \
         --port "$port" \
-        --model-impl optimum \
         --mm-processor-kwargs '{"max_pixels": 802816}' \
         --ec-transfer-config "{
-            \"ec_connector\": \"RblnECCPUConnector\",
+            \"ec_connector\": \"RblnECNixlConnector\",
             \"ec_role\": \"ec_producer\",
             \"ec_connector_extra_config\": {
-                \"ec_cpu_bytes\": $EC_CPU_BYTES
+                \"llm_host\": \"$LLM_HOST\",
+                \"llm_pull_port\": $LLM_PULL_PORT
             }
         }" &
 }

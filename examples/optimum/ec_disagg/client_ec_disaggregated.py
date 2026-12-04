@@ -29,8 +29,8 @@ For multimodal input we:
        (one request per MM item, with **all text removed**).
     3. Wait for all of them to succeed (encoder caches are now available
        via NIXL on the encoder side).
-    4. Forward the original media and encoder transfer parameters to the
-       decode server, which pulls the embeddings before prefill.
+    4. Forward the *original* request to a decode server (llm pulls
+       the encoder cache via NIXL and runs prefill + decode).
 
 Usage:
   python client_ec_disaggregated.py \
@@ -105,18 +105,18 @@ async def fanout_encoder_primer(
     orig_request: dict,
     e_urls: list[str],
     req_id: str,
-) -> dict:
+) -> None:
     """
     1. Build one request *per MM item* with all text removed.
     2. Send them concurrently to the encode cluster (round-robin).
-    3. Collect their encoder transfer parameters or raise on failure.
+    3. Raise if any of them fails.
     """
     logger.info("[%s] Processing multimodal items...", req_id)
 
     mm_items = extract_mm_items(orig_request)
     if not mm_items:
         logger.info("[%s] No multimodal items, skipping encoder", req_id)
-        return orig_request
+        return
 
     logger.info("[%s] Got %d multimodal items", req_id, len(mm_items))
 
@@ -153,7 +153,6 @@ async def fanout_encoder_primer(
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    transfer_params: dict = {}
     # Fail fast if any sub-request failed
     for idx, r in enumerate(results):
         if isinstance(r, Exception):
@@ -184,19 +183,11 @@ async def fanout_encoder_primer(
                 detail=f"Encoder request failed: {detail}",
             )
 
-        params = (await r.json()).get("ec_transfer_params") or {}
-        for mm_hash, info in params.items():
-            if mm_hash not in transfer_params or "peer_host" in info:
-                transfer_params[mm_hash] = info
-
     logger.info(
         "[%s] All %d encoder requests completed successfully",
         req_id,
         len(mm_items),
     )
-    if transfer_params:
-        return {**orig_request, "ec_transfer_params": transfer_params}
-    return orig_request
 
 
 ###############################################################################
@@ -278,7 +269,7 @@ async def forward_non_stream(
 ) -> dict:
     try:
         # Step 1: Fan-out to encoder cluster (produces NIXL caches)
-        req_data = await fanout_encoder_primer(req_data, e_urls, req_id)
+        await fanout_encoder_primer(req_data, e_urls, req_id)
 
         # Step 2: Forward original request to decode cluster
         # (llm pulls encoder cache via NIXL)
@@ -306,7 +297,7 @@ async def forward_stream(
 ) -> AsyncIterator[str]:
     try:
         # Step 1: Fan-out to encoder cluster (produces NIXL caches)
-        req_data = await fanout_encoder_primer(req_data, e_urls, req_id)
+        await fanout_encoder_primer(req_data, e_urls, req_id)
 
         # Step 2: Stream from decode cluster
         logger.info("[%s] Starting streaming from decode: %s", req_id, d_url)

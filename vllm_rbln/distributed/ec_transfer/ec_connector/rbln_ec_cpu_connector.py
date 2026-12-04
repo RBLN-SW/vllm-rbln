@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Upstream's ECCPUConnector on RBLN.
+"""Upstream's ECCPUConnector on the vllm model path.
 
-The RBLN runners encode and gather on the host, so the shared region and the
+The RBLN runner encodes and gathers on the host, so the shared region and the
 encoder cache are both host memory: a save or a load is a plain copy, done when
 the call returns and reported on the same step.
 """

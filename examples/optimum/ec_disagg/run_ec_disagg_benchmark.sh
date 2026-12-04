@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 Rebellions Inc. All rights reserved.
 #
-# EC Disaggregated Benchmark with RblnECCPUConnector
+# EC Disaggregated Benchmark with RblnECNixlConnector
 #
 # Launches encoders, llm, proxy, waits for readiness, runs benchmark.
 #
@@ -36,8 +36,9 @@ ENCODER_BASE_PORT="${ENCODER_BASE_PORT:-8100}"
 LLM_PORT="${LLM_PORT:-9200}"
 PROXY_PORT="${PROXY_PORT:-1900}"
 
-# Shared CPU cache budget per instance
-EC_CPU_BYTES="${EC_CPU_BYTES:-1073741824}"
+# ZMQ PULL port (llm binds, encoders connect)
+LLM_PULL_PORT="${LLM_PULL_PORT:-16100}"
+LLM_HOST="${LLM_HOST:-127.0.0.1}"
 
 # Devices (using free devices 20-29)
 ENCODER_BASE_DEVICE="${ENCODER_BASE_DEVICE:-16}"
@@ -103,13 +104,13 @@ trap cleanup INT TERM
 ###############################################################################
 cat <<EOF
 ============================================================
-  EC Disaggregated Benchmark (RblnECCPUConnector)
+  EC Disaggregated Benchmark (RblnECNixlConnector)
 ============================================================
   Model:        $MODEL
-  Connector:    RblnECCPUConnector (CPU cache + NIXL)
+  Connector:    RblnECNixlConnector (ZMQ PUSH/PULL + NIXL)
   Encoders:     $NUM_ENCODERS on devices $ENCODER_BASE_DEVICE..$((ENCODER_BASE_DEVICE + NUM_ENCODERS - 1))
   LLM:          port $LLM_PORT, devices $LLM_DEVICES
-  CPU cache:    $EC_CPU_BYTES bytes per instance
+  PULL port:    $LLM_HOST:$LLM_PULL_PORT
   Proxy:        port $PROXY_PORT
   Prompts:      $NUM_PROMPTS @ ${REQUEST_RATE} req/s
   Logs:         $LOG_PATH/
@@ -117,14 +118,15 @@ cat <<EOF
 EOF
 
 ###############################################################################
-# 1. Start LLM
+# 1. Start llm FIRST (binds PULL socket)
 ###############################################################################
 echo ""
-echo "[1/4] Starting LLM..."
+echo "[1/4] Starting llm (must be up before encoders)..."
 
 LLM_LOG="$LOG_PATH/llm_${START_TIME}.log"
 LLM_DEVICES=$LLM_DEVICES \
-EC_CPU_BYTES=$EC_CPU_BYTES \
+PULL_HOST="0.0.0.0" \
+PULL_PORT=$LLM_PULL_PORT \
     bash "$SCRIPT_DIR/serve_ec_llm.sh" \
         "$MODEL" "$LLM_PORT" \
     > "$LLM_LOG" 2>&1 &
@@ -133,7 +135,7 @@ PIDS+=($!)
 wait_for_server "$LLM_PORT" "llm"
 
 ###############################################################################
-# 2. Start encoders
+# 2. Start encoders (connect to llm's PULL port)
 ###############################################################################
 echo ""
 echo "[2/4] Starting $NUM_ENCODERS encoder(s)..."
@@ -141,7 +143,8 @@ echo "[2/4] Starting $NUM_ENCODERS encoder(s)..."
 ENCODER_LOG="$LOG_PATH/encoder_${START_TIME}.log"
 NUM_ENCODERS=$NUM_ENCODERS \
 BASE_DEVICE=$ENCODER_BASE_DEVICE \
-EC_CPU_BYTES=$EC_CPU_BYTES \
+LLM_HOST=$LLM_HOST \
+LLM_PULL_PORT=$LLM_PULL_PORT \
     bash "$SCRIPT_DIR/serve_ec_encoder.sh" \
         "$MODEL" "$ENCODER_BASE_PORT" \
     > "$ENCODER_LOG" 2>&1 &

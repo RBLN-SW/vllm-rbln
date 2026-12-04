@@ -45,7 +45,7 @@ from vllm.multimodal.inputs import (
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.v1.core.sched.output import CachedRequestData
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ECConnectorOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 
 import vllm_rbln.v1.worker.optimum_model_runner as runner_module
@@ -907,6 +907,15 @@ def test_execute_model_on_the_ec_producer_returns_the_empty_encoder_output(
     model_runner.vllm_config.ec_transfer_config = ECTransferConfig(
         ec_connector="RblnECNixlConnector", ec_role="ec_producer"
     )
+    ec_output = ECConnectorOutput(finished_sending={"img"})
+
+    @contextlib.contextmanager
+    def report_saved_embedding(*args, **kwargs):
+        yield ec_output
+
+    monkeypatch.setattr(
+        model_runner, "maybe_get_ec_connector_output", report_saved_embedding
+    )
     encoded = []
     monkeypatch.setattr(
         model_runner,
@@ -924,6 +933,7 @@ def test_execute_model_on_the_ec_producer_returns_the_empty_encoder_output(
     assert encoded == [(0, 3)]
     assert output.req_ids == ["req_0"]
     assert output.sampled_token_ids == [[]]
+    assert output.ec_connector_output is ec_output
 
 
 def test_execute_model_on_the_ec_producer_enters_the_connector_on_an_idle_step(
