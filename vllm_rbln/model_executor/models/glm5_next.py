@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import islice
 
@@ -91,7 +92,7 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, MLAAttentionSpec
 
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
@@ -105,11 +106,17 @@ from vllm_rbln.v1.attention.backends.glm5_next import (
     KDA_STATE,
     RBLNGlm5NextCacheBackend,
     RBLNGlm5NextIndexerBackend,
+    RBLNGlm5NextScaleBackend,
     RBLNGlm5NextStateMetadata,
+    RBLNGlm5NextTailBackend,
     kda_cache_name,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNMambaSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNMambaSpec,
+    RBLNScratchMambaSpec,
+    RBLNSideMLASpec,
+)
 
 SLOT_DSA_LATENT, SLOT_DSA_INDEX_KEY, SLOT_DSA_INDEX_SCALE, SLOT_DSA_INDEX_TAIL = range(
     4
@@ -136,18 +143,34 @@ class _RBLNGlm5NextCache(nn.Module, AttentionLayerBase):
 
 
 class RBLNGlm5NextStateCache(_RBLNGlm5NextCache):
+    """A per-request cache on the KDA layer's Mamba blocks: a head group's state, or
+    with ``shape`` the buffers beside it (the conv ring, the MTP draft records),
+    each in a KV cache group of its own spec."""
+
+    def __init__(
+        self,
+        prefix: str,
+        shape: tuple[int, ...] | None = None,
+        dtype: torch.dtype = torch.uint8,
+        spec_cls: Callable[..., MambaSpec] = RBLNMambaSpec,
+    ) -> None:
+        super().__init__(prefix)
+        self.shape = shape
+        self.dtype = dtype
+        self.spec_cls = spec_cls
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # A state a request, or with prefix caching ("align") a checkpoint a KV
-        # block. The extent of an fp8 MLA latent block: [block_size, kv_lora_rank]
-        # bytes.
-        latent_block = (
+        # block. The state takes the extent of an fp8 MLA latent block:
+        # [block_size, kv_lora_rank] bytes.
+        shape = self.shape or (
             vllm_config.cache_config.block_size,
             vllm_config.model_config.hf_text_config.kv_lora_rank,
         )
-        return RBLNMambaSpec(
+        return self.spec_cls(
             block_size=vllm_config.cache_config.mamba_block_size,
-            shapes=(latent_block,),
-            dtypes=(torch.uint8,),
+            shapes=(shape,),
+            dtypes=(self.dtype,),
             mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,
         )
 
@@ -177,17 +200,21 @@ class RBLNGlm5NextPagedCache(_RBLNGlm5NextCache):
         dtype: torch.dtype,
         tokens_per_state: int,
         backend: type,
+        spec_cls: type[MLAAttentionSpec] = MLAAttentionSpec,
+        num_kv_heads: int = 1,
     ) -> None:
         super().__init__(prefix)
         self.head_size = head_size
         self.dtype = dtype
         self.tokens_per_state = tokens_per_state
         self.backend = backend
+        self.spec_cls = spec_cls
+        self.num_kv_heads = num_kv_heads
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return MLAAttentionSpec(
+        return self.spec_cls(
             block_size=vllm_config.cache_config.block_size,
-            num_kv_heads=1,
+            num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
             dtype=self.dtype,
             tokens_per_state=self.tokens_per_state,
@@ -204,46 +231,6 @@ class RBLNGlm5NextPagedCache(_RBLNGlm5NextCache):
             metadata.block_tables,
             metadata,
         )
-
-
-class RBLNGlm5NextAuxCache(_RBLNGlm5NextCache):
-    def __init__(
-        self,
-        prefix: str,
-        owner: str,
-        block_shape: tuple[int, ...],
-        dtype: torch.dtype,
-        prefix_cacheable: bool = True,
-        head_axis: int | None = None,
-        verify_only: bool = False,
-    ) -> None:
-        super().__init__(prefix)
-        self.owner = owner
-        self.block_shape = block_shape
-        self.dtype = dtype
-        self.prefix_cacheable = prefix_cacheable
-        self.head_axis = head_axis
-        self.verify_only = verify_only
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
-        return None
-
-    def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
-        return RBLNBlockAuxSpec(
-            self.owner,
-            self.block_shape,
-            self.dtype,
-            prefix_cacheable=self.prefix_cacheable,
-            head_axis=self.head_axis,
-            verify_only=self.verify_only,
-        )
-
-    def get_attn_backend(self) -> type[RBLNGlm5NextCacheBackend]:
-        return RBLNGlm5NextCacheBackend
-
-    def inputs(self) -> torch.Tensor:
-        metadata = get_forward_context().attn_metadata[self.owner]
-        return resolve_kv_cache(metadata, self.prefix)
 
 
 def _swiglu_clamped(
@@ -428,9 +415,8 @@ class RBLNGlm5NextKDA(nn.Module):
         spec = vllm_config.speculative_config
         self.num_drafts = spec.num_speculative_tokens if spec is not None else 0
         self.conv_ring_width = max(KDA_CONV_RING, taps - 1 + self.num_drafts)
-        self.conv_state = RBLNGlm5NextAuxCache(
+        self.conv_state = RBLNGlm5NextStateCache(
             kda_cache_name(prefix, KDA_CONV, 0, self.num_groups),
-            self.states[0].prefix,
             (
                 self.conv_ring_width,
                 3 * self.num_groups,
@@ -438,21 +424,19 @@ class RBLNGlm5NextKDA(nn.Module):
                 CONV_LANES,
             ),
             dtype,
-            head_axis=2,
+            # A group's heads are its columns of a q, k or v row.
+            functools.partial(RBLNMambaSpec, head_axis=2),
         )
         self.drafts = None
         if self.num_drafts:
             self.drafts = nn.ModuleList(
-                RBLNGlm5NextAuxCache(
+                RBLNGlm5NextStateCache(
                     kda_cache_name(prefix, KDA_DRAFT, j, self.num_groups),
-                    state.prefix,
                     (self.group_heads, self.num_drafts, 4, self.head_dim),
                     dtype,
-                    prefix_cacheable=False,
-                    head_axis=0,
-                    verify_only=True,
+                    RBLNScratchMambaSpec,
                 )
-                for j, state in enumerate(self.states)
+                for j in range(self.num_groups)
             )
 
     @torch.no_grad()
@@ -481,7 +465,7 @@ class RBLNGlm5NextKDA(nn.Module):
         seq_idx = positions.seq_lens.to(torch.int32)
         query_len = (positions.cache_offsets - positions.cache_seq_lens).to(torch.int32)
         has_initial_state = (seq_idx > 0).to(torch.int32).view(-1)
-        conv_load, conv_store = group_states[0][1:3]
+        conv_state, conv_load, conv_store, _ = self.conv_state.inputs()
 
         qkv = tuple(
             proj(hidden_states)[0] for proj in (self.q_proj, self.k_proj, self.v_proj)
@@ -497,7 +481,7 @@ class RBLNGlm5NextKDA(nn.Module):
         convolved = torch.ops.rbln_custom_ops.kda_conv(
             torch.stack(inputs, dim=2),
             self.conv_weight,
-            self.conv_state.inputs(),
+            conv_state,
             conv_load,
             seq_idx.view(-1),
             query_len.view(-1),
@@ -570,6 +554,7 @@ class RBLNGlm5NextKDA(nn.Module):
                 )
             else:
                 assert tokens == self.num_drafts + 1, tokens
+                draft, draft_load, draft_store, _ = self.drafts[j].inputs()
                 o = torch.ops.rbln_custom_ops.kda_verify(
                     qj,
                     kj,
@@ -577,13 +562,13 @@ class RBLNGlm5NextKDA(nn.Module):
                     gj,
                     bj,
                     state,
-                    self.drafts[j].inputs(),
+                    draft,
                     load,
                     metadata.num_accepted.view(-1),
                     None,
-                    load,
+                    draft_load,
                     store,
-                    store,
+                    draft_store,
                 )
             o = o.transpose(1, 2)  # [B, T, h, D]
             o = self.o_norm(o) * torch.sigmoid(gate[:, :, heads].float()).to(o.dtype)
@@ -639,11 +624,13 @@ class RBLNGlm5NextIndexer(nn.Module):
             kpool,
             RBLNGlm5NextIndexerBackend,
         )
-        self.scale_cache = RBLNGlm5NextAuxCache(
+        self.scale_cache = RBLNGlm5NextPagedCache(
             f"{attn_prefix}.attn.{SLOT_DSA_INDEX_SCALE}",
-            f"{attn_prefix}.attn.{SLOT_DSA_INDEX_KEY}",
-            (self.block_size // kpool,),
+            1,
             torch.float16,
+            kpool,
+            RBLNGlm5NextScaleBackend,
+            RBLNSideMLASpec,
         )
         # The tail ring: the raw (key | gate) rows of a request's latest positions,
         # slot p % ring. A verify with rejected drafts starts the next step back inside
@@ -653,12 +640,14 @@ class RBLNGlm5NextIndexer(nn.Module):
         spec = get_current_vllm_config().speculative_config
         num_drafts = spec.num_speculative_tokens if spec is not None else 0
         self.tail_ring = -(-(kpool - 1 + max(num_drafts, 1)) // kpool) * kpool
-        self.tail_cache = RBLNGlm5NextAuxCache(
+        self.tail_cache = RBLNGlm5NextPagedCache(
             f"{attn_prefix}.attn.{SLOT_DSA_INDEX_TAIL}",
-            f"{attn_prefix}.attn.{SLOT_DSA_LATENT}",
-            (self.tail_ring, 2 * self.head_dim),
+            2 * self.head_dim,
             torch.bfloat16,
-            prefix_cacheable=False,
+            self.block_size,
+            RBLNGlm5NextTailBackend,
+            RBLNSideMLASpec,
+            num_kv_heads=self.tail_ring,
         )
 
     @torch.no_grad()
@@ -694,7 +683,7 @@ class RBLNGlm5NextIndexer(nn.Module):
             key,
             gate,
             self.index_kpool_compress_ape,
-            self.tail_cache.inputs(),
+            self.tail_cache.inputs()[0],
             seq_idx,
             query_len,
             key_table.view(batch, -1),
@@ -706,7 +695,7 @@ class RBLNGlm5NextIndexer(nn.Module):
             q.transpose(1, 2),
             k_cur,
             key_cache,
-            self.scale_cache.inputs(),
+            self.scale_cache.inputs()[0],
             weights,
             seq_idx,
             query_len,

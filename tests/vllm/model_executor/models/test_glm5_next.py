@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -422,33 +423,47 @@ def test_kda_states_carry_their_boundary_over_a_transfer(monkeypatch):
     assert all(type(spec) is RBLNMambaSpec for spec in specs)
 
 
-def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
-    from vllm_rbln.forward_context import set_forward_context
+def test_side_buffers_are_kv_layers_shaped_for_their_kernels(monkeypatch):
+    from vllm_rbln.v1.kv_cache import (
+        RBLNMambaSpec,
+        RBLNScratchMambaSpec,
+        RBLNSideMLASpec,
+    )
 
     config = _glm5_layers(monkeypatch)
+    config.cache_config.mamba_block_size = config.cache_config.block_size
     context = config.compilation_config.static_forward_context
-    flags = {
-        name: (spec.prefix_cacheable, spec.verify_only)
+    specs = {
+        name: (module.get_kv_cache_spec(config), module.get_attn_backend())
         for name, module in context.items()
-        if hasattr(module, "get_aux_cache_spec")
-        for spec in (module.get_aux_cache_spec(config),)
+        if name.startswith("model.layers.")
     }
-    assert flags == {
-        # KDA: two state groups, then the conv ring and a draft cache per group.
-        "model.layers.0.self_attn.attn.2": (True, False),
-        "model.layers.0.self_attn.attn.3": (False, True),
-        "model.layers.0.self_attn.attn.4": (False, True),
-        # DSA indexer: the key scales, then the tail ring.
-        "model.layers.1.self_attn.attn.2": (True, False),
-        "model.layers.1.self_attn.attn.3": (False, False),
-    }
-    draft = context["model.layers.0.self_attn.attn.3"]
-    metadata = SimpleNamespace(kv_cache_positions={draft.owner: 0})
-    with (
-        set_forward_context({draft.owner: metadata}, config),
-        pytest.raises(KeyError, match=draft.prefix),
-    ):
-        draft.inputs()
+    blocks, block_size = 3, config.cache_config.block_size
+
+    def shape(name):
+        spec, backend = specs[name]
+        if isinstance(spec, RBLNMambaSpec | RBLNScratchMambaSpec):
+            return (blocks, *spec.shapes[0])
+        return backend.get_kv_cache_shape(
+            blocks, block_size, spec.num_kv_heads, spec.head_size
+        )
+
+    # KDA: two state groups, then the conv ring and a draft cache per group.
+    conv, *drafts = (specs[f"model.layers.0.self_attn.attn.{j}"][0] for j in (2, 3, 4))
+    assert type(conv) is RBLNMambaSpec and conv.prefix_cacheable
+    assert all(type(d) is RBLNScratchMambaSpec for d in drafts)
+    assert not any(d.prefix_cacheable for d in drafts)
+    assert shape("model.layers.0.self_attn.attn.3") == (blocks, 2, 2, 4, 128)
+    # DSA indexer: the key scales, then the tail ring, on the key's block ids.
+    scale, tail = (specs[f"model.layers.1.self_attn.attn.{j}"][0] for j in (2, 3))
+    assert type(scale) is RBLNSideMLASpec and type(tail) is RBLNSideMLASpec
+    assert shape("model.layers.1.self_attn.attn.2") == (blocks, block_size // 4)
+    assert shape("model.layers.1.self_attn.attn.3") == (blocks, 8, 64)
+    for spec, name in ((scale, "2"), (tail, "3")):
+        assert spec.page_size_bytes * blocks == (
+            math.prod(shape(f"model.layers.1.self_attn.attn.{name}"))
+            * spec.dtype.itemsize
+        )
 
 
 @pytest.mark.parametrize("video_first", [False, True])
