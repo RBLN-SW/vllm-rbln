@@ -28,8 +28,18 @@ from vllm.distributed import (
     ensure_model_parallel_initialized,
     get_dp_group,
     get_pp_group,
+    get_tp_group,
     init_distributed_environment,
     set_custom_all_reduce,
+)
+from vllm.distributed.kv_transfer import (
+    ensure_kv_transfer_initialized,
+    ensure_kv_transfer_shutdown,
+    get_kv_transfer_group,
+    has_kv_transfer_group,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
@@ -47,6 +57,9 @@ from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 import vllm_rbln.envs as envs
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
+    finalize_kv_cache_registrations,
+)
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
 from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
@@ -60,6 +73,7 @@ from vllm_rbln.v1.worker.utils import (
     get_num_local_ranks,
     get_rbln_planned_affinity_cpu_count,
     read_rbln_card_dram_used_bytes,
+    rescale_kv_cache_config,
     set_cpu_affinity,
     set_omp_num_threads,
     worker_fail_fast,
@@ -223,6 +237,16 @@ class RBLNWorker(WorkerBase):
         logger.info("available_memory_estimate = %.2f GiB", available / 1024**3)
         return available
 
+    def get_kv_connector_handshake_metadata(
+        self,
+    ) -> dict[tuple[int, int], KVConnectorHandshakeMetadata] | None:
+        """As upstream's GPU worker: keyed by `(pp_rank, tp_rank)`."""
+        if not has_kv_transfer_group():
+            return None
+        if (metadata := get_kv_transfer_group().get_handshake_metadata()) is None:
+            return None
+        return {(get_pp_group().rank_in_group, get_tp_group().rank_in_group): metadata}
+
     @worker_fail_fast
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return self.model_runner.get_kv_cache_spec()
@@ -237,9 +261,15 @@ class RBLNWorker(WorkerBase):
         self.cache_config.cache_hit_alignment_tokens = (
             kv_cache_config.cache_hit_alignment_tokens
         )
+        # Before `initialize_kv_cache`, which adds cache groups a connector does
+        # not transfer.
+        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        self.connector_kv_cache_config = kv_cache_config
         self.model_runner.initialize_kv_cache(
             self.dynamic_kv.shrink_for_compile(kv_cache_config)
         )
+        if not self.dynamic_kv.defers_kv_registration:
+            self.model_runner.register_kv_caches_with_connector()
 
     def compute_dynamic_kv_num_blocks(self) -> int | None:
         """RPC target of the engine's dynamic-KV patch; see
@@ -250,11 +280,32 @@ class RBLNWorker(WorkerBase):
     @torch.inference_mode()
     def apply_dynamic_kv_num_blocks(self, n: int | None) -> int | None:
         """RPC target of the engine's dynamic-KV patch; see
-        `DynamicKvSizer.apply_num_blocks`."""
+        `DynamicKvSizer.apply_num_blocks`. A KV connector registers here when
+        the resize owns the cache: the tensors it describes exist only now."""
         # The KV cache shape reads the RBLN config off the global vllm config,
         # which these RPCs arrive outside of: warm-up has already returned.
         with set_current_vllm_config(self.vllm_config, check_compile=False):
-            return self.dynamic_kv.apply_num_blocks(n)
+            applied = self.dynamic_kv.apply_num_blocks(n)
+            if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
+                self.model_runner.register_kv_caches_with_connector()
+                finalize_kv_cache_registrations(get_kv_transfer_group())
+            return applied
+
+    @worker_fail_fast
+    def notify_kv_cache_ready(self) -> None:
+        """RPC target of the engine's KV-cache-ready call; backports
+        `WorkerBase.notify_kv_cache_ready` from vllm-project/vllm#66574."""
+        if not has_kv_transfer_group():
+            return
+        self.synchronize_device()
+        # The connector holds the config `initialize_from_config` handed it, and
+        # the dynamic-KV resize reallocates from a copy of it.
+        rescale_kv_cache_config(
+            self.connector_kv_cache_config,
+            self.model_runner.kv_cache_config.num_blocks,
+        )
+        with set_current_vllm_config(self.vllm_config, check_compile=False):
+            get_kv_transfer_group().on_kv_cache_ready()
 
     @worker_fail_fast
     @instrument(span_name="Warmup (NPU)")
@@ -274,6 +325,13 @@ class RBLNWorker(WorkerBase):
                     self.model_runner.warmup_model()
                 if programs is not None:
                     self.dynamic_kv.record_programs(programs)
+                # The physical views a deferred registration describes exist
+                # only once warm-up has run the compiled model.
+                if has_kv_transfer_group() and not (
+                    self.dynamic_kv.defers_kv_registration
+                ):
+                    with set_current_vllm_config(self.vllm_config, check_compile=False):
+                        finalize_kv_cache_registrations(get_kv_transfer_group())
                 # The ranks leave warm-up apart, and nothing collective is left
                 # before the first request: the skew would land in its first DP
                 # all-reduce and be billed to the prefill it runs.
@@ -414,6 +472,9 @@ class RBLNWorker(WorkerBase):
         self._release_offload_temp_storage()
         if self.profiler is not None:
             self.profiler.shutdown()
+        # None during interpreter shutdown.
+        if ensure_kv_transfer_shutdown is not None:
+            ensure_kv_transfer_shutdown()
 
     def _release_offload_temp_storage(self) -> None:
         # The runtime drops the offload dir on teardown, but that runs last and vLLM

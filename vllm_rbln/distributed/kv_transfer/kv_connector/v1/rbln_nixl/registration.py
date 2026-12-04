@@ -186,6 +186,8 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             region_mem_types=base_meta.region_mem_types,
             dcp_size=base_meta.dcp_size,
             pcp_size=base_meta.pcp_size,
+            region_members=base_meta.region_members,
+            layer_group_ids=base_meta.layer_group_ids,
             pp_rank=pp_rank,
             pp_size=pp_size,
             kv_area_slices=[
@@ -577,11 +579,16 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         self.dst_region_num_blocks[self.engine_id] = self.region_num_blocks
         self.dst_region_group_ids[self.engine_id] = self.region_group_ids
         self.dst_region_mem_types[self.engine_id] = self.region_mem_types
-        self._uses_region_group_mapping = len(set(self.region_group_ids)) > 1
-        self.dst_uses_region_group_mapping[self.engine_id] = (
-            self._uses_region_group_mapping
-        )
         self._mixed_mem_types = len(set(self.region_mem_types)) > 1
+        # What upstream's registration leaves for its pairing and read paths,
+        # which the routes that delegate a peer to it go through.
+        self._group_region_indices = [
+            [r for r, group in enumerate(self.region_group_ids) if group == group_id]
+            or None
+            for group_id in range(len(self.kv_cache_config.transfer_groups))
+        ]
+        self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        self._set_region_layers([[name] for name in self.region_names])
 
         # Register local/src descr for NIXL xfer.
         self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
@@ -614,6 +621,8 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             region_mem_types=self.region_mem_types,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            region_members=self.region_members,
+            layer_group_ids=dict(zip(self.region_names, self.region_group_ids)),
         )
         # Republish with the chiplet geometry the region ledger cannot express.
         self._publish_handshake_metadata(agent_metadata)

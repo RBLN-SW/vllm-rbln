@@ -16,6 +16,7 @@ import time
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import replace
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -29,6 +30,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlAgentMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _SHARED_REGION_GROUP_ID,
+    _RegionPairs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
@@ -51,6 +56,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import (
     BlockWindow,
     Piece,
     RblnNixlWorkerState,
+    _as_strided,
     _grid_descs,
     block_rects,
     every_local_link_down,
@@ -275,39 +281,41 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         plan: TPMapping,
         nixl_agent_meta: NixlAgentMetadata,
         block_size_ratio: int,
+        local_region_ids: Sequence[int] | None = None,
     ) -> np.ndarray:
-        # The one upstream loop that walks the peer's regions while reading ours.
-        # Scoped to this call rather than to `add_remote_agent`, which also builds
-        # local dlists from our own region ids and must not be translated.
         assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
-        region_ids = self._peer_region_ids(nixl_agent_meta)
-        with self._regions_viewed_as(region_ids):
-            whole = super()._build_fa_remote(plan, nixl_agent_meta, block_size_ratio)
+        # Upstream names the local region each of the peer's pairs with; this
+        # builder is reached from its `add_remote_agent` alone.
+        assert local_region_ids is not None
+        region_ids = list(local_region_ids)
+        whole = super()._build_fa_remote(
+            plan, nixl_agent_meta, block_size_ratio, region_ids
+        )
         # Upstream's builder is reached only by a peer this rank does not band
         # by head, so every region is one piece a block.
         grid = self._shard_chunk_grid(
-            range(len(nixl_agent_meta.kv_caches_base_addr))
-            if region_ids is None
-            else region_ids,
-            block_size=nixl_agent_meta.block_size,
+            region_ids, block_size=nixl_agent_meta.block_size
         )
         if grid is None:
             return whole
         # The same addresses cut finer, appended after the whole-block range
         # rather than inside it, which is the order the local list takes --
-        # a prepared transfer pairs the two by position. Upstream emits a
-        # region's blocks consecutively, so a row's region is its quotient.
-        num_blocks = nixl_agent_meta.num_blocks
-        assert len(whole) == len(grid.entries) * num_blocks
-        rows = whole.reshape(len(grid.entries), num_blocks, 3)
-        return np.concatenate(
-            [whole]
-            + [
-                _grid_descs(r[:, 0], r[:, 1], (runs, chunks), r[:, 2])
-                for r, (_, runs, chunks) in zip(rows, grid.entries)
-                if runs
-            ]
-        )
+        # a prepared transfer pairs the two by position. Upstream emits one
+        # strided row a region: (address, length, device, stride, blocks).
+        assert len(whole) == len(grid.entries)
+        chunks_of_blocks = [
+            _grid_descs(
+                addr + np.arange(count, dtype=np.uint64) * stride,
+                length,
+                (runs, chunks),
+                device_id,
+            )
+            for (addr, length, device_id, stride, count), (_, runs, chunks) in zip(
+                whole, grid.entries
+            )
+            if runs
+        ]
+        return np.concatenate([whole] + [_as_strided(d) for d in chunks_of_blocks])
 
     def _head_matched_plan(
         self,
@@ -2005,8 +2013,36 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             if len(self.region_group_ids) == num_remote_regions
             else [0] * num_remote_regions
         )
-        self.dst_uses_region_group_mapping[engine_id] = (
-            len(set(self.dst_region_group_ids[engine_id])) > 1
+        self._dst_pairs[engine_id] = self._pair_regions(nixl_agent_meta)
+
+    def _pair_regions(self, nixl_agent_meta: NixlAgentMetadata) -> _RegionPairs:
+        """Pair a peer's regions with ours by position, not by the layers a
+        region names as upstream does: a region here is an area of a buffer,
+        which every cache group indexes with its own blocks. So a region moves
+        at every group's blocks, unless the regions name groups of their own."""
+        assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
+        num_remote_regions = len(nixl_agent_meta.kv_caches_base_addr)
+        local = self._peer_region_ids(nixl_agent_meta) or list(
+            range(num_remote_regions)
+        )
+        region_groups = nixl_agent_meta.region_group_ids or (
+            self.region_group_ids
+            if len(self.region_group_ids) == num_remote_regions
+            else [0] * num_remote_regions
+        )
+        every_group = len(set(region_groups)) == 1
+        triples = [
+            (r, group)
+            for group in range(len(self.kv_cache_config.transfer_groups))
+            for r, region_group in enumerate(region_groups)
+            if every_group or region_group in (group, _SHARED_REGION_GROUP_ID)
+        ]
+        return _RegionPairs(
+            remote=[r for r, _ in triples],
+            local=[local[r] for r, _ in triples],
+            group=[group for _, group in triples],
+            remote_regions=list(range(num_remote_regions)),
+            partner=local,
         )
         self.dst_region_mem_types[engine_id] = (
             nixl_agent_meta.region_mem_types
@@ -2018,6 +2054,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         nixl_agent_meta: NixlAgentMetadata,
         remote_tp_size: int,
         remote_dcp_size: int = 1,
+        local_region_ids: Sequence[int] | None = None,
     ) -> None:
         assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
         # The RBLN descriptor arithmetic addresses a peer rank's whole region;
@@ -2070,7 +2107,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                     "requires equal P/D block sizes."
                 )
             super()._validate_remote_agent_handshake(
-                nixl_agent_meta, remote_tp_size, remote_dcp_size
+                nixl_agent_meta, remote_tp_size, remote_dcp_size, local_region_ids
             )
             return
 
