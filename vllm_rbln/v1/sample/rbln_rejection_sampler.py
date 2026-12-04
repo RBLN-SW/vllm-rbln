@@ -624,7 +624,7 @@ def rbln_rejection_sample(
     """
     if cidx is not None:
         assert lanes is not None and bonus_logits is not None
-        # Joined, so a single request still has more than one row.
+        # One plan covers the target rows, then the bonus rows.
         logits = torch.cat([target_logits, bonus_logits])
         rows, vocab_size = logits.shape
         logits = apply_fused_penalty(

@@ -39,7 +39,7 @@ Fused sampling is disabled by default. Enable it on either model path with
 
 Penalties and logit bias keep the existing path when a step runs a thinking
 budget. A step also keeps the existing path when the sampler returns processed
-logprobs, or when the vocab size is not a multiple of 128.
+logprobs, or when the vocab size is not a multiple of 64.
 
 Under [speculative decoding](#speculative-decoding) the penalties run in the
 rejection-sample graph, unless the step returns logprobs. Upstream vLLM rejects
@@ -182,7 +182,6 @@ out = scatter(logits_view, cidx, v)
   presence read output tokens only, so they never take slots for the prompt.
 - Each request stores only its used slots. The tail that repeats slot 0 is
   filled when the step's buffer is assembled.
-- A batch of one is laid out as two half-vocab rows.
 
 ### Speculative decoding
 
@@ -209,14 +208,13 @@ greedy and random.
 
 A fused graph is keyed by its kind (greedy, top-k / top-p, or penalties only
 for min_p steps),
-the number of rows, the row vocab size and `K`. Penalty values, bias values,
+the number of rows, the vocab size and `K`. Penalty values, bias values,
 temperature, top-k and top-p are tensor data, so changing them never
 recompiles. An unused top-k or top-p enters as `vocab size` or `1.0`, so every
 filter combination takes the same graph.
 
-`K` comes from a fixed set per row size: 256, 512, 1024 and a cap, the largest
-multiple of 64 within the row's chunk count (1152 for the half rows of a batch of
-one and 2368 for full rows, with a 151936 vocab). Each step uses the smallest
+`K` comes from a fixed set per vocab size: 256, 512, 1024 and a cap, the row's
+chunk count (2374 with a 151936 vocab). Each step uses the smallest
 `K` that fits the live requests, so it drops back once a long request leaves.
 Every sampler graph key has its own code object, and warm-up compiles every `K`,
 so serving never compiles a new graph.
@@ -227,4 +225,4 @@ step.
 ## Limitations
 
 - Lane parameters are uploaded as fp16.
-- The vocab size must be a multiple of 128 and at least 8192.
+- The vocab size must be a multiple of 64.
