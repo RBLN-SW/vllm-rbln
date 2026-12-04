@@ -53,6 +53,7 @@ from tests.vllm.v1.core.utils import (
     make_kv_cache_config,
     make_model_runner_output,
     make_request,
+    sliding_window_spec,
 )
 from vllm_rbln.v1.core import rbln_scheduler
 from vllm_rbln.v1.core.rbln_scheduler import (
@@ -3198,3 +3199,110 @@ class TestLoneGroupFineGrainedPrefixHit:
         pool.evict_blocks({sibling_blocks[1]})
         removed = take_hashes(BlockRemoved)
         assert units[4] in removed and not set(units[:4]) & set(removed)
+
+
+class TestSlidingWindowGroupFineGrainedPrefixHit:
+    """A sliding-window group beside full attention, which upstream looks up
+    whole blocks of, ends a hit inside a block when its window is cached."""
+
+    @staticmethod
+    def _scheduler():
+        return create_rbln_scheduler(
+            enable_prefix_caching=True,
+            block_size=64,
+            max_num_batched_tokens=16,
+            max_model_len=512,
+            hash_block_size=16,
+            kv_cache_config=make_kv_cache_config(
+                [full_attention_spec(64), sliding_window_spec(64, 32)], num_blocks=64
+            ),
+        )
+
+    @staticmethod
+    def _finish(sched, request):
+        sched.add_request(request)
+        while request.request_id in sched.requests:
+            blocks = sched.kv_cache_manager.get_block_ids(request.request_id)
+            TestFineGrainedPrefixHit._step(sched)
+        return blocks
+
+    def test_a_sibling_copies_the_tail_of_both_groups(self):
+        sched = self._scheduler()
+        prompt = list(range(100, 300))
+        self._finish(sched, make_request("first", prompt, 16, max_tokens=1))
+        pool = sched.kv_cache_manager.block_pool
+        # The request held its last window alone; the keys name every block.
+        full, window = (
+            [
+                pool.get_cached_block(first_hash, [group])[0].block_id
+                for first_hash in make_request("keys", prompt, 16).block_hashes[3:12:4]
+            ]
+            for group in (0, 1)
+        )
+
+        sched.add_request(make_request("sibling", prompt[:150] + [1] * 30, 16))
+        out = TestFineGrainedPrefixHit._step(sched)
+        assert sched.requests["sibling"].num_computed_tokens == 144 + 16
+        sibling_full, sibling_window = sched.kv_cache_manager.get_block_ids("sibling")
+        assert sibling_full[:2] == full[:2]
+        # 144 reads back to 113: block 0 is below the window, block 1 inside it.
+        assert sibling_window[:2] == [NULL_BLOCK_ID, window[1]]
+        assert sorted(out.kv_cache_block_copies) == sorted(
+            [(full[2], sibling_full[2]), (window[2], sibling_window[2])]
+        )
+
+    def test_groups_of_two_block_sizes_each_copy_the_block_the_hit_ends_in(self):
+        sched = create_rbln_scheduler(
+            enable_prefix_caching=True,
+            block_size=64,
+            max_num_batched_tokens=16,
+            max_model_len=512,
+            hash_block_size=16,
+            kv_cache_config=make_kv_cache_config(
+                [full_attention_spec(64), sliding_window_spec(32, 32)], num_blocks=64
+            ),
+        )
+        prompt = list(range(100, 300))
+        self._finish(sched, make_request("first", prompt, 16, max_tokens=1))
+        pool = sched.kv_cache_manager.block_pool
+        hashes = make_request("keys", prompt, 16).block_hashes
+        # 144 ends in the third block of 64 and in the fifth block of 32.
+        (full_tail,) = pool.get_cached_block(hashes[8], [0])
+        (window_tail,) = pool.get_cached_block(hashes[8], [1])
+
+        sched.add_request(make_request("sibling", prompt[:150] + [1] * 30, 16))
+        out = TestFineGrainedPrefixHit._step(sched)
+        assert sched.requests["sibling"].num_computed_tokens == 144 + 16
+        sibling_full, sibling_window = sched.kv_cache_manager.get_block_ids("sibling")
+        assert sorted(out.kv_cache_block_copies) == sorted(
+            [
+                (full_tail.block_id, sibling_full[2]),
+                (window_tail.block_id, sibling_window[4]),
+            ]
+        )
+
+    def test_a_hit_needs_the_blocks_its_window_reaches_and_no_other(self):
+        sched = self._scheduler()
+        prompt = list(range(100, 300))
+        self._finish(sched, make_request("first", prompt, 16, max_tokens=1))
+        pool = sched.kv_cache_manager.block_pool
+        hashes = make_request("keys", prompt, 16).block_hashes
+        (window_block,) = pool.get_cached_block(hashes[7], [1])
+        pool.evict_blocks({window_block.block_id})
+
+        # 176 reads back to 145, inside the block it ends in.
+        late = make_request("late", prompt[:190] + [1] * 30, 16, max_tokens=1)
+        sched.add_request(late)
+        TestFineGrainedPrefixHit._step(sched)
+        assert late.num_computed_tokens == 176 + 16
+        assert (
+            sched.kv_cache_manager.get_block_ids("late")[1][:2] == [NULL_BLOCK_ID] * 2
+        )
+        while "late" in sched.requests:
+            TestFineGrainedPrefixHit._step(sched)
+
+        # Full attention holds 144, but every hit from 80 to 144 reads the
+        # lost block.
+        sched.add_request(make_request("early", prompt[:150] + [1] * 30, 16))
+        TestFineGrainedPrefixHit._step(sched)
+        assert sched.requests["early"].num_computed_tokens == 64 + 16

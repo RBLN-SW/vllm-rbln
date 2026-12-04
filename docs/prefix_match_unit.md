@@ -23,7 +23,11 @@ This replaces sub-block prefix caching (`RBLNKVCacheManager`, `SubBlockHasher`,
 |---|---|---|
 | One group whose manager looks up inside a block (full attention, MLA) | `--prefix-match-unit`, or the prefill chunk when unset | Every unit boundary |
 | A recurrent-state hybrid (`MambaSpec` in `align` mode: GLM-5.3, Qwen3.5) | `--prefix-match-unit`; unset stays at the block | The prompt's last unit boundary, upstream's own rule |
-| Any other groups (full attention beside sliding windows, chunked-local attention) | none | Block boundary |
+| Full attention beside sliding windows (Gemma) | `--prefix-match-unit`, or the prefill chunk when unset | Every unit boundary whose window is cached |
+| Any other group (chunked-local attention, the in-place sliding window) | none | Block boundary |
+
+The groups of the third row may differ in block size: the unit has to divide
+each one.
 
 ## Configuration
 
@@ -32,7 +36,7 @@ This replaces sub-block prefix caching (`RBLNKVCacheManager`, `SubBlockHasher`,
 | `--prefix-match-unit` | unset | Tokens a prefix hit is counted in. It has to divide `--block-size`. |
 | `--rbln-prefill-chunk-size` | `max_num_batched_tokens` | The unit when `--prefix-match-unit` is unset. |
 
-Left unset, the unit of a model in the first row above is the
+Left unset, the unit of a model in the first or the third row above is the
 longest prefill chunk that divides `--block-size` and is below it.
 The unset unit stays at the block, without an error, where it does not fit:
 
@@ -59,9 +63,12 @@ Set `--prefix-match-unit` to `--block-size` to hit at the block alone.
 ```
 RBLNScheduler
   upstream KVCacheManager
-    RBLNHybridKVCacheCoordinator      (one group, unit below the block)
+    RBLNHybridKVCacheCoordinator      (attention groups, unit below the block)
       RBLNFullAttentionManager
         find_longest_cache_hit        upstream: full blocks, then unit boundaries
+        cache_blocks                  a key at every unit boundary
+      RBLNSlidingWindowManager
+        find_longest_cache_hit        a unit boundary and its window
         cache_blocks                  a key at every unit boundary
       RBLNBlockPool                   unit KV events
   SchedulerOutput.kv_cache_block_copies
@@ -79,7 +86,8 @@ so every key in the pool is one of the request's unit hashes.
 
 Upstream keys a full block at its end and, below the block, one boundary per
 prompt: its last, which it drops when the block fills.
-`RBLNFullAttentionManager.cache_blocks` keys every unit boundary of every block
+`RBLNFullAttentionManager.cache_blocks` and
+`RBLNSlidingWindowManager.cache_blocks` key every unit boundary of every block
 instead, generated tokens included.
 A full block keeps the keys of its inner boundaries,
 and a block keeps all of its keys until it is evicted.
@@ -100,8 +108,17 @@ block.
 The hit is capped at `num_tokens - 1`, and upstream's EAGLE block drop takes
 one more unit off.
 
+Upstream's `SlidingWindowManager.find_longest_cache_hit` looks up whole blocks.
+`RBLNSlidingWindowManager` takes the longest unit boundary whose window is cached whole:
+the block the hit ends in, keyed at the hit,
+and each block below it that the window reaches, keyed at its end.
+The blocks below the window are null, as upstream's.
+The coordinator then takes the longest hit every group holds.
+
+With the EAGLE block drop a group matches one unit past the hit and drops it,
+and a sliding window is then the shorter hit's.
 vLLM hashes a unit with the tokens a draft reads past it by default
-(lookahead block hashes), which turns the EAGLE block drop off;
+(lookahead block hashes), which turns the drop off;
 it stays on with `disable_lookahead_block_hashes` or a KV connector that does
 not take those hashes.
 
@@ -126,7 +143,7 @@ A request that resumes after a preemption keeps the connector's answer.
 | Target | Why |
 |---|---|
 | `resolve_kv_cache_block_sizes`, `resolve_cache_hit_alignment_tokens` | The engine core resolves the unit, and upstream refuses one below the block for one group. |
-| `get_kv_cache_coordinator` | Upstream builds the coordinator inline; the patch builds `RBLNHybridKVCacheCoordinator` for one full-attention group hashed below its block. |
+| `get_kv_cache_coordinator` | Upstream builds the coordinator inline; the patch builds `RBLNHybridKVCacheCoordinator` for attention groups hashed below their block. |
 
 The registry takes one patch a target, and DeepSeek-V4 patches
 `resolve_kv_cache_block_sizes` and `get_kv_cache_coordinator` too
@@ -146,7 +163,7 @@ so `RBLNBlockPool` emits events at the unit instead.
 
 ### Contract
 
-For a full-attention group that hits below the block:
+For attention groups that hit below the block:
 
 - `BlockStored(parent, [h_0, ..., h_n])`: a chained run of unit hashes
   (each `h_i = hash(h_{i-1}, tokens_i, extras_i)`, with `h_{-1} = parent`)
@@ -167,6 +184,12 @@ so re-hashing its `token_ids` from `parent_block_hash` reproduces
 
 `kv_cache_report_mode="full"` repeats nothing for a hit on this path.
 A recurrent-state hybrid emits upstream's events unchanged.
+
+With several groups each event carries its group, as upstream's, and Store and
+Remove fire for each group on its own.
+A sliding-window group frees the blocks below its window,
+so its Remove can come while full attention still holds the hash.
+This is not verified against a router.
 
 ### Using with llm-d
 
@@ -203,9 +226,7 @@ a `token-producer` that tokenizes, for example with the `vllm` backend.
 
 ## Limitations
 
-- A model of several KV cache groups without a recurrent state hits at the
-  block alone: full attention beside sliding windows (Gemma), chunked-local
-  attention.
+- A chunked-local attention group hits at the block alone.
 - A request does not take a hit inside a block and a KV connector's tokens
   together, so it can transfer up to one block less one token that a local
   copy would cover.

@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    SlidingWindowManager,
     register_all_kvcache_specs,
 )
 from vllm.v1.engine import core
@@ -34,6 +35,8 @@ from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from tests.vllm.v1.core.utils import (
     full_attention_spec,
     make_kv_cache_config,
+    make_request,
+    sliding_window_spec,
 )
 from vllm_rbln.v1.core.rbln_kv_cache_coordinator import (
     RBLNBlockPool,
@@ -42,6 +45,7 @@ from vllm_rbln.v1.core.rbln_kv_cache_coordinator import (
 )
 from vllm_rbln.v1.core.rbln_single_type_kv_cache_manager import (
     RBLNFullAttentionManager,
+    RBLNSlidingWindowManager,
 )
 
 
@@ -146,23 +150,77 @@ def test_a_worker_group_of_several_page_sizes_takes_the_unit_of_its_layers():
     assert prefix_match_unit_in_use(groups, _config(chunks=[128])) == 128
 
 
-def test_only_a_group_hashed_below_its_block_takes_the_rbln_classes(lone_group):
-    manager = KVCacheManager(
-        lone_group, max_model_len=4096, scheduler_block_size=1024, hash_block_size=1024
+@pytest.fixture
+def windowed_groups():
+    register_all_kvcache_specs(None)
+    return make_kv_cache_config(
+        [full_attention_spec(1024), sliding_window_spec(1024, 512)]
     )
+
+
+def test_a_sliding_window_group_hashes_and_hits_at_the_unit(windowed_groups):
+    config = _config(chunks=[128])
+    assert core.resolve_kv_cache_block_sizes(windowed_groups, config) == (1024, 128)
+    assert (
+        core.resolve_cache_hit_alignment_tokens(windowed_groups, config, 1024, 128)
+        == 128
+    )
+
+
+@pytest.fixture
+def groups_of_two_block_sizes():
+    register_all_kvcache_specs(None)
+    return make_kv_cache_config(
+        [full_attention_spec(1024), sliding_window_spec(512, 512)]
+    )
+
+
+def test_groups_of_several_block_sizes_take_a_unit_that_divides_each(
+    groups_of_two_block_sizes, cr13
+):
+    groups = groups_of_two_block_sizes
+    config = _config(chunks=[128, 1024])
+    assert core.resolve_kv_cache_block_sizes(groups, config) == (1024, 128)
+    # A unit the size of the smaller block still splits the larger one.
+    assert prefix_match_unit_in_use(groups, _config(chunks=[512])) == 512
+
+
+def test_attention_groups_left_at_the_block_stay_there_whatever_their_hash(
+    groups_of_two_block_sizes,
+):
+    # A chunk the size of the block leaves the unit unset, and upstream then
+    # hashes the two groups at 512, below the full-attention block.
+    groups = groups_of_two_block_sizes
+    config = _config(chunks=[1024])
+    assert core.resolve_kv_cache_block_sizes(groups, config) == (1024, 512)
+    assert core.resolve_cache_hit_alignment_tokens(groups, config, 1024, 512) == 1024
+    groups.cache_hit_alignment_tokens = 1024
+    manager = KVCacheManager(
+        groups, max_model_len=4096, scheduler_block_size=1024, hash_block_size=512
+    )
+    assert not manager.coordinator.enable_partial_hash_hits
     # Upstream's own classes: nothing of the hit below the block reaches them.
     assert type(manager.block_pool) is BlockPool
-    assert type(manager.coordinator.single_type_managers[0]) is FullAttentionManager
+    assert {type(m) for m in manager.coordinator.single_type_managers} == {
+        FullAttentionManager,
+        SlidingWindowManager,
+    }
 
+    groups.cache_hit_alignment_tokens = 128
     below = KVCacheManager(
-        lone_group, max_model_len=4096, scheduler_block_size=1024, hash_block_size=128
+        groups, max_model_len=4096, scheduler_block_size=1024, hash_block_size=128
     )
     assert type(below.coordinator) is RBLNHybridKVCacheCoordinator
     assert type(below.block_pool) is RBLNBlockPool
-    assert type(below.coordinator.single_type_managers[0]) is RBLNFullAttentionManager
+    assert {type(m) for m in below.coordinator.single_type_managers} == {
+        RBLNFullAttentionManager,
+        RBLNSlidingWindowManager,
+    }
 
 
-def test_the_coordinator_builds_its_pool_and_managers_as_upstream_does(lone_group):
+def test_the_coordinator_builds_its_pool_and_managers_as_upstream_does(
+    groups_of_two_block_sizes,
+):
     # RBLNHybridKVCacheCoordinator repeats upstream's constructor calls. An
     # argument upstream adds or starts to pass shows here as a state that differs.
     ours, theirs = (
@@ -173,7 +231,7 @@ def test_the_coordinator_builds_its_pool_and_managers_as_upstream_does(lone_grou
         for cls in (RBLNHybridKVCacheCoordinator, HybridKVCacheCoordinator)
     )
     assert ours == theirs
-    groups = lone_group
+    groups = groups_of_two_block_sizes
     groups.needs_kv_cache_zeroing = True
     collector = object()
     arguments = dict(
@@ -211,3 +269,29 @@ def test_the_coordinator_builds_its_pool_and_managers_as_upstream_does(lone_grou
         assert vars(ours).keys() == vars(theirs).keys()
         # The alignment is the one state the coordinator changes on purpose.
         assert state(ours) | {"cache_hit_alignment_tokens": 1024} == state(theirs)
+
+
+def test_the_eagle_drop_takes_one_unit_off_a_sliding_window_hit():
+    register_all_kvcache_specs(None)
+    manager = KVCacheManager(
+        make_kv_cache_config(
+            [full_attention_spec(64), sliding_window_spec(64, 32)], num_blocks=32
+        ),
+        max_model_len=512,
+        scheduler_block_size=64,
+        hash_block_size=16,
+        use_eagle=True,
+    )
+    prompt = list(range(100, 300))
+    first = make_request("first", prompt, 16)
+    assert manager.allocate_slots(first, 200) is not None
+    first.num_computed_tokens = 200
+    manager.cache_blocks(first, 200)
+    window = manager.get_block_ids("first")[1]
+    manager.free(first)
+
+    sibling = make_request("sibling", prompt[:150] + [1] * 30, 16)
+    blocks, num_computed_tokens, *_ = manager.get_computed_blocks(sibling)
+    # The match ends at 144; a unit is dropped, and 128 reads back to 97.
+    assert num_computed_tokens == 128
+    assert [block.block_id for block in blocks.blocks[1]] == [0, window[1]]
