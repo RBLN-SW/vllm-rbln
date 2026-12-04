@@ -189,6 +189,7 @@ from vllm_rbln.v1.worker.dp_utils import (
     determine_batch_execution_and_padding,
 )
 from vllm_rbln.v1.worker.input_stager import InputLayout, InputStager, StagedModelInputs
+from vllm_rbln.v1.worker.kv_transfer_layout import PagedWindowTransferLayout
 from vllm_rbln.v1.worker.utils import (
     canonical_kv_layers,
     copy_host_device_kv_blocks,
@@ -342,6 +343,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_bases: list[torch.Tensor] = []
         self.kv_cache_view_infos: list[KVCacheViewInfo] = []
         self.aux_kv_cache_specs: dict[str, RBLNBlockAuxSpec] = {}
+        self.paged_window_layout: PagedWindowTransferLayout | None = None
         # Set in initialize_kv_cache: a recurrent state (a MambaSpec group) under
         # speculative decoding, whose verify step replays the accepted drafts.
         self.replays_accepted_drafts = False
@@ -3893,14 +3895,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             # storage and picks one layer per buffer. The DSA indexer scale cache
             # stays flat for the kernels (no squeeze on a dynamic input); connectors
             # get it as [num_blocks, block_size, 1], like the other RBLN MLA caches.
-            kv_transfer_group.register_kv_caches(
-                {
+            named_caches = dict(zip(self.kv_cache_names, self.kv_caches, strict=True))
+            if self.paged_window_layout is not None:
+                registered = self.paged_window_layout.register_caches(named_caches)
+            else:
+                registered = {
                     name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
-                    for name, cache in zip(
-                        self.kv_cache_names, self.kv_caches, strict=True
-                    )
+                    for name, cache in named_caches.items()
                 }
-            )
+            kv_transfer_group.register_kv_caches(registered)
 
         kv_transfer_group.set_host_xfer_buffer_ops(self._copy_host_device_kv_blocks)
 

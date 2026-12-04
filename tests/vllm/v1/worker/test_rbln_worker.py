@@ -255,6 +255,7 @@ class TestWorkerFailFast:
             monkeypatch.setattr(worker, "synchronize_device", Mock())
             kv_cache_config = SimpleNamespace(num_blocks=1, kv_cache_tensors=[])
             worker.connector_kv_cache_config = kv_cache_config
+            worker.paged_window_config = None
             worker.model_runner.kv_cache_config = kv_cache_config
             monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
             monkeypatch.setattr(
@@ -1517,6 +1518,7 @@ class TestDynamicKvBlockCountRpcs:
         seen: list = []
         worker = SimpleNamespace(
             vllm_config=vllm_config,
+            paged_window_config=None,
             model_runner=SimpleNamespace(
                 register_kv_caches_with_connector=(
                     lambda: seen.append(get_current_vllm_config())
@@ -1605,6 +1607,7 @@ class TestNotifyKvCacheReady:
             vllm_config=vllm_config,
             synchronize_device=lambda: calls.append("synchronize"),
             connector_kv_cache_config=kv_cache_config,
+            paged_window_config=None,
             model_runner=SimpleNamespace(kv_cache_config=kv_cache_config),
         )
         connector = SimpleNamespace(
