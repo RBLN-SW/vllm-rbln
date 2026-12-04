@@ -65,10 +65,6 @@ class RBLNModelOptNvFp4LinearMethod(LinearMethodBase):
                 f"NVFP4 requires complete groups of 16 or 32 per input shard, "
                 f"got {input_size_per_partition=} and {group_size=}"
             )
-        if params_dtype not in (torch.bfloat16, torch.float16):
-            raise ValueError(
-                f"NVFP4 linear requires 16-bit activations, got {params_dtype}"
-            )
         layer.logical_widths = output_partition_sizes
         shapes = Shapes(output_partition_sizes, input_size_per_partition, params_dtype)
         ctx = CkptCtx(group_size=group_size)
