@@ -15,7 +15,6 @@
 
 The shared context records execute_model through sample_tokens as E2E and
 sums the model call, sampler, and blocking bookkeeping as MODEL + SAMPLE.
-A measured non-last prefill chunk closes its model call with a device synchronize.
 Spec decode's postprocess gather also holds a blocking read, so its profiler
 region is included in that sum. Drafter time stays in the E2E residual.
 Non-last PP ranks close their pass after the hand-off waits on compute.
@@ -30,7 +29,6 @@ import functools
 import time
 
 import rebel
-import torch
 from vllm.sequence import IntermediateTensors
 from vllm.v1.utils import record_function_or_nullcontext
 
@@ -112,8 +110,6 @@ def load_model(self, *args, **kwargs):
         host_op_before = rebel.get_accumulated_host_op_time_us()
         start = time.perf_counter()
         output = executable(*call_args, **call_kwargs)
-        if self.is_intermediate_chunked_prefill:
-            torch.rbln.synchronize()
         ctx.add_graph_time(time.perf_counter() - start)
         host_op_after = rebel.get_accumulated_host_op_time_us()
         if host_op_after is not None:

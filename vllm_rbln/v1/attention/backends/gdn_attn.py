@@ -25,9 +25,9 @@ They differ only under prefix caching ("align", a state a KV block), when a
 step enters a new block. An MTP step stores at its last draft's block, which
 the next step loads from, however many drafts were accepted.
 
-The short-conv ring and the MTP draft buffer are block-aux caches on the same
-block ids, the ring's channels in the delta-rule kernels' key-head order
-(`grouped_qkv_rows`).
+The short-conv ring and the MTP draft buffer are KV layers of their own, each
+kind a KV cache group addressed the same way by its own block table, the ring's
+channels in the delta-rule kernels' key-head order (`grouped_qkv_rows`).
 """
 
 from dataclasses import dataclass, field

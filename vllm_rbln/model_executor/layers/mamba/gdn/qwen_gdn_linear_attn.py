@@ -25,67 +25,63 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_rbln.v1.attention.backends.gdn_attn import (
     RBLNGDNAttentionBackend,
     RBLNGDNAttentionMetadata,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, register_kv_cache
+from vllm_rbln.v1.kv_cache import RBLNScratchMambaSpec, register_kv_cache
 
 
-class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
-    """A block-aux cache beside a GatedDeltaNet layer's state (its short-conv
-    ring, its MTP draft buffer): one row a state block, addressed by the
-    layer's block ids."""
+class RBLNGDNSideCache(nn.Module, AttentionLayerBase):
+    """A buffer beside a GatedDeltaNet layer's state (its short-conv ring, its
+    MTP draft buffer): one row a Mamba block, in a KV cache group of its own
+    spec, so its block ids come with its own metadata."""
 
     def __init__(
         self,
         prefix: str,
-        owner: str,
-        block_shape: tuple[int, ...],
+        shape: tuple[int, ...],
         dtype: torch.dtype,
-        prefix_cacheable: bool = True,
-        verify_only: bool = False,
+        spec_cls: type[MambaSpec] = MambaSpec,
     ) -> None:
         super().__init__()
         self.prefix = prefix
-        self.owner = owner
-        self.block_shape = block_shape
+        self.shape = shape
         self.dtype = dtype
-        self.prefix_cacheable = prefix_cacheable
-        self.verify_only = verify_only
+        self.spec_cls = spec_cls
         self.kv_cache = torch.tensor([])
         context = get_current_vllm_config().compilation_config.static_forward_context
         register_kv_cache(context, prefix, self)
 
     def forward(self) -> None: ...
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
-        return None
-
-    def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
-        return RBLNBlockAuxSpec(
-            self.owner,
-            self.block_shape,
-            self.dtype,
-            prefix_cacheable=self.prefix_cacheable,
-            verify_only=self.verify_only,
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        cache_config = vllm_config.cache_config
+        return self.spec_cls(
+            block_size=cache_config.mamba_block_size,
+            shapes=(self.shape,),
+            dtypes=(self.dtype,),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            mamba_cache_mode=cache_config.mamba_cache_mode,
         )
 
     def get_attn_backend(self) -> type[RBLNGDNAttentionBackend]:
         return RBLNGDNAttentionBackend
 
-    def inputs(self) -> torch.Tensor:
-        metadata = get_forward_context().attn_metadata[self.owner]
-        return resolve_kv_cache(metadata, self.prefix)
+    def inputs(self) -> tuple[torch.Tensor, RBLNGDNAttentionMetadata]:
+        metadata = get_forward_context().attn_metadata[self.prefix]
+        assert isinstance(metadata, RBLNGDNAttentionMetadata), type(metadata)
+        return resolve_kv_cache(metadata, self.prefix), metadata
 
 
 class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     """GatedDeltaNet for RBLN: the delta-rule state is declared as a
-    full-attention KV block, the conv ring sits in a block-aux cache, and both
-    run as RBLN custom kernels on the group's block ids."""
+    full-attention KV block, the conv ring and the draft buffer are KV layers
+    of their own, and all run as RBLN custom kernels on their groups' block ids."""
 
     def __init__(
         self, config, vllm_config: VllmConfig, prefix: str = "", **kwargs
@@ -115,16 +111,15 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # reshape of the unstacked form cannot carry the dynamic block count.
         # W holds the taps before a step's first token and its MTP drafts.
         channels = self.conv_dim // self.tp_size
-        self.conv_ring = RBLNGDNBlockAuxCache(
+        self.conv_ring = RBLNGDNSideCache(
             f"{prefix}.conv_ring",
-            owner=prefix,
-            block_shape=(
+            (
                 self.conv_kernel_size - 1 + self.num_spec,
                 1,
                 channels // CONV_LANES,
                 CONV_LANES,
             ),
-            dtype=model_config.dtype,
+            model_config.dtype,
         )
         # gdn_verify's draft buffer, [Hk, 2R + 1, K, D] a state block: a step's
         # drafts as (k, v, g, beta) records, which the next step replays. A
@@ -133,13 +128,11 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         if self.num_spec:
             heads_k = self.num_k_heads // self.tp_size
             ratio = self.num_v_heads // self.num_k_heads
-            self.drafts = RBLNGDNBlockAuxCache(
+            self.drafts = RBLNGDNSideCache(
                 f"{prefix}.drafts",
-                owner=prefix,
-                block_shape=(heads_k, 2 * ratio + 1, self.num_spec, self.head_k_dim),
-                dtype=model_config.dtype,
-                prefix_cacheable=False,
-                verify_only=True,
+                (heads_k, 2 * ratio + 1, self.num_spec, self.head_k_dim),
+                model_config.dtype,
+                RBLNScratchMambaSpec,
             )
 
     def get_state_shape(self) -> tuple[tuple[int, ...]]:
@@ -181,7 +174,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         seq_len = num_tokens // batch
         state = resolve_kv_cache(metadata, self.prefix)
-        ring = self.conv_ring.inputs()
+        ring, ring_metadata = self.conv_ring.inputs()
         tp_size = self.tp_size
         num_k_heads = self.num_k_heads // tp_size
         num_v_heads = self.num_v_heads // tp_size
@@ -203,12 +196,12 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             qkv.reshape(batch, seq_len, 1, channels),
             self.conv1d.weight.view(1, channels, kernel),
             ring,
-            metadata.conv_load_blocks,
+            ring_metadata.conv_load_blocks,
             metadata.conv_start_positions,
             metadata.conv_query_lens,
             metadata.has_initial_state,
             kernel - 1 + self.num_spec,
-            store_index=metadata.conv_store_blocks,
+            store_index=ring_metadata.conv_store_blocks,
         )
         # The delta-rule kernels take q / k per key head (L2-normalized inside) and
         # v, g, beta per value head, grouped under its key head as HF pairs them.
@@ -257,6 +250,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             # were accepted.
             assert seq_len == self.num_spec + 1, seq_len
             assert metadata.num_accepted is not None, self.prefix
+            drafts, drafts_metadata = self.drafts.inputs()
             core = torch.ops.rbln_custom_ops.gdn_verify(
                 query,
                 key,
@@ -264,12 +258,12 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 g.contiguous(),
                 beta.contiguous(),
                 state,
-                self.drafts.inputs(),
+                drafts,
                 metadata.load_blocks,
                 metadata.num_accepted,
-                draft_index=metadata.load_blocks,
+                draft_index=drafts_metadata.load_blocks,
                 store_index=metadata.store_blocks,
-                draft_store_index=metadata.store_blocks,
+                draft_store_index=drafts_metadata.store_blocks,
             )
         # [batch, num_k_heads, ratio, seq, 128] -> [batch, seq, num_v_heads, 128]
         core = core.permute(0, 3, 1, 2, 4).reshape(

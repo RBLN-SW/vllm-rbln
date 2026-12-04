@@ -14,13 +14,11 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import prod
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
@@ -28,6 +26,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     MambaSpec,
+    MLAAttentionSpec,
     SlidingWindowSpec,
     get_mamba_prefill_checkpoint_position,
 )
@@ -55,37 +54,6 @@ def window_splits_block(spec: SlidingWindowSpec) -> bool:
         spec.sliding_window < spec.block_size
         and spec.block_size % spec.sliding_window == 0
     )
-
-
-@dataclass(frozen=True)
-class RBLNBlockAuxSpec:
-    """A per-block cache region beside a scheduled KV layer's cache.
-
-    `prefix_cacheable=False` means this region's previous contents do not affect
-    the result when a prefix resumes at a block boundary, so it need not be saved
-    or restored. The buffer must still be allocated and readable: kernels may read
-    it physically (the tail ring with two or more MTP drafts, masked draft rows).
-    It is per aux region, not vLLM's group-level `KVCacheSpec.prefix_cacheable`.
-
-    `verify_only=True` means only a spec-decode verify step reads this region, and
-    only what an earlier verify on the same engine wrote. A strict KV producer never
-    verifies, so it does not allocate the region, and a request's first verify on a
-    peer reads none of it, so no KV connector registers it on any role. It does not
-    follow from `prefix_cacheable=False`: the tail ring resumes mid-block on a peer.
-    """
-
-    owner: str
-    block_shape: tuple[int, ...]
-    dtype: torch.dtype
-    prefix_cacheable: bool = True
-    verify_only: bool = False
-    # The axis of block_shape a TP rank's share of its owner's heads cuts, each
-    # index before it one run of them; None where every rank holds the same bytes.
-    head_axis: int | None = None
-
-    @property
-    def page_size_bytes(self) -> int:
-        return prod(self.block_shape) * get_dtype_size(self.dtype)
 
 
 @dataclass(frozen=True)
@@ -243,6 +211,34 @@ class RBLNMambaSpec(MambaSpec):
     A subclass because KVCacheSpecRegistry picks a manager by spec class and upstream
     already registers MambaSpec to MambaManager; it also keeps other Mamba models on
     upstream's manager.
+    """
+
+    # The axis of a block's shape a TP rank's share of the heads cuts, each index
+    # before it one run of them; None where the page is the state's own head band.
+    head_axis: int | None = None
+
+
+@dataclass(frozen=True)
+class RBLNScratchMambaSpec(MambaSpec):
+    """A buffer that follows a recurrent state's blocks but holds nothing a prefix
+    resumed at a block boundary reads: the MTP draft records a verify replays.
+
+    Its group stays out of prefix caching, so no KV connector stores, restores or
+    transfers it.
+    """
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
+class RBLNSideMLASpec(MLAAttentionSpec):
+    """Per-block rows a kernel finds through another MLA layer's block table: the
+    DSA indexer's key scales and its tail ring.
+
+    The KV cache grouping puts it in that layer's group, so both keep one set of
+    block ids; its page is its own, so it gets its own tensor.
     """
 
 

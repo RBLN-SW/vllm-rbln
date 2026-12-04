@@ -54,6 +54,7 @@ from tests.vllm.distributed.kv_connector.utils import (
     patch_in_package,
     patched_in_package,
     set_shape,
+    setattr_in_package,
     sliding_window_spec,
     window_mode,
 )
@@ -2056,7 +2057,6 @@ class TestPublishHandshakeMetadata:
         w.kv_buffer_device = "cpu"
         w._has_mamba = False
         w._block_state_layers = set()
-        w._block_aux_specs = {}
         w._use_rbln_nixl_backend = False
         w.xfer_handshake_metadata = MagicMock(
             agent_metadata_bytes=msgspec.msgpack.encode(self._base_meta())
@@ -2676,25 +2676,45 @@ class TestChunkModeWithASlidingWindow:
 
 
 class TestAKdaConvRingCutsOneGroupsHeads:
-    """GLM-5.3's conv ring beside a KDA state at block 1024: the ring holds q / k
-    / v of every group the rank's state caches split it into, so a head's run
-    is 128 channels of bf16 at every TP degree. An MTP draft beside the same
-    state leads with that group's heads."""
+    """GLM-5.3's conv ring, a KDA layer's state group of its own at block 1024:
+    the ring holds q / k / v of every group the rank's state caches split it
+    into, so a head's run is 128 channels of bf16 at every TP degree. The MTP
+    drafts beside the state move with no transfer."""
 
-    @staticmethod
-    def _register(tp_size, ring_shape, head_axis=2):
+    STATE = "model.layers.0.self_attn.attn.0"
+    RING = "model.layers.0.self_attn.attn.ring"
+    DRAFT = "model.layers.0.self_attn.attn.draft"
+
+    def _transfer_config(self, monkeypatch, tp_size, ring_shape):
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
         from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl import (
-            RblnNixlPullConnectorWorker,
+            base_worker,
         )
-        from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology import (  # noqa: E501
-            RblnBlockTransferSpec,
-        )
-        from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+        from vllm_rbln.v1.kv_cache import RBLNMambaSpec, RBLNScratchMambaSpec
 
-        owner = "model.layers.0.self_attn.attn.0"
-        ring = "model.layers.0.self_attn.attn.ring"
-        w = object.__new__(RblnNixlPullConnectorWorker)
-        w.vllm_config = SimpleNamespace(
+        def spec(cls, shape, dtype, **kwargs):
+            return cls(block_size=1024, shapes=(shape,), dtypes=(dtype,), **kwargs)
+
+        config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    [self.STATE], spec(RBLNMambaSpec, (1024, 512), torch.uint8)
+                ),
+                KVCacheGroupSpec(
+                    [self.RING],
+                    spec(RBLNMambaSpec, ring_shape, torch.bfloat16, head_axis=2),
+                ),
+                KVCacheGroupSpec(
+                    [self.DRAFT],
+                    spec(RBLNScratchMambaSpec, (16, 1, 4, 128), torch.bfloat16),
+                    enable_kv_transfer=False,
+                ),
+            ],
+        )
+        vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(
                     model_type="glm5_next_text",
@@ -2707,31 +2727,33 @@ class TestAKdaConvRingCutsOneGroupsHeads:
             cache_config=SimpleNamespace(block_size=1024),
             parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
         )
-        w.kv_cache_config = SimpleNamespace(transfer_group_index_by_layer={owner: 1})
-        w._layer_specs = {
-            owner: RblnBlockTransferSpec(1024, 1024 * 512, 64, 128 * 128 * 2)
-        }
-        w._block_aux_specs = {}
-        w.register_block_aux_kv_caches(
-            {
-                ring: RBLNBlockAuxSpec(
-                    owner, ring_shape, torch.bfloat16, head_axis=head_axis
-                )
-            }
-        )
-        return w._layer_specs[ring]
+        handed: list = []
+
+        class Handed(Exception):
+            pass
+
+        def upstream_init(self, vllm_config, engine_id, kv_cache_config):
+            handed.append(kv_cache_config)
+            raise Handed
+
+        setattr_in_package(monkeypatch, transfer_shape=lambda *a, **k: None)
+        monkeypatch.setattr(NixlBaseConnectorWorker, "__init__", upstream_init)
+        w = object.__new__(base_worker.RblnNixlWorkerBase)
+        w._writes_into_peer = False
+        with pytest.raises(Handed):
+            base_worker.RblnNixlWorkerBase.__init__(w, vllm_config, "eng", config)
+        return w, handed[0]
 
     @pytest.mark.parametrize(
         "tp_size, ring_shape, runs",
         [(1, (4, 12, 32, 64), 48), (4, (4, 3, 32, 64), 12)],
     )
-    def test_a_head_s_run_is_its_128_channels(self, tp_size, ring_shape, runs):
-        spec = self._register(tp_size, ring_shape)
+    def test_a_head_s_run_is_its_128_channels(
+        self, monkeypatch, tp_size, ring_shape, runs
+    ):
+        w, config = self._transfer_config(monkeypatch, tp_size, ring_shape)
+        state, ring = (config.kv_cache_groups[i].kv_cache_spec for i in (0, 1))
 
-        assert (spec.band_heads, spec.head_bytes, spec.runs) == (64, 256, runs)
-
-    @pytest.mark.parametrize("tp_size", [1, 4])
-    def test_a_draft_s_head_is_its_drafts_of_one_head(self, tp_size):
-        spec = self._register(tp_size, (16, 1, 4, 128), head_axis=0)
-
-        assert (spec.band_heads, spec.head_bytes, spec.runs) == (64, 4 * 128 * 2, 1)
+        assert (ring.band_heads, ring.head_bytes, ring.runs) == (64, 256, runs)
+        assert (state.band_heads, state.head_bytes, state.runs) == (64, 128**2 * 2, 1)
+        assert w._block_state_layers == {self.STATE, self.RING}

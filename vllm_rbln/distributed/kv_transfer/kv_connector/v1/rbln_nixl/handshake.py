@@ -542,13 +542,12 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         return kda_rank_groups(self.vllm_config, tp_size)
 
     def _kda_entry(self, logical: int) -> tuple[str, str, int] | None:
-        """(layer prefix, role, group) of a logical region that is a KDA layer's
-        state or a cache one owns; None for any other region."""
+        """(layer prefix, role, group) of a logical region that is one of a KDA
+        layer's block states; None for any other region."""
         if not self._block_state_layers:
             return None
         name = self.region_names[logical * self._kv_areas]
-        aux = self._block_aux_specs.get(name)
-        if (name if aux is None else aux.owner) not in self._block_state_layers:
+        if name not in self._block_state_layers:
             return None
         return kda_cache_role(name, self._kda_groups(self.topo.tp_size))
 
@@ -757,7 +756,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             or nixl_agent_meta.block_size != self.block_size
         ):
             raise RuntimeError(
-                "RBLN NIXL block state and auxiliary caches require equal "
+                "RBLN NIXL block states require equal "
                 "P/D block sizes, and equal tensor parallel sizes unless every "
                 "one of them is banded by head or the same on every rank."
             )
@@ -812,23 +811,19 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
 
     def _block_payloads_band(self) -> bool:
         """Whether this engine has block payloads and every one pairs across TP
-        degrees: a block state and what it owns banded by head, anything else
-        the same on every rank."""
+        degrees: a block state banded by head, anything else the same on every
+        rank."""
         if all(spec is None for spec in self._logical_region_block_spec):
             return False
-        owned_by_state = {
-            name
-            for name, aux in self._block_aux_specs.items()
-            if aux.owner in self._block_state_layers
-        }
-        banded = self._block_state_layers | owned_by_state
         payloads = [
             (name, spec)
             for logical, name in enumerate(self.region_names[:: self._kv_areas])
             if (spec := self._block_spec(logical)) is not None
         ]
         return bool(payloads) and all(
-            spec.band_heads for name, spec in payloads if name in banded
+            spec.band_heads
+            for name, spec in payloads
+            if name in self._block_state_layers
         )
 
     def _check_mla_constraints(

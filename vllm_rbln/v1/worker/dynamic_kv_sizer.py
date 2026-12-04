@@ -28,10 +28,10 @@ import torch
 import torch.rbln  # noqa: F401  # a hard dependency; see pyproject.
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block,
-    get_kv_cache_groups,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -236,7 +236,7 @@ class DynamicKvSizer:
         estimate = estimate_available_memory(**estimate_kwargs)
         if self.mode is not DynamicKvMode.ACTIVE:
             return estimate
-        groups = get_kv_cache_groups(
+        groups = kv_cache_utils.get_kv_cache_groups(
             self.vllm_config, dict(self.model_runner.get_kv_cache_spec())
         )
         # Mirrors vllm's capacity check, which holds back the null block.
@@ -675,8 +675,7 @@ class DynamicKvSizer:
         forward_context = mr.compilation_config.static_forward_context
         unbound = 0
         for layer_name in dict.fromkeys(
-            [name for t in old_cfg.kv_cache_tensors for name in t.layers]
-            + list(mr.aux_kv_cache_specs)
+            name for t in old_cfg.kv_cache_tensors for name in t.layers
         ):
             layer = forward_context.get(layer_name)
             if layer is None:

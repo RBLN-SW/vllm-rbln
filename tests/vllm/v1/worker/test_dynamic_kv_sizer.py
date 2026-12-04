@@ -759,7 +759,9 @@ class TestOnlyTheShrunkModeReplacesTheEstimate:
         """The floor exists because the shrink makes the estimate a placeholder.
         Every other mode serves this estimate, so raising it resizes the pool."""
         spec = SimpleNamespace()
-        monkeypatch.setattr(dks, "get_kv_cache_groups", lambda cfg, spec: ["g"])
+        monkeypatch.setattr(
+            dks.kv_cache_utils, "get_kv_cache_groups", lambda cfg, spec: ["g"]
+        )
         monkeypatch.setattr(
             dks, "_max_memory_usage_bytes_from_groups", lambda cfg, groups: 8000
         )
@@ -1147,16 +1149,12 @@ class TestReleaseKvCacheTensors:
         # The rebind reassigns these together from one ordered name list, so a
         # piece left behind describes a cache that no longer exists.
         layer = SimpleNamespace(kv_cache=torch.zeros(1))
-        aux = SimpleNamespace(kv_cache=torch.zeros(1))
         model_runner = SimpleNamespace(
             kv_caches=[torch.zeros(1)],
             kv_cache_bases=[torch.zeros(1)],
             kv_cache_names=["l0"],
             kv_cache_block_axes={"l0": 1},
-            compilation_config=SimpleNamespace(
-                static_forward_context={"l0": layer, "aux": aux}
-            ),
-            aux_kv_cache_specs={"aux": object()},
+            compilation_config=SimpleNamespace(static_forward_context={"l0": layer}),
             kv_cache_allocations={kv_cache_tensor_key(layer.kv_cache): "l0"},
         )
         sizer = SimpleNamespace(
@@ -1179,4 +1177,3 @@ class TestReleaseKvCacheTensors:
         assert model_runner.kv_cache_allocations == {}
         assert sizer.program_inputs == {}
         assert layer.kv_cache is None
-        assert aux.kv_cache is None
