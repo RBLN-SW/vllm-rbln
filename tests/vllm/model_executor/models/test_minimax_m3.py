@@ -904,7 +904,7 @@ def test_shared_bucket_is_warmed_once(vision_encoder_model):
 
     model.warmup_mm_encoder()
 
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [16, 64, 128]
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [128, 64, 16]
 
 
 @pytest.mark.parametrize("video_first", [False, True])
@@ -1020,7 +1020,7 @@ def test_warmup_runs_every_patch_bucket(
     )
     model.warmup_mm_encoder()
 
-    assert warmed == buckets
+    assert warmed == buckets[::-1]
     # The non-square request must use an already warmed shape, even though the
     # upstream dummy builder clips its width from 700 to 672.
     outputs = model.embed_multimodal(

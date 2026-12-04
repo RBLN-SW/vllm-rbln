@@ -269,7 +269,7 @@ class RBLNSampler(VLLMSampler):
             )
         if not supports_vocab(logits.shape[-1]):
             return
-        for k in state.k_buckets(logits.shape):
+        for k in reversed(state.k_buckets(logits.shape)):
             plan = state.identity_plan(logits.shape, logits.device, k)
             self.sample(logits.clone(), sampling_metadata, penalty=plan)
             if not sampling_metadata.all_greedy:
