@@ -71,10 +71,9 @@ class RBLNModelOptNvFp4LinearMethod(LinearMethodBase):
         loader = extra_weight_attrs.get("weight_loader")
         KNvfp4Static().create_weights(layer, WEIGHT, ctx, shapes, loader)
         layer.weight_scale_2.data.fill_(float("nan"))
-        if self.quant_config.quant_method == "NVFP4":
-            # The W4A4 export includes input_scale. Load it for checkpoint
-            # compatibility; group_quant_linear takes the original activation.
-            KNvfp4Dynamic().create_weights(layer, ACT, ctx, shapes, loader)
+        # A W4A4 export, or a legacy W4A16 one, includes input_scale. Load it for
+        # checkpoint compatibility; group_quant_linear takes the original activation.
+        KNvfp4Dynamic().create_weights(layer, ACT, ctx, shapes, loader)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if (
