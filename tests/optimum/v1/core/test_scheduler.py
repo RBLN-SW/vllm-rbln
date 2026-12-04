@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -77,6 +78,22 @@ def test_blocked_request_requeued_until_grammar_ready(policy, abort):
         assert output.cache_slot_id_dict == {blocked.request_id: 1}
         assert scheduler.get_request_counts() == (2, 0)
     assert not scheduler.deferred_waiting
+
+
+def test_a_shared_image_is_freed_with_the_last_request_using_it():
+    scheduler = create_scheduler()
+    first, second = create_requests(num_requests=2)
+    first.mm_features = [SimpleNamespace(identifier="img")] * 2
+    second.mm_features = [SimpleNamespace(identifier="img")]
+    for request in (first, second):
+        scheduler.add_request(request)
+
+    # The second request may still need img; an EC consumer cannot re-encode it.
+    scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler._pending_free_mm_hashes == []
+
+    scheduler.finish_requests(second.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler._pending_free_mm_hashes == ["img"]
 
 
 def test_get_num_unfinished_requests():

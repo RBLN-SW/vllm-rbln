@@ -137,7 +137,9 @@ def _decode_pushes(producer):
 def _acks(consumer):
     decoder = msgspec.msgpack.Decoder(ECNixlAck)
     sink = consumer._ack_push_sockets[("encoder-host", 1)]
-    return [(a.mm_hash, a.status) for a in map(decoder.decode, sink.messages)]
+    return [
+        (a.mm_hash, a.generation, a.status) for a in map(decoder.decode, sink.messages)
+    ]
 
 
 def _pull(consumer, meta, encoder_cache):
@@ -256,13 +258,23 @@ def test_consumer_pulls_each_push_once_and_acks_every_pull():
     producer, consumer = _producer(agent), _consumer(agent)
     embeds = torch.ones(2, 2)
 
+    sink = consumer._ack_push_sockets[("encoder-host", 1)]
     for _ in range(2):
         producer.save_caches({"img": embeds}, "img")
         _pull(consumer, _decode_pushes(producer)[-1], {})
         # The next request for img must wait for its own push.
         assert "img" not in consumer._tensor_registry
+        # The ACK reaches the producer and frees exactly that registration.
+        decoder = msgspec.msgpack.Decoder(ECNixlAck)
+        producer._incoming_acks.put(decoder.decode(sink.messages[-1]))
+        producer._drain_acks()
+        assert "img" not in producer._registrations
 
-    assert _acks(consumer) == [("img", "ok"), ("img", "ok")]
+    first, second = _decode_pushes(producer)
+    assert _acks(consumer) == [
+        ("img", first.generation, "ok"),
+        ("img", second.generation, "ok"),
+    ]
 
 
 def test_consumer_acks_a_push_replaced_before_it_was_pulled():
@@ -277,7 +289,7 @@ def test_consumer_acks_a_push_replaced_before_it_was_pulled():
     consumer._incoming_metadata.put((second, time.monotonic()))
     consumer._process_pending_metadata()
 
-    assert _acks(consumer) == [("img", "fail")]
+    assert _acks(consumer) == [("img", first.generation, "fail")]
     assert consumer._tensor_registry["img"][0] == second
 
 
@@ -292,4 +304,4 @@ def test_consumer_drops_a_push_past_half_the_producer_ttl():
 
     assert consumer._process_pending_metadata() == set()
     assert "img" not in consumer._tensor_registry
-    assert _acks(consumer) == [("img", "fail")]
+    assert _acks(consumer) == [("img", meta.generation, "fail")]
