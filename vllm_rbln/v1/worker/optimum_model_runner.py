@@ -76,6 +76,9 @@ from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 from vllm_rbln import envs
 from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
+    resolve_nixl_read_grants,
+)
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.model_loader.rbln_model_loader import get_optimum_model
 from vllm_rbln.model_executor.models.optimum import ModelInputForRBLN
@@ -279,11 +282,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         # EC role flags — ec_transfer_config is static, so cache once.
         ec_cfg = getattr(self.vllm_config, "ec_transfer_config", None)
         self.is_ec_producer: bool = ec_cfg is not None and ec_cfg.is_ec_producer
-        self._ec_read_grants = (
-            ec_cfg is not None
-            and ec_cfg.ec_connector == "RblnECNixlConnector"
-            and ec_cfg.get_from_extra_config("read_grants", False)
-        )
+        self._ec_read_grants = resolve_nixl_read_grants(ec_cfg)
         self._ec_consumer_only = (
             ec_cfg is not None and ec_cfg.is_ec_consumer and not ec_cfg.is_ec_producer
         )

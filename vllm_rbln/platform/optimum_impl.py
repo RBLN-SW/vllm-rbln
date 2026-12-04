@@ -45,6 +45,9 @@ def validate_request(
 
 def check_and_update(vllm_config: "VllmConfig") -> None:
     from vllm_rbln.config import build_optimum_rbln_config
+    from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
+        resolve_nixl_read_grants,
+    )
     from vllm_rbln.utils.optimum.configuration import sync_vllm_and_optimum
     from vllm_rbln.utils.optimum.predicates import (
         forces_fp32_dtype,
@@ -67,9 +70,7 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
         vllm_config.additional_config
     )
 
-    ec_config = vllm_config.ec_transfer_config
-    if ec_config is not None and ec_config.ec_connector == "RblnECNixlConnector":
-        ec_config.ec_connector_extra_config.setdefault("read_grants", True)
+    resolve_nixl_read_grants(vllm_config.ec_transfer_config, enable_by_default=True)
 
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config

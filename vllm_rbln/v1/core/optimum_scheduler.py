@@ -51,6 +51,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
+    resolve_nixl_read_grants,
+)
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
@@ -176,11 +179,7 @@ class RBLNOptimumScheduler(Scheduler):
         )
         self.ec_connector = None
         ec_config = self.vllm_config.ec_transfer_config
-        self._ec_read_grants = (
-            ec_config is not None
-            and ec_config.ec_connector == "RblnECNixlConnector"
-            and ec_config.get_from_extra_config("read_grants", False)
-        )
+        self._ec_read_grants = resolve_nixl_read_grants(ec_config)
         if ec_config is not None:
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER

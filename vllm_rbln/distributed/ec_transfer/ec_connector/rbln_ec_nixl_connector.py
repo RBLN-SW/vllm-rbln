@@ -114,6 +114,9 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 from vllm.distributed.ec_transfer.ec_connector.example_connector import MMMeta
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
+    resolve_nixl_read_grants,
+)
 from vllm_rbln.logger import init_logger
 
 if TYPE_CHECKING:
@@ -352,7 +355,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             "RblnECNixlConnector requires `ec_transfer_config` to be set."
         )
 
-        self._read_grants = ec_cfg.get_from_extra_config("read_grants", False)
+        self._read_grants = resolve_nixl_read_grants(ec_cfg)
         self._read_errors: tuple[type[Exception], ...] = ()
         if self._read_grants:
             bindings = import_module(NixlAgent.__module__).nixlBind
@@ -1422,8 +1425,7 @@ class RblnECNixlConnector(ECConnectorBase):
         self._impl.clear_connector_metadata()
 
     def shutdown(self) -> None:
-        config = self._vllm_config.ec_transfer_config
-        if config is not None and config.get_from_extra_config("read_grants", False):
+        if resolve_nixl_read_grants(self._vllm_config.ec_transfer_config):
             self._impl.shutdown()
 
 
