@@ -735,7 +735,10 @@ class TestGatedDeltaNetOnTheAttentionPool:
     ATTN = "model.layers.1.self_attn.attn"
 
     @pytest.fixture
-    def runner(self, make_model_runner, tmp_path):
+    def runner(self, make_model_runner, tmp_path, monkeypatch):
+        # This mix keeps the blocks-first attention layout; the head-inner
+        # view is on by default.
+        monkeypatch.setenv("RBLN_TMP_KV_HEAD_INNER", "0")
         # The attention layer is created first; the decoder runs it second.
         runner, cache_config = _attention_and_gdn(
             make_model_runner, tmp_path, 256, self.ATTN, self.GDN

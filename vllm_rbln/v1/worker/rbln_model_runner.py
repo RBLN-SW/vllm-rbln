@@ -4672,7 +4672,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         """Blocks-first attention layers using the explicit token-major cache view."""
         if (
             self.rbln_config.use_custom_kernel
-            or os.environ.get("RBLN_TMP_KV_HEAD_INNER") != "1"
+            or os.environ.get("RBLN_TMP_KV_HEAD_INNER", "1") != "1"
         ):
             return {}
         shards = 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
