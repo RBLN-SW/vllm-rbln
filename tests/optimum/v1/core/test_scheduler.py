@@ -17,7 +17,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import RequestStatus
+
+from vllm_rbln.v1.core.optimum_scheduler import OptimumECReadFailures
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
 
@@ -111,6 +114,27 @@ def test_a_queued_free_is_dropped_when_a_new_request_uses_the_image():
 
     scheduler.finish_requests(second.request_id, RequestStatus.FINISHED_ABORTED)
     assert scheduler.schedule().free_encoder_mm_hashes == ["img"]
+
+
+def test_optimum_fails_only_the_request_reported_by_the_ec_worker():
+    scheduler = create_scheduler()
+    failed, next_request = create_requests(num_requests=2)
+    for request in (failed, next_request):
+        scheduler.add_request(request)
+
+    first_step = scheduler.schedule()
+    output = create_model_runner_output(first_step)
+    output.sampled_token_ids = [[]]
+    output.ec_connector_output = ECConnectorOutput(
+        ec_connector_worker_meta=OptimumECReadFailures({failed.request_id})
+    )
+    scheduler.update_from_output(first_step, output)
+
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    next_step = scheduler.schedule()
+    assert [request.req_id for request in next_step.scheduled_new_reqs] == [
+        next_request.request_id
+    ]
 
 
 def test_get_num_unfinished_requests():
