@@ -199,7 +199,7 @@ class RBLNMuseGlimmerForConditionalGeneration(
             return
         buffered_encoder = self._mm_encoder
         with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
+            for bucket_size in sorted(self.mm_encoder_patch_buckets, reverse=True):
                 # Every entry valid: the warm-up never masks a key.
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
