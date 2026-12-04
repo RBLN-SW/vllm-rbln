@@ -32,8 +32,21 @@ from vllm_rbln.model_executor.layers.attention import RBLNAttention
 class DFlashQwen3ForCausalLM(qwen3_dflash.DFlashQwen3ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Each sliding layer's window, by attention layer name. As on dev, the
+        # window lives in the draft block's mask: the layer is declared full
+        # attention, so its cache keeps the whole context in one group.
+        self.sliding_layers: dict[str, int] = {}
         for layer in self.model.layers:
-            layer.self_attn.attn.__class__ = RBLNAttention
+            attn = layer.self_attn.attn
+            attn.__class__ = RBLNAttention
+            if attn.sliding_window is not None:
+                if layer.self_attn.causal:
+                    raise NotImplementedError(
+                        "A causal sliding DFlash draft layer is not supported on "
+                        "RBLN: the causal kernel takes no mask to carry its window."
+                    )
+                self.sliding_layers[attn.layer_name] = attn.sliding_window
+                attn.sliding_window = attn.impl.sliding_window = None
 
     def process_weights_after_loading(self) -> None:
         # Upstream fuses the K/V projection weights for its CUDA precompute,

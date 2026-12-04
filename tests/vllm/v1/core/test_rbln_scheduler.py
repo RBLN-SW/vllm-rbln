@@ -398,9 +398,10 @@ class TestUpdateFromOutput:
 
 @pytest.mark.usefixtures("cr13")
 class TestSubBlockIndexAfterSpecDecodeStop:
-    # A request whose last decode step lands num_computed_tokens on a block
-    # boundary frees its last block without the synthetic hash, while the index
-    # still lists the sub-blocks recorded during decode.
+    # A request whose last decode step accepts drafts past its stop. Upstream
+    # trims num_computed_tokens to the tokens the stop keeps, so the step ends
+    # inside block 1 and free gives that block its synthetic hash, as a step
+    # without drafts does.
     _BS = 16
     _SUB = 4
     _PROMPT = list(range(1000, 1024))  # one full block and 8 tokens
@@ -457,22 +458,6 @@ class TestSubBlockIndexAfterSpecDecodeStop:
         sched.add_request(make_request(req_id, tokens, self._BS, max_tokens=1))
         out = self._step(sched, sampled={req_id: [7]})
         return out.scheduled_new_reqs[0].block_ids[0][0]
-
-    def test_reusing_a_hashless_block_removes_its_sub_block_index(self):
-        sched = self._scheduler()
-        req, block1 = self._run_long_request(sched, last_step_spec=[7] * 3)
-        # max_tokens stopped the request after one of the four sampled tokens,
-        # but num_computed_tokens kept all four.
-        assert req.num_computed_tokens == 32 > req.num_tokens - 1
-        manager = sched.kv_cache_manager
-        idx = manager._group_infos[0].sub_block_index
-        assert block1.block_hash is None
-        assert idx.contains(block1.block_id)
-        pool = manager.block_pool
-        reused = pool.get_new_blocks(pool.get_num_free_blocks())
-        assert block1 in reused
-        assert not idx.contains(block1.block_id)
-        pool.free_blocks(reused)
 
     def test_probe_after_the_long_request_matches(self):
         sched = self._scheduler()
@@ -2592,7 +2577,7 @@ class TestMultimodalDraftEncoderLookahead:
         )
         if num_mtp_layers is not None:
             hf_config = config.speculative_config.draft_model_config.hf_config
-            hf_config.num_nextn_predict_layers = num_mtp_layers
+            hf_config.n_predict = num_mtp_layers
         config.cache_config.num_gpu_blocks = 64
         sched = RBLNScheduler(
             vllm_config=config,
@@ -2613,12 +2598,12 @@ class TestMultimodalDraftEncoderLookahead:
         self, monkeypatch, num_mtp_layers, draft_accepts_mm
     ):
         if not draft_accepts_mm:
-            from vllm_rbln.models.glm5_next.modeling import RBLNGlm5NextMTP
+            from vllm_rbln.models.glm5_next.model import Glm5NextMTP
 
             monkeypatch.setattr(
                 rbln_scheduler,
                 "get_model_architecture",
-                lambda config: (RBLNGlm5NextMTP, "Glm5NextMTP"),
+                lambda config: (Glm5NextMTP, "Glm5NextMTP"),
             )
         if draft_accepts_mm:
             with pytest.raises(
@@ -2644,7 +2629,7 @@ class TestMultimodalDraftEncoderLookahead:
         draft_accepts_rbln_mm,
         with_text_prefix,
     ):
-        from vllm_rbln.models.qwen3_5.modeling import RBLNQwen3_5MTP
+        from vllm_rbln.models.qwen3_5.model import Qwen3_5MTP as RBLNQwen3_5MTP
 
         monkeypatch.setattr(
             RBLNQwen3_5MTP, "supports_multimodal_embeddings", draft_accepts_mm
@@ -2677,7 +2662,9 @@ class TestMultimodalDraftEncoderLookahead:
             {"image": [0]} if draft_accepts_mm and draft_accepts_rbln_mm else {}
         )
 
-    def test_encoder_budget_backpressure_keeps_the_lookahead_available(self):
+    def test_encoder_budget_backpressure_leaves_the_lookahead_unencoded(self):
+        # Upstream does not shorten the chunk for the drafter's read-ahead into
+        # an image the budget leaves out; the drafter takes token embeddings.
         sched = self._scheduler(encoder_budget=64, cache_size=128)
         request = make_request(
             "images",
@@ -2688,7 +2675,7 @@ class TestMultimodalDraftEncoderLookahead:
         sched.add_request(request)
 
         out = sched.schedule()
-        assert out.num_scheduled_tokens == {"images": 127}
+        assert out.num_scheduled_tokens == {"images": 128}
         assert out.scheduled_encoder_inputs == {"images": [0]}
         sched.update_from_output(out, make_model_runner_output(out))
         out = sched.schedule()

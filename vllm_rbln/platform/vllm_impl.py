@@ -206,6 +206,11 @@ def _validate(vllm_config: "VllmConfig") -> None:
     if vllm_config.lora_config is not None:
         raise ValueError("LoRA is not supported on RBLN.")
 
+    # Only the KV-sharing models (Gemma3n, Gemma4 E2B/E4B) take the fast
+    # prefill path, and RBLN serves none of them.
+    if vllm_config.cache_config.kv_sharing_fast_prefill:
+        raise ValueError("--kv-sharing-fast-prefill is not supported on RBLN.")
+
     # Upstream would attach its online quantization methods (CUDA/Triton GEMMs)
     # to the layers the config names; RBLN implements none of them, so refuse
     # here instead of failing at compile time.
@@ -239,8 +244,12 @@ def _validate(vllm_config: "VllmConfig") -> None:
     # sampling ops draw with their own.
     if rbln_config.use_custom_sampler and vllm_config.watermark_config is not None:
         raise ValueError(
-            "watermark_config needs the eager sampler on RBLN. Set VLLM_RBLN_SAMPLER=0."
+            "watermark_config needs the eager sampler on RBLN. Pass "
+            "--no-rbln-use-custom-sampler."
         )
+    # The fused graphs are the RBLN sampler's.
+    if rbln_config.use_fused_sampling and not rbln_config.use_custom_sampler:
+        raise ValueError("--rbln-use-fused-sampling needs --rbln-use-custom-sampler.")
 
     uses_gdn = _runs_gated_delta_net(vllm_config)
     if uses_gdn:
@@ -465,8 +474,9 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 f"prefill_chunk_size={chunks} below {max_num_batched_tokens=} "
                 f"is not supported with {', '.join(unsupported)} on RBLN yet."
             )
-    # Resolved here so the scheduler and runner read one value, and compute_hash,
-    # which runs after this, keys "unset" and "set to the budget" alike.
+    # Resolved here so the scheduler and runner read one value, and
+    # compile_factors, which runs after this, keys "unset" and "set to the
+    # budget" alike.
     rbln_config.prefill_chunk_size = chunks
 
     cache_config = vllm_config.cache_config

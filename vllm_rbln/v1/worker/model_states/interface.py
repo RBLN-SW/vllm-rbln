@@ -163,13 +163,16 @@ class ModelState(ABC):
         flat mask of those tokens over the step's requests; `shift` tokens
         ahead for a drafter, whose inputs lead the target's by its lookahead."""
         num_scheduled = input_batch.num_scheduled_tokens
+        # As upstream's drafter: a lookahead image the scheduler left unencoded
+        # takes the token embeddings instead of failing the cache lookup.
         return self.encoder_runner.gather_mm_embeddings(
             input_batch.req_ids,
             int(num_scheduled.sum()),
             num_scheduled,
             np.concatenate(([0], np.cumsum(num_scheduled))),
             input_batch.prefill_len_np,
-            input_batch.num_computed_tokens_np + shift,
+            input_batch.num_computed_tokens_np,
+            draft_lookahead=shift,
         )
 
     def prepare_mm_embeds(

@@ -21,7 +21,7 @@ Config objects and stand-in layers only -- no checkpoint, no device.
 from types import SimpleNamespace
 
 import pytest
-from vllm.model_executor.models.config import Gemma4Config
+from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 
 class _Layers(list):
@@ -48,9 +48,12 @@ def _vllm_config() -> SimpleNamespace:
     )
 
 
-def test_the_backend_is_left_to_the_platform():
+@pytest.mark.parametrize(
+    "arch", ["Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"]
+)
+def test_the_backend_is_left_to_the_platform(arch):
     config = _vllm_config()
-    Gemma4Config.verify_and_update_config(config)
+    MODELS_CONFIG_MAP[arch].verify_and_update_config(config)
     assert config.attention_config.backend is None
 
 

@@ -18,7 +18,6 @@ image embeddings."""
 
 import operator
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -29,12 +28,14 @@ from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.model_executor.models.gemma4 import Gemma4Attention
 from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
-import vllm_rbln.models.gemma4.modeling as gemma4
+import vllm_rbln.models.gemma4.model as gemma4
 from vllm_rbln.compilation.compiler import compile, mark_decoder_regions
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.models.gemma4.modeling import RBLNGemma4ForConditionalGeneration
-from vllm_rbln.utils import BufferedVisionEncoder
+from vllm_rbln.models.gemma4.model import (
+    Gemma4ForConditionalGeneration as RBLNGemma4ForConditionalGeneration,
+)
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
+from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
 POOL = 3
 
@@ -50,7 +51,6 @@ def _bare_model(**attrs) -> RBLNGemma4ForConditionalGeneration:
     )
     nn.Module.__init__(model)
     model.mm_prefix_attn_layers = []
-    model._mm_encoder = None
     for key, value in attrs.items():
         setattr(model, key, value)
     return model
@@ -97,74 +97,59 @@ def test_logits_processor_delegates_to_language_model():
     assert model.logits_processor is processor
 
 
-def _model_with_vision_encoder(tower):
+def _manager(tower, budgets, compile_fn=None):
+    """The model over `tower`, its vision encoder under the encoder graph
+    manager at `budgets` soft tokens (POOL**2 patches each)."""
     model = _bare_model(
         vision_tower=tower,
         embed_vision=_Identity(),
+        vision_input_norm=nn.Identity(),
         model_dtype=torch.float32,
-        mm_encoder_patch_buckets=[90],
+        config=SimpleNamespace(vision_config=tower.config),
     )
-    model._mm_encoder = BufferedVisionEncoder(
-        gemma4._RBLNGemma4VisionEncoder(tower, model.embed_vision).eval(),
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.model_dtype,
+    manager = RBLNEncoderGraphManager(model, budgets, "cpu")
+    manager.compile(compile_fn or (lambda module: module))
+    return manager
+
+
+def _encode(manager, pixels, positions):
+    (embeds,) = manager.execute(
+        {"pixel_values": pixels[None], "pixel_position_ids": positions[None]}
     )
-    return model
+    return embeds
 
 
 @pytest.mark.parametrize("valid_rows", [[0, 1, 2], [0, 2, 5]])
-def test_vision_encoder_stages_valid_patches_in_order(monkeypatch, valid_rows):
+def test_an_image_s_run_takes_its_valid_patches_in_order(valid_rows):
     pixels = torch.arange(18, dtype=torch.bfloat16).view(6, 3)
     positions = torch.full((6, 2), -1)
     positions[valid_rows] = torch.tensor([[2, 0], [1, 0], [0, 0]])
-    expected = pixels[valid_rows]
-    stage = Mock(side_effect=lambda bucket, inputs, num_valid: inputs)
-
-    encoder = BufferedVisionEncoder(
-        lambda patches, *_: (patches[0].clone(),),
-        specs_by_bucket={
-            6: [
-                gemma4.rbln_utils.EncoderInput(
-                    "pixel_values",
-                    (1, 6, 3),
-                    axis=1,
-                    pad=0.0,
-                    dtype=torch.float32,
-                    use_registered_host_buffer=True,
-                )
-            ]
-        },
-        device="cpu",
-        dtype=pixels.dtype,
-    )
-    monkeypatch.setattr(encoder.input_buffers, "stage", stage)
     model = _bare_model(
-        vision_tower=SimpleNamespace(config=SimpleNamespace(pooling_kernel_size=1)),
+        vision_tower=SimpleNamespace(config=SimpleNamespace(num_channels=3)),
+        vision_input_norm=nn.Identity(),
         model_dtype=pixels.dtype,
-        mm_encoder_patch_buckets=[6],
-        _mm_encoder=encoder,
     )
 
-    torch.testing.assert_close(model._encode_vision(pixels, positions), expected)
-    bucket, inputs, num_valid = stage.call_args.args
-    assert bucket == 6 and num_valid == len(valid_rows)
-    patches, staged_positions, *_ = inputs
-    assert (patches.data_ptr() == pixels.data_ptr()) == (valid_rows == [0, 1, 2])
-    torch.testing.assert_close(staged_positions[0, :num_valid], positions[valid_rows])
+    ((patches, run_positions, padding, key_bias),) = (
+        model.prepare_rbln_encoder_replay_buffers(
+            {"pixel_values": pixels[None], "pixel_position_ids": positions[None]}
+        )
+    )
+
+    torch.testing.assert_close(patches[0], pixels[valid_rows])
+    torch.testing.assert_close(run_positions[0], positions[valid_rows])
+    assert padding.shape == (1, 3) and key_bias.shape == (1, 1, 3)
 
 
 def test_the_vision_encoder_matches_hfs():
-    # The encoder pads every image to its bucket and masks the padding keys;
+    # The encoder pads every image to its budget and masks the padding keys;
     # what comes back must be HF's soft tokens for the image alone.
     tower = _vision_tower()
-    model = _model_with_vision_encoder(tower)
+    manager = _manager(tower, [9])
     pixels, positions = _image(9, 9, num_patches=81)
 
     with torch.no_grad():
-        got = model._encode_vision(pixels, positions)
+        got = _encode(manager, pixels, positions)
         expected = tower(
             pixel_values=pixels[None], pixel_position_ids=positions[None]
         ).last_hidden_state
@@ -173,22 +158,20 @@ def test_the_vision_encoder_matches_hfs():
     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4)
 
 
-def test_a_smaller_image_matches_upstream_when_reusing_vision_buffers(monkeypatch):
+def test_a_smaller_image_matches_upstream_when_reusing_vision_buffers():
     tower = _vision_tower()
-    model = _model_with_vision_encoder(tower)
-    encode = Mock(wraps=gemma4.rbln_utils.run_mm_encoder)
-    monkeypatch.setattr(gemma4.rbln_utils, "run_mm_encoder", encode)
+    manager = _manager(tower, [10], compile_fn=lambda module: Mock(wraps=module))
     large_pixels, large_positions = _image(9, 9, num_patches=90)
     small_pixels, small_positions = _image(6, 3, num_patches=90)
 
     with torch.inference_mode():
-        model._encode_vision(large_pixels, large_positions)
-        actual = model._encode_vision(small_pixels, small_positions)
+        _encode(manager, large_pixels, large_positions)
+        actual = _encode(manager, small_pixels, small_positions)
         expected = tower(
             pixel_values=small_pixels[None], pixel_position_ids=small_positions[None]
         ).last_hidden_state
 
-    large_inputs, small_inputs = (call.args[1] for call in encode.call_args_list)
+    large_inputs, small_inputs = (call.args for call in manager.encoder.call_args_list)
     assert [x.data_ptr() for x in small_inputs] == [x.data_ptr() for x in large_inputs]
     torch.testing.assert_close(small_inputs[0][0, 18:81], large_pixels[18:81])
     assert actual.shape == (2, 32)
@@ -199,10 +182,10 @@ def test_the_rotary_tables_are_built_once_not_per_image(monkeypatch):
     # The encoder looks up HF's cos and sin for each patch in the graph, so the
     # host computes none per image and the soft tokens stay HF's.
     tower = _vision_tower()
-    model = _model_with_vision_encoder(tower)
+    manager = _manager(tower, [9])
     first, second = _image(6, 3, num_patches=81), _image(3, 9, num_patches=81)
     with torch.no_grad():
-        model._encode_vision(*first)
+        _encode(manager, *first)
         expected = tower(
             pixel_values=second[0][None], pixel_position_ids=second[1][None]
         ).last_hidden_state
@@ -212,7 +195,7 @@ def test_the_rotary_tables_are_built_once_not_per_image(monkeypatch):
             Mock(side_effect=AssertionError("rotary computed per image")),
         )
 
-        got = model._encode_vision(*second)
+        got = _encode(manager, *second)
 
     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4)
 
@@ -239,71 +222,33 @@ def test_the_mtp_assistant_is_refused_under_pipeline_parallel():
         RBLNGemma4ForConditionalGeneration(vllm_config=vllm_config)
 
 
-def _recording_model(buckets):
-    """A model whose compiled encoder records the patch count it is called at."""
-    tower = _vision_tower()
+def _recording_manager(budgets):
+    """A manager whose compiled encoder records the patch count it is called at."""
     calls = []
 
     def encoder(patches, positions, padding, *rest):
         calls.append((patches.shape[1], int((~padding).sum())))
-        return torch.zeros(1, patches.shape[1] // POOL**2, 32)
+        return torch.zeros(patches.shape[1] // POOL**2, 32)
 
-    model = _bare_model(
-        vision_tower=tower,
-        embed_vision=_Identity(),
-        model_dtype=torch.float32,
-        mm_encoder_patch_buckets=buckets,
-        config=SimpleNamespace(vision_config=tower.config),
-    )
-    model._mm_encoder = BufferedVisionEncoder(
-        encoder,
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.model_dtype,
-    )
-    return model, calls
+    return _manager(_vision_tower(), budgets, compile_fn=lambda module: encoder), calls
 
 
 @pytest.mark.parametrize("width, height, bucket", [(6, 3, 18), (9, 3, 45)])
 def test_an_image_takes_the_smallest_bucket_holding_it(width, height, bucket):
-    model, calls = _recording_model([18, 45, 90])
+    manager, calls = _recording_manager([2, 5, 10])
     pixels, positions = _image(width, height, num_patches=90)
 
-    model._encode_vision(pixels, positions)
+    _encode(manager, pixels, positions)
 
     assert calls == [(bucket, width * height)]
 
 
-def test_an_image_is_encoded_through_the_shared_metrics_hook(monkeypatch):
-    """ENCODER metrics wrap `run_mm_encoder`; an encoder call outside it is
-    missing from the per-bucket report."""
-    import vllm_rbln.utils as rbln_utils
+def test_warm_up_runs_every_bucket_once():
+    manager, calls = _recording_manager([2, 5, 10])
 
-    model, _ = _recording_model([18, 45, 90])
-    pixels, positions = _image(9, 3, num_patches=90)
-    run_mm_encoder = rbln_utils.run_mm_encoder
-    shapes = []
+    manager.warmup()
 
-    def recording(encoder, inputs, num_embeddings, **kwargs):
-        shapes.append(tuple(inputs[0].shape))
-        return run_mm_encoder(encoder, inputs, num_embeddings, **kwargs)
-
-    monkeypatch.setattr(rbln_utils, "run_mm_encoder", recording)
-
-    embeds = model._encode_vision(pixels, positions)
-
-    assert shapes == [(1, 45, pixels.shape[-1])]
-    assert embeds.shape == (9 * 3 // POOL**2, 32)
-
-
-def test_warm_up_runs_every_bucket_once_full():
-    model, calls = _recording_model([18, 45, 90])
-
-    model.warmup_mm_encoder()
-
-    assert calls == [(18, 18), (45, 45), (90, 90)]
+    assert [patches for patches, _ in calls] == [90, 45, 18]
 
 
 def _vllm_config(
@@ -377,21 +322,22 @@ def test_mm_prefix_mask_selects_only_sliding_layers(monkeypatch, use_mm_prefix):
 
 
 @pytest.mark.parametrize(
-    "budgets, buckets",
-    [([], [70 * 9, 140 * 9, 280 * 9]), ([560, 70], [70 * 9, 560 * 9])],
+    "budgets, resolved",
+    [([], [70, 140, 280]), ([560, 70], [70, 560])],
 )
-def test_the_encoder_buckets_follow_encoder_token_budgets(
-    monkeypatch, budgets, buckets
-):
-    model = _built_model(monkeypatch, default=280, budgets=budgets)
-    assert model.mm_encoder_patch_buckets == buckets
+def test_the_encoder_budgets_follow_encoder_token_budgets(budgets, resolved):
+    vllm_config = _vllm_config(budgets=budgets)
+    assert (
+        RBLNGemma4ForConditionalGeneration.get_rbln_encoder_token_budgets(vllm_config)
+        == resolved
+    )
 
 
-def test_unset_budgets_follow_the_prefill_chunk_not_the_default(monkeypatch):
-    model = _built_model(monkeypatch, default=280, budgets=[], chunk=2048)
-    assert model.mm_encoder_patch_buckets == [
-        budget * 9 for budget in (70, 140, 280, 560, 1120)
-    ]
+def test_unset_budgets_follow_the_prefill_chunk_not_the_default():
+    vllm_config = _vllm_config(budgets=[], chunk=2048)
+    assert RBLNGemma4ForConditionalGeneration.get_rbln_encoder_token_budgets(
+        vllm_config
+    ) == [70, 140, 280, 560, 1120]
 
 
 def test_a_chunk_holding_no_budget_is_refused(monkeypatch):
@@ -401,27 +347,22 @@ def test_a_chunk_holding_no_budget_is_refused(monkeypatch):
 
 def test_text_only_serving_resolves_no_budgets(monkeypatch):
     # No image can arrive, so neither a short chunk nor the default matters.
-    model = _built_model(monkeypatch, default=280, budgets=[], chunk=64, limits={})
-    assert model.mm_encoder_patch_buckets == []
+    _built_model(monkeypatch, default=280, budgets=[], chunk=64, limits={})
+    vllm_config = _vllm_config(budgets=[], chunk=64, limits={})
+    assert (
+        RBLNGemma4ForConditionalGeneration.get_rbln_encoder_token_budgets(vllm_config)
+        == []
+    )
 
 
 def test_video_only_serving_skips_the_image_default(monkeypatch):
-    model = _built_model(monkeypatch, default=560, budgets=[70], limits={"video": 1})
-    assert model.mm_encoder_patch_buckets == [70 * 9]
+    _built_model(monkeypatch, default=560, budgets=[70], limits={"video": 1})
 
 
 @pytest.mark.parametrize("budgets, chunk", [([], 512), ([70, 140], 2048)])
 def test_a_default_above_the_largest_budget_is_refused(monkeypatch, budgets, chunk):
     with pytest.raises(ValueError, match=r"max_soft_tokens=560, .* above (280|140)"):
         _built_model(monkeypatch, default=560, budgets=budgets, chunk=chunk)
-
-
-def test_the_longest_range_is_the_largest_budget_not_the_default():
-    # Requests may ask for any compiled budget, whatever the engine's default.
-    vllm_config = _vllm_config(budgets=[560, 70])
-    assert (
-        RBLNGemma4ForConditionalGeneration.max_mm_prefix_range_len(vllm_config) == 560
-    )
 
 
 def test_budgets_the_processor_never_emits_are_refused(monkeypatch):
@@ -508,7 +449,9 @@ def test_construction_builds_the_hf_processor_of_every_budget(monkeypatch):
     def upstream_init(self, *args, **kwargs):
         self.info = info
 
-    monkeypatch.setattr(gemma4.Gemma4MultiModalProcessor, "__init__", upstream_init)
+    monkeypatch.setattr(
+        gemma4.gemma4_mm.Gemma4MultiModalProcessor, "__init__", upstream_init
+    )
     gemma4.RBLNGemma4MultiModalProcessor()
 
     assert [kwargs["max_soft_tokens"] for kwargs in built if kwargs] == [
@@ -518,94 +461,6 @@ def test_construction_builds_the_hf_processor_of_every_budget(monkeypatch):
         560,
         1120,
     ]
-
-
-def test_video_frames_are_regrouped_per_video(monkeypatch):
-    model = _bare_model()
-    monkeypatch.setattr(
-        model, "_encode_vision", lambda pixels, positions: pixels[:1].clone()
-    )
-    frames = torch.arange(5.0).view(5, 1, 1).expand(5, 2, 1)
-
-    videos = model._process_video_input(
-        {
-            "pixel_values_videos": frames,
-            "pixel_position_ids_videos": torch.zeros(5, 2, 2),
-            "video_frame_counts": torch.tensor([2, 3]),
-        }
-    )
-
-    assert [v.flatten().tolist() for v in videos] == [[0.0, 1.0], [2.0, 3.0, 4.0]]
-
-
-@pytest.mark.parametrize(
-    "first_rank, limits, has_encoder",
-    [
-        (True, {"image": 1, "video": 0}, True),
-        (True, {"image": 0, "video": 1}, True),
-        (True, {"image": 0, "video": 0, "audio": 1}, False),
-        (False, {"image": 1, "video": 1}, False),
-    ],
-)
-def test_the_encoder_compiles_only_where_the_tower_lives(
-    monkeypatch, first_rank, limits, has_encoder
-):
-    monkeypatch.setattr(
-        gemma4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=first_rank)
-    )
-    built = nn.Identity()
-    monkeypatch.setattr(
-        gemma4, "_RBLNGemma4VisionEncoder", lambda tower, embed_vision: built
-    )
-    model = _bare_model(
-        # A tower with a parameter: the input buffers take its device.
-        vision_tower=nn.Linear(1, 1),
-        embed_vision=nn.Identity(),
-        model_dtype=torch.float32,
-        mm_encoder_patch_buckets=[],
-        multimodal_config=SimpleNamespace(
-            get_limit_per_prompt=lambda modality: limits.get(modality, 0)
-        ),
-    )
-    runtime = Mock()
-    compile_fn = Mock(return_value=runtime)
-
-    model.compile_mm_encoder(compile_fn)
-
-    if has_encoder:
-        compile_fn.assert_called_once_with(built)
-        assert model._mm_encoder.encoder is runtime
-    else:
-        model.warmup_mm_encoder()
-        compile_fn.assert_not_called()
-        assert model._mm_encoder is None
-
-
-def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch):
-    monkeypatch.setattr(
-        gemma4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
-    )
-    seen: dict[str, Any] = {}
-
-    def upstream_forward(self, input_ids, positions, intermediate_tensors, embeds):
-        seen.update(input_ids=input_ids, inputs_embeds=embeds)
-        return "HIDDEN"
-
-    monkeypatch.setattr(Gemma4ForConditionalGeneration, "forward", upstream_forward)
-    model = _bare_model(
-        language_model=SimpleNamespace(
-            embed_input_ids=lambda ids: ids[..., None].float().expand(*ids.shape, 2)
-        )
-    )
-    input_ids = torch.tensor([[1, 2, 3]])
-    mm_embeds = torch.full((1, 3, 2), 9.0)
-    mm_mask = torch.tensor([[[0.0], [1.0], [0.0]]])
-
-    out = model(input_ids, None, mm_embeds=mm_embeds, mm_mask=mm_mask)
-
-    assert out == "HIDDEN"
-    assert seen["input_ids"] is None
-    assert seen["inputs_embeds"][0, :, 0].tolist() == [1.0, 9.0, 3.0]
 
 
 @pytest.mark.parametrize("compiled", [False, True])

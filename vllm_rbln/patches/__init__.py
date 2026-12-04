@@ -32,6 +32,7 @@ from . import (
     axk3,
     distributed_utils,
     dynamic_kv,
+    engine_core,
     gemma4,
     glm5_next,
     gpt_oss_mxfp4_config,

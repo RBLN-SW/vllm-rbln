@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from vllm.config import CompilationConfig, set_current_vllm_config
+from vllm.config import AttentionConfig, CompilationConfig, set_current_vllm_config
 from vllm.model_executor.models import deepseek_mtp as upstream_mtp
 from vllm.model_executor.models import deepseek_v2 as upstream
 
@@ -44,10 +44,13 @@ from vllm_rbln.v1.attention.backends.mla.indexer import (
 PREFIX = "model.layers.0.self_attn.indexer.k_cache"
 
 
-def _vllm_config(cache_dtype: str, model_dtype=torch.bfloat16, use_mla=True):
+def _vllm_config(
+    cache_dtype: str, model_dtype=torch.bfloat16, use_mla=True, indexer_kv_dtype="auto"
+):
     return SimpleNamespace(
         model_config=SimpleNamespace(use_mla=use_mla, dtype=model_dtype),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        attention_config=AttentionConfig(indexer_kv_dtype=indexer_kv_dtype),
         compilation_config=CompilationConfig(),
     )
 
@@ -133,6 +136,29 @@ def test_a_bf16_indexer_has_no_scale_cache(monkeypatch):
     assert (k_cache.head_dim, k_cache.dtype) == (128, torch.bfloat16)
     assert k_cache.scale_cache is None
     assert list(vllm_config.compilation_config.static_forward_context) == [PREFIX]
+
+
+def test_indexer_kv_dtype_fp8_under_a_bf16_kv_cache(monkeypatch):
+    # The MLA latent cache stays bf16; only the indexer keys go fp8.
+    vllm_config = _vllm_config("auto", indexer_kv_dtype="fp8")
+    k_cache = _build(monkeypatch, vllm_config).model.layers[0].self_attn.indexer.k_cache
+
+    assert k_cache.dtype == torch.float8_e4m3fn
+    assert k_cache.scale_cache.dtype == torch.bfloat16
+
+
+def test_indexer_kv_dtype_bf16_under_an_fp8_kv_cache(monkeypatch):
+    vllm_config = _vllm_config("fp8", indexer_kv_dtype="bf16")
+    k_cache = _build(monkeypatch, vllm_config).model.layers[0].self_attn.indexer.k_cache
+
+    assert k_cache.dtype == torch.bfloat16
+    assert k_cache.scale_cache is None
+
+
+@pytest.mark.parametrize("indexer_kv_dtype", ["mxfp4", "nvfp4"])
+def test_an_indexer_kv_dtype_without_a_kernel_is_refused(monkeypatch, indexer_kv_dtype):
+    with pytest.raises(ValueError, match="not supported on RBLN"):
+        _build(monkeypatch, _vllm_config("auto", indexer_kv_dtype=indexer_kv_dtype))
 
 
 def test_a_model_dtype_without_an_indexer_kernel_is_refused(monkeypatch):

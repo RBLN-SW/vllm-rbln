@@ -19,6 +19,7 @@ the inputs are [num_reqs, query_len] rather than upstream's flat token axis.
 """
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -77,6 +78,15 @@ class InputBatch:
     # The token dimension the DP ranks settled on for the step's fused MoE;
     # None on one rank.
     num_tokens_padded: int | None = None
+
+    @cached_property
+    def num_sampled_np(self) -> np.ndarray:
+        """[num_reqs] the tokens each request samples without drafts: none on
+        a step that ends inside its prefill."""
+        return (
+            self.num_computed_tokens_np + self.num_scheduled_tokens
+            >= self.prefill_len_np
+        ).astype(np.int32)
 
     @classmethod
     def make_dummy(cls, num_reqs: int, num_tokens: int, decode: bool) -> "InputBatch":

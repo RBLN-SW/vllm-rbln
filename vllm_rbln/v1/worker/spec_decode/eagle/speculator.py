@@ -69,6 +69,16 @@ class EagleSpeculator(BaseSpeculator):
     ) -> None:
         spec = vllm_config.speculative_config
         assert spec is not None
+        if spec.draft_sample_method != "greedy":
+            raise NotImplementedError(
+                f"draft_sample_method={spec.draft_sample_method!r} is not "
+                "implemented yet."
+            )
+        if spec.index_share_for_mtp_iteration:
+            raise NotImplementedError(
+                "MTP top-k index sharing (index_share_for_mtp_iteration) is not "
+                "supported on RBLN."
+            )
         self.vllm_config = vllm_config
         self.req_states = req_states
         self.device = device

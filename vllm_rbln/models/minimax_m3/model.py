@@ -12,21 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MiniMax-M3 for the RBLN model runner: its language model, and the
-multimodal class that builds it, on `modeling.py`'s, with the compiled encoder.
+"""MiniMax-M3 for the RBLN model runner: its language model and the
+multimodal class that builds it around a compiled vision encoder.
 
-Upstream's MiniMax-M3 binds FlashInfer, CUDA and Triton kernels at import, so
-this is RBLN's own implementation: the MSA sparse attention and its lightning
-indexer run as RBLN custom ops, and the MoE runs on the RBLN MoE runner.
+Upstream's MiniMax-M3 binds FlashInfer, CUDA and Triton kernels in its layers
+and routes the NVFP4 experts through a per-token activation scale, so the
+language model is RBLN's own: the MSA sparse attention and its lightning
+indexer run as RBLN custom ops, and the MoE runs on the RBLN MoE runner. The
+multimodal class reuses upstream's vision tower and processor.
 """
 
-from collections.abc import Iterable
+import math
+from collections.abc import Iterable, Mapping
 from itertools import islice
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
-from transformers import PretrainedConfig
+from transformers import BatchFeature, PretrainedConfig
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
@@ -34,6 +38,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
+from vllm.inputs import ModalityData
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -60,21 +65,37 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
+    MultiModalEmbeddings,
     SupportsEagle3,
+    SupportsMultiModal,
     SupportsPP,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    WeightsMapper,
+    init_vllm_registered_model,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
 )
+from vllm.models.minimax_m3.common import mm_preprocess
+from vllm.models.minimax_m3.common.vision_tower import MiniMaxVLVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.platforms import current_platform
+from vllm.multimodal.inputs import ImageItem, MultiModalFieldConfig
+from vllm.multimodal.parse import (
+    DictEmbeddingItems,
+    ModalityDataItems,
+    MultiModalDataParser,
+)
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.transformers_utils.processors.minimax_m3 import (
+    MiniMaxM3VLImageProcessor,
+    MiniMaxM3VLVideoProcessor,
+    resolve_max_long_side_pixel,
+)
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype, set_default_torch_dtype
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -84,9 +105,8 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.models.minimax_m3 import modeling
 from vllm_rbln.models.vision import GridThwEncoderItems
-from vllm_rbln.utils import EncoderInput
+from vllm_rbln.utils import EncoderInput, RotaryTable
 from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
 from vllm_rbln.v1.attention.backends.minimax_m3 import (
     MSA_SPARSE_BLOCK_SIZE,
@@ -400,10 +420,10 @@ class RBLNMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.idx_head_dim = config.index_head_dim
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
         self.topk_blocks = config.index_topk_blocks
-        # Same condition as RBLNModelRunner.sort_batch_by_length: the MSA indexer
-        # stops its partition loop at batch 0's last partition, so a batch of
-        # more than one row must arrive longest first.
-        self.is_prompt_sorted = current_platform.is_cr13()
+        # The runner sorts every batch longest first (sort_batch_req_ids), which
+        # the MSA indexer needs: it stops its partition loop at batch 0's last
+        # partition.
+        self.is_prompt_sorted = True
         if config.index_block_size != MSA_SPARSE_BLOCK_SIZE:
             raise NotImplementedError(
                 "the RBLN MSA kernels are fixed to a 128-token sparse block; got "
@@ -906,37 +926,291 @@ class RBLNMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         return loader.load_weights(weights)
 
 
+class _RBLNMiniMaxM3VLProcessingInfo(mm_preprocess.MiniMaxM3VLProcessingInfo):
+    def get_data_parser(self) -> MultiModalDataParser:
+        return _RBLNMiniMaxM3VLDataParser(
+            self.get_image_processor().merge_size,
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
+
+    def get_max_image_tokens(self) -> int:
+        return self._max_frame_tokens(self.get_image_processor(), "image")
+
+    def get_max_video_frame_tokens(self) -> int:
+        return self._max_frame_tokens(self.get_video_processor(), "video")
+
+    def _max_frame_tokens(
+        self,
+        processor: MiniMaxM3VLImageProcessor | MiniMaxM3VLVideoProcessor,
+        modality: str,
+    ) -> int:
+        """The most tokens a frame resizes to under the start-up kwargs, which
+        the compiled encoder is sized to: upstream's bound is the largest a
+        request's `detail` can reach. `compute_aligned_size` caps both sides at
+        the resolved long side, so the largest frame is that square."""
+        merged = self.ctx.get_merged_mm_kwargs({})
+        scoped = merged.get("images_kwargs" if modality == "image" else "videos_kwargs")
+        if isinstance(scoped, Mapping):
+            merged = {**merged, **scoped}
+        long_side = resolve_max_long_side_pixel(
+            merged.get("detail", processor.detail),
+            merged.get("max_long_side_pixel", processor.max_long_side_pixel),
+            modality=modality,
+        )
+        return (long_side // (processor.patch_size * processor.merge_size)) ** 2
+
+
+class _RBLNMiniMaxM3VLMultiModalProcessor(mm_preprocess.MiniMaxM3VLMultiModalProcessor):
+    def _call_hf_processor(
+        self, hf_data: Mapping[str, object], hf_kwargs: Mapping[str, object]
+    ) -> BatchFeature:
+        outputs = super()._call_hf_processor(hf_data, hf_kwargs)
+
+        merge = self.info.get_image_processor().merge_size
+        for modality, max_frame_tokens in (
+            ("image", self.info.get_max_image_tokens),
+            ("video", self.info.get_max_video_frame_tokens),
+        ):
+            if f"{modality}_grid_thw" not in outputs:
+                continue
+            limit = max_frame_tokens() * merge**2
+            for grid in outputs[f"{modality}_grid_thw"].tolist():
+                if grid[1] * grid[2] > limit:
+                    raise ValueError(
+                        f"The {modality} grid {grid} has {grid[1] * grid[2]} patches "
+                        f"a frame, more than the {limit} the RBLN vision encoder is "
+                        "compiled for. Lower the request's resize limits, or raise "
+                        "the startup limits in --mm-processor-kwargs."
+                    )
+        return outputs
+
+
+class _RBLNMiniMaxM3VisionBlock(nn.Module):
+    def __init__(self, layer, num_heads, head_dim) -> None:
+        super().__init__()
+        self.layer = layer
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+
+    @torch.compiler.nested_compile_region
+    def forward(self, hidden, cos, sin, key_bias, rot):
+        n = hidden.shape[0]
+        layer, attn = self.layer, self.layer.self_attn
+        qkv, _ = attn.qkv_proj(layer.layer_norm1(hidden))
+        qkv = qkv.view(n, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+        q = q * cos + torch.matmul(q, rot) * sin
+        k = k * cos + torch.matmul(k, rot) * sin
+        q, k, v = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
+        scores = torch.matmul(q, k.transpose(1, 2)) * self.head_dim**-0.5 + key_bias[0]
+        out = torch.matmul(torch.softmax(scores, dim=-1), v)
+        out, _ = attn.out_proj(out.transpose(0, 1).reshape(n, -1))
+        hidden = hidden + out
+        mlp, _ = layer.fc1(layer.layer_norm2(hidden))
+        mlp, _ = layer.fc2(layer.act(mlp))
+        return hidden + mlp
+
+
+class _RBLNVisionEncoder(nn.Module):
+    def __init__(self, tower: nn.Module, out_dtype: torch.dtype):
+        super().__init__()
+        vm = tower.vision_model
+        attn = vm.encoder.layers[0].self_attn
+        self.tower = tower
+        self.out_dtype = out_dtype
+        self.num_heads = attn.num_heads_per_partition
+        self.head_dim = attn.head_dim
+        self.blocks = nn.ModuleList(
+            _RBLNMiniMaxM3VisionBlock(layer, self.num_heads, self.head_dim)
+            for layer in vm.encoder.layers
+        )
+        w = vm.embeddings.patch_embedding.weight
+        self.patch_weight = w.reshape(w.shape[0], -1)
+        half = (vm.t_dim + vm.h_dim + vm.w_dim) // 2
+        rot = torch.zeros(self.head_dim, self.head_dim)
+        for j in range(half):
+            rot[j + half, j] = -1.0
+            rot[j, j + half] = 1.0
+        self.rot = rot.to(device=w.device, dtype=w.dtype)
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        key_bias: torch.Tensor,
+    ) -> torch.Tensor:
+        vm = self.tower.vision_model
+        hidden = vm.pre_layrnorm(F.linear(pixel_values, self.patch_weight))
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+        for block in self.blocks:
+            hidden = block(hidden, cos, sin, key_bias, self.rot)
+        hidden = self.tower.multi_modal_projector(hidden)
+        return self.tower.patch_merge_mlp(hidden).to(self.out_dtype)
+
+
+class _RBLNMiniMaxM3VLDataParser(MultiModalDataParser):
+    # NOTE(RBLN): upstream declares none for MiniMax-M3, so an EC producer
+    # publishes no grid and an image cannot reach a consumer as a metadata-only
+    # reference. Declared as Qwen2-VL does for image transfers.
+    embedding_fields = {
+        "image": {"image_embeds": "values", "image_grid_thw": "metadata"},
+    }
+
+    def __init__(self, merge_size: int, *args, **kwargs) -> None:
+        self._merge_size = merge_size
+        super().__init__(*args, **kwargs)
+
+    def _parse_image_data(
+        self,
+        data: dict[str, torch.Tensor] | ModalityData[ImageItem],
+    ) -> ModalityDataItems[Any, Any] | None:
+        if not isinstance(data, dict):
+            return super()._parse_image_data(data)
+
+        def fields_config(
+            hf_inputs: Mapping[str, torch.Tensor],
+        ) -> Mapping[str, MultiModalFieldConfig]:
+            grid_thw = hf_inputs["image_grid_thw"]
+            return {
+                "image_embeds": MultiModalFieldConfig.flat_from_sizes(
+                    "image", grid_thw.prod(-1) // self._merge_size**2
+                ),
+                "image_grid_thw": MultiModalFieldConfig.batched(
+                    "image", keep_on_cpu=True
+                ),
+            }
+
+        required, optional = self.embedding_field_sets("image")
+        return DictEmbeddingItems(
+            data,
+            modality="image",
+            required_fields=required,
+            optional_fields=optional,
+            fields_factory=fields_config,
+        )
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    _RBLNMiniMaxM3VLMultiModalProcessor,
+    info=_RBLNMiniMaxM3VLProcessingInfo,
+    dummy_inputs=mm_preprocess.MiniMaxM3VLDummyInputsBuilder,
+)
 class MiniMaxM3SparseForConditionalGeneration(
-    modeling.RBLNMiniMaxM3SparseForConditionalGeneration,
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEagle3,
     GridThwEncoderItems,
     SupportsRBLNEncoderGraph,
 ):
+    """Upstream's vision tower and processor around the RBLN language model,
+    with the tower compiled for the encoder graph manager: one image, or one
+    video segment of at most `vision_segment_max_frames` temporal patches, a
+    run."""
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "multi_modal_projector.": "vision_tower.multi_modal_projector.",
+            "patch_merge_mlp.": "vision_tower.patch_merge_mlp.",
+        },
+        orig_to_new_substr={
+            ".mlp.fc1.": ".fc1.",
+            ".mlp.fc2.": ".fc2.",
+        },
+    )
+
     vision_tower_attr = "vision_tower"
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        tower = self.vision_tower
-        if tower is None:
-            return
-        self._rotary_tables = modeling._rotary_tables(tower)
-        # The RBLN class derives its buckets apart, until the two merge.
-        assert self.mm_encoder_patch_buckets == [
-            budget * tower.spatial_merge_size**2
-            for budget in self.get_rbln_encoder_token_budgets(vllm_config)
-        ]
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        # The chat parser asks with "image_embeds" for an image sent as embeddings,
+        # as the EPD proxy sends one to an EC consumer. Qwen2-VL matches it the
+        # same way.
+        if modality.startswith("image"):
+            return mm_preprocess.MiniMaxM3VLProcessingInfo.IMAGE_TOKEN
+        if modality == "video":
+            return mm_preprocess.MiniMaxM3VLProcessingInfo.VIDEO_TOKEN
+        raise ValueError(f"Unsupported modality: {modality!r}")
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        self.config = config
+        self.quant_config = vllm_config.quant_config
+        self.vision_tower = None
+        self.mm_embeds_dtype = vllm_config.model_config.dtype
+        mm_config = vllm_config.model_config.multimodal_config
+        if (
+            mm_config.get_limit_per_prompt("video") > 0
+            and getattr(config.vision_config, "vision_segment_max_frames", None) is None
+        ):
+            raise ValueError(
+                "RBLN MiniMax-M3 video encoding does not support "
+                "vision_segment_max_frames=None. Disable video with "
+                "--limit-mm-per-prompt '{\"video\": 0}' to serve images or text."
+            )
+        if get_pp_group().is_first_rank and self.get_rbln_encoder_token_budgets(
+            vllm_config
+        ):
+            with set_default_torch_dtype(torch.float32):
+                self.vision_tower = MiniMaxVLVisionModel(
+                    config=config.vision_config,
+                    text_hidden_size=config.text_config.hidden_size,
+                    projector_hidden_size=getattr(
+                        config, "projector_hidden_size", None
+                    ),
+                    quant_config=self.quant_config,
+                    prefix=maybe_prefix(prefix, "vision_tower"),
+                )
+            vm = self.vision_tower.vision_model
+            # One cos/sin table per 3D-RoPE axis.
+            self._rotary_tables = tuple(
+                RotaryTable(inv_freq)
+                for inv_freq in (vm.inv_freq_t, vm.inv_freq_h, vm.inv_freq_w)
+            )
+
+        with self._mark_language_model(vllm_config):
+            self.language_model = init_vllm_registered_model(
+                vllm_config=vllm_config,
+                hf_config=config.text_config,
+                prefix=maybe_prefix(prefix, "language_model"),
+                architectures=["MiniMaxM3SparseForCausalLM"],
+            )
+        self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
+            self.language_model.make_empty_intermediate_tensors
+        )
+
+    @property
+    def model(self) -> nn.Module:
+        return self.language_model.model
+
+    @property
+    def lm_head(self) -> nn.Module:
+        return self.language_model.lm_head
+
+    @property
+    def logits_processor(self) -> nn.Module:
+        return self.language_model.logits_processor
 
     # The encoder graph manager's.
     @classmethod
     def get_rbln_encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:
         """Unset, the processor's largest image, and its largest video
-        segment: as many frames at the largest as a segment holds."""
+        segment: as many frames at the largest as a segment holds. A set list
+        must reach both."""
         model_config = vllm_config.model_config
         mm_config = model_config.get_multimodal_config()
         limits = {m: mm_config.get_limit_per_prompt(m) > 0 for m in ("image", "video")}
         if not any(limits.values()):
             return []
-        if budgets := vllm_config.additional_config.encoder_token_budgets:
-            return sorted(budgets)
         info = MULTIMODAL_REGISTRY.create_processor(model_config).info
         bounds = set()
         if limits["image"]:
@@ -944,16 +1218,47 @@ class MiniMaxM3SparseForConditionalGeneration(
         if limits["video"]:
             frames = model_config.hf_config.vision_config.vision_segment_max_frames
             bounds.add(frames * info.get_max_video_frame_tokens())
-        return sorted(bounds)
+        budgets = sorted(vllm_config.additional_config.encoder_token_budgets)
+        if not budgets:
+            return sorted(bounds)
+        if budgets[-1] < max(bounds):
+            raise ValueError(
+                f"encoder_token_budgets {budgets} must reach {max(bounds)} output "
+                "tokens, the processor's upper bound for an image or video "
+                "segment. Add a budget that large, or lower the resize limits in "
+                "--mm-processor-kwargs."
+            )
+        return budgets
 
     def get_rbln_encoder_module(self) -> nn.Module:
         assert self.vision_tower is not None
-        return modeling._RBLNVisionEncoder(self.vision_tower, self.mm_embeds_dtype)
+        return _RBLNVisionEncoder(self.vision_tower, self.mm_embeds_dtype)
 
     def get_rbln_encoder_input_specs(self, token_budget: int) -> list[EncoderInput]:
         tower = self.vision_tower
         assert tower is not None
-        return self._mm_input_specs(token_budget * tower.spatial_merge_size**2)
+        vm = tower.vision_model
+        num_patches = token_budget * tower.spatial_merge_size**2
+        patch_dim = math.prod(vm.embeddings.patch_embedding.weight.shape[1:])
+        head_dim = vm.encoder.layers[0].self_attn.head_dim
+        return [
+            EncoderInput(
+                "pixel_values",
+                (num_patches, patch_dim),
+                axis=0,
+                pad=0.0,
+                use_registered_host_buffer=True,
+            ),
+            EncoderInput("cos", (num_patches, head_dim), axis=0, pad=1.0),
+            EncoderInput("sin", (num_patches, head_dim), axis=0, pad=0.0),
+            EncoderInput(
+                "key_bias",
+                (1, 1, 1, num_patches),
+                axis=3,
+                pad=-30000.0,
+                allow_prefix_copy=False,
+            ),
+        ]
 
     def prepare_rbln_encoder_replay_buffers(
         self, mm_kwargs: dict[str, Any]
@@ -963,7 +1268,7 @@ class MiniMaxM3SparseForConditionalGeneration(
         prefix of each head, time from zero within each segment; an identity
         rotation keeps the head's other channels."""
         tower = self.vision_tower
-        assert tower is not None and self._rotary_tables is not None
+        assert tower is not None
         key = "pixel_values" if "pixel_values" in mm_kwargs else "pixel_values_videos"
         grid_key = "image_grid_thw" if key == "pixel_values" else "video_grid_thw"
         ((t, h, w),) = mm_kwargs[grid_key].tolist()
@@ -1011,3 +1316,43 @@ class MiniMaxM3SparseForConditionalGeneration(
                 ]
             )
         return runs
+
+    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
+        """Embeddings sent in place of an image, one tensor an image: the
+        encoder graph manager runs every image and video it is sent."""
+        image_embeds = kwargs.get("image_embeds")
+        assert isinstance(image_embeds, torch.Tensor), sorted(kwargs)
+        grid_thw = kwargs["image_grid_thw"]
+        assert isinstance(grid_thw, torch.Tensor)
+        assert self.vision_tower is not None
+        merge = self.vision_tower.spatial_merge_size
+        sizes = (grid_thw.prod(-1) // merge**2).tolist()
+        return tuple(image_embeds.split(sizes))
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self.language_model(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.language_model.compute_logits(hidden_states)
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        return self.language_model.get_expert_mapping()
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        def maybe_text_only():
+            for name, weight in self.hf_to_vllm_mapper.apply(weights):
+                if self.vision_tower is None and name.startswith("vision_tower."):
+                    continue
+                yield name, weight
+
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(maybe_text_only())

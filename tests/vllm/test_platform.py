@@ -507,6 +507,14 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="LoRA"):
             reconfigure(lambda config: setattr(config, "lora_config", object()))
 
+    def test_kv_sharing_fast_prefill(self, reconfigure):
+        with pytest.raises(ValueError, match="--kv-sharing-fast-prefill"):
+            reconfigure(
+                lambda config: setattr(
+                    config.cache_config, "kv_sharing_fast_prefill", True
+                )
+            )
+
     def test_online_quantization_config(self):
         with pytest.raises(ValueError, match="--quantization-config"):
             _build(quantization_config={"linear": "fp8_per_channel"})
@@ -1318,14 +1326,8 @@ class TestWorkerAndScheduler:
             == "vllm_rbln.v1.core.rbln_scheduler.RBLNAsyncScheduler"
         )
 
-    @pytest.mark.parametrize(
-        "switched_off", ["VLLM_RBLN_USE_DEVICE_TENSOR", "VLLM_RBLN_SAMPLER"]
-    )
-    def test_async_scheduling_needs_the_device_token_carriers(
-        self, monkeypatch, switched_off
-    ):
-        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1")
-        monkeypatch.setenv(switched_off, "0")
+    def test_async_scheduling_needs_the_rbln_sampler(self, monkeypatch):
+        monkeypatch.setenv("VLLM_RBLN_SAMPLER", "0")
         config = _build(async_scheduling=True)
         assert config.scheduler_config.async_scheduling is False
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
@@ -1822,15 +1824,8 @@ class TestMmPrefixRangeRequests:
         from vllm.sampling_params import SamplingParams
 
         from vllm_rbln.models.gemma4.model import Gemma4ForConditionalGeneration
-        from vllm_rbln.models.gemma4.modeling import (
-            RBLNGemma4ForConditionalGeneration,
-        )
 
         _build(**engine_kwargs)
-        # The bound comes from the encoder budgets alone.
-        monkeypatch.delattr(
-            RBLNGemma4ForConditionalGeneration, "max_mm_prefix_range_len"
-        )
         monkeypatch.setattr(ModelConfig, "is_mm_prefix_lm", property(lambda self: True))
         # An image and a video a prompt, of a text model's config.
         monkeypatch.setattr(

@@ -45,7 +45,13 @@ SUPPORTED_MODELS: dict[str, str] = {
     "MiniMaxM2ForCausalLM": "vllm_rbln.models.minimax_m2.model:MiniMaxM2ForCausalLM",
     "MiniMaxM3SparseForCausalLM": "vllm_rbln.models.minimax_m3.model:RBLNMiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration": "vllm_rbln.models.minimax_m3.model:MiniMaxM3SparseForConditionalGeneration",
+    "MuseGlimmerForCausalLM": "vllm_rbln.models.muse_glimmer.model:MuseGlimmerForCausalLM",
+    "MuseGlimmerForConditionalGeneration": "vllm_rbln.models.muse_glimmer.model:MuseGlimmerForCausalLM",
+    # Upstream serves Muse-Glimmer's DFlash assistant with the generic draft.
+    "MuseGlimmerAssistantModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
+    "DFlashMuseGlimmerAssistantModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
     "Qwen2ForCausalLM": "vllm_rbln.models.qwen2.model:Qwen2ForCausalLM",
+    "Qwen2MoeForCausalLM": "vllm_rbln.models.qwen2_moe.model:Qwen2MoeForCausalLM",
     "Qwen3ForCausalLM": "vllm_rbln.models.qwen3.model:Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "vllm_rbln.models.qwen3_moe.model:Qwen3MoeForCausalLM",
     "Qwen3_5ForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5ForConditionalGeneration",

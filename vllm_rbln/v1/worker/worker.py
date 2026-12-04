@@ -179,6 +179,16 @@ class RBLNWorker(WorkerBase):
     def determine_available_memory(self) -> int:
         """Estimate KV-cache DRAM, discounting the fixed command-stream buffer
         that each compiled runtime reserves."""
+        quantization = self.model_config.quantization
+        if quantization not in (
+            None,
+            "mxfp4",
+            "gpt_oss_mxfp4",
+            "fp8",
+            "compressed-tensors",
+            "modelopt_mixed",
+        ):
+            raise ValueError(f"{quantization} quantization is not supported on RBLN.")
         n_model_bytes = sum(
             p.numel() * p.element_size() for p in self.model_runner.model.parameters()
         )
@@ -399,6 +409,8 @@ class RBLNWorker(WorkerBase):
         return
 
     def shutdown(self) -> None:
+        if (runner := getattr(self, "model_runner", None)) is not None:
+            runner.wait_for_pending_sampled()
         self._release_offload_temp_storage()
         if self.profiler is not None:
             self.profiler.shutdown()

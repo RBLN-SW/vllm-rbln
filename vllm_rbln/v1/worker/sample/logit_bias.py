@@ -15,6 +15,8 @@
 `gpu/sample/logit_bias.LogitBiasState`, with the token lists on the host and
 eager gathers and scatters in place of its Triton kernel."""
 
+from collections.abc import Callable
+
 import numpy as np
 import torch
 from vllm.sampling_params import SamplingParams
@@ -37,8 +39,13 @@ class LogitBiasState:
 
         # Using any of the above.
         self.use_logit_bias = np.zeros(max_num_reqs, dtype=bool)
+        # The device tensors `apply` last built, by what they were built from.
+        # A small copy to the device costs a sizable share of a sampling step;
+        # dev's processors, too, rebuilt theirs only when the batch changed.
+        self._device_cache: dict[str, tuple[bytes, tuple[torch.Tensor, ...]]] = {}
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        self._device_cache.clear()
         allowed_token_ids = sampling_params.allowed_token_ids or []
         self.allowed_token_ids[req_idx] = np.array(allowed_token_ids, dtype=np.int64)
 
@@ -60,41 +67,85 @@ class LogitBiasState:
         return use_logit_bias
 
     def apply(
-        self, logits: torch.Tensor, idx_mapping_np: np.ndarray, pos_np: np.ndarray
+        self,
+        logits: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos_np: np.ndarray,
+        with_bias: bool = True,
     ) -> torch.Tensor:
+        """`with_bias=False` leaves the logit bias to the fused sampling graph."""
         if not np.any(self.use_logit_bias[idx_mapping_np]):
             return logits
 
+        batch = idx_mapping_np.tobytes()
+
         # Allowed token ids: every other token of the row goes to -inf.
-        rows, token_ids = self._entries(self.allowed_token_ids, idx_mapping_np)
-        if rows.size:
-            rows_dev, token_ids_dev = self._to_device(rows), self._to_device(token_ids)
+        def allowed() -> tuple[torch.Tensor, ...]:
+            rows, token_ids = self._entries(self.allowed_token_ids, idx_mapping_np)
+            if not rows.size:
+                return ()
+            return (
+                self._to_device(rows),
+                self._to_device(token_ids),
+                self._to_device(np.unique(rows)),
+            )
+
+        if entries := self._on_device("allowed", batch, allowed):
+            rows_dev, token_ids_dev, unique_rows_dev = entries
             allowed_logits = logits[rows_dev, token_ids_dev]
-            logits.index_fill_(0, self._to_device(np.unique(rows)), float("-inf"))
+            logits.index_fill_(0, unique_rows_dev, float("-inf"))
             logits.index_put_((rows_dev, token_ids_dev), allowed_logits)
 
         # Logit bias.
-        rows, token_ids = self._entries(self.logit_bias_token_ids, idx_mapping_np)
-        if rows.size:
-            bias = np.concatenate([self.logit_bias[s] for s in idx_mapping_np])
-            index = (self._to_device(rows), self._to_device(token_ids))
+        def bias() -> tuple[torch.Tensor, ...]:
+            rows, token_ids = self._entries(self.logit_bias_token_ids, idx_mapping_np)
+            if not rows.size:
+                return ()
+            values = np.concatenate([self.logit_bias[s] for s in idx_mapping_np])
             # The bias takes the logits' dtype first, as the RBLN sampler's did.
-            bias_dev = self._to_device(bias).to(logits.dtype)
+            return (
+                self._to_device(rows),
+                self._to_device(token_ids),
+                self._to_device(values).to(logits.dtype),
+            )
+
+        dtype = str(logits.dtype).encode()
+        if with_bias and (entries := self._on_device("bias", batch + dtype, bias)):
+            rows_dev, token_ids_dev, bias_dev = entries
+            index = (rows_dev, token_ids_dev)
             logits.index_put_(index, logits[index] + bias_dev)
 
         # Min tokens: the stop tokens go to -inf until the request is long
         # enough. pos is the position of the token sampled from.
         too_short = pos_np + 1 < self.min_lens[idx_mapping_np]
-        rows, token_ids = self._entries(
-            self.stop_token_ids, idx_mapping_np, keep=too_short
-        )
-        if rows.size:
-            index = (self._to_device(rows), self._to_device(token_ids))
+
+        def stop() -> tuple[torch.Tensor, ...]:
+            rows, token_ids = self._entries(
+                self.stop_token_ids, idx_mapping_np, keep=too_short
+            )
+            if not rows.size:
+                return ()
             neg_inf = torch.tensor(
                 float("-inf"), dtype=logits.dtype, device=self.device
             )
-            logits.index_put_(index, neg_inf)
+            return self._to_device(rows), self._to_device(token_ids), neg_inf
+
+        key = batch + too_short.tobytes() + dtype
+        if entries := self._on_device("stop", key, stop):
+            rows_dev, token_ids_dev, neg_inf = entries
+            logits.index_put_((rows_dev, token_ids_dev), neg_inf)
         return logits
+
+    def _on_device(
+        self, name: str, key: bytes, build: Callable[[], tuple[torch.Tensor, ...]]
+    ) -> tuple[torch.Tensor, ...]:
+        """`build()`, reused while `key` and the slots' requests are unchanged."""
+        cached = self._device_cache.get(name)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        entries = build()
+        self._device_cache[name] = (key, entries)
+        return entries
 
     def _entries(
         self,

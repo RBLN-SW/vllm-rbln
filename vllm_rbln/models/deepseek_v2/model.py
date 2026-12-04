@@ -31,6 +31,7 @@ from vllm_rbln.v1.attention.backends.mla.indexer import (
     RBLNDeepseekV32IndexerBackend,
     RBLNDeepseekV32IndexerScaleBackend,
 )
+from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 
 
@@ -100,7 +101,10 @@ def use_rbln_key_cache(indexer: torch.nn.Module, vllm_config: VllmConfig) -> Non
     """Give `indexer` the RBLN key cache: its keys in a cache of their own
     dtype, with an fp8 key's scale in a second cache beside it."""
     cache_config = vllm_config.cache_config
-    fp8_cache = cache_config.cache_dtype.startswith("fp8")
+    # --attention-config indexer_kv_dtype, else --kv-cache-dtype ("auto").
+    fp8_cache = is_fp8_rbln_indexer(
+        cache_config.cache_dtype, vllm_config.attention_config
+    )
     k_cache = indexer.k_cache
     k_cache.__class__ = DeepseekV32IndexerCache
     k_cache.head_dim = indexer.head_dim

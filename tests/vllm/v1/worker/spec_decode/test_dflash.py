@@ -55,6 +55,14 @@ class TestBlockMask:
         assert mask.shape[0] == 4
         assert not mask[1:].any()
 
+    def test_a_sliding_window_bounds_each_query_but_keeps_the_block(self):
+        # The block holds positions 6-8; a window of 3 keys behind each query.
+        mask = _speculator(k=2)._block_mask(np.array([6]), 1, window=3)
+
+        assert mask.shape == (1, 1, 1, 3, 16)
+        seen = [row.nonzero().view(-1).tolist() for row in mask[0, 0, 0]]
+        assert seen == [[4, 5, 6, 7, 8], [5, 6, 7, 8], [6, 7, 8]]
+
 
 def _write(speculator, reqs, positions, block_table, block_size=4):
     """Write a context whose token t carries t + 1 in every head, into one
@@ -185,6 +193,13 @@ class TestPropose:
         assert "write" in calls and "query" not in calls
         assert drafts == [[7, 7]]
 
+    def test_a_request_past_max_model_len_leaves_the_others_drafting(self):
+        speculator = _speculator(k=2, max_model_len=16)
+        drafts, calls = _propose(speculator, [[4], [13], [8]], [1, 1, 1])
+
+        assert calls["query"] == ([5, 9], [7, 9])
+        assert drafts == [[105, 105], [8, 8], [109, 109]]
+
 
 def _draft_config(**kwargs):
     config = dict(num_hidden_layers=2, layer_types=["full_attention"] * 2)
@@ -192,30 +207,90 @@ def _draft_config(**kwargs):
     return SimpleNamespace(**config)
 
 
-@pytest.mark.parametrize(
-    "hf_config, refused",
-    [
-        (_draft_config(dflash_config={"causal": True}), "non-causal"),
-        (
-            _draft_config(
-                layer_types=["sliding_attention", "full_attention"],
-                sliding_window=8,
-                dflash_config={},
-            ),
-            "sliding-window",
-        ),
-    ],
-)
-def test_a_drafter_the_block_mask_cannot_serve_is_refused(hf_config, refused):
+def test_a_drafter_the_block_mask_cannot_serve_is_refused():
     speculator = _speculator()
     speculator.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(hf_config=hf_config)
+            draft_model_config=SimpleNamespace(
+                hf_config=_draft_config(dflash_config={"causal": True})
+            )
         )
     )
 
-    with pytest.raises(NotImplementedError, match=refused):
+    with pytest.raises(NotImplementedError, match="non-causal"):
         speculator.load_model(nn.Module(), lambda fn: fn)
+
+
+def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
+    monkeypatch,
+):
+    sliding, full = "model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"
+    staged_slots = []
+
+    class Builder:
+        def _stage(self, t, slot):
+            staged_slots.append(slot)
+            return t
+
+    group = SimpleNamespace(
+        layer_names=[sliding, full], get_metadata_builder=lambda: Builder()
+    )
+    shared = SimpleNamespace(attn_masks=None)
+    seen = {}
+
+    def query_pass(input_ids, positions, token_indices):
+        return torch.zeros(2, dtype=torch.int64)
+
+    monkeypatch.setattr(
+        dflash_module,
+        "build_attn_metadata",
+        lambda *args: {sliding: shared, full: shared},
+    )
+    monkeypatch.setattr(dflash_module, "stage_attn_metadata", lambda *args: None)
+
+    class Context:
+        def __init__(self, attn_metadata, *args, **kwargs):
+            seen.update(attn_metadata)
+
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(dflash_module, "set_forward_context", Context)
+    monkeypatch.setattr(
+        dflash_module, "build_kv_cache_forward_context_kwargs", lambda bases: {}
+    )
+    speculator = _speculator(k=1)
+    speculator.vllm_config = None
+    speculator.device = "cpu"
+    speculator.d2t = None
+    speculator.mask_token_id = 0
+    speculator.attn_groups = [[group]]
+    speculator.model = SimpleNamespace(sliding_layers={sliding: 2})
+    speculator.block_tables = SimpleNamespace(
+        get_dummy_block_tables=lambda num_reqs: ()
+    )
+    speculator.kv_caches = lambda: SimpleNamespace(bases=None)
+    speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
+    speculator.input_stager = SimpleNamespace(
+        stage=lambda **kw: SimpleNamespace(input_ids=None, positions=None)
+    )
+    speculator.query_pass = query_pass
+
+    speculator._run_query_pass(np.array([0]), np.array([4]), np.array([9]), True)
+
+    assert staged_slots == ["window_attn_masks_2"]
+    # The full layer keeps the shared metadata and its whole-context mask.
+    assert seen[full] is shared
+    assert shared.attn_masks[0, 0, 0, 0].nonzero().view(-1).tolist() == list(range(6))
+    assert seen[sliding] is not shared
+    assert seen[sliding].attn_masks[0, 0, 0, 0].nonzero().view(-1).tolist() == [
+        3,
+        4,
+        5,
+    ]
 
 
 def test_a_drafter_with_fused_moe_is_refused(monkeypatch):
@@ -239,3 +314,41 @@ def test_a_drafter_with_fused_moe_is_refused(monkeypatch):
 
     with pytest.raises(NotImplementedError, match="fused MoE"):
         speculator.load_model(nn.Module(), lambda fn: fn)
+
+
+def _build_draft(monkeypatch, causal: bool):
+    from vllm.model_executor.models import qwen3_dflash
+
+    from vllm_rbln.models.qwen3_dflash.model import DFlashQwen3ForCausalLM
+
+    def layer(name, window):
+        attn = nn.Module()
+        attn.layer_name = name
+        attn.sliding_window = window
+        attn.impl = SimpleNamespace(sliding_window=window)
+        block = nn.Module()
+        block.self_attn = nn.Module()
+        block.self_attn.attn = attn
+        block.self_attn.causal = causal and window is not None
+        return block
+
+    def upstream_init(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([layer("l0", 8), layer("l1", None)])
+
+    monkeypatch.setattr(qwen3_dflash.DFlashQwen3ForCausalLM, "__init__", upstream_init)
+    return DFlashQwen3ForCausalLM(vllm_config=None)
+
+
+def test_a_sliding_draft_layer_is_declared_full_with_its_window_kept(monkeypatch):
+    model = _build_draft(monkeypatch, causal=False)
+
+    assert model.sliding_layers == {"l0": 8}
+    attn = model.model.layers[0].self_attn.attn
+    assert attn.sliding_window is None and attn.impl.sliding_window is None
+
+
+def test_a_causal_sliding_draft_layer_is_refused(monkeypatch):
+    with pytest.raises(NotImplementedError, match="causal sliding"):
+        _build_draft(monkeypatch, causal=True)

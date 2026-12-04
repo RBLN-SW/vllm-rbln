@@ -17,6 +17,7 @@
 
 from collections.abc import Callable, Sequence
 from functools import partial
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -27,6 +28,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.watermarking.factory import create_watermarker
 
 from vllm_rbln.v1.worker.input_batch import InputBatch
+from vllm_rbln.v1.worker.sample.logit_bias import LogitBiasState
 from vllm_rbln.v1.worker.sample.sampler import Sampler, unsupported_sampling_params
 from vllm_rbln.v1.worker.sample.watermark import WatermarkSampler
 from vllm_rbln.v1.worker.states import RequestState
@@ -190,6 +192,25 @@ def test_min_tokens_holds_back_the_stop_tokens_until_long_enough():
     assert _greedy(_sampler(params), LOGITS, num_computed=4) == 1
 
 
+def test_the_stop_token_copies_follow_the_step_and_the_request():
+    params = SamplingParams(**GREEDY, min_tokens=2, stop_token_ids=[1])
+    sampler = _sampler(params)
+    (logit_bias,) = (
+        p for p in sampler.logits_processors if isinstance(p, LogitBiasState)
+    )
+    logit_bias._to_device = MagicMock(wraps=logit_bias._to_device)
+    assert _greedy(sampler, LOGITS, num_computed=3) == 2
+    copies = logit_bias._to_device.call_count
+    assert _greedy(sampler, LOGITS, num_computed=3) == 2
+    assert logit_bias._to_device.call_count == copies
+    assert _greedy(sampler, LOGITS, num_computed=4) == 1
+    assert _greedy(sampler, LOGITS, num_computed=3) == 2
+    # A new request in the slot, at the same step: its stop token is 2.
+    replaced = SamplingParams(**GREEDY, min_tokens=2, stop_token_ids=[2])
+    sampler.add_request(0, replaced)
+    assert _greedy(sampler, LOGITS, num_computed=3) == 1
+
+
 def test_repetition_penalty_covers_the_prompt():
     params = SamplingParams(**GREEDY, repetition_penalty=2.0)
     assert _greedy(_sampler(params, prompt=[1, 0, 0]), LOGITS) == 2
@@ -229,6 +250,29 @@ def test_logprobs_hold_the_sampled_and_the_top_tokens():
     expected = torch.tensor(LOGITS).log_softmax(-1)[[1, 1, 2]]
     torch.testing.assert_close(lp.logprobs[0], expected)
     assert lp.selected_token_ranks.tolist() == [1]
+
+
+def test_the_logprobs_dims_are_read_once_a_batch_until_a_request_is_added():
+    sampler = _sampler(SamplingParams(**GREEDY))
+    reads = []
+    read = sampler.sampling_states.max_num_logprobs
+
+    def max_num_logprobs(slots):
+        reads.append(slots.tolist())
+        return read(slots)
+
+    sampler.sampling_states.max_num_logprobs = max_num_logprobs
+
+    def step():
+        return sampler(torch.tensor([LOGITS]), _batch([3], [1], [3]))
+
+    assert step().logprobs_tensors is None
+    assert step().logprobs_tensors is None
+    assert len(reads) == 1
+    # A new request in the same slot brings its own logprobs.
+    sampler.add_request(0, SamplingParams(**GREEDY, logprobs=2))
+    assert step().logprobs_tensors is not None
+    assert len(reads) == 2
 
 
 def test_logprob_token_ids_replace_the_top_tokens():

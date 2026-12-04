@@ -40,7 +40,9 @@ from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
     RBLNQwenGatedDeltaNetAttention,
 )
-from vllm_rbln.models.qwen3_5.modeling import RBLNQwen3_5ForConditionalGeneration
+from vllm_rbln.models.qwen3_5.model import (
+    Qwen3_5ForConditionalGeneration as RBLNQwen3_5ForConditionalGeneration,
+)
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
 from vllm_rbln.v1.attention.backends.gdn_attn import (
     RBLNGDNAttentionMetadataBuilder,

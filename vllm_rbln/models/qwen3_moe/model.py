@@ -30,10 +30,15 @@ class Qwen3MoeSparseMoeBlock(qwen3_moe.Qwen3MoeSparseMoeBlock):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The RBLN MoE runner keeps [B, L, H] and takes the router itself, to
         # route after the RBLN DP multicast. Under EP each rank holds its own
-        # experts' share, so the TP all-reduce also sums across experts.
+        # experts' share, so the TP all-reduce also sums across experts. It runs
+        # the routed experts only, so the gated shared expert is added here.
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router=lambda x: self.gate(x)[0]
         )
+        if self.shared_expert is not None:
+            final_hidden_states = final_hidden_states + self.shared_expert(
+                hidden_states
+            )
         if self.tp_size > 1:
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
         return final_hidden_states
@@ -41,11 +46,6 @@ class Qwen3MoeSparseMoeBlock(qwen3_moe.Qwen3MoeSparseMoeBlock):
 
 class Qwen3MoeForCausalLM(qwen3_moe.Qwen3MoeForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        config = vllm_config.model_config.hf_text_config
-        if getattr(config, "shared_expert_intermediate_size", 0) > 0:
-            raise NotImplementedError(
-                "RBLN Qwen3-MoE does not support shared experts yet."
-            )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         model = self.model
         for layer in model.layers[model.start_layer : model.end_layer]:

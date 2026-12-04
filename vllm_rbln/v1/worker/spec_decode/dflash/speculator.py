@@ -23,6 +23,7 @@ whole block (non-causal) through a host-built mask. Drafting is greedy.
 """
 
 from collections.abc import Callable
+from copy import copy
 from itertools import chain
 from typing import Any
 
@@ -30,10 +31,7 @@ import numpy as np
 import torch
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.qwen3_dflash import (
-    dflash_has_any_non_causal,
-    dflash_has_any_sliding,
-)
+from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 
@@ -66,18 +64,20 @@ class DFlashSpeculator(EagleSpeculator):
                 "carries its block geometry in an explicit mask, which the "
                 "causal kernels do not take."
             )
-        if dflash_has_any_sliding(hf_config):
-            raise NotImplementedError(
-                "A DFlash drafter with sliding-window layers is not supported "
-                "on RBLN yet: its window would need the non-causal block mask "
-                "on the sliding kernel."
-            )
         self.model = load_dflash_model(target_model, self.vllm_config)
         if any(isinstance(module, MoERunner) for module in self.model.modules()):
             raise NotImplementedError(
                 "The DFlash drafter cannot carry fused MoE on RBLN: the draft "
                 "pass skips DP-idle ranks, so a busy rank's expert collective "
                 "would wait for peers that never join it."
+            )
+        if any(
+            layer.self_attn.attention_sink_bias is not None
+            for layer in self.model.model.layers
+        ):
+            raise NotImplementedError(
+                "A DFlash drafter with attention sinks is not supported on RBLN: "
+                "the masked draft pass takes no sink logits."
             )
         target_rope = next(
             module
@@ -171,13 +171,17 @@ class DFlashSpeculator(EagleSpeculator):
         sampled = self.req_states.all_token_ids[slots, last]
         drafts = np.repeat(sampled[:, None], self.num_speculative_steps, axis=1)
         block_starts = positions[np.arange(num_reqs), first_rows + num_context - 1] + 1
-        # Past max_model_len a block has no page to write; such a step's
-        # drafts are the scheduler's to trim, as a prefill chunk's are.
-        if block_starts.max() + self.num_query_per_req > self.max_model_len:
+        # As dev's drafter, per request: past max_model_len a block has no page
+        # to write, so that request's drafts are the scheduler's to trim, as a
+        # prefill chunk's are.
+        fits = block_starts + self.num_query_per_req <= self.max_model_len
+        if not fits.any():
             return drafts
-        token_ids = self._run_query_pass(slots, block_starts, sampled, dummy=False)
-        drafted = num_sampled > 0
-        drafts[drafted] = token_ids.reshape(num_reqs, -1)[drafted]
+        token_ids = self._run_query_pass(
+            slots[fits], block_starts[fits], sampled[fits], dummy=False
+        ).reshape(int(fits.sum()), -1)
+        drafted = num_sampled[fits] > 0
+        drafts[np.flatnonzero(fits)[drafted]] = token_ids[drafted]
         return drafts
 
     def dummy_run(
@@ -188,7 +192,7 @@ class DFlashSpeculator(EagleSpeculator):
     ) -> None:
         """The projection at both buckets, and the query pass at the decode
         bucket of a target step's batch."""
-        for bucket in self.proj_buckets:
+        for bucket in sorted(self.proj_buckets, reverse=True):
             self.project_context_kv(
                 self.proj_states[:bucket], self.proj_positions[:, :bucket]
             )
@@ -345,6 +349,21 @@ class DFlashSpeculator(EagleSpeculator):
             ),
         )
         stage_attn_metadata(self.attn_groups, attn_metadata)
+        # A sliding layer shares its group's metadata but for the mask, staged
+        # into a slot of its own so the group's full-attention mask survives.
+        for groups in self.attn_groups:
+            for attn_group in groups:
+                builder = attn_group.get_metadata_builder()
+                for name in attn_group.layer_names:
+                    if name not in self.model.sliding_layers:
+                        continue
+                    window = self.model.sliding_layers[name]
+                    metadata = copy(attn_metadata[name])
+                    metadata.attn_masks = builder._stage(
+                        self._block_mask(block_starts, num_reqs_padded, window),
+                        f"window_attn_masks_{window}",
+                    )
+                    attn_metadata[name] = metadata
         with set_forward_context(
             attn_metadata,
             self.vllm_config,
@@ -357,20 +376,30 @@ class DFlashSpeculator(EagleSpeculator):
                 staged.positions,
                 torch.from_numpy(mask_rows).to(self.device),
             )
-        num_drafts = num_reqs * (query_len - 1)
-        ids = token_ids.view(-1).cpu().numpy()[:num_drafts].astype(np.int64)
-        if self.d2t is not None:
-            ids = ids + self.d2t[ids]
-        return ids.astype(np.int32)
+        return self._to_target_ids(token_ids, num_reqs * (query_len - 1))
 
     def _block_mask(
-        self, block_starts: np.ndarray, num_reqs_padded: int
+        self,
+        block_starts: np.ndarray,
+        num_reqs_padded: int,
+        window: int | None = None,
     ) -> torch.Tensor:
         """[num_reqs_padded, 1, 1, block, max_model_len]: each query of a block
-        sees the context and the whole block; a padded row sees nothing."""
-        key_end = torch.from_numpy(block_starts + self.num_query_per_req - 1)
-        valid = torch.arange(self.max_model_len)[None, :] <= key_end[:, None]
-        mask = valid.view(-1, 1, 1, 1, self.max_model_len).expand(
-            -1, 1, 1, self.num_query_per_req, self.max_model_len
+        sees the context and the whole block, and under a sliding `window` only
+        the keys less than `window` positions behind it. A padded row sees
+        nothing."""
+        query_pos = torch.from_numpy(block_starts)[:, None] + torch.arange(
+            self.num_query_per_req
         )
+        key_pos = torch.arange(self.max_model_len)
+        if window is None:
+            valid = key_pos[None, :] <= query_pos[:, -1:]
+            mask = valid.view(-1, 1, 1, 1, self.max_model_len).expand(
+                -1, 1, 1, self.num_query_per_req, self.max_model_len
+            )
+        else:
+            distance = query_pos[:, :, None] - key_pos[None, None, :]
+            seen = key_pos[None, None, :] <= query_pos[:, -1:, None]
+            valid = seen & (distance < window)
+            mask = valid.view(-1, 1, 1, self.num_query_per_req, self.max_model_len)
         return rbln_utils.pad(mask.to(torch.float32), 0, num_reqs_padded).contiguous()

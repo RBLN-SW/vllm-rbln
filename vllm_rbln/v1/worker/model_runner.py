@@ -72,6 +72,7 @@ from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
 from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
+from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
 )
@@ -104,6 +105,9 @@ from vllm_rbln.v1.worker.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_rbln.v1.worker.spec_decode.eagle.speculator import EagleSpeculator
 from vllm_rbln.v1.worker.spec_decode.gemma4.speculator import Gemma4Speculator
 from vllm_rbln.v1.worker.spec_decode.ngram.speculator import NgramSpeculator
+from vllm_rbln.v1.worker.spec_decode.rbln_rejection_sampler import (
+    RBLNRejectionSampler,
+)
 from vllm_rbln.v1.worker.spec_decode.rejection_sampler import RejectionSampler
 from vllm_rbln.v1.worker.spec_decode.speculator import BaseSpeculator
 from vllm_rbln.v1.worker.spec_decode.suffix.speculator import SuffixSpeculator
@@ -117,16 +121,15 @@ PLACEHOLDER_TOKEN_ID = -1
 
 
 def refuse_unported(vllm_config: VllmConfig) -> None:
-    """Refuse what the model runner does not implement yet. The scheduler
-    takes all of it, so the config is left alone.
+    """Refuse what dev's runner serves but this one does not implement yet.
+    The scheduler takes all of it, so the config is left alone. What dev
+    refuses too is refused where dev refuses it.
 
     TODO(vllm-rbln): shrink as each feature lands on the runner.
     """
     from vllm_rbln.models import SUPPORTED_MODELS
 
     model_config = vllm_config.model_config
-    parallel_config = vllm_config.parallel_config
-    rbln_config: RBLNConfig = vllm_config.additional_config
     spec = vllm_config.speculative_config
     # As upstream resolves them: a pooling checkpoint's *ForSequenceClassification
     # runs its *ForCausalLM wrapped by the pooling adapter.
@@ -147,35 +150,15 @@ def refuse_unported(vllm_config: VllmConfig) -> None:
         "a draft architecture without an RBLN model class "
         f"(got {draft_architectures})": draft_architectures is not None
         and not set(draft_architectures) & set(SUPPORTED_MODELS),
-        "speculative decoding of a pooling model": spec is not None
-        and model_config.runner_type == "pooling",
-        f"{spec and spec.method} speculative decoding": spec is not None
-        and spec.method not in ("ngram", "suffix", "eagle", "eagle3", "mtp", "dflash"),
-        f"{spec and spec.draft_sample_method} drafting": spec is not None
-        and spec.draft_sample_method != "greedy",
+        "medusa speculative decoding": spec is not None and spec.method == "medusa",
         f"{spec and spec.rejection_sample_method} draft verification": spec is not None
         and spec.rejection_sample_method != "standard",
-        "MTP top-k index sharing": spec is not None
-        and bool(spec.index_share_for_mtp_iteration),
-        "speculative decoding with a watermark": spec is not None
-        and vllm_config.watermark_config is not None,
-        "data parallelism with pipeline parallelism": (
-            parallel_config.data_parallel_size > 1
-            and parallel_config.pipeline_parallel_size > 1
-        ),
         "a KV connector": vllm_config.kv_transfer_config is not None,
         "an EC connector": vllm_config.ec_transfer_config is not None,
-        "LoRA": vllm_config.lora_config is not None,
-        f"{model_config.quantization} quantization": model_config.quantization
-        not in (None, "fp8", "gpt_oss_mxfp4", "compressed-tensors", "modelopt_mixed"),
-        "VLLM_RBLN_USE_DEVICE_TENSOR=0": not envs.VLLM_RBLN_USE_DEVICE_TENSOR,
         # TODO(vllm-rbln): run them in the sampler, as upstream's Sampler does.
         # Upstream loads the installed plugins as well as the configured ones.
         "custom logits processors": bool(model_config.logits_processors)
         or bool(entry_points(group=LOGITSPROCS_GROUP)),
-        # TODO(vllm-rbln): port the fused sampling graphs; the flag is read by
-        # nothing on this runner yet.
-        "--rbln-use-fused-sampling": rbln_config.use_fused_sampling,
     }
     if refused := [what for what, hit in unported.items() if hit]:
         raise NotImplementedError(
@@ -277,8 +260,13 @@ class RBLNModelRunner:
         spec = vllm_config.speculative_config
         self.num_speculative_steps = spec.num_speculative_tokens if spec else 0
         # A decode step runs a token a request, or, verifying drafts, a window
-        # of the drafts and the bonus row.
-        self.decode_query_lens = sorted({1, self.num_speculative_steps + 1})
+        # of the drafts and the bonus row. As dev's, EAGLE and MTP run the window
+        # on every decode step, drafts or not; DFlash keeps its one-token graph.
+        self.decode_query_lens = (
+            [self.num_speculative_steps + 1]
+            if spec is not None and spec.method in ("eagle", "eagle3", "mtp")
+            else sorted({1, self.num_speculative_steps + 1})
+        )
         assert not set(self.prefill_chunk_sizes) & set(self.decode_query_lens)
         self.req_states = RequestState(self.max_num_reqs, self.max_model_len)
         sampler_args = (
@@ -295,12 +283,20 @@ class RBLNModelRunner:
         )
         self.sampler: Sampler
         if (wm_config := vllm_config.watermark_config) is None:
-            sampler_cls = (
-                RBLNSampler if self.rbln_config.use_custom_sampler else Sampler
-            )
-            self.sampler = sampler_cls(*sampler_args, **sampler_kwargs)
+            if self.rbln_config.use_custom_sampler:
+                self.sampler = RBLNSampler(
+                    *sampler_args,
+                    fused_sampling=self.rbln_config.use_fused_sampling,
+                    **sampler_kwargs,
+                )
+            else:
+                self.sampler = Sampler(*sampler_args, **sampler_kwargs)
         else:
             assert not self.rbln_config.use_custom_sampler  # refused at start-up
+            if spec is not None:
+                raise NotImplementedError(
+                    "Speculative decoding with a watermark is not supported on RBLN."
+                )
             self.sampler = WatermarkSampler(
                 create_watermarker(wm_config),
                 *sampler_args,
@@ -323,13 +319,22 @@ class RBLNModelRunner:
                 self.speculator = DFlashSpeculator(vllm_config, self.req_states, device)
             elif spec.method in ("eagle", "eagle3", "mtp"):
                 self.speculator = EagleSpeculator(vllm_config, self.req_states, device)
+            elif spec.method == "ngram":
+                self.speculator = NgramSpeculator(vllm_config, self.req_states)
+            elif spec.method == "suffix":
+                self.speculator = SuffixSpeculator(vllm_config, self.req_states)
             else:
-                speculator_cls = (
-                    NgramSpeculator if spec.method == "ngram" else SuffixSpeculator
+                raise ValueError(
+                    f"Unsupported speculative decoding method: {spec.method}"
                 )
-                self.speculator = speculator_cls(vllm_config, self.req_states)
-            self.rejection_sampler = RejectionSampler(
-                self.sampler, self.num_speculative_steps
+            self.rejection_sampler = (
+                RBLNRejectionSampler(
+                    self.sampler,
+                    self.num_speculative_steps,
+                    self.bucketing_manager.max_batch_size,
+                )
+                if isinstance(self.sampler, RBLNSampler)
+                else RejectionSampler(self.sampler, self.num_speculative_steps)
             )
         self.draft_token_ids: DraftTokenIds | None = None
         # A stage between the first and the last passes on the aux states the
@@ -350,7 +355,6 @@ class RBLNModelRunner:
         self.offload_context = (
             nullcontext if envs.VLLM_RBLN_DISABLE_OFFLOAD else torch.rbln.offload  # type: ignore[attr-defined]
         )
-        self.runtime_holder: list = []
         self.execute_model_state: ExecuteModelState | None = None
         self.pending_sampled: PendingSampled | None = None
         self.intermediate_buffers: dict[tuple[int, int], IntermediateTensors] = {}
@@ -387,7 +391,12 @@ class RBLNModelRunner:
 
         process_group_dict = build_process_group_dict()
 
-        def compile_graph(target):
+        def compile_graph(
+            target,
+            *,
+            use_direct_dispatch: bool = True,
+            dtype: str = self.rbln_config.compile_dtype,
+        ):
             return compile(
                 target,
                 dynamic=False,
@@ -396,13 +405,12 @@ class RBLNModelRunner:
                 model_trace_method="export",
                 process_group_dict=process_group_dict,
                 guard_filter_fn=torch.compiler.keep_tensor_guards_unsafe,
-                runtime_holder=self.runtime_holder,
                 mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
                 # Each output is consumed within its step, so its buffer is
                 # reused across steps.
                 use_static_output=True,
-                use_direct_dispatch=True,
-                dtype=self.rbln_config.compile_dtype,
+                use_direct_dispatch=use_direct_dispatch,
+                dtype=dtype,
             )
 
         models = [self.model]
@@ -449,18 +457,7 @@ class RBLNModelRunner:
 
             def compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
                 # The encoder's outputs leave its graph for the encoder cache.
-                return compile(
-                    encoder,
-                    dynamic=False,
-                    fullgraph=True,
-                    num_devices=1,
-                    model_trace_method="export",
-                    process_group_dict=process_group_dict,
-                    guard_filter_fn=torch.compiler.keep_tensor_guards_unsafe,
-                    runtime_holder=self.runtime_holder,
-                    mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
-                    use_static_output=True,
-                )
+                return compile_graph(encoder, use_direct_dispatch=False, dtype="")
 
             # Compiled at load, before any request: upstream's EncoderRunner
             # takes the eager path while the manager is not compiled.
@@ -485,7 +482,9 @@ class RBLNModelRunner:
             kv_cache_config, self.vllm_config, self.device
         )
         # The FP8 DSA scale store silently drops a write past a KV block.
-        if self.cache_config.cache_dtype.startswith("fp8"):
+        if is_fp8_rbln_indexer(
+            self.cache_config.cache_dtype, self.vllm_config.attention_config
+        ):
             for groups in self.attn_groups:
                 for attn_group in groups:
                     block_size = attn_group.kv_cache_spec.block_size
@@ -615,6 +614,10 @@ class RBLNModelRunner:
         if self.pooling_runner is not None:
             self.pooling_runner.clear()
 
+    def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
+        if self.pooling_runner is not None:
+            self.pooling_runner.release_late_interaction_query_cache(query_keys)
+
     def decode_graph_shapes(self) -> list[tuple[int, int, int | None]]:
         """(num_reqs, query_len, pinned DP token dimension) of each decode
         graph. With specialized MoE decode the top bucket also runs at the
@@ -684,14 +687,24 @@ class RBLNModelRunner:
         sample of each."""
         # One request of one token would be the decode graph; see make_dummy.
         assert min(self.prefill_chunk_sizes) > 1
-        outputs = [self._dummy_run(chunk) for chunk in self.prefill_chunk_sizes] + [
+        # Largest first: a later graph only reuses the compiler's pooled buffers
+        # when an earlier one was at least as large.
+        decode_shapes = sorted(
+            self.decode_graph_shapes(),
+            key=lambda shape: (shape[2] or shape[0] * shape[1], shape[0]),
+            reverse=True,
+        )
+        outputs = [
+            self._dummy_run(chunk)
+            for chunk in sorted(self.prefill_chunk_sizes, reverse=True)
+        ] + [
             self._dummy_run(
                 batch * query_len,
                 uniform_decode=True,
                 query_len=query_len,
                 num_tokens_padded=num_tokens_padded,
             )
-            for batch, query_len, num_tokens_padded in self.decode_graph_shapes()
+            for batch, query_len, num_tokens_padded in decode_shapes
         ]
         rows = []
         for output in outputs:
@@ -717,9 +730,13 @@ class RBLNModelRunner:
             if self.pooling_runner is not None:
                 # The pooler runs eagerly, on the first prefill chunk's rows.
                 self.pooling_runner.dummy_pooler_run(rows[0])
-            for sample_hidden_states in rows:
+            for sample_hidden_states in sorted(rows, key=len, reverse=True):
                 if not self.is_pooling_model and get_pp_group().is_last_rank:
                     self._dummy_sampler_run(sample_hidden_states)
+            if isinstance(self.rejection_sampler, RBLNRejectionSampler):
+                self.rejection_sampler.warm_up(
+                    self.model_config.get_vocab_size(), self.model_config.head_dtype
+                )
         mega_cache.save(self.model_config.model, sig)
 
     def _remove_request(self, req_id: str) -> bool:
@@ -1103,11 +1120,28 @@ class RBLNModelRunner:
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        offsets = input_batch.window_offsets_np
+        verifies = offsets is not None
+        if not verifies and not input_batch.num_sampled_np.any():
+            # A step inside every request's prefill samples nothing: as dev's,
+            # the sampler does not run, nor here the logits graph.
+            num_sampled = torch.zeros(input_batch.num_reqs, dtype=torch.int32)
+            sampler_output = SamplerOutput(
+                sampled_token_ids=torch.full(
+                    (input_batch.num_reqs, 1),
+                    PLACEHOLDER_TOKEN_ID,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                ),
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+                num_rejected=torch.zeros_like(num_sampled),
+            )
+            return sampler_output, num_sampled, sampler_output.num_rejected
         logits = self.compute_logits(
             self._sample_hidden_states(input_batch, hidden_states)
         )
-        offsets = input_batch.window_offsets_np
-        verifies = offsets is not None
         if offsets is not None:
             # Each request's logical rows of its window, in request order.
             window = input_batch.input_ids.shape[1]
@@ -1473,6 +1507,12 @@ class RBLNModelRunner:
         tokens, not upstream's draft counts: it checks them against a grammar."""
         draft_token_ids, self.draft_token_ids = self.draft_token_ids, None
         return draft_token_ids
+
+    def wait_for_pending_sampled(self) -> None:
+        """Wait for the last step's token copy, which only the next step reads."""
+        if self.pending_sampled is not None:
+            self.pending_sampled.async_output.sampled_token_ids()
+            self.pending_sampled = None
 
 
 class ExecuteModelState(NamedTuple):

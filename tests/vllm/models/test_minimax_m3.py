@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
-
-from vllm_rbln.utils import BufferedVisionEncoder
 
 
 def _rotary_stub(**attrs) -> SimpleNamespace:
@@ -47,7 +43,7 @@ def vision_tower(tmp_path):
         init_distributed_environment,
     )
 
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
     from tests.vllm.vllm_config import make_vllm_config
 
     with set_current_vllm_config(make_vllm_config()):
@@ -75,7 +71,7 @@ def vision_tower(tmp_path):
             )
             torch.manual_seed(0)
             tower = (
-                m3._vision_tower.MiniMaxVLVisionModel(
+                m3.MiniMaxVLVisionModel(
                     config, text_hidden_size=64, projector_hidden_size=128
                 )
                 .float()
@@ -91,7 +87,7 @@ def vision_tower(tmp_path):
 
 
 def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
     from vllm_rbln.compilation.compiler import compile
 
     tower = vision_tower
@@ -124,79 +120,6 @@ def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
         assert len(calls) == len(tower.vision_model.encoder.layers)
     assert list(tower.state_dict()) == original_keys
     assert {id(p) for p in encoder.parameters()} == {id(p) for p in tower.parameters()}
-
-
-def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
-    vision_tower,
-):
-    from vllm_rbln.models.minimax_m3.modeling import (
-        RBLNMiniMaxM3SparseForConditionalGeneration,
-    )
-
-    model = RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
-        RBLNMiniMaxM3SparseForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.vision_tower = vision_tower
-    model.mm_embeds_dtype = torch.float32
-    model.mm_encoder_patch_buckets = [16]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
-    large_pixels = torch.randn(16, 24)
-    small_image = {
-        "pixel_values": torch.randn(8, 24),
-        "image_grid_thw": torch.tensor([[1, 2, 4]]),
-    }
-
-    model.embed_multimodal(
-        pixel_values=large_pixels, image_grid_thw=torch.tensor([[1, 4, 4]])
-    )
-    (actual,) = model.embed_multimodal(**small_image)
-    model.compile_mm_encoder(lambda _: encoder)
-    (expected,) = model.embed_multimodal(**small_image)
-
-    large, small, fresh = (call.args for call in encoder.call_args_list)
-    assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
-    torch.testing.assert_close(small[0][8:], large_pixels[8:])
-    assert not fresh[0][8:].any()
-    assert actual.shape == (2, 64)
-    torch.testing.assert_close(actual, expected)
-
-
-@pytest.mark.parametrize("has_tower", [False, True])
-def test_minimax_m3_encoder_compile_requires_local_tower(monkeypatch, has_tower):
-    import vllm_rbln.models.minimax_m3.modeling as m3
-
-    model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
-        m3.RBLNMiniMaxM3SparseForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    # Non-first PP ranks and text-only configurations own no vision tower. A
-    # tower carries a parameter and a dtype, which size the input buffers.
-    tower = torch.nn.Linear(1, 1)
-    tower.dtype = torch.bfloat16
-    tower.vision_model = _rotary_stub()
-    model.vision_tower = tower if has_tower else None
-    encoder = torch.nn.Identity()
-    build_encoder = Mock(return_value=encoder)
-    monkeypatch.setattr(m3, "_RBLNVisionEncoder", build_encoder)
-    runtime = Mock()
-    compile_fn = Mock(return_value=runtime)
-    model._mm_encoder = None
-    model.mm_embeds_dtype = torch.bfloat16
-    model.mm_encoder_patch_buckets = []
-
-    model.compile_mm_encoder(compile_fn)
-
-    if has_tower:
-        build_encoder.assert_called_once_with(model.vision_tower, torch.bfloat16)
-        compile_fn.assert_called_once_with(encoder)
-        assert model._mm_encoder is not None
-        assert model._mm_encoder.encoder is runtime
-    else:
-        build_encoder.assert_not_called()
-        compile_fn.assert_not_called()
-        assert model._mm_encoder is None
 
 
 @pytest.mark.parametrize("aux_layers", [(), (0, 2)])
@@ -366,55 +289,12 @@ def test_minimax_m3_without_a_draft_sends_no_aux(monkeypatch, pp_size):
     assert keys == {"hidden_states", "residual"}
 
 
-@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
-def test_image_encoding_reuses_the_compiled_encoder(monkeypatch, out_dtype):
-    import vllm_rbln.models.minimax_m3.modeling as m3
-
-    model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
-        m3.RBLNMiniMaxM3SparseForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.vision_tower = torch.nn.Linear(2, 2, bias=False)
-    model.vision_tower.spatial_merge_size = 1
-    model.vision_tower.dtype = torch.float32
-    model.mm_embeds_dtype = out_dtype
-    model.mm_encoder_patch_buckets = []
-    model.vision_tower.vision_model = _rotary_stub(vision_segment_max_frames=4)
-    encoder = torch.nn.Sequential(model.vision_tower)
-    build_encoder = Mock(return_value=encoder)
-    monkeypatch.setattr(m3, "_RBLNVisionEncoder", build_encoder)
-    model.compile_mm_encoder(lambda module: module)
-    model._encoder_inputs = Mock(
-        side_effect=lambda encoder, pixels, grid, modality: [pixels]
-    )
-    pixels = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-    grids = torch.tensor([[1, 1, 1], [1, 1, 2]])
-
-    for _ in range(2):
-        outputs = model.embed_multimodal(pixel_values=pixels, image_grid_thw=grids)
-        assert len(outputs) == 2
-        torch.testing.assert_close(
-            outputs[0], model.vision_tower(pixels[:1]).to(out_dtype)
-        )
-        torch.testing.assert_close(
-            outputs[1], model.vision_tower(pixels[1:]).to(out_dtype)
-        )
-        assert model.vision_tower.weight.dtype == torch.float32
-
-    build_encoder.assert_called_once_with(model.vision_tower, out_dtype)
-    assert not encoder.training
-    assert model._mm_encoder is not None
-    assert model._mm_encoder.encoder is encoder
-    assert "_mm_encoder" not in model._modules
-    assert list(model.state_dict()) == ["vision_tower.weight"]
-
-
 @pytest.mark.parametrize("ec_consumer", [False, True])
 def test_an_image_reaches_an_ec_consumer_as_its_grid(monkeypatch, ec_consumer):
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     # The registered processing info, without a checkpoint behind it.
-    info_cls = m3.RBLNMiniMaxM3SparseForConditionalGeneration._processor_factory.info
+    info_cls = m3.MiniMaxM3SparseForConditionalGeneration._processor_factory.info
     monkeypatch.setattr(
         info_cls, "get_image_processor", lambda self: SimpleNamespace(merge_size=2)
     )
@@ -441,14 +321,14 @@ def test_an_image_reaches_an_ec_consumer_as_its_grid(monkeypatch, ec_consumer):
             parser.parse_mm_data(grid_only)
 
     # The chat parser asks for the placeholder by the content type's modality.
-    model_cls = m3.RBLNMiniMaxM3SparseForConditionalGeneration
+    model_cls = m3.MiniMaxM3SparseForConditionalGeneration
     assert model_cls.get_placeholder_str(
         "image_embeds", 1
     ) == model_cls.get_placeholder_str("image", 1)
 
 
 def test_fp32_vision_encoder_hands_out_model_dtype_embeddings():
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     torch.manual_seed(0)
     patch_weight = torch.randn(4, 1, 2, 3)
@@ -491,7 +371,7 @@ def _image_info(video_kwargs=None, **kwargs):
         MiniMaxM3VLVideoProcessor,
     )
 
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     processor = SimpleNamespace(
         image_processor=MiniMaxM3VLImageProcessor(**kwargs),
@@ -501,7 +381,7 @@ def _image_info(video_kwargs=None, **kwargs):
         get_hf_processor=lambda *args, **kw: processor,
         get_merged_mm_kwargs=lambda kwargs, **kw: kwargs,
     )
-    return m3.RBLNMiniMaxM3SparseForConditionalGeneration._processor_factory.info(ctx)
+    return m3.MiniMaxM3SparseForConditionalGeneration._processor_factory.info(ctx)
 
 
 def _build_with_token_budgets(
@@ -514,10 +394,10 @@ def _build_with_token_budgets(
     segment_frames=4,
     is_first_rank=True,
 ):
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
     from vllm_rbln.config import RBLNConfig
 
-    cls = m3.RBLNMiniMaxM3SparseForConditionalGeneration
+    cls = m3.MiniMaxM3SparseForConditionalGeneration
     info = info or _image_info(max_long_side_pixel=max_side)
     limits = limits or {"image": 1, "video": 0}
     monkeypatch.setattr(
@@ -534,13 +414,14 @@ def _build_with_token_budgets(
         module.vision_model = _rotary_stub(vision_segment_max_frames=segment_frames)
         return module
 
-    monkeypatch.setattr(m3._vision_tower, "MiniMaxVLVisionModel", tower)
+    monkeypatch.setattr(m3, "MiniMaxVLVisionModel", tower)
     monkeypatch.setattr(
         m3,
         "init_vllm_registered_model",
         lambda **kw: SimpleNamespace(make_empty_intermediate_tensors=None),
     )
     monkeypatch.setattr(cls, "_mark_language_model", lambda self, c: nullcontext())
+    mm_config = SimpleNamespace(get_limit_per_prompt=limits.get)
     config = SimpleNamespace(
         vision_config=SimpleNamespace(vision_segment_max_frames=segment_frames),
         text_config=SimpleNamespace(hidden_size=8),
@@ -550,12 +431,19 @@ def _build_with_token_budgets(
             hf_config=config,
             dtype=torch.bfloat16,
             max_model_len=4096,
-            multimodal_config=SimpleNamespace(get_limit_per_prompt=limits.get),
+            multimodal_config=mm_config,
+            get_multimodal_config=lambda: mm_config,
         ),
         quant_config=None,
         additional_config=RBLNConfig(encoder_token_budgets=budgets),
     )
-    return cls(vllm_config=vllm_config)
+    model = cls(vllm_config=vllm_config)
+    # The encoder's patch buckets: each token budget times the merge area.
+    merge = info.get_image_processor().merge_size
+    model.mm_encoder_patch_buckets = [
+        b * merge**2 for b in cls.get_rbln_encoder_token_budgets(vllm_config)
+    ]
+    return model
 
 
 @pytest.mark.parametrize(
@@ -597,36 +485,6 @@ def test_token_budgets_must_hold_a_video_segment(monkeypatch):
         _build_with_token_budgets(
             monkeypatch, [576, 768], limits={"image": 1, "video": 1}
         )
-
-
-@pytest.mark.parametrize(
-    ("grid", "expected_bucket"),
-    [([1, 4, 4], 1024), ([1, 32, 32], 1024), ([1, 24, 48], 2304)],
-)
-def test_images_and_video_segments_share_buckets(
-    monkeypatch, vision_encoder_model, grid, expected_bucket
-):
-    model = _build_with_token_budgets(
-        monkeypatch,
-        [256, 576, 3072],
-        limits={"image": 1, "video": 1},
-    )
-    model.vision_tower = vision_encoder_model.vision_tower
-    model._rotary_tables = vision_encoder_model._rotary_tables
-    buffered_encoder = BufferedVisionEncoder(
-        Mock(),
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.vision_tower.dtype,
-    )
-    pixels = torch.ones(math.prod(grid), 6)
-
-    image, *_ = model._encoder_inputs(buffered_encoder, pixels, grid, "image")
-    video, *_ = model._encoder_inputs(buffered_encoder, pixels, grid, "video")
-
-    assert image.shape[0] == video.shape[0] == expected_bucket
 
 
 def test_default_buckets_deduplicate_equal_modality_bounds(monkeypatch):
@@ -672,7 +530,8 @@ def test_a_rank_without_an_encoder_has_no_patch_buckets(
         monkeypatch, [], limits=limits, is_first_rank=is_first_rank
     )
     assert model.vision_tower is None
-    assert model.mm_encoder_patch_buckets == []
+    # A later stage's budgets follow the config alone; text-only has none.
+    assert (model.mm_encoder_patch_buckets == []) == (limits["image"] == 0)
 
 
 def test_token_budgets_must_hold_an_image(monkeypatch):
@@ -682,256 +541,69 @@ def test_token_budgets_must_hold_an_image(monkeypatch):
 
 @pytest.fixture
 def vision_encoder_model():
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
+    from vllm_rbln.utils import RotaryTable
 
-    model = m3.RBLNMiniMaxM3SparseForConditionalGeneration.__new__(
-        m3.RBLNMiniMaxM3SparseForConditionalGeneration
+    model = m3.MiniMaxM3SparseForConditionalGeneration.__new__(
+        m3.MiniMaxM3SparseForConditionalGeneration
     )
     torch.nn.Module.__init__(model)
     tower = torch.nn.Module()
-    tower.anchor = torch.nn.Parameter(torch.zeros(1))
-    tower.dtype = torch.float32
     tower.spatial_merge_size = 2
     tower.vision_model = SimpleNamespace(
         embeddings=SimpleNamespace(
             patch_embedding=SimpleNamespace(weight=torch.zeros(8, 6))
         ),
-        inv_freq_t=torch.ones(2),
-        inv_freq_h=torch.ones(2),
-        inv_freq_w=torch.ones(2),
         encoder=SimpleNamespace(
             layers=[SimpleNamespace(self_attn=SimpleNamespace(head_dim=16))]
         ),
         vision_segment_max_frames=2,
     )
     model.vision_tower = tower
-    model._rotary_tables = m3._rotary_tables(tower)
-    model.mm_encoder_patch_buckets = [16, 64]
-    model._mm_encoder = BufferedVisionEncoder(
-        Mock(),
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=tower.dtype,
-    )
-    model.mm_embeds_dtype = torch.float32
+    model._rotary_tables = tuple(RotaryTable(torch.ones(2)) for _ in range(3))
     return model
 
 
-def test_a_video_is_encoded_in_segments_of_temporal_patches(vision_encoder_model):
+def test_a_video_runs_in_segments_of_temporal_patches(vision_encoder_model):
     model = vision_encoder_model
-    calls = []
-
-    def encode(pixels, cos, sin, bias):
-        # The inputs are the bucket's staging buffers, rewritten by the next
-        # segment, so keep copies as a compiled encoder's own output would be.
-        calls.append((pixels.clone(), cos.clone()))
-        # One token per 2 x 2 merge: the patch index of its first patch.
-        return pixels[::4, :1].clone()
-
-    model._mm_encoder = BufferedVisionEncoder(
-        encode,
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.vision_tower.dtype,
-    )
     pixels = torch.arange(20.0).unsqueeze(1).expand(-1, 6)
 
-    (embeds,) = model.embed_multimodal(
-        pixel_values_videos=pixels, video_grid_thw=torch.tensor([[5, 2, 2]])
+    runs = model.prepare_rbln_encoder_replay_buffers(
+        {"pixel_values_videos": pixels, "video_grid_thw": torch.tensor([[5, 2, 2]])}
     )
 
-    torch.testing.assert_close(embeds, torch.arange(0.0, 20.0, 4).unsqueeze(1))
-    starts = [0, 8, 16]
-    for (seg_pixels, cos), start, n in zip(calls, starts, [8, 8, 4], strict=True):
-        torch.testing.assert_close(seg_pixels[:n], pixels[start : start + n])
+    for (seg_pixels, cos, sin, key_bias), start, n in zip(
+        runs, [0, 8, 16], [8, 8, 4], strict=True
+    ):
+        torch.testing.assert_close(seg_pixels, pixels[start : start + n])
         # The temporal position restarts in each segment (inv_freq_t is 1).
         t_pos = torch.arange(n) // 4
-        torch.testing.assert_close(cos[:n, 0], t_pos.float().cos())
+        torch.testing.assert_close(cos[:, 0], t_pos.float().cos())
+        torch.testing.assert_close(sin[:, 0], t_pos.float().sin())
+        # The channels past the rotary prefix keep an identity rotation.
+        assert (cos[:, 12:] == 1).all() and (sin[:, 12:] == 0).all()
+        assert key_bias.shape == (1, 1, 1, n) and not key_bias.any()
 
 
-def test_no_frame_limit_keeps_image_output_storage(vision_encoder_model):
-    model = vision_encoder_model
-    model.vision_tower.vision_model.vision_segment_max_frames = None
-    outputs = []
+def test_an_input_spec_covers_its_budget_s_patches(vision_encoder_model):
+    pixels, cos, sin, key_bias = vision_encoder_model.get_rbln_encoder_input_specs(4)
 
-    def encode(pixels, cos, sin, bias):
-        outputs.append(pixels[::4, :1])
-        return outputs[-1]
-
-    model._mm_encoder = BufferedVisionEncoder(
-        encode,
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.vision_tower.dtype,
-    )
-    pixels = torch.arange(4.0).unsqueeze(1).expand(-1, 6)
-    (embeds,) = model.embed_multimodal(
-        pixel_values=pixels, image_grid_thw=torch.tensor([[1, 2, 2]])
-    )
-
-    assert len(outputs) == 1
-    assert embeds.data_ptr() == outputs[0].data_ptr()
-    torch.testing.assert_close(embeds, pixels[::4, :1])
+    assert pixels.shape == (16, 6) and pixels.use_registered_host_buffer
+    assert cos.shape == sin.shape == (16, 16)
+    assert (cos.pad, sin.pad) == (1.0, 0.0)
+    assert key_bias.shape == (1, 1, 1, 16) and key_bias.pad == -30000.0
+    assert not key_bias.allow_prefix_copy
 
 
-def test_shared_bucket_is_warmed_once(vision_encoder_model):
-    model = vision_encoder_model
-    model.mm_encoder_patch_buckets = [16, 64, 128]
-    encoder = Mock()
-    model._mm_encoder = BufferedVisionEncoder(
-        encoder,
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.vision_tower.dtype,
+def test_embeddings_sent_for_images_split_by_grid(vision_encoder_model):
+    embeds = torch.arange(10.0).unsqueeze(1)
+
+    first, second = vision_encoder_model.embed_multimodal(
+        image_embeds=embeds, image_grid_thw=torch.tensor([[1, 4, 4], [1, 4, 6]])
     )
 
-    model.warmup_mm_encoder()
-
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [16, 64, 128]
-
-
-@pytest.mark.parametrize("video_first", [False, True])
-def test_mixed_modalities_preserve_input_order(vision_encoder_model, video_first):
-    model = vision_encoder_model
-    # A copy: the inputs are staging buffers the next item rewrites.
-    model._mm_encoder = BufferedVisionEncoder(
-        lambda pixels, *args: pixels[::4, :1].clone(),
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.vision_tower.dtype,
-    )
-    image = {
-        "pixel_values": torch.full((4, 6), 3.0),
-        "image_grid_thw": torch.tensor([[1, 2, 2]]),
-    }
-    video = {
-        "pixel_values_videos": torch.full((12, 6), 7.0),
-        "video_grid_thw": torch.tensor([[3, 2, 2]]),
-    }
-    inputs = {**video, **image} if video_first else {**image, **video}
-
-    outputs = model.embed_multimodal(**inputs)
-
-    expected = [torch.full((1, 1), 3.0), torch.full((3, 1), 7.0)]
-    if video_first:
-        expected.reverse()
-    assert len(outputs) == 2
-    for output, target in zip(outputs, expected):
-        torch.testing.assert_close(output, target)
-
-
-def test_an_image_runs_in_the_smallest_bucket_that_holds_it(vision_encoder_model):
-    model = vision_encoder_model
-
-    for grid, bucket in (([1, 4, 4], 16), ([1, 4, 6], 64)):
-        pixels = torch.ones(math.prod(grid), 6)
-
-        padded, cos, sin, key_bias = model._encoder_inputs(
-            model._mm_encoder, pixels, grid, "image"
-        )
-
-        assert padded.shape == (bucket, 6)
-        assert cos.shape == sin.shape == (bucket, 16)
-        assert (key_bias[..., : math.prod(grid)] == 0).all()
-        assert (key_bias[..., math.prod(grid) :] < 0).all()
-
-
-def test_a_bucket_reuses_its_input_buffers_and_masks_the_padding(
-    vision_encoder_model,
-):
-    model = vision_encoder_model
-    large = model._encoder_inputs(
-        model._mm_encoder, torch.full((16, 6), 5.0), [1, 4, 4], "image"
-    )
-    small = model._encoder_inputs(
-        model._mm_encoder, torch.full((4, 6), 3.0), [1, 2, 2], "image"
-    )
-
-    # Same bucket, same device tensors: no allocation and no padded host copy.
-    assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
-    padded, cos, sin, key_bias = small
-    assert (padded[:4] == 3.0).all()
-    # The larger image's entries stay in the padding, which the key bias masks.
-    assert (padded[4:] == 5.0).all()
-    assert torch.isfinite(cos).all() and torch.isfinite(sin).all()
-    assert (key_bias[..., :4] == 0).all() and (key_bias[..., 4:] < 0).all()
-
-
-@pytest.mark.parametrize(
-    ("buckets", "max_side", "video_limit"),
-    [
-        ([2240, 2300, 2304], 672, 0),
-        ([2208, 2240, 2304], 672, 0),
-        ([2304, 2308, 5184], 1008, 0),
-        ([2304, 2308, 5184], 672, 0),
-        ([1024, 2304, 12288], 672, 1),
-        ([1024, 2304, 12288], 672, 0),
-    ],
-)
-def test_warmup_runs_every_patch_bucket(
-    monkeypatch, vision_encoder_model, buckets, max_side, video_limit
-):
-    model = _build_with_token_budgets(
-        monkeypatch,
-        [b // 4 for b in buckets],
-        max_side=max_side,
-        limits={"image": 1, "video": video_limit},
-    )
-    model.vision_tower = vision_encoder_model.vision_tower
-    model._rotary_tables = vision_encoder_model._rotary_tables
-    warmed = []
-
-    def encode(pixels, cos, sin, bias):
-        n = pixels.shape[0]
-        assert pixels.shape == (n, 6)
-        assert cos.shape == sin.shape == (n, 16)
-        assert bias.shape == (1, 1, 1, n)
-        assert all(x.dtype == torch.float32 for x in (pixels, cos, sin, bias))
-        assert torch.is_inference_mode_enabled()
-        warmed.append(n)
-        return torch.zeros(n // 4, 8)
-
-    model._mm_encoder = BufferedVisionEncoder(
-        encode,
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device="cpu",
-        dtype=model.vision_tower.dtype,
-    )
-    model.warmup_mm_encoder()
-
-    assert warmed == buckets
-    # The non-square request must use an already warmed shape, even though the
-    # upstream dummy builder clips its width from 700 to 672.
-    outputs = model.embed_multimodal(
-        pixel_values=torch.ones(2300, 6), image_grid_thw=torch.tensor([[1, 46, 50]])
-    )
-    assert warmed[-1] in warmed[:-1]
-    assert outputs[0].shape == (575, 8)
-
-
-def test_warmup_without_a_local_vision_tower(vision_encoder_model):
-    model = vision_encoder_model
-    model.vision_tower = None
-    encoder = Mock()
-    model._mm_encoder = BufferedVisionEncoder(
-        encoder, specs_by_bucket={}, device="cpu", dtype=torch.float32
-    )
-
-    model.warmup_mm_encoder()
-
-    encoder.assert_not_called()
+    torch.testing.assert_close(first, embeds[:4])
+    torch.testing.assert_close(second, embeds[4:])
 
 
 @pytest.mark.parametrize(
@@ -949,11 +621,11 @@ def test_a_request_may_not_enlarge_a_frame_past_the_compiled_encoder(
 ):
     from transformers import BatchFeature
 
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     grid = torch.tensor([[frames, 32, 32], [frames, side, side]])
     monkeypatch.setattr(
-        m3._mm_preprocess.MiniMaxM3VLMultiModalProcessor,
+        m3.mm_preprocess.MiniMaxM3VLMultiModalProcessor,
         "_call_hf_processor",
         lambda self, hf_data, hf_kwargs: BatchFeature({f"{modality}_grid_thw": grid}),
     )
@@ -983,7 +655,7 @@ def test_a_request_may_not_enlarge_a_frame_past_the_compiled_encoder(
 def test_image_bound_covers_the_real_resize(monkeypatch, kwargs, size):
     from PIL import Image
 
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     info = _image_info(**kwargs)
     outputs = info.get_image_processor()(Image.new("RGB", size), return_tensors="pt")
@@ -993,7 +665,7 @@ def test_image_bound_covers_the_real_resize(monkeypatch, kwargs, size):
     assert info.get_max_image_tokens() >= patches // 4
 
     monkeypatch.setattr(
-        m3._mm_preprocess.MiniMaxM3VLMultiModalProcessor,
+        m3.mm_preprocess.MiniMaxM3VLMultiModalProcessor,
         "_call_hf_processor",
         lambda self, hf_data, hf_kwargs: outputs,
     )
@@ -1076,7 +748,7 @@ def test_startup_limits_match_the_full_processor(tmp_path, modality, kwargs):
         MiniMaxM3VLVideoProcessor,
     )
 
-    import vllm_rbln.models.minimax_m3.modeling as m3
+    import vllm_rbln.models.minimax_m3.model as m3
 
     tokens = [
         "[UNK]",
@@ -1106,7 +778,7 @@ def test_startup_limits_match_the_full_processor(tmp_path, modality, kwargs):
         get_multimodal_config=lambda: mm_config,
     )
     ctx = InputProcessingContext(model_config, tokenizer)
-    info = m3.RBLNMiniMaxM3SparseForConditionalGeneration._processor_factory.info(ctx)
+    info = m3.MiniMaxM3SparseForConditionalGeneration._processor_factory.info(ctx)
     processor = m3._RBLNMiniMaxM3VLMultiModalProcessor.__new__(
         m3._RBLNMiniMaxM3VLMultiModalProcessor
     )
@@ -1158,7 +830,7 @@ def test_minimax_m3_index_cache_follows_indexer_kv_dtype(
 ):
     from vllm.config import AttentionConfig, CompilationConfig, set_current_vllm_config
 
-    from vllm_rbln.model_executor.models.minimax_m3 import RBLNMiniMaxM3IndexerCache
+    from vllm_rbln.models.minimax_m3.model import RBLNMiniMaxM3IndexerCache
 
     config = SimpleNamespace(
         compilation_config=CompilationConfig(),

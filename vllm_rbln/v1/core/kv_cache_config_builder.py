@@ -63,6 +63,10 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         names = attn_groups[0].layer_names
         mla_names = [name for name in names if attn_specs[name].tokens_per_state == 1]
         idx_names = [name for name in names if attn_specs[name].tokens_per_state > 1]
+        # GLM-5.3's layout: a state layer takes the page of the MLA layer at its
+        # index, and the indexer caches follow the MLA caches.
+        assert idx_names, "an MLA model with recurrent states but no DSA indexer"
+        assert all(len(group.layer_names) <= len(mla_names) for group in state_groups)
         (mla_page,) = {attn_specs[name].page_size_bytes for name in mla_names}
         (idx_page,) = {attn_specs[name].page_size_bytes for name in idx_names}
         assert all(

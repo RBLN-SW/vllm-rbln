@@ -26,8 +26,6 @@ import numpy as np
 import torch
 from vllm.config import get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.model_loader import get_model
-from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.gemma4 import speculator as upstream
 
 from vllm_rbln.v1.worker.input_batch import InputBatch
@@ -38,6 +36,7 @@ class Gemma4Speculator(EagleSpeculator):
     _create_draft_vllm_config = upstream.Gemma4Speculator._create_draft_vllm_config
     _setup_gemma4_kv_sharing = upstream.Gemma4Speculator._setup_gemma4_kv_sharing
     _share_embeddings = upstream.Gemma4Speculator._share_embeddings
+    load_draft_model = upstream.Gemma4Speculator.load_draft_model
 
     def load_model(
         self, target_model: torch.nn.Module, compile_graph: Callable[[Any], Any]
@@ -49,14 +48,7 @@ class Gemma4Speculator(EagleSpeculator):
                 AttentionLayerBase,  # type: ignore[type-abstract]
             )
         )
-        draft_vllm_config = self._create_draft_vllm_config()
-        self.model = get_model(
-            vllm_config=draft_vllm_config,
-            model_config=self.speculative_config.draft_model_config,
-            load_config=get_draft_load_config(draft_vllm_config),
-        )
-        self._setup_gemma4_kv_sharing(self.model, target_attn_layer_names)
-        self._share_embeddings(self.model, target_model)
+        self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self.d2t = None
         self.draft_has_moe = False
         self.dp_lockstep = False

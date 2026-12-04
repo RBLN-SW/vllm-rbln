@@ -27,8 +27,7 @@ from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
 from tests.vllm.model_specs import CompileModelSpec, apply_spec_envs
-
-from .utils import assert_samples_match, expected_probs
+from tests.vllm.v1.worker.sample.utils import assert_samples_match, expected_probs
 
 pytestmark = pytest.mark.model_compile
 

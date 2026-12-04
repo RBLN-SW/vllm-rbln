@@ -155,13 +155,35 @@ def test_qwen3_5_runs_text_only_and_with_its_mtp_drafter():
     )
 
 
-def test_a_config_the_runner_cannot_run_is_built_but_refused_by_the_runner():
+def test_a_speculative_method_dev_never_served_is_refused_by_the_runner(
+    make_model_runner, monkeypatch
+):
+    import vllm_rbln.v1.worker.model_runner as module
+
+    one_stage = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(module, "get_pp_group", lambda: one_stage)
     # The platform takes the config, so scheduler-only users can build it.
     config = make_runner_config(
         speculative_config={"method": "ngram_gpu", "num_speculative_tokens": 2}
     )
-    with pytest.raises(NotImplementedError, match="ngram_gpu speculative decoding"):
-        refuse_unported(config)
+    refuse_unported(config)
+    with pytest.raises(ValueError, match="Unsupported speculative decoding method"):
+        make_model_runner(vllm_config=config)
+
+
+def test_speculative_decoding_with_a_watermark_is_refused_by_the_runner(
+    make_model_runner,
+):
+    from vllm.config.watermarking import WatermarkConfig
+
+    config = make_runner_config(
+        speculative_config={"method": "ngram", "num_speculative_tokens": 2}
+    )
+    config.watermark_config = WatermarkConfig(key=7)
+    config.additional_config.use_custom_sampler = False
+    refuse_unported(config)
+    with pytest.raises(NotImplementedError, match="with a watermark"):
+        make_model_runner(vllm_config=config)
 
 
 def test_a_sequence_classifier_runs_its_causal_lm_under_the_pooling_adapter():
@@ -178,9 +200,38 @@ def test_a_sequence_classifier_runs_its_causal_lm_under_the_pooling_adapter():
         )
 
     refuse_unported(config())
-    ngram = {"method": "ngram", "num_speculative_tokens": 2}
-    with pytest.raises(NotImplementedError, match="decoding of a pooling model"):
-        refuse_unported(config(speculative_config=ngram))
+
+
+@pytest.mark.parametrize(
+    ("method", "draft", "decode_query_lens"),
+    [
+        ("eagle3", "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B", [3]),
+        ("ngram", None, [1, 3]),
+    ],
+)
+def test_eagle_runs_every_decode_in_the_window(
+    monkeypatch, method, draft, decode_query_lens
+):
+    # As dev's: a decode step without drafts runs the verification window, not
+    # a one-token graph, under EAGLE and MTP; a host drafter keeps both.
+    from vllm.config import set_current_vllm_config
+    from vllm.platforms import current_platform
+
+    import vllm_rbln.v1.worker.model_runner as module
+    from tests.vllm.vllm_config import local_model_path
+
+    one_stage = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(module, "get_pp_group", lambda: one_stage)
+    spec = {"method": method, "num_speculative_tokens": 2}
+    if draft is not None:
+        spec["model"] = local_model_path(draft)
+    config = make_runner_config(
+        model="meta-llama/Llama-3.1-8B-Instruct", speculative_config=spec
+    )
+    with set_current_vllm_config(config):
+        runner = RBLNModelRunner(config, torch.device(current_platform.device_type))
+
+    assert runner.decode_query_lens == decode_query_lens
 
 
 def test_host_drafts_run_with_and_without_pipeline_parallelism():
@@ -219,8 +270,15 @@ def test_target_dependent_drafts_run_greedy_against_standard_verification(
         )
 
     refuse_unported(config())
-    with pytest.raises(NotImplementedError, match="probabilistic drafting"):
-        refuse_unported(config(draft_sample_method="probabilistic"))
+    # As dev's drafter, the speculator refuses what it cannot draft.
+    probabilistic = config(draft_sample_method="probabilistic")
+    refuse_unported(probabilistic)
+    with pytest.raises(NotImplementedError, match="'probabilistic' is not implemented"):
+        EagleSpeculator(probabilistic, MagicMock(), torch.device("cpu"))
+    index_sharing = config()
+    index_sharing.speculative_config.index_share_for_mtp_iteration = True
+    with pytest.raises(NotImplementedError, match="index sharing"):
+        EagleSpeculator(index_sharing, MagicMock(), torch.device("cpu"))
     with pytest.raises(NotImplementedError, match="synthetic draft verification"):
         refuse_unported(
             config(rejection_sample_method="synthetic", synthetic_acceptance_length=2)
@@ -249,34 +307,22 @@ def test_an_eagle3_head_under_another_upstream_name_runs_as_the_rbln_one(
         refuse_unported(config)
 
 
-@pytest.mark.parametrize(
-    ("overrides", "refused"),
-    [
-        (
-            dict(logits_processors=["tests.vllm.v1.worker.utils.NoSuchProcessor"]),
-            "custom logits processors",
-        ),
-        (
-            dict(additional_config={"use_fused_sampling": True}),
-            "--rbln-use-fused-sampling",
-        ),
-    ],
-    ids=["logits-processors", "fused-sampling"],
-)
-def test_a_sampler_setting_the_runner_would_ignore_is_refused(overrides, refused):
-    with pytest.raises(NotImplementedError, match=refused):
-        refuse_unported(make_runner_config(**overrides))
+def test_custom_logits_processors_are_refused():
+    config = make_runner_config(
+        logits_processors=["tests.vllm.v1.worker.utils.NoSuchProcessor"]
+    )
+    with pytest.raises(NotImplementedError, match="custom logits processors"):
+        refuse_unported(config)
 
 
-def test_a_modelopt_mixed_checkpoint_runs():
-    # A.X-K2's export: fp8 linears and NVFP4 routed experts.
-    config = make_runner_config()
-    config.model_config.quantization = "modelopt_mixed"
+def test_fused_sampling_needs_the_rbln_sampler():
+    with pytest.raises(ValueError, match="--rbln-use-fused-sampling needs"):
+        make_runner_config(
+            additional_config={"use_fused_sampling": True, "use_custom_sampler": False}
+        )
 
-    refuse_unported(config)
 
-
-def test_every_parallelism_runs_but_data_with_pipeline_parallelism():
+def test_every_parallelism_runs():
     refuse_unported(make_runner_config(tensor_parallel_size=2))
     refuse_unported(make_runner_config(pipeline_parallel_size=2, max_num_seqs=2))
     refuse_unported(
@@ -287,12 +333,11 @@ def test_every_parallelism_runs_but_data_with_pipeline_parallelism():
         )
     )
     refuse_unported(make_runner_config(data_parallel_size=2))
-    with pytest.raises(NotImplementedError, match="data parallelism with pipeline"):
-        refuse_unported(
-            make_runner_config(
-                data_parallel_size=2, pipeline_parallel_size=2, max_num_seqs=2
-            )
+    refuse_unported(
+        make_runner_config(
+            data_parallel_size=2, pipeline_parallel_size=2, max_num_seqs=2
         )
+    )
 
 
 @pytest.mark.parametrize(
@@ -384,6 +429,37 @@ def test_a_verification_reads_each_request_s_own_rows_of_its_window():
 
     # The shifted window's scheduled rows sit behind its shift.
     assert verified == [[2.0, 3.0, 4.0, 5.0]]
+
+
+@pytest.mark.parametrize(("prefill_len", "samples"), [(10, False), (4, True)])
+def test_a_step_inside_its_prefill_runs_neither_the_logits_nor_the_sampler(
+    prefill_len, samples
+):
+    runner = object.__new__(RBLNModelRunner)
+    ran = []
+
+    def compute_logits(hidden_states):
+        ran.append("logits")
+        return hidden_states
+
+    def sampler(logits, input_batch):
+        ran.append("sampler")
+        return SimpleNamespace(num_sampled=None, num_rejected=None)
+
+    runner.compute_logits = compute_logits
+    runner.sampler = sampler
+    runner.speculator = None
+    batch = InputBatch.make_dummy(1, 4, decode=False)
+    batch.prefill_len_np = np.array([prefill_len], dtype=np.int32)
+
+    output, num_sampled, _ = runner.sample(torch.zeros(1, 8), batch, None)
+
+    if samples:
+        assert ran == ["logits", "sampler"]
+    else:
+        assert ran == []
+        assert num_sampled.tolist() == [0]
+        assert output.sampled_token_ids.tolist() == [[-1]]
 
 
 def _copy(
@@ -571,21 +647,26 @@ def test_a_copy_touches_only_its_own_group():
 
 
 @pytest.mark.parametrize(
-    "cache_dtype, chunks, rejected",
+    "cache_dtype, indexer_kv_dtype, chunks, rejected",
     [
-        ("fp8", [96], True),
-        ("fp8", [64, 96], True),
-        ("fp8_e4m3", [96], True),
-        ("fp8", [128], False),
-        ("fp8", [64, 128], False),
-        ("auto", [96], False),
+        ("fp8", "auto", [96], True),
+        ("fp8", "auto", [64, 96], True),
+        ("fp8_e4m3", "auto", [96], True),
+        ("fp8", "auto", [128], False),
+        ("fp8", "auto", [64, 128], False),
+        ("auto", "auto", [96], False),
+        # The check follows the indexer dtype, not --kv-cache-dtype.
+        ("auto", "fp8", [96], True),
+        ("fp8", "bf16", [96], False),
     ],
 )
 def test_an_fp8_dsa_indexer_needs_every_prefill_chunk_to_divide_a_block(
-    make_model_runner, monkeypatch, cache_dtype, chunks, rejected
+    make_model_runner, monkeypatch, cache_dtype, indexer_kv_dtype, chunks, rejected
 ):
     runner = make_model_runner(
-        kv_cache_dtype=cache_dtype, additional_config={"prefill_chunk_size": chunks}
+        kv_cache_dtype=cache_dtype,
+        attention_config={"indexer_kv_dtype": indexer_kv_dtype},
+        additional_config={"prefill_chunk_size": chunks},
     )
     layer = runner.vllm_config.compilation_config.static_forward_context["layer.0"]
     monkeypatch.setattr(
@@ -595,7 +676,7 @@ def test_an_fp8_dsa_indexer_needs_every_prefill_chunk_to_divide_a_block(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
         head_size=128,
-        dtype=torch.float8_e4m3fn if cache_dtype != "auto" else torch.bfloat16,
+        dtype=torch.float8_e4m3fn if rejected else torch.bfloat16,
     )
     with (
         pytest.raises(ValueError, match="FP8 DSA indexer scale cache")
@@ -1154,17 +1235,22 @@ class TestDataParallel:
         runner._dummy_run = dummy_run
         runner.run_model_graphs()
 
-        assert calls == [(chunk, {}) for chunk in runner.prefill_chunk_sizes] + [
-            (
-                batch * query_len,
-                {
-                    "uniform_decode": True,
-                    "query_len": query_len,
-                    "num_tokens_padded": pinned,
-                },
-            )
-            for batch, query_len, pinned in runner.decode_graph_shapes()
+        num_chunks = len(runner.prefill_chunk_sizes)
+        # Largest first: a later graph only reuses the compiler's pooled buffers
+        # when an earlier one was at least as large.
+        assert calls[:num_chunks] == [
+            (chunk, {}) for chunk in sorted(runner.prefill_chunk_sizes, reverse=True)
         ]
+        issued = [
+            (num_tokens // kw["query_len"], kw["query_len"], kw["num_tokens_padded"])
+            for num_tokens, kw in calls[num_chunks:]
+        ]
+        assert sorted(issued, key=repr) == sorted(
+            runner.decode_graph_shapes(), key=repr
+        )
+        padded = [pinned or batch * query_len for batch, query_len, pinned in issued]
+        assert padded == sorted(padded, reverse=True)
+        assert len(set(padded)) > 1
 
     def test_the_graph_count_takes_the_pinned_shapes(self, make_runner):
         def count(specialized):
@@ -1704,6 +1790,40 @@ def test_the_staged_mm_rows_follow_the_gathered_mask():
     assert mm_mask.view(-1).tolist() == mask.float().tolist()
 
 
+def test_a_drafter_lookahead_into_an_unencoded_image_takes_token_embeddings():
+    from vllm.multimodal.inputs import PlaceholderRange
+    from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
+
+    def image(identifier, offset):
+        return SimpleNamespace(
+            identifier=identifier,
+            modality="image",
+            mm_position=PlaceholderRange(offset=offset, length=64),
+        )
+
+    # The chunk ends right before the second image, which the scheduler left
+    # unencoded when the encoder budget rolled the drafter's shift back.
+    encoder_runner = object.__new__(EncoderRunner)
+    encoder_runner.encoder_cache = SimpleNamespace(
+        mm_features={"r": [image("img0", 64), image("img1", 128)]},
+        encoder_outputs={"img0": torch.zeros(64, 8)},
+    )
+    encoder_runner.is_realtime = False
+    state = object.__new__(DefaultModelState)
+    state.encoder_runner = encoder_runner
+    batch = SimpleNamespace(
+        req_ids=["r"],
+        num_scheduled_tokens=np.array([128]),
+        prefill_len_np=np.array([256]),
+        num_computed_tokens_np=np.array([0]),
+    )
+
+    embeds, mask = state.gather_mm_embeddings(batch, 1)
+
+    assert len(embeds) == 1
+    assert int(mask.sum()) == 64
+
+
 class _MultimodalStub(torch.nn.Module):
     """A multimodal model that is its own language model."""
 
@@ -2023,6 +2143,18 @@ def test_a_new_request_in_a_reused_slot_replays_nothing(monkeypatch):
 
     assert calls[-1]["num_accepted"].tolist() == [0]
     assert calls[-1]["state_load_pos"].tolist() == [3]
+
+
+def test_a_verify_window_shifted_back_at_max_model_len_is_refused(monkeypatch):
+    # Rerunning computed positions would fold their tokens into the recurrent
+    # state a second time.
+    state, _ = _hybrid_state(monkeypatch)
+    state.add_request(0, _new_req(0))
+
+    with pytest.raises(
+        NotImplementedError, match="recurrent-state replay.*max_model_len"
+    ):
+        state.preprocess_state(_hybrid_step([0], [6], [3], shift=1))
 
 
 def test_a_warm_up_verify_replays_nothing(monkeypatch):

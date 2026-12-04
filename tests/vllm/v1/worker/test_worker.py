@@ -77,7 +77,7 @@ def _make_vllm_config(
             assigned_physical_gpu_ids=assigned_physical_gpu_ids,
             disable_custom_all_reduce=False,
         ),
-        model_config=SimpleNamespace(max_model_len=4096),
+        model_config=SimpleNamespace(max_model_len=4096, quantization=None),
         cache_config=SimpleNamespace(
             gpu_memory_utilization=0.9,
             num_gpu_blocks=None,
@@ -387,6 +387,54 @@ class TestConformance:
             override = inspect.signature(getattr(RBLNWorker, name))
             assert list(override.parameters) == list(base.parameters), name
 
+    def test_every_not_implemented_method_is_overridden(self):
+        # The list above cannot see a newly added method, so walk WorkerBase:
+        # anything left raising NotImplementedError is implemented or a listed gap.
+        expected_gaps = {
+            # LoRA is rejected outright in check_and_update_config.
+            "add_lora",
+            "list_loras",
+            "pin_lora",
+            "remove_lora",
+            # VllmConfig turns the extensible KV cache off on a platform that is
+            # not CUDA-alike, so the engine never calls this.
+            "extend_kv_cache",
+        }
+        raising = {
+            name
+            for name, fn in inspect.getmembers(WorkerBase, inspect.isfunction)
+            if not name.startswith("_")
+            and "NotImplementedError" in inspect.getsource(fn)
+        }
+        assert raising, "no NotImplementedError methods found; did WorkerBase move?"
+
+        missing = sorted(
+            name
+            for name in raising - expected_gaps
+            if getattr(RBLNWorker, name) is getattr(WorkerBase, name)
+        )
+        assert missing == [], f"RBLNWorker does not override: {missing}"
+
+
+def test_shutdown_waits_for_the_last_async_token_copy():
+    from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
+
+    phases = []
+    async_output = Mock()
+    async_output.sampled_token_ids.side_effect = lambda: phases.append("copy_complete")
+    worker = object.__new__(RBLNWorker)
+    worker.model_runner = object.__new__(RBLNModelRunner)
+    worker.model_runner.pending_sampled = SimpleNamespace(async_output=async_output)
+    worker.profiler = None
+    worker._release_offload_temp_storage = Mock(
+        side_effect=lambda: phases.append("release_storage")
+    )
+
+    worker.shutdown()
+
+    assert phases == ["copy_complete", "release_storage"]
+    assert worker.model_runner.pending_sampled is None
+
 
 def test_a_pooling_step_ends_in_the_pooler(make_worker):
     # The engine asks a pooling model for no sampling, so the step's output
@@ -402,6 +450,21 @@ def test_a_pooling_step_ends_in_the_pooler(make_worker):
     output = worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=0))
 
     assert output is pooled
+
+
+def test_a_late_interaction_query_release_reaches_the_pooling_runner(make_worker):
+    from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
+
+    worker = make_worker()
+    runner = object.__new__(RBLNModelRunner)
+    runner.pooling_runner = Mock()
+    worker.model_runner = runner
+
+    worker.release_late_interaction_query_cache(["query-0"])
+
+    runner.pooling_runner.release_late_interaction_query_cache.assert_called_once_with(
+        ["query-0"]
+    )
 
 
 class TestInitDeviceEnv:
@@ -585,7 +648,9 @@ def _estimate_kwargs(monkeypatch, speculator) -> dict:
     )
     worker = object.__new__(RBLNWorker)
     worker.fail_fast = False
-    worker.model_config = SimpleNamespace(get_num_layers=lambda parallel_config: 2)
+    worker.model_config = SimpleNamespace(
+        get_num_layers=lambda parallel_config: 2, quantization=None
+    )
     worker.parallel_config = SimpleNamespace()
     worker.cache_config = SimpleNamespace(gpu_memory_utilization=0.9)
     draft_config = SimpleNamespace(get_total_num_hidden_layers=lambda: 1)
@@ -623,10 +688,6 @@ def test_an_eagle_draft_s_weights_join_the_target_s(monkeypatch):
 
 
 class TestInitializeFromConfig:
-    @pytest.fixture(autouse=True)
-    def _device_tensor_on(self, monkeypatch):
-        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "1")
-
     @staticmethod
     def _init(make_worker, monkeypatch, kv_cfg, *, dynamic=True):
         worker = make_worker()
@@ -1002,3 +1063,12 @@ class TestExecuteDummyBatch:
         )
         worker.execute_dummy_batch()
         assert calls == [((1,), {"uniform_decode": True, "dp_idle": True})]
+
+
+def test_a_quantization_dev_does_not_serve_is_refused_when_sizing_memory():
+    worker = object.__new__(RBLNWorker)
+    worker.fail_fast = False
+    worker.model_config = SimpleNamespace(quantization="awq")
+
+    with pytest.raises(ValueError, match="awq quantization is not supported"):
+        worker.determine_available_memory()

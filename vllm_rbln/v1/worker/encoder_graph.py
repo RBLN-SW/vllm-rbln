@@ -65,7 +65,7 @@ class RBLNEncoderGraphManager:
     def warmup(self) -> None:
         assert self.encoder is not None
         with torch.inference_mode():
-            for budget in self.token_budgets:
+            for budget in sorted(self.token_budgets, reverse=True):
                 self.encoder(
                     *self.input_buffers.warmup_inputs(
                         self.bucket_sizes[budget], fill_overrides={}

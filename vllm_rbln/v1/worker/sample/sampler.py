@@ -96,8 +96,12 @@ class Sampler:
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
         self.uses_logits_processors = np.zeros(max_num_reqs, dtype=bool)
         self.return_sampling_mask = return_sampling_mask
+        # The last batch's logprobs dims and the slots they were read for.
+        self._logprobs_dims_key: tuple[str, bytes] | None = None
+        self._logprobs_dims: tuple[int, int] | None = None
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+        self._logprobs_dims_key = None
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         uses_processors = False
         uses_processors |= self.thinking_budget_state.add_request(
@@ -113,13 +117,19 @@ class Sampler:
 
     def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or
-        None when none of them want logprobs."""
+        None when none of them want logprobs. Only a new request changes them,
+        so a batch of the same slots reuses the last."""
+        key = (idx_mapping_np.dtype.str, idx_mapping_np.tobytes())
+        if key == self._logprobs_dims_key:
+            return self._logprobs_dims
         max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
         max_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
-        if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
-            return None
-        num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
-        return num_logprobs, max_token_ids
+        dims = None
+        if max_num_logprobs != NO_LOGPROBS or max_token_ids != 0:
+            num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
+            dims = (num_logprobs, max_token_ids)
+        self._logprobs_dims_key, self._logprobs_dims = key, dims
+        return dims
 
     def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
         """[rows, vocab] logits in batch order, on the device and in the model's
@@ -173,11 +183,7 @@ class Sampler:
         else:
             logprobs_tensors = None
 
-        # A step that ends inside the prefill samples nothing.
-        num_sampled = (
-            input_batch.num_computed_tokens_np + input_batch.num_scheduled_tokens
-            >= input_batch.prefill_len_np
-        ).astype(np.int32)
+        num_sampled = input_batch.num_sampled_np
 
         sampling_mask_tensors = None
         if self.return_sampling_mask:

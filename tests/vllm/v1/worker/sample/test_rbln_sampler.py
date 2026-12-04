@@ -16,14 +16,16 @@
 
 from itertools import product
 from typing import Any
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
-from tests.vllm.v1.sample import utils
-from tests.vllm.v1.sample.utils import (
+from tests.vllm.v1.worker.sample import utils
+from tests.vllm.v1.worker.sample.test_sampler import _batch
+from tests.vllm.v1.worker.sample.utils import (
     assert_samples_match,
     decode_batch,
     evenly_spaced_token_ids,
@@ -31,7 +33,6 @@ from tests.vllm.v1.sample.utils import (
     logits_from_weights,
     make_sampler,
 )
-from tests.vllm.v1.worker.sample.test_sampler import _batch
 from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
 from vllm_rbln.v1.worker.states import RequestState
 
@@ -95,6 +96,24 @@ def test_random_rows_draw_within_their_top_k(logits):
         assert all(t in a for t, a in zip(drawn, allowed, strict=True))
 
 
+def test_graph_inputs_are_copied_again_only_when_they_change(logits):
+    # The second-best token of every row sits just below the best one, so a
+    # stale top-k of two would draw it about as often as the best.
+    host = logits.float().cpu().clamp(min=7.0)
+    host[torch.arange(NUM_REQS), torch.tensor([4, 18, 41, 62])] = 7.9
+    near_tied = host.to(torch.bfloat16).to("rbln")
+    sampler = _sampler(*[SamplingParams(temperature=1.0, top_k=2)] * NUM_REQS)
+    sampler._to_device = MagicMock(wraps=sampler._to_device)
+    for _ in range(4):
+        _sample(sampler, near_tied, NUM_REQS)
+    assert sampler._to_device.call_count == 2  # the scale and k, once
+    for i in range(NUM_REQS):
+        sampler.add_request(i, SamplingParams(temperature=1.0, top_k=1))
+    for _ in range(8):
+        assert _sample(sampler, near_tied, NUM_REQS) == [3, 17, 40, 63]
+    assert sampler._to_device.call_count == 3
+
+
 def _graphs_only(sampler: RBLNSampler) -> RBLNSampler:
     """Fail the eager sampling path, so a pass proves the graphs sampled."""
 
@@ -117,6 +136,54 @@ def test_a_processed_batch_still_samples_on_the_graph(logits):
         assert _sample(sampler, logits, NUM_REQS) == [3, 17, 40, 63]
 
 
+# A row of the fused graphs spans at least 64 chunks of 64 tokens.
+FUSED_VOCAB = 8192
+PENALTIES = dict(repetition_penalty=2.0, frequency_penalty=0.5)
+
+
+def _fused_logits() -> torch.Tensor:
+    """Row r's best token 10 * r + 1 is its history: the penalties drop it
+    below 10 * r + 2, which a bias on token 9 lifts above in turn."""
+    host = torch.full((NUM_REQS, FUSED_VOCAB), -4.0)
+    for r in range(NUM_REQS):
+        host[r, 10 * r + 1], host[r, 10 * r + 2], host[r, 9] = 8.0, 6.0, 5.0
+    return host.to(torch.bfloat16).to("rbln")
+
+
+def _fused_sampler(*params: SamplingParams, fused: bool = True) -> RBLNSampler:
+    req_states = RequestState(NUM_REQS, max_model_len=16)
+    sampler = RBLNSampler(
+        NUM_REQS, FUSED_VOCAB, "rbln", req_states, fused_sampling=fused
+    )
+    for i, p in enumerate(params):
+        sampler.add_request(i, p)
+        req_states.all_token_ids[i, :4] = 10 * i + 1
+    req_states.prompt_len[:] = 3
+    return sampler
+
+
+def test_fused_greedy_samples_as_the_eager_processing():
+    penalized = SamplingParams(temperature=0.0, **PENALTIES)
+    biased = SamplingParams(temperature=0.0, logit_bias={9: 2.0}, **PENALTIES)
+    params = [penalized, biased, penalized, biased]
+    fused = _graphs_only(_fused_sampler(*params))
+    want = [2, 9, 22, 9]
+    assert _sample(fused, _fused_logits(), NUM_REQS) == want
+    assert [key[0] for key in fused._fused_graphs] == ["greedy"]
+    eager = _fused_sampler(*params, fused=False)
+    assert _sample(eager, _fused_logits(), NUM_REQS) == want
+
+
+def test_fused_min_p_reads_the_penalized_logits():
+    params = SamplingParams(temperature=1.0, min_p=0.5, **PENALTIES)
+    fused = _graphs_only(_fused_sampler(*[params] * NUM_REQS))
+    fused._min_p = MagicMock(wraps=fused._min_p)
+    for _ in range(8):
+        assert _sample(fused, _fused_logits(), NUM_REQS) == [2, 12, 22, 32]
+    assert fused._min_p.call_count == 8
+    assert [key[0] for key in fused._fused_graphs] == ["penalize"]
+
+
 def test_trace_replay_overwrites_the_token_the_graph_sampled(logits):
     params = SamplingParams(temperature=0.0, trace_decode_token_ids=[5, 9])
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS, enable_trace_replay=True))
@@ -133,6 +200,17 @@ def test_raw_logprobs_read_the_logits_before_the_graph_divides_them(logits):
     out = sampler(logits.clone(), batch)
     logprobs = out.logprobs_tensors.logprobs[:, 1].cpu()
     torch.testing.assert_close(logprobs, expected)
+
+
+def test_raw_logits_of_fp32_logits_are_a_copy(logits):
+    # fp32 logits would otherwise come back as themselves, for the processing
+    # to change in place.
+    sampler = _sampler(logprobs_mode="raw_logits")
+    fp32 = logits.float()
+
+    scores, _ = sampler.raw_logprob_scores(fp32)
+
+    assert scores.data_ptr() != fp32.data_ptr()
 
 
 def test_a_verification_reads_the_logits_processed_as_the_graphs_read_them():

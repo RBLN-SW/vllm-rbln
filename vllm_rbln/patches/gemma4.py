@@ -13,19 +13,28 @@
 # limitations under the License.
 
 from vllm.config import VllmConfig
+from vllm.model_executor.models.config import Gemma4Config
 
-from vllm_rbln.patches import register_patch
+from vllm_rbln.patches import add_registration
 
 
-@register_patch(
-    target="vllm.model_executor.models.config.Gemma4Config.verify_and_update_config",
+class RBLNGemma4Config(Gemma4Config):
+    @staticmethod
+    def verify_and_update_config(vllm_config: VllmConfig) -> None:
+        """Leave the attention backend to the RBLN platform."""
+
+
+@add_registration(
     reason=(
-        "Upstream picks a CUDA attention backend for Gemma4's mixed head sizes "
-        "(256 sliding, 512 full) and falls back to TRITON_ATTN when FA4 is "
-        "missing, which RBLN refuses. RBLN's one backend serves both sizes, and "
-        "the hook runs inside VllmConfig.__post_init__, before any platform hook "
-        "could undo the choice."
-    ),
+        "Upstream's Gemma4Config picks a CUDA attention backend for Gemma4's "
+        "mixed head sizes (256 sliding, 512 full) and falls back to TRITON_ATTN "
+        "when FA4 is missing, which RBLN refuses. RBLN's one backend serves both "
+        "sizes, and the hook runs inside VllmConfig.__post_init__, before any "
+        "platform hook could undo the choice."
+    )
 )
-def keep_the_rbln_attention_backend(vllm_config: VllmConfig) -> None:
-    """Leave the attention backend to the RBLN platform."""
+def register_gemma4_config() -> None:
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    for arch in ("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"):
+        MODELS_CONFIG_MAP[arch] = RBLNGemma4Config

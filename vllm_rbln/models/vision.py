@@ -25,15 +25,17 @@ class GridThwEncoderItems:
     """Upstream's `SupportsEncoderCudaGraph` item methods for a vision tower fed
     flattened patches with a `[t, h, w]` grid an item, as upstream's Qwen-VL
     implements them, for models that do not inherit upstream's VL class. The
-    tower is the model's attribute `vision_tower_attr`."""
+    tower is the model's attribute `vision_tower_attr`, its spatial merge the
+    tower's attribute `merge_size_attr`."""
 
     vision_tower_attr: ClassVar[str]
+    merge_size_attr: ClassVar[str] = "spatial_merge_size"
 
     def get_encoder_cudagraph_item_specs(
         self, mm_kwargs: dict[str, Any]
     ) -> list[EncoderItemSpec]:
         modality = "image" if "pixel_values" in mm_kwargs else "video"
-        merge = getattr(self, self.vision_tower_attr).spatial_merge_size
+        merge = getattr(getattr(self, self.vision_tower_attr), self.merge_size_attr)
         return [
             EncoderItemSpec(input_size=t * h * w, output_tokens=t * h * w // merge**2)
             for t, h, w in mm_kwargs[f"{modality}_grid_thw"].tolist()

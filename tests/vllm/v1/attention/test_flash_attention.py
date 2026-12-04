@@ -709,7 +709,7 @@ class TestBuildMmPrefixSlidingWindow:
         # The impl puts its scale on the configured device (the NPU in the
         # device-tensor lane); this test runs the op's CPU reference.
         impl.scale = impl.scale.cpu()
-        from vllm_rbln.models.gemma4.modeling import _build_mm_prefix_sliding_mask
+        from vllm_rbln.models.gemma4.model import _build_mm_prefix_sliding_mask
 
         layer = torch.nn.Module()
 
@@ -1200,7 +1200,7 @@ class TestForwardSlidingWindow:
             swa_appends=True,
             mm_prefix_row_ends=torch.tensor([0]),
         )
-        from vllm_rbln.models.gemma4.modeling import _build_mm_prefix_sliding_mask
+        from vllm_rbln.models.gemma4.model import _build_mm_prefix_sliding_mask
 
         model_mask = (
             _build_mm_prefix_sliding_mask(

@@ -36,13 +36,13 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.models.qwen3_5 import modeling as qwen3_5
+from vllm_rbln.models.qwen3_5 import model as qwen3_5
 from vllm_rbln.models.qwen3_5.model import Qwen3_5ForConditionalGeneration as RBLNModel
-from vllm_rbln.models.qwen3_5.modeling import (
-    RBLNQwen3_5ForConditionalGeneration,
+from vllm_rbln.models.qwen3_5.model import (
+    Qwen3NextAttention,
+    Qwen3NextSparseMoeBlock,
     RBLNQwen3_5MultiModalProcessor,
 )
-from vllm_rbln.utils import BufferedVisionEncoder
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
 from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
@@ -71,7 +71,7 @@ def test_load_weights_moves_the_block_scales_with_the_qkv_rows(monkeypatch):
         ),
         conv1d=SimpleNamespace(weight=conv.clone()),
     )
-    model = object.__new__(RBLNQwen3_5ForConditionalGeneration)
+    model = object.__new__(RBLNModel)
     model.language_model = SimpleNamespace(
         model=SimpleNamespace(
             layers=[SimpleNamespace(linear_attn=attn), SimpleNamespace()]
@@ -133,7 +133,7 @@ def visual(tmp_path):
 def test_video_pruning_is_refused():
     vllm_config = make_vllm_config(model="Qwen/Qwen3.5-4B", video_pruning_rate=0.5)
     with pytest.raises(NotImplementedError, match="--video-pruning-rate"):
-        RBLNQwen3_5ForConditionalGeneration(vllm_config=vllm_config)
+        RBLNModel(vllm_config=vllm_config)
 
 
 @pytest.mark.parametrize(
@@ -144,7 +144,7 @@ def test_video_pruning_is_refused():
         {"size": {"longest_edge": 2 * 256 * 256}},
     ],
 )
-def test_video_buckets_follow_upstream_encoder_budget(monkeypatch, mm_processor_kwargs):
+def test_video_budgets_follow_upstream_encoder_budget(mm_processor_kwargs):
     vllm_config = make_vllm_config(
         model="Qwen/Qwen3.5-4B",
         max_num_batched_tokens=512,
@@ -153,109 +153,98 @@ def test_video_buckets_follow_upstream_encoder_budget(monkeypatch, mm_processor_
     )
     budget = MultiModalBudget(vllm_config, MULTIMODAL_REGISTRY, enable_cache=False)
 
-    def init(self, *, vllm_config, prefix="model"):
-        torch.nn.Module.__init__(self)
-        self.config = SimpleNamespace(image_token_id=0)
-        self.visual = SimpleNamespace(spatial_merge_size=MERGE)
+    budgets = RBLNModel.get_rbln_encoder_token_budgets(vllm_config)
 
-    monkeypatch.setattr(qwen3_5.Qwen3_5ForConditionalGeneration, "__init__", init)
-    model = RBLNQwen3_5ForConditionalGeneration(vllm_config=vllm_config)
-
-    assert model.mm_encoder_patch_buckets[-1] == (
-        budget.mm_max_toks_per_item["video"] * MERGE**2
-    )
+    assert budgets[-1] == budget.mm_max_toks_per_item["video"]
 
 
-def _build_with_token_budgets(
-    monkeypatch, budgets, *, max_tokens=256, prefill_chunk_size=512
-):
-    """The model with upstream's construction stubbed out: a largest image of
-    `max_tokens` output tokens (1024 patches unless given) and the given budgets.
-    As a dict, `max_tokens` is the largest frame of each modality that is on."""
+def _token_budgets(monkeypatch, budgets, *, max_tokens=256, prefill_chunk_size=512):
+    """The budgets the encoder compiles for: a largest image of `max_tokens`
+    output tokens (1024 patches unless given) and the given budgets. As a dict,
+    `max_tokens` is the largest frame of each modality that is on."""
     bounds = max_tokens if isinstance(max_tokens, dict) else {"image": max_tokens}
-
-    def init(self, *, vllm_config, prefix="model"):
-        torch.nn.Module.__init__(self)
-        self.config = SimpleNamespace(image_token_id=0)
-        self.visual = SimpleNamespace(spatial_merge_size=MERGE)
-
-    monkeypatch.setattr(qwen3_5.Qwen3_5ForConditionalGeneration, "__init__", init)
     info = SimpleNamespace(get_mm_max_tokens_per_item=lambda **kwargs: bounds)
     monkeypatch.setattr(
         qwen3_5.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
     )
     mm_config = SimpleNamespace(
-        get_limit_per_prompt=lambda modality: int(modality in bounds),
-        is_multimodal_pruning_enabled=lambda: False,
+        get_limit_per_prompt=lambda modality: int(modality in bounds)
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            get_multimodal_config=lambda: mm_config, max_model_len=8192
+            get_multimodal_config=lambda: mm_config,
+            max_model_len=8192,
+            hf_config=SimpleNamespace(
+                vision_config=SimpleNamespace(spatial_merge_size=MERGE)
+            ),
         ),
         additional_config=RBLNConfig(
             encoder_token_budgets=budgets, prefill_chunk_size=prefill_chunk_size
         ),
     )
-    return RBLNQwen3_5ForConditionalGeneration(vllm_config=vllm_config)
+    return RBLNModel.get_rbln_encoder_token_budgets(vllm_config)
 
 
 @pytest.mark.parametrize(
-    ("budgets", "buckets"),
+    ("budgets", "resolved"),
     [
-        ([256, 64], [256, 1024]),
-        ([64, 300], [256, 1200]),
+        ([256, 64], [64, 256]),
+        ([64, 300], [64, 300]),
     ],
 )
-def test_token_budgets_resolve_to_patch_buckets(monkeypatch, budgets, buckets):
-    model = _build_with_token_budgets(monkeypatch, budgets)
-
-    assert model.mm_encoder_patch_buckets == buckets
+def test_token_budgets_resolve_sorted(monkeypatch, budgets, resolved):
+    assert _token_budgets(monkeypatch, budgets) == resolved
 
 
 @pytest.mark.parametrize(
-    ("prefill_chunk_size", "max_tokens", "buckets"),
+    ("prefill_chunk_size", "max_tokens", "budgets"),
     [
         # 128, 256 and 512 output tokens, then the processor's largest image.
-        (128, 16384, [512, 1024, 2048, 65536]),
+        (128, 16384, [128, 256, 512, 16384]),
         # A longer prefill chunk extends the budgets to its own length.
-        (1024, 16384, [512, 1024, 2048, 4096, 65536]),
-        ([512, 1536], 16384, [512, 1024, 2048, 4096, 6144, 65536]),
+        (1024, 16384, [128, 256, 512, 1024, 16384]),
+        ([512, 1536], 16384, [128, 256, 512, 1024, 1536, 16384]),
         # Only the budgets below the largest image are kept.
-        (512, 256, [512, 1024]),
-        (512, 64, [256]),
+        (512, 256, [128, 256]),
+        (512, 64, [64]),
     ],
 )
 def test_unset_token_budgets_reach_the_prefill_chunk_and_the_largest_image(
-    monkeypatch, prefill_chunk_size, max_tokens, buckets
+    monkeypatch, prefill_chunk_size, max_tokens, budgets
 ):
-    model = _build_with_token_budgets(
-        monkeypatch, [], max_tokens=max_tokens, prefill_chunk_size=prefill_chunk_size
+    assert (
+        _token_budgets(
+            monkeypatch,
+            [],
+            max_tokens=max_tokens,
+            prefill_chunk_size=prefill_chunk_size,
+        )
+        == budgets
     )
-
-    assert model.mm_encoder_patch_buckets == buckets
 
 
 @pytest.mark.parametrize(
     ("bounds", "largest"),
     [
-        ({"video": 192}, 768),
-        ({"image": 256, "video": 192}, 1024),
-        ({"image": 64, "video": 192}, 768),
+        ({"video": 192}, 192),
+        ({"image": 256, "video": 192}, 256),
+        ({"image": 64, "video": 192}, 192),
     ],
 )
-def test_the_largest_bucket_holds_a_frame_of_each_modality_that_is_on(
+def test_the_largest_budget_holds_a_frame_of_each_modality_that_is_on(
     monkeypatch, bounds, largest
 ):
-    model = _build_with_token_budgets(monkeypatch, [], max_tokens=bounds)
+    assert _token_budgets(monkeypatch, [], max_tokens=bounds)[-1] == largest
 
-    assert model.has_vision
-    assert model.mm_encoder_patch_buckets[-1] == largest
+
+def test_no_budgets_without_images_or_video(monkeypatch):
+    assert _token_budgets(monkeypatch, [], max_tokens={}) == []
 
 
 def test_token_budgets_below_the_largest_image_are_refused(monkeypatch):
     # No bucket would hold the processor's largest image.
     with pytest.raises(ValueError, match="must reach 256 output tokens"):
-        _build_with_token_budgets(monkeypatch, [64])
+        _token_budgets(monkeypatch, [64])
 
 
 def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
@@ -303,224 +292,12 @@ def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
         processor._apply_hf_processor_main(None, {})
 
 
-def test_warmup_runs_the_encoder_once_over_each_bucket(visual):
-    model = RBLNQwen3_5ForConditionalGeneration.__new__(
-        RBLNQwen3_5ForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    model.has_vision = True
-    model.mm_encoder_patch_buckets = [64, 128]
-    encoder = Mock(return_value=torch.zeros(1, 32))
-    model._mm_encoder = BufferedVisionEncoder(
-        encoder,
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device=visual.device,
-        dtype=visual.dtype,
-    )
-
-    model.warmup_mm_encoder()
-
-    assert encoder.call_count == 2
-    # Warm-up compiles the shapes a request's image arrives in: the inputs it
-    # builds match what _encoder_inputs returns for an image of that bucket.
-    for call, grid in zip(encoder.call_args_list, [[1, 8, 8], [1, 8, 16]]):
-        assert not call.args[4].any()
-        pixels = torch.zeros(grid[1] * grid[2], 3 * TEMPORAL * PATCH * PATCH)
-        request = model._encoder_inputs(model._mm_encoder, pixels, grid)
-        assert [(x.shape, x.dtype, x.device) for x in call.args] == [
-            (x.shape, x.dtype, x.device) for x in request
-        ]
-
-    model.has_vision = False
-    model.warmup_mm_encoder()
-    assert encoder.call_count == 2
-
-
-def test_a_bucket_reuses_its_input_buffers_and_masks_the_padding(visual):
-    model = RBLNQwen3_5ForConditionalGeneration.__new__(
-        RBLNQwen3_5ForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    model.has_vision = True
-    input_specs = Mock(wraps=model._mm_input_specs)
-    model._mm_input_specs = input_specs
-    model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    assert [spec_call.args for spec_call in input_specs.call_args_list] == [
-        (64,),
-        (128,),
-    ]
-    encoder = model._mm_encoder.encoder
-    patch_dim = 3 * TEMPORAL * PATCH * PATCH
-    large_pixels = torch.randn(64, patch_dim)
-    small_pixels = torch.randn(24, patch_dim)
-    small_grid = [1, 6, 4]
-
-    with torch.inference_mode():
-        model._encode(large_pixels, torch.tensor([[1, 8, 8]]))
-        (actual,) = model._encode(small_pixels, torch.tensor([small_grid]))
-        expected = visual(small_pixels, grid_thw=[small_grid])
-
-    large, small = (call.args for call in encoder.call_args_list)
-    assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
-    assert input_specs.call_count == 2
-    patches, pos_embeds, cos, sin, key_bias = small
-    torch.testing.assert_close(patches[:24], small_pixels)
-    torch.testing.assert_close(patches[24:], large_pixels[24:])
-    assert all(torch.isfinite(x).all() for x in (pos_embeds, cos, sin))
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
-    assert (key_bias[..., :24] == 0).all() and (key_bias[..., 24:] < 0).all()
-
-
-@pytest.mark.parametrize(
-    ("grid", "bucket"), [([1, 6, 4], 64), ([1, 8, 8], 64), ([1, 8, 12], 128)]
-)
-def test_an_image_takes_the_smallest_bucket_that_holds_it(visual, grid, bucket):
-    model = RBLNQwen3_5ForConditionalGeneration.__new__(
-        RBLNQwen3_5ForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    model.mm_encoder_patch_buckets = [64, 128]
-    buffered_encoder = BufferedVisionEncoder(
-        Mock(),
-        specs_by_bucket={
-            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
-        },
-        device=visual.device,
-        dtype=visual.dtype,
-    )
-    num_patches = grid[0] * grid[1] * grid[2]
-    pixels = torch.zeros(num_patches, 3 * TEMPORAL * PATCH * PATCH)
-
-    patches, _, _, _, key_bias = model._encoder_inputs(buffered_encoder, pixels, grid)
-
-    assert patches.shape[0] == bucket
-    assert int((key_bias == 0).sum()) == num_patches
-
-
-def test_image_embeddings_match_upstream(visual):
-    # Two images of different grids, each smaller than its bucket (128 and 64
-    # patches), so the per-image split, the bucket choice, the padding and the
-    # key mask all take part.
-    grids = [[1, 8, 12], [1, 6, 4]]
-    sizes = [t * h * w for t, h, w in grids]
-    pixels = torch.randn(sum(sizes), 3 * TEMPORAL * PATCH * PATCH)
-    model = RBLNQwen3_5ForConditionalGeneration.__new__(
-        RBLNQwen3_5ForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    model.has_vision = True
-    model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: encoder)
-
-    with torch.inference_mode():
-        expected = visual(pixels, grid_thw=grids).split(
-            [n // (MERGE * MERGE) for n in sizes]
-        )
-        embeds = model._process_image_input(
-            {
-                "type": "pixel_values",
-                "pixel_values": pixels,
-                "image_grid_thw": torch.tensor(grids),
-            }
-        )
-
-    assert len(embeds) == len(expected)
-    for got, want in zip(embeds, expected):
-        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
-
-
-def test_an_image_is_encoded_through_the_shared_metrics_hook(visual, monkeypatch):
-    """ENCODER metrics wrap `run_mm_encoder`; an encoder call outside it is
-    missing from the per-bucket report."""
-    import vllm_rbln.utils as rbln_utils
-
-    grid = [1, 8, 12]
-    pixels = torch.randn(8 * 12, 3 * TEMPORAL * PATCH * PATCH)
-    model = RBLNQwen3_5ForConditionalGeneration.__new__(
-        RBLNQwen3_5ForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    model.has_vision = True
-    model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: encoder)
-    run_mm_encoder = rbln_utils.run_mm_encoder
-    shapes = []
-
-    def recording(encoder, inputs, num_embeddings, **kwargs):
-        shapes.append(tuple(inputs[0].shape))
-        return run_mm_encoder(encoder, inputs, num_embeddings, **kwargs)
-
-    monkeypatch.setattr(rbln_utils, "run_mm_encoder", recording)
-
-    (embeds,) = model._process_image_input(
-        {
-            "type": "pixel_values",
-            "pixel_values": pixels,
-            "image_grid_thw": torch.tensor([grid]),
-        }
-    )
-
-    assert shapes == [(128, pixels.shape[-1])]
-    assert embeds.shape == (8 * 12 // MERGE**2, 32)
-
-
-def test_video_frames_run_one_at_a_time_and_match_upstream(visual):
-    # Two clips, of three and of two temporal patches. Upstream's cu_seqlens
-    # keeps attention inside a temporal patch; here each is an encoder run at
-    # the bucket its grid takes (64 and 128 patches).
-    grids = [[3, 6, 4], [2, 8, 12]]
-    sizes = [t * h * w for t, h, w in grids]
-    pixels = torch.randn(sum(sizes), 3 * TEMPORAL * PATCH * PATCH)
-    model = RBLNQwen3_5ForConditionalGeneration.__new__(
-        RBLNQwen3_5ForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    model.has_vision = True
-    model.mm_encoder_patch_buckets = [64, 128]
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
-
-    with torch.inference_mode():
-        expected = visual(pixels, grid_thw=grids).split(
-            [n // (MERGE * MERGE) for n in sizes]
-        )
-        embeds = model._process_video_input(
-            {
-                "type": "pixel_values_videos",
-                "pixel_values_videos": pixels,
-                "video_grid_thw": torch.tensor(grids),
-            }
-        )
-
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [
-        64,
-        64,
-        64,
-        128,
-        128,
-    ]
-    assert len(embeds) == len(expected)
-    for got, want in zip(embeds, expected):
-        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
-
-
 def _encoder_graph_manager(visual, compile_fn=Mock):
     """The proto model over `visual`, with patch buckets of 64 and 128, so
     token budgets of 16 and 32, under its encoder graph manager."""
     model = RBLNModel.__new__(RBLNModel)
     torch.nn.Module.__init__(model)
     model.visual = visual
-    model.has_vision = True
-    model.mm_encoder_patch_buckets = [64, 128]
     manager = RBLNEncoderGraphManager(model, [16, 32], visual.device)
     manager.compile(lambda encoder: compile_fn(wraps=encoder))
     return manager
@@ -591,7 +368,7 @@ def test_warm_up_runs_the_compiled_encoder_once_a_budget(visual):
     manager.warmup()
 
     shapes = [call.args[0].shape[0] for call in manager.encoder.call_args_list]
-    assert shapes == [64, 128]
+    assert shapes == [128, 64]
 
 
 def test_vision_blocks_trace_as_regions_with_shared_weights(visual):
@@ -633,3 +410,97 @@ def test_vision_blocks_trace_as_regions_with_shared_weights(visual):
         assert len(calls) == len(visual.blocks)
     assert list(visual.state_dict()) == original_keys
     assert {id(p) for p in encoder.parameters()} == {id(p) for p in visual.parameters()}
+
+
+class TestProjectQkvGate:
+    """q, k, v and the gate all keep the leading dims of `qkv`, so the gated
+    product never broadcasts [tokens, hidden] against [batch, 1, hidden]."""
+
+    HEADS, KV_HEADS, HEAD_DIM = 4, 2, 8
+
+    def _layer(self, gate: bool):
+        layer = SimpleNamespace(
+            attn_output_gate=gate,
+            num_heads=self.HEADS,
+            num_kv_heads=self.KV_HEADS,
+            head_dim=self.HEAD_DIM,
+            q_size=self.HEADS * self.HEAD_DIM,
+            kv_size=self.KV_HEADS * self.HEAD_DIM,
+            q_norm=lambda x: x * 2.0,
+            k_norm=lambda x: x * 3.0,
+            rotary_emb=lambda positions, q, k: (q + 1.0, k - 1.0),
+        )
+        return layer, Qwen3NextAttention._project_qkv_gate
+
+    @pytest.mark.parametrize("gate", [True, False])
+    def test_leading_dims_are_kept(self, gate):
+        layer, project = self._layer(gate)
+        width = layer.q_size * (2 if gate else 1) + 2 * layer.kv_size
+        torch.manual_seed(0)
+        qkv = torch.randn(2, 3, width)
+        positions = torch.zeros(2, 3, dtype=torch.long)
+        q, k, v, g = project(layer, qkv, positions)
+        assert q.shape == (2, 3, layer.q_size)
+        assert k.shape == (2, 3, layer.kv_size)
+        assert v.shape == (2, 3, layer.kv_size)
+        assert (g is None) is not gate
+        if gate:
+            assert g.shape == (2, 3, layer.q_size)
+        # The same math as the flattened [tokens, ...] form upstream computes.
+        q_flat, k_flat, v_flat, g_flat = project(
+            layer, qkv.reshape(6, width), positions.reshape(6)
+        )
+        assert torch.equal(q.reshape(6, -1), q_flat)
+        assert torch.equal(k.reshape(6, -1), k_flat)
+        assert torch.equal(v.reshape(6, -1), v_flat)
+        if gate:
+            assert torch.equal(g.reshape(6, -1), g_flat)
+
+    def test_gate_splits_per_head(self):
+        # q_gate interleaves [q | gate] per head; the chunk must follow that layout.
+        layer, project = self._layer(True)
+        qkv = torch.zeros(1, 1, layer.q_size * 2 + 2 * layer.kv_size)
+        per_head = qkv[..., : layer.q_size * 2].view(
+            1, 1, self.HEADS, 2 * self.HEAD_DIM
+        )
+        per_head[..., : self.HEAD_DIM] = 1.0  # q half of every head
+        per_head[..., self.HEAD_DIM :] = 5.0  # gate half
+        q, _, _, g = project(layer, qkv, torch.zeros(1, 1, dtype=torch.long))
+        assert torch.all(q == 1.0 * 2.0 + 1.0)  # q_norm then rotary
+        assert torch.all(g == 5.0)
+
+
+class TestMoeForward:
+    """The MoE block keeps the RBLN [batch, seq, hidden] layout, routes through
+    the gate as a callable, and adds the shared expert itself."""
+
+    def _block(self, shared: bool):
+        seen = {}
+
+        def experts(hidden_states, router):
+            seen["router_logits"] = router(hidden_states)
+            return hidden_states * 10.0
+
+        block = SimpleNamespace(
+            tp_size=1,
+            gate=lambda h: (h.sum(-1, keepdim=True), None),
+            experts=experts,
+            shared_expert=(lambda h: h + 1.0) if shared else None,
+        )
+        return block, Qwen3NextSparseMoeBlock.forward, seen
+
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_layout_router_and_shared_expert(self, shared):
+        block, forward, seen = self._block(shared)
+        hidden = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        out = forward(block, hidden)
+        expected = hidden * 10.0 + ((hidden + 1.0) if shared else 0.0)
+        assert out.shape == (2, 3, 4)
+        assert torch.equal(out, expected)
+        # The router the experts received is the gate's logits, bias dropped.
+        assert torch.equal(seen["router_logits"], hidden.sum(-1, keepdim=True))
+
+    def test_flat_hidden_states_are_refused(self):
+        block, forward, _ = self._block(True)
+        with pytest.raises(AssertionError):
+            forward(block, torch.zeros(6, 4))
