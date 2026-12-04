@@ -264,9 +264,9 @@ class RBLNMoERunner(MoERunner):
                         topk_weights = F.softmax(topk_weights, dim=0)
                     else:
                         # pre_norm: softmax first, then topk
-                        routing_weights = F.softmax(all_router_logits_t, dim=0)
+                        routing_probs = F.softmax(all_router_logits_t, dim=0)
                         topk_weights, selected_experts = torch.topk(
-                            routing_weights, k=self.top_k, dim=0
+                            routing_probs, k=self.top_k, dim=0
                         )
                     masked_routing_weights = torch.zeros_like(
                         all_router_logits_t
@@ -499,9 +499,9 @@ class RBLNMoERunner(MoERunner):
                     topk_weights = F.softmax(topk_weights, dim=0)
                 else:
                     # pre_norm: softmax first, then topk
-                    routing_weights = F.softmax(router_logits_t, dim=0)
+                    routing_probs = F.softmax(router_logits_t, dim=0)
                     topk_weights, selected_experts = torch.topk(
-                        routing_weights, k=self.top_k, dim=0
+                        routing_probs, k=self.top_k, dim=0
                     )
                 masked_routing_weights = torch.zeros_like(router_logits_t)  # [E, t]
                 masked_routing_weights.scatter_(0, selected_experts, topk_weights)
