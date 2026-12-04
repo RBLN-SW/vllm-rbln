@@ -115,7 +115,9 @@ def _build_deepseek_v4_prefix_block_sizes():
         unit = prefix_match_unit_in_use(kv_cache_config, vllm_config)
         if unit is None:
             return upstream(kv_cache_config, vllm_config)
-        return kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size, unit
+        # As upstream: the scheduler's block is one every group's block divides.
+        groups = kv_cache_config.kv_cache_groups
+        return lcm(*(g.kv_cache_spec.block_size for g in groups)), unit
 
     @functools.wraps(upstream)
     def resolve_kv_cache_block_sizes(kv_cache_config, vllm_config):

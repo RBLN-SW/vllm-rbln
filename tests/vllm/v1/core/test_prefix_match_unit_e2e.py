@@ -31,11 +31,15 @@ from tests.vllm.utils import TokensTextLogprobs, check_outputs_almost_equal
 MODEL = "Qwen/Qwen3-0.6B"
 MODELS = [
     CompileModelSpec(MODEL, engine_kwargs=dict(num_gpu_blocks_override=8)),
+    # Sliding-window layers beside full attention, which its sixth layer is.
+    CompileModelSpec(
+        "google/gemma-3-1b-it", engine_kwargs=dict(block_size=512), num_hidden_layers=6
+    ),
 ]
 NUM_LOGPROBS = 5
 
-# Deterministic 1700-token shared prefix, which ends inside a block, each
-# prompt then diverging by 10 distinct tokens.
+# Deterministic 1700-token shared prefix, which ends inside a block of either
+# size above, each prompt then diverging by 10 distinct tokens.
 _PREFIX = random.Random(0).sample(range(2000, 100000), 1700)
 PROMPTS = [
     TokensPrompt(

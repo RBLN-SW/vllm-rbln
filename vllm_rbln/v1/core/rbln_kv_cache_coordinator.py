@@ -14,13 +14,15 @@
 
 """The coordinator and block pool for a prefix hit below the block.
 
-`RBLNHybridKVCacheCoordinator` hashes a full-attention group below its block,
-with the manager of `rbln_single_type_kv_cache_manager.py`, and `RBLNBlockPool`
+`RBLNHybridKVCacheCoordinator` hashes attention groups below their block, with
+the managers of `rbln_single_type_kv_cache_manager.py`, and `RBLNBlockPool`
 reports the keys one unit at a time. `prefix_match_unit_in_use` holds every
 rule on that unit; `patches/prefix_match_unit.py` applies it and says why.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
@@ -28,9 +30,14 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId
-from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupSpec,
     iter_layer_specs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
@@ -38,6 +45,7 @@ from vllm.v1.request import Request
 
 from vllm_rbln.v1.core.rbln_single_type_kv_cache_manager import (
     RBLNFullAttentionManager,
+    RBLNSlidingWindowManager,
 )
 from vllm_rbln.v1.core.utils import has_short_conv_ring
 
@@ -66,12 +74,17 @@ class RBLNBlockPool(BlockPool):
         kv_cache_group_id: int,
     ) -> None:
         # Upstream repeats a hit's blocks one hash a block, which is not the
-        # unit hashes RBLNFullAttentionManager reports.
+        # unit hashes the RBLN managers report.
         return
 
 
 class RBLNHybridKVCacheCoordinator(HybridKVCacheCoordinator):
-    """The hybrid coordinator for a full-attention group hashed below its block."""
+    """The hybrid coordinator for attention groups hashed below their block."""
+
+    _MANAGERS = {
+        FullAttentionManager: RBLNFullAttentionManager,
+        SlidingWindowManager: RBLNSlidingWindowManager,
+    }
 
     def __init__(
         self,
@@ -118,7 +131,7 @@ class RBLNHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         )
         built: tuple[SingleTypeKVCacheManager, ...] = self.single_type_managers  # type: ignore[has-type]
         self.single_type_managers = tuple(
-            RBLNFullAttentionManager(
+            self._MANAGERS[type(manager)](
                 kv_cache_spec=manager.kv_cache_spec,
                 block_pool=self.block_pool,
                 enable_caching=enable_caching,
@@ -143,8 +156,8 @@ class RBLNHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 def prefix_match_unit_in_use(
     kv_cache_config: KVCacheConfig, vllm_config: VllmConfig
 ) -> int | None:
-    """The unit a lone KV cache group hits at below its block, or None where
-    upstream's own rule stands.
+    """The unit attention KV cache groups hit at below their block, or None
+    where upstream's own rule stands.
 
     Every rule on that unit is here. `--prefix-match-unit` is honored or refused
     with a ValueError. Left unset it is the longest prefill chunk the block
@@ -162,15 +175,23 @@ def prefix_match_unit_in_use(
         or (wanted is not None and wanted >= block_size)
     ):
         return None
-    # Several groups keep upstream's rule. A worker's group of layers of several
-    # page sizes resolves as its layers do.
-    if len(groups) != 1 or (wanted is not None and block_size % wanted):
+    # A unit has to divide the block of every group, which upstream checks for
+    # the one it is given.
+    block_sizes = [group.kv_cache_spec.block_size for group in groups]
+    if wanted is not None and any(size % wanted for size in block_sizes):
         return None
-    manager = KVCacheSpecRegistry.get_manager_class(
-        next(iter(iter_layer_specs(groups[0].kv_cache_spec))), groups[0].role
-    )
-    assert manager is not None
-    if not manager.supports_fine_grained_hash_lookup:
+    # A worker's group of layers of several page sizes resolves as its layers do.
+    managers = [
+        KVCacheSpecRegistry.get_manager_class(
+            next(iter(iter_layer_specs(group.kv_cache_spec))), group.role
+        )
+        for group in groups
+    ]
+    if len(groups) == 1:
+        assert managers[0] is not None
+        if not managers[0].supports_fine_grained_hash_lookup:
+            return None
+    elif not attention_groups(groups, managers):
         return None
     if has_short_conv_ring(vllm_config.model_config):
         if wanted is None:
@@ -183,7 +204,11 @@ def prefix_match_unit_in_use(
     chunks = vllm_config.additional_config.prefill_chunk_size
     unit = wanted
     if unit is None:
-        held = [c for c in chunks if c < block_size and not block_size % c]
+        held = [
+            c
+            for c in chunks
+            if c < block_size and not any(size % c for size in block_sizes)
+        ]
         if not held:
             return None
         unit = max(held)
@@ -200,3 +225,14 @@ def prefix_match_unit_in_use(
             f"{current_platform.get_device_name()}."
         )
     return unit
+
+
+def attention_groups(
+    groups: Sequence[KVCacheGroupSpec],
+    managers: Sequence[type[SingleTypeKVCacheManager] | None],
+) -> bool:
+    """Whether every group is full attention or a sliding window: the groups
+    RBLNHybridKVCacheCoordinator serves."""
+    return all(
+        manager in (FullAttentionManager, SlidingWindowManager) for manager in managers
+    ) and all(group.kv_cache_spec.prefix_cacheable for group in groups)

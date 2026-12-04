@@ -12,26 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The single-type manager for a prefix hit below the block of full attention.
+"""Single-type managers for a prefix hit below the block of attention groups.
 
-Upstream keys one boundary below the block, the prompt's last, and drops it
-once the block fills. The manager here keys every unit boundary.
-`RBLNHybridKVCacheCoordinator` builds it.
+Upstream keys one boundary below the block, the prompt's last, drops it once
+the block fills, and ends a sliding window's hit at a block. These managers key
+every unit boundary and end a sliding window's hit at one.
+`RBLNHybridKVCacheCoordinator` builds them.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowSpec
 from vllm.v1.request import Request
 
 
-class RBLNFullAttentionManager(FullAttentionManager):
+class _KeysEveryUnit(SingleTypeKVCacheManager):
     """Keys every unit boundary of a request's blocks, generated tokens too."""
 
     def cache_blocks(
@@ -107,3 +117,64 @@ class RBLNFullAttentionManager(FullAttentionManager):
                 else None,
             )
         )
+
+
+class RBLNFullAttentionManager(_KeysEveryUnit, FullAttentionManager):
+    pass
+
+
+class RBLNSlidingWindowManager(_KeysEveryUnit, SlidingWindowManager):
+    # The coordinator lets a group that looks up below the block match one unit
+    # past a hit for the EAGLE drop, and one block otherwise.
+    supports_fine_grained_hash_lookup = True
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        kv_cache_spec: KVCacheSpec,
+        drop_eagle_block: bool,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        pcp_world_size: int = 1,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        assert isinstance(kv_cache_spec, SlidingWindowSpec)
+        unit = alignment_tokens
+        block_size = kv_cache_spec.block_size
+        units_per_block = block_size // unit
+        # The EAGLE drop takes one unit off a match, as full attention's does, and
+        # the window is the shorter hit's.
+        dropped = unit if drop_eagle_block else 0
+        reach = kv_cache_spec.sliding_window - 1 + dropped
+        # The longest match whose window is cached whole: the block the match ends
+        # in, keyed at the match, and each block below it the window reaches, keyed
+        # at its end. The blocks below the window are null, as upstream's.
+        for num_units in range(min(max_length // unit, len(block_hashes)), 0, -1):
+            matched = num_units * unit
+            first = max(matched - reach, 0) // block_size
+            window: list[list[KVCacheBlock]] = []
+            for index in range(first, cdiv(matched, block_size)):
+                end = min((index + 1) * units_per_block, num_units)
+                cached = block_pool.get_cached_block(
+                    block_hashes[end - 1], kv_cache_group_ids
+                )
+                if cached is None:
+                    break
+                window.append(cached)
+            else:
+                hit_length = matched - dropped
+                num_blocks = cdiv(hit_length, block_size)
+                return (
+                    tuple(
+                        (
+                            [block_pool.null_block] * first
+                            + [blocks[i] for blocks in window]
+                        )[:num_blocks]
+                        for i in range(len(kv_cache_group_ids))
+                    ),
+                    hit_length,
+                )
+        return tuple([] for _ in kv_cache_group_ids), 0
