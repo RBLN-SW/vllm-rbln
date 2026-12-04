@@ -886,6 +886,24 @@ class TestShutdown:
         assert order == ["shutdown"]
 
 
+class TestBootDrain:
+    @pytest.mark.parametrize(
+        ("wrapper", "original"),
+        [("warmup_model", "_warmup_model"), ("materialize", "_materialize")],
+    )
+    def test_drains_the_device_after_the_graph_runs(
+        self, monkeypatch, wrapper, original
+    ):
+        order: list[str] = []
+        monkeypatch.setattr(pm, original, lambda self: order.append("graphs"))
+        monkeypatch.setattr(
+            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
+        )
+
+        getattr(pm, wrapper)(types.SimpleNamespace())
+        assert order == ["graphs", "sync"]
+
+
 class TestDescriptors:
     def test_every_target_resolves_to_an_existing_attribute(self):
         ours = [
@@ -893,7 +911,7 @@ class TestDescriptors:
             for d in registry.get_registered_patch_descriptors()
             if d.owner_module == "vllm_rbln.patches.metrics"
         ]
-        assert len(ours) == 10
+        assert len(ours) == 12
         for descriptor in ours:
             owner, attr = registry._resolve_patch_target_owner(descriptor.target)
             assert hasattr(owner, attr), descriptor.target
