@@ -181,7 +181,7 @@ def patched_attention_forward(
     reason=(
         "A sliding-window layer needs the RBLN spec for the kernel that "
         "shifts the window in place: one block per request, no reclaim, no "
-        "prefix sharing. REBEL CR13 carries sliding_window_attention_v1, "
+        "prefix sharing. REBEL CR13 carries swa_v1, "
         "which appends into several blocks and takes upstream's spec."
     ),
 )

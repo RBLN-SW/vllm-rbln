@@ -530,9 +530,9 @@ class TestBuildSlidingWindowAppend:
         assert not builder.swa_appends
 
     def test_custom_kernel_is_rejected(self, cfg_custom_kernel):
-        # rbln_triton_ops carries no sliding_window_attention_v1, so the group
+        # rbln_triton_ops carries no swa_v1, so the group
         # cannot be built at all rather than failing at the first forward.
-        with pytest.raises(NotImplementedError, match="sliding_window_attention_v1"):
+        with pytest.raises(NotImplementedError, match="swa_v1"):
             make_builder(cfg_custom_kernel, sliding_window=4)
 
 
@@ -575,7 +575,7 @@ class TestMmPrefixOnTheShiftKernel:
 
 class TestBuildMmPrefixSlidingWindow:
     """The sliding-window mask of an mm prefix LM's prefill, checked by running
-    sliding_window_attention_v1's eager reference over a whole prompt chunk by
+    swa_v1's eager reference over a whole prompt chunk by
     chunk and comparing it with dense attention under HF Gemma4's sliding rule:
     AND(window, OR(causal, same mm prefix range))."""
 
@@ -1043,7 +1043,7 @@ class TestForwardSlidingWindow:
             return torch.zeros(b_size, self.HEADS, 1, 1, self.DIM)
 
         for name in (
-            "sliding_window_attention_v1",
+            "swa_v1",
             "sliding_window_attention_naive_prefill",
             "sliding_window_attention_naive_decode",
         ):
@@ -1079,7 +1079,7 @@ class TestForwardSlidingWindow:
         # resolves the window from them itself.
         md = self._decode_metadata(swa_appends=True)
         _q, _k, _v, _cache, seq_idx, _scale, tables, window, sinks = self._forward(
-            cfg, monkeypatch, "sliding_window_attention_v1", md
+            cfg, monkeypatch, "swa_v1", md
         )
         assert seq_idx is md.seq_lens  # absolute, not clamped to the window
         assert tables is md.block_tables  # the whole table, not its first column
@@ -1107,9 +1107,7 @@ class TestForwardSlidingWindow:
             is_prefill=True,
             swa_appends=True,
         )
-        *_, tables, window, _sinks = self._forward(
-            cfg, monkeypatch, "sliding_window_attention_v1", md
-        )
+        *_, tables, window, _sinks = self._forward(cfg, monkeypatch, "swa_v1", md)
         assert tables.tolist() == [7, 8, 9]
         assert window == self.WINDOW
 
@@ -1140,7 +1138,7 @@ class TestForwardSlidingWindow:
         self._forward(
             cfg,
             monkeypatch,
-            "sliding_window_attention_v1",
+            "swa_v1",
             md,
             kwargs,
             mm_prefix_mask=model_mask,
@@ -1305,7 +1303,7 @@ class TestForwardSharedKV:
 
     @pytest.mark.parametrize(
         "sliding_window, target",
-        [(None, "gqa"), (4, "sliding_window_attention_v1")],
+        [(None, "gqa"), (4, "swa_v1")],
     )
     @pytest.mark.parametrize("num_blocks", [1, 3])
     def test_reads_with_no_k_v(
@@ -1319,7 +1317,7 @@ class TestForwardSharedKV:
             return torch.zeros(2, self.HEADS, 1, 1, self.DIM)
 
         for name in (
-            "sliding_window_attention_v1",
+            "swa_v1",
             "sliding_window_attention_naive_decode",
         ):
             monkeypatch.setattr(
