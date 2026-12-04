@@ -31,7 +31,6 @@ from tests.vllm.v1.core.utils import (
 
 BLOCK_SIZE = 16
 PROMPT_LEN = 8 * BLOCK_SIZE
-CHUNK = 4 * BLOCK_SIZE
 NUM_SPEC = 1
 
 
@@ -56,21 +55,23 @@ def _manager(num_mamba_groups: int, num_blocks: int = 200) -> KVCacheManager:
     )
 
 
-def _allocate(manager: KVCacheManager, num_external_tokens: int):
+def _allocate(manager: KVCacheManager, num_external_tokens: int, num_new_tokens: int):
     request = make_request("r", list(range(PROMPT_LEN)), BLOCK_SIZE)
     return manager.allocate_slots(
         request,
-        CHUNK,
+        num_new_tokens,
         num_external_computed_tokens=num_external_tokens,
         num_lookahead_tokens=NUM_SPEC,
         delay_cache_blocks=True,
     )
 
 
-def _blocks_taken(num_mamba_groups: int, num_external_tokens: int) -> int:
+def _blocks_taken(
+    num_mamba_groups: int, num_external_tokens: int, num_new_tokens: int
+) -> int:
     manager = _manager(num_mamba_groups)
     free = manager.block_pool.get_num_free_blocks()
-    assert _allocate(manager, num_external_tokens) is not None
+    assert _allocate(manager, num_external_tokens, num_new_tokens) is not None
     return free - manager.block_pool.get_num_free_blocks()
 
 
@@ -82,22 +83,35 @@ def _manager_with_free_blocks(num_mamba_groups: int, num_free: int) -> KVCacheMa
 
 
 @pytest.mark.parametrize("num_mamba_groups", [1, 3])
-@pytest.mark.parametrize("num_external_tokens", [4 * BLOCK_SIZE, 4 * BLOCK_SIZE + 5])
+@pytest.mark.parametrize(
+    ("num_external_tokens", "num_new_tokens"),
+    [
+        # The chunk crosses into a block past the hit: the hit's state block
+        # comes on top of the chunk's own.
+        (64, 64),
+        (69, 59),
+        (64, 1),
+        # An async load step, and a chunk that ends inside the hit's last
+        # block: no block on top, so none may be counted either.
+        (64, 0),
+        (70, 2),
+    ],
+)
 class TestConnectorHit:
     def test_one_block_short_is_not_admitted(
-        self, num_mamba_groups, num_external_tokens
+        self, num_mamba_groups, num_external_tokens, num_new_tokens
     ):
-        needed = _blocks_taken(num_mamba_groups, num_external_tokens)
+        needed = _blocks_taken(num_mamba_groups, num_external_tokens, num_new_tokens)
         manager = _manager_with_free_blocks(num_mamba_groups, needed - 1)
 
-        assert _allocate(manager, num_external_tokens) is None
+        assert _allocate(manager, num_external_tokens, num_new_tokens) is None
         assert manager.block_pool.get_num_free_blocks() == needed - 1
 
     def test_exactly_enough_blocks_is_admitted(
-        self, num_mamba_groups, num_external_tokens
+        self, num_mamba_groups, num_external_tokens, num_new_tokens
     ):
-        needed = _blocks_taken(num_mamba_groups, num_external_tokens)
+        needed = _blocks_taken(num_mamba_groups, num_external_tokens, num_new_tokens)
         manager = _manager_with_free_blocks(num_mamba_groups, needed)
 
-        assert _allocate(manager, num_external_tokens) is not None
+        assert _allocate(manager, num_external_tokens, num_new_tokens) is not None
         assert manager.block_pool.get_num_free_blocks() == 0
