@@ -192,7 +192,7 @@ class TestGetOutput:
         # The D2H is async only if the source lives on the device. A sampler
         # output does, hence the compiled sampler; a tensor fresh from .to("rbln")
         # is still host-resident.
-        greedy = compile_sampler(rbln_greedy_sample, None)
+        greedy = compile_sampler(rbln_greedy_sample)
         logits = torch.tensor([[0.0, 5.0, 1.0], [9.0, 0.0, 2.0]], dtype=torch.float16)
         src = greedy(logits.to("rbln")).unsqueeze(-1)
         async_out = _async_output(src)
