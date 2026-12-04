@@ -44,7 +44,8 @@ def sliding_window_attention_naive_prefill(
             scale,  # dummy
         )
     else:
-        return torch.ops.rbln_custom_ops.sliding_window_attention_naive_prefill(
+        # swa_v0 takes the window block per row, [B, 1]; the prefill table is [1].
+        return torch.ops.rbln_custom_ops.swa_v0(
             q,
             k,
             v,
@@ -52,9 +53,8 @@ def sliding_window_attention_naive_prefill(
             cache_seq_len,
             cache_offset,
             scale,
-            block_tables,
-            scale,  # dummy
-            sinks,
+            block_tables.view(-1, 1),
+            sinks=sinks,
             is_prompt_sorted=is_prompt_sorted,
         )
 
@@ -87,7 +87,7 @@ def sliding_window_attention_naive_decode(
             scale,  # dummy
         )
     else:
-        return torch.ops.rbln_custom_ops.sliding_window_attention_naive_decode(
+        return torch.ops.rbln_custom_ops.swa_v0(
             q,
             k,
             v,
@@ -96,14 +96,13 @@ def sliding_window_attention_naive_decode(
             cache_offset,
             scale,
             block_tables,
-            scale,  # dummy
-            attn_mask,
-            sinks,
+            attn_mask=attn_mask,
+            sinks=sinks,
             is_prompt_sorted=is_prompt_sorted,
         )
 
 
-def sliding_window_attention_v1(
+def swa_v1(
     q: torch.Tensor,
     k: torch.Tensor | None,
     v: torch.Tensor | None,
@@ -118,7 +117,7 @@ def sliding_window_attention_v1(
     is_prompt_sorted: bool = False,
 ) -> torch.Tensor:
     # Without a mask the converter derives the causal window.
-    return torch.ops.rbln_custom_ops.sliding_window_attention_v1(
+    return torch.ops.rbln_custom_ops.swa_v1(
         q,
         k,
         v,

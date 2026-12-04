@@ -65,7 +65,7 @@ from ..ops.flash_causal_attention_naive import (
 from ..ops.sliding_window_attention import (
     sliding_window_attention_naive_decode,
     sliding_window_attention_naive_prefill,
-    sliding_window_attention_v1,
+    swa_v1,
 )
 
 logger = init_logger(__name__)
@@ -230,14 +230,14 @@ class RBLNFlashAttentionMetadataBuilder(
             raise NotImplementedError(
                 "Sliding window attention on REBEL CR13 is not supported with "
                 "--rbln-use-custom-kernel: rbln_triton_ops has no "
-                "sliding_window_attention_v1 kernel."
+                "swa_v1 kernel."
             )
         if self.model_config.is_mm_prefix_lm and isinstance(
             kv_cache_spec, RBLNSlidingWindowSpec
         ):
             raise NotImplementedError(
                 "Multimodal ranges of an mm prefix LM attend both ways on sliding "
-                "layers, which needs the masked sliding_window_attention_v1 of "
+                "layers, which needs the masked swa_v1 of "
                 "REBEL CR13; this device's sliding-window kernel is causal only. "
                 "Serve it with every --limit-mm-per-prompt modality 0 and without "
                 "--enable-mm-embeds."
@@ -659,7 +659,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
                 # whole table.
-                attn_output = sliding_window_attention_v1(
+                attn_output = swa_v1(
                     query,
                     key,
                     value,
