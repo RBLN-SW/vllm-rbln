@@ -4675,6 +4675,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             or os.environ.get("RBLN_TMP_KV_HEAD_INNER", "1") != "1"
         ):
             return {}
+        # rebel-compiler's attention converter reads the same flag (default off)
+        # to accept the token-major cache: set it before anything compiles.
+        os.environ["RBLN_TMP_KV_HEAD_INNER"] = "1"
         shards = 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
         layers: dict[str, int] = {}
         for group in kv_cache_config.kv_cache_groups:
