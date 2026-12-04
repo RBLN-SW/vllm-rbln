@@ -132,7 +132,6 @@ def _consumer(agent):
     w._pending_loads = {}
     w._read_grants = False
     w._read_errors = ()
-    w._read_ids = {}
     w._timed_out_reads = set()
     return w
 
@@ -305,10 +304,13 @@ def test_consumer_acks_a_push_replaced_before_it_was_pulled():
 def test_a_read_grant_protects_the_buffer_until_completion(ttl_expired):
     producer = _producer(_FakeNixlAgent())
     producer._producer_cache_capacity = 1
+    producer._read_grant_port = 2
     embeds = torch.ones(2, 2)
     producer.save_caches({"img": embeds}, "img")
     (meta,) = _decode_pushes(producer)
-    read = ECNixlReadRequest(meta.engine_id, meta.mm_hash, meta.generation)
+    read = ECNixlReadRequest(
+        meta.engine_id, meta.mm_hash, meta.generation, meta.read_id
+    )
     grant = producer._grant_read(read)
     assert grant.read_id
     if ttl_expired:
@@ -328,6 +330,7 @@ def test_a_read_grant_protects_the_buffer_until_completion(ttl_expired):
 def test_consumer_does_not_read_an_evicted_registration(monkeypatch):
     agent = _FakeNixlAgent()
     producer, consumer = _producer(agent), _consumer(agent)
+    producer._read_grant_port = 2
     producer.save_caches({"img": torch.ones(2, 2)}, "img")
     (stale,) = _decode_pushes(producer)
     producer._evict_producer_entry("img")
@@ -336,9 +339,10 @@ def test_consumer_does_not_read_an_evicted_registration(monkeypatch):
     consumer._tensor_registry["img"] = stale
 
     def request_grant(meta):
-        return producer._grant_read(
-            ECNixlReadRequest(meta.engine_id, meta.mm_hash, meta.generation)
-        ).read_id
+        request = ECNixlReadRequest(
+            meta.engine_id, meta.mm_hash, meta.generation, meta.read_id
+        )
+        return bool(producer._grant_read(request).read_id)
 
     monkeypatch.setattr(consumer, "_request_read_grant", request_grant)
     post = Mock()
@@ -353,7 +357,44 @@ def test_consumer_does_not_read_an_evicted_registration(monkeypatch):
     assert not consumer._tensor_registry
 
 
-def test_read_grant_round_trip_releases_the_pin_on_ack(monkeypatch):
+@pytest.mark.parametrize("grant_before_ack", [False, True])
+def test_a_grant_timeout_closes_only_its_own_push(monkeypatch, grant_before_ack):
+    agent = _FakeNixlAgent()
+    producer, consumer = _producer(agent), _consumer(agent)
+    producer._read_grant_port = 2
+    consumer._read_grants = True
+    cache = {"img": torch.ones(2, 2)}
+    producer.save_caches(cache, "img")
+    producer.save_caches(cache, "img")
+    first, second = _decode_pushes(producer)
+    request = ECNixlReadRequest(
+        first.engine_id, first.mm_hash, first.generation, first.read_id
+    )
+    if grant_before_ack:
+        assert producer._grant_read(request).read_id == first.read_id
+
+    consumer._tensor_registry["img"] = first
+    monkeypatch.setattr(consumer, "_request_read_grant", Mock(return_value=False))
+    consumer._load_granted_caches(
+        {}, ECNixlConnectorMetadata(mm_datas_to_load=[SimpleNamespace(mm_hash="img")])
+    )
+    (message,) = consumer._ack_push_sockets[(first.ack_host, first.ack_port)].messages
+    ack = msgspec.msgpack.decode(message, type=ECNixlAck)
+    assert (ack.status, ack.read_id) == ("fail", first.read_id)
+    producer._incoming_acks.put(ack)
+    producer._incoming_acks.put(ack)
+    producer._drain_acks()
+
+    reg = producer._registrations["img"]
+    assert reg.refcount == 1
+    assert not reg.read_leases
+    assert not producer._grant_read(request).read_id
+    second_request = msgspec.structs.replace(request, read_id=second.read_id)
+    assert producer._grant_read(second_request).read_id == second.read_id
+
+
+@pytest.mark.parametrize("lease_expired", [False, True])
+def test_read_grant_round_trip_releases_the_pin_on_ack(monkeypatch, lease_expired):
     agent = _FakeNixlAgent()
     producer, consumer = _producer(agent), _consumer(agent)
     producer._stop_event = threading.Event()
@@ -387,7 +428,10 @@ def test_read_grant_round_trip_releases_the_pin_on_ack(monkeypatch):
             (message,) = sink.messages
             ack = msgspec.msgpack.decode(message, type=ECNixlAck)
             assert ack.status == "ok"
-            assert ack.read_id in producer._registrations["img"].read_leases
+            reg = producer._registrations["img"]
+            assert ack.read_id in reg.read_leases
+            if lease_expired:
+                producer._expire_read_grants(reg, float("inf"))
             producer._incoming_acks.put(ack)
             producer._drain_acks()
             assert "img" not in producer._registrations

@@ -202,12 +202,14 @@ class ECNixlMetadata(msgspec.Struct):
     # Producer registration this push belongs to; the ACK echoes it back.
     generation: int = 0
     read_grant_port: int = 0
+    read_id: str = ""
 
 
 class ECNixlReadRequest(msgspec.Struct):
     engine_id: str
     mm_hash: str
     generation: int
+    read_id: str
 
 
 class ECNixlReadGrant(msgspec.Struct):
@@ -248,6 +250,8 @@ class _Registration:
     last_push: float
     # Pushes not yet ACKed; the buffer is freed when this hits 0.
     refcount: int = 1
+    # Push ownership survives lease expiry so a late ACK can still close it.
+    pending_read_ids: set[str] = field(default_factory=set)
     read_leases: dict[str, float] = field(default_factory=dict)
 
 
@@ -363,7 +367,6 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 bindings.nixlRemoteDisconnectError,
                 bindings.nixlUnknownError,
             )
-        self._read_ids: dict[str, str] = {}
         self._timed_out_reads: set[str] = set()
         self._read_grant_sock = None
         self._read_grant_port = 0
@@ -713,7 +716,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
     # LLM: ACK sender
     # ------------------------------------------------------------------
 
-    def _send_ack(self, meta: ECNixlMetadata, status: str, read_id: str = "") -> None:
+    def _send_ack(self, meta: ECNixlMetadata, status: str) -> None:
         """Best-effort ACK of one push. Skips producers that did not
         advertise an ACK address."""
         if not (meta.ack_host and meta.ack_port):
@@ -733,7 +736,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             status=status,
             consumer_engine_id=self._engine_id,
             generation=meta.generation,
-            read_id=read_id,
+            read_id=meta.read_id,
         )
         try:
             sock.send(msgspec.msgpack.Encoder().encode(ack), zmq.NOBLOCK)
@@ -826,21 +829,23 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 request.engine_id != self._engine_id
                 or reg is None
                 or reg.generation != request.generation
+                or request.read_id not in reg.pending_read_ids
             ):
                 return ECNixlReadGrant()
             now = time.monotonic()
             self._expire_read_grants(reg, now)
-            if reg.refcount <= len(reg.read_leases):
+            if request.read_id in reg.read_leases:
                 return ECNixlReadGrant()
-            read_id = uuid.uuid4().hex
-            reg.read_leases[read_id] = now + _READ_GRANT_LEASE_S
-            return ECNixlReadGrant(read_id)
+            reg.read_leases[request.read_id] = now + _READ_GRANT_LEASE_S
+            return ECNixlReadGrant(request.read_id)
 
-    def _request_read_grant(self, meta: ECNixlMetadata) -> str:
-        if not meta.ack_host or not meta.read_grant_port:
-            logger.warning("EC Nixl: no read-grant endpoint for %s", meta.mm_hash)
-            return ""
-        request = ECNixlReadRequest(meta.engine_id, meta.mm_hash, meta.generation)
+    def _request_read_grant(self, meta: ECNixlMetadata) -> bool:
+        if not (meta.ack_host and meta.read_grant_port and meta.read_id):
+            logger.warning("EC Nixl: no read-grant information for %s", meta.mm_hash)
+            return False
+        request = ECNixlReadRequest(
+            meta.engine_id, meta.mm_hash, meta.generation, meta.read_id
+        )
         with self._zmq_ctx.socket(zmq.REQ) as sock:
             sock.setsockopt(zmq.LINGER, 0)
             sock.setsockopt(zmq.SNDTIMEO, _READ_GRANT_TIMEOUT_MS)
@@ -853,10 +858,11 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 logger.warning(
                     "EC Nixl: read grant for %s failed: %s", meta.mm_hash, exc
                 )
-                return ""
-        if not reply.read_id:
-            logger.warning("EC Nixl: NACK_MISSING for %s", meta.mm_hash)
-        return reply.read_id
+                return False
+        if reply.read_id != meta.read_id:
+            logger.warning("EC Nixl: no matching read grant for %s", meta.mm_hash)
+            return False
+        return True
 
     def _ack_receiver_loop(self) -> None:
         """Background thread on producer: receive ACKs from llm."""
@@ -921,11 +927,11 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 reg = self._registrations.get(ack.mm_hash)
                 if reg is None or reg.generation != ack.generation:
                     continue
-                if ack.read_id:
-                    if reg.read_leases.pop(ack.read_id, None) is None:
+                if self._read_grant_port:
+                    if ack.read_id not in reg.pending_read_ids:
                         continue
-                elif reg.refcount <= len(reg.read_leases):
-                    continue
+                    reg.pending_read_ids.remove(ack.read_id)
+                    reg.read_leases.pop(ack.read_id, None)
                 reg.refcount -= 1
                 if reg.refcount == 0:
                     logger.debug(
@@ -1086,7 +1092,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                     [(buf.data_ptr(), nbytes, 0, "")], "DRAM"
                 )
                 self._nixl_agent.register_memory(descs, backends=self._backends)
-                self._registrations[mm_hash] = _Registration(
+                reg = self._registrations[mm_hash] = _Registration(
                     buf=buf,
                     descs=descs,
                     generation=next(self._generations),
@@ -1097,7 +1103,10 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                     "EC Nixl: all producer entries pinned, skipping %s", mm_hash
                 )
                 return
-        self._push_metadata(mm_hash)
+            read_id = uuid.uuid4().hex if self._read_grant_port else ""
+            if read_id:
+                reg.pending_read_ids.add(read_id)
+        self._push_metadata(mm_hash, read_id)
 
     def start_save_caches(
         self, encoder_cache: dict[str, Any] | None = None, **kwargs
@@ -1113,7 +1122,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             if mm_hash in encoder_cache:
                 self.save_caches(encoder_cache, mm_hash)
 
-    def _push_metadata(self, mm_hash: str) -> None:
+    def _push_metadata(self, mm_hash: str, read_id: str) -> None:
         reg = self._registrations[mm_hash]
         buf = reg.buf
         push_meta = ECNixlMetadata(
@@ -1131,6 +1140,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             ack_port=self._ack_port,
             generation=reg.generation,
             read_grant_port=self._read_grant_port,
+            read_id=read_id,
         )
         self._push_sock.send(msgspec.msgpack.Encoder().encode(push_meta))
         logger.debug("EC Nixl: pushed mm_hash=%s", mm_hash)
@@ -1217,8 +1227,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             ):
                 return
             del self._tensor_registry[mm_hash]
-            read_id = self._request_read_grant(meta)
-            if not read_id:
+            if not self._request_read_grant(meta):
                 self._send_ack(meta, "fail")
                 return
             try:
@@ -1226,9 +1235,8 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 self._pending_loads[mm_hash] = self._post_pull(meta)
             except self._read_errors as exc:
                 logger.warning("EC Nixl: failed to start READ for %s: %s", mm_hash, exc)
-                self._send_ack(meta, "fail", read_id)
+                self._send_ack(meta, "fail")
                 return
-            self._read_ids[mm_hash] = read_id
             self._wait_for_pulls(encoder_cache, target=mm_hash)
             if mm_hash not in encoder_cache:
                 return
@@ -1249,18 +1257,17 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 continue
             self._release_pull(handle, local_descs)
             del self._pending_loads[mm_hash]
-            read_id = self._read_ids.pop(mm_hash, "")
             timed_out = mm_hash in self._timed_out_reads
             self._timed_out_reads.discard(mm_hash)
             if status == "DONE":
                 if not timed_out:
                     encoder_cache[mm_hash] = local_buf
                     completed.add(mm_hash)
-                self._send_ack(meta, "ok", read_id)
+                self._send_ack(meta, "ok")
                 logger.debug("EC Nixl: pull complete for mm_hash=%s", mm_hash)
             else:
                 logger.error("EC Nixl: transfer failed for mm_hash=%s", mm_hash)
-                self._send_ack(meta, "fail", read_id)
+                self._send_ack(meta, "fail")
         return completed
 
     def _wait_for_pulls(
