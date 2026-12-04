@@ -78,7 +78,14 @@ def _worker(config):
 
 
 @pytest.mark.parametrize(
-    "connector", ["RblnNixlConnector", "LMCacheMPConnector", "MultiConnector"]
+    "connector",
+    [
+        "RblnNixlConnector",
+        "RBLNLMCacheConnectorV1",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "MultiConnector",
+    ],
 )
 def test_recurrent_states_keep_the_native_config(monkeypatch, connector):
     config, native, _ = _inputs(connector)
@@ -137,29 +144,49 @@ def _paged_window_inputs(spec_cls=SlidingWindowSpec, connector="LMCacheMPConnect
     return config, native, caches
 
 
-def test_sub_block_window_reports_whole_blocks_to_the_stock_connector(monkeypatch):
-    config, native, _ = _paged_window_inputs()
+def _initialize(monkeypatch, connector, children=()):
+    config, native, _ = _paged_window_inputs(connector=connector)
+    config.kv_transfer_config.kv_connector_extra_config = {"connectors": children}
     received: list = []
-    worker = SimpleNamespace(
-        fail_fast=False,
-        cache_config=SimpleNamespace(),
-        vllm_config=config,
-        model_runner=SimpleNamespace(
-            initialize_kv_cache=lambda _: None,
-            register_kv_caches_with_connector=lambda: None,
-        ),
-        dynamic_kv=SimpleNamespace(
-            shrink_for_compile=lambda cfg: cfg, defers_kv_registration=False
-        ),
-    )
+    worker = _worker(config)
     monkeypatch.setattr(
         wm, "ensure_kv_transfer_initialized", lambda _, cfg: received.append(cfg)
     )
     RBLNWorker.initialize_from_config(worker, native)
+    return worker, native, received[0]
+
+
+@pytest.mark.parametrize(
+    "connector, children",
+    [
+        ("LMCacheMPConnector", []),
+        ("OffloadingConnector", []),
+        (
+            "MultiConnector",
+            [
+                {"kv_connector": "LMCacheMPConnector"},
+                {"kv_connector": "OffloadingConnector"},
+            ],
+        ),
+    ],
+)
+def test_sub_block_window_reports_whole_blocks_to_a_block_addressed_connector(
+    monkeypatch, connector, children
+):
+    worker, native, received = _initialize(monkeypatch, connector, children)
     assert worker.model_runner.paged_window_layout is not None
-    assert received[0].kv_cache_groups[0] is native.kv_cache_groups[0]
-    assert received[0].kv_cache_groups[1].kv_cache_spec.sliding_window == 16
+    assert received.kv_cache_groups[0] is native.kv_cache_groups[0]
+    assert received.kv_cache_groups[1].kv_cache_spec.sliding_window == 16
     assert native.kv_cache_groups[1].kv_cache_spec.sliding_window == 4
+
+
+@pytest.mark.parametrize(
+    "connector", ["RblnNixlPushConnector", "RBLNLMCacheConnectorV1"]
+)
+def test_kernel_page_connectors_keep_the_window_pages(monkeypatch, connector):
+    worker, native, received = _initialize(monkeypatch, connector)
+    assert received is native
+    assert worker.model_runner.paged_window_layout is None
 
 
 def test_window_kernel_pages_register_as_their_scheduler_blocks():
@@ -176,24 +203,40 @@ def test_window_kernel_pages_register_as_their_scheduler_blocks():
         layout.register_caches(caches)
 
 
-def test_in_place_window_is_rejected_for_the_mp_connector():
+def test_in_place_window_is_rejected_for_a_block_addressed_connector():
     config, native, _ = _paged_window_inputs(RBLNSlidingWindowSpec)
     with pytest.raises(ValueError, match="shifted in place"):
         PagedWindowTransferLayout(config, native)
 
 
-def test_multi_connector_rejects_a_window_its_mp_child_cannot_take():
+@pytest.mark.parametrize(
+    "children",
+    [
+        [
+            {"kv_connector": "LMCacheMPConnector"},
+            {"kv_connector": "RblnNixlConnector"},
+        ],
+        [
+            {
+                "kv_connector": "MultiConnector",
+                "kv_connector_extra_config": {
+                    "connectors": [{"kv_connector": "LMCacheMPConnector"}]
+                },
+            },
+            {"kv_connector": "RBLNLMCacheConnectorV1"},
+        ],
+    ],
+)
+def test_multi_connector_rejects_a_window_its_children_take_differently(children):
     config, native, _ = _paged_window_inputs(connector="MultiConnector")
-    config.kv_transfer_config.kv_connector_extra_config = {
-        "connectors": [{"kv_connector": "LMCacheMPConnector"}]
-    }
+    config.kv_transfer_config.kv_connector_extra_config = {"connectors": children}
     worker = SimpleNamespace(
         fail_fast=False,
         cache_config=SimpleNamespace(),
         vllm_config=config,
         model_runner=SimpleNamespace(),
     )
-    with pytest.raises(ValueError, match="cannot share a MultiConnector"):
+    with pytest.raises(ValueError, match="cannot be shared with"):
         RBLNWorker.initialize_from_config(worker, native)
 
 
@@ -221,28 +264,6 @@ def test_pp_group_gap_passes_when_nothing_is_projected():
     )
     layout = PagedWindowTransferLayout(config, native)
     assert not layout.projects
-
-
-def test_nested_multi_connector_rejects_a_window_its_mp_child_cannot_take():
-    config, native, _ = _paged_window_inputs(connector="MultiConnector")
-    config.kv_transfer_config.kv_connector_extra_config = {
-        "connectors": [
-            {
-                "kv_connector": "MultiConnector",
-                "kv_connector_extra_config": {
-                    "connectors": [{"kv_connector": "LMCacheMPConnector"}]
-                },
-            }
-        ]
-    }
-    worker = SimpleNamespace(
-        fail_fast=False,
-        cache_config=SimpleNamespace(),
-        vllm_config=config,
-        model_runner=SimpleNamespace(),
-    )
-    with pytest.raises(ValueError, match="cannot share a MultiConnector"):
-        RBLNWorker.initialize_from_config(worker, native)
 
 
 def test_pp_group_gap_is_rejected_when_the_window_is_projected():

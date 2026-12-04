@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engine-owned sub-block window geometry for the standard MP connector."""
+"""Engine-owned sub-block window geometry for connectors that address blocks."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -59,7 +59,7 @@ class PagedWindowTransferLayout:
             elif transferred and missing_group is not None and group_gap is None:
                 group_gap = ValueError(
                     f"Pipeline stage has no layer of cache group {missing_group} "
-                    f"before group {index}; MP object groups would be misnumbered"
+                    f"before group {index}; the connector's groups would be misnumbered"
                 )
             layer_specs = (
                 spec.kv_cache_specs
@@ -74,7 +74,7 @@ class PagedWindowTransferLayout:
                 if isinstance(layer_spec, RBLNSlidingWindowSpec):
                     raise ValueError(
                         f"{name}: a sliding window shifted in place inside one "
-                        "block has no per-chunk blocks for the MP connector"
+                        "block has no per-chunk blocks for a block-addressed connector"
                     )
                 elif (
                     isinstance(layer_spec, SlidingWindowSpec)
@@ -118,7 +118,8 @@ class PagedWindowTransferLayout:
             raise group_gap
         if not any(group.layer_names for group in groups):
             raise ValueError(
-                "LMCache MP cannot register a stage with no transferable caches"
+                "A block-addressed connector cannot register a stage with no "
+                "transferable caches"
             )
         self.kv_cache_config = replace(
             native_config,
