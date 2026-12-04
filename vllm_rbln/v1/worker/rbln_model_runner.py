@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import os
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
@@ -163,7 +164,7 @@ from vllm_rbln.v1.core.utils import (
     step_is_prefill,
     sub_block_size_in_use,
 )
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNSlidingWindowSpec
 from vllm_rbln.v1.sample.ops.fused_penalty import supports_vocab
 from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
 from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
@@ -356,6 +357,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_allocations: dict[tuple, str] = {}
         # Layers a sub-block hit copies as whole blocks, not just the hit rows.
         self.kv_cache_whole_block_copy: set[str] = set()
+        self.kv_cache_head_inner: dict[str, int] = {}
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -3462,6 +3464,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         kv_cache_spec.num_kv_heads,
                         kv_cache_spec.head_size,
                         cache_dtype_str=self.cache_config.cache_dtype,
+                        **(
+                            {"head_inner": True}
+                            if layer_name in self.kv_cache_head_inner
+                            else {}
+                        ),
                     )
                     dtype = kv_cache_spec.dtype
                     try:
@@ -3489,6 +3496,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         kv_cache_spec,
                         self.cache_config.cache_dtype,
                         kv_cache_stride_order,
+                        head_inner=layer_name in self.kv_cache_head_inner,
                     )
                     view_block_axis = inv_order.index(base_block_axis)
                     kv_cache_block_axes[layer_name] = view_block_axis
@@ -3585,6 +3593,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         # General case
         kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
+
+        self.kv_cache_head_inner = self._kv_cache_head_inner_layers(kv_cache_config)
 
         # Change the memory buffer to the desired shape
         kv_caches, kv_cache_bases_by_layer, kv_cache_view_infos, block_axes = (
@@ -4398,6 +4408,40 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 srcs.append(kv_cache.select(axis, block_copy.src_block_id))
         torch._foreach_copy_(dsts, srcs)
 
+    def _kv_cache_head_inner_layers(
+        self, kv_cache_config: KVCacheConfig
+    ) -> dict[str, int]:
+        """Blocks-first attention layers using the explicit token-major cache view."""
+        if (
+            self.rbln_config.use_custom_kernel
+            or os.environ.get("RBLN_TMP_KV_HEAD_INNER") != "1"
+        ):
+            return {}
+        shards = 1 if os.environ.get("RBLN_EXP_REBEL_CHIPLET_MODE") == "0" else 4
+        layers: dict[str, int] = {}
+        for group in kv_cache_config.kv_cache_groups:
+            spec = group.kv_cache_spec
+            if not isinstance(spec, AttentionSpec) or self.model_config.use_mla:
+                continue
+            heads = spec.num_kv_heads
+            if isinstance(spec, RBLNSlidingWindowSpec) or spec.dtype not in (
+                torch.bfloat16,
+                torch.float16,
+            ):
+                continue
+            if heads % shards != 0:
+                continue
+            if isinstance(spec, SlidingWindowSpec) or heads == shards:
+                for name in group.layer_names:
+                    layers[name] = shards
+        if layers:
+            logger.info(
+                "[head-inner] %d KV cache layer(s) use [NB, 2, S, H, D], R=%d",
+                len(layers),
+                shards,
+            )
+        return layers
+
     def _process_kv_cache_copy_ops(
         self,
         copy_ops: list[KVCacheCopyOp],
@@ -4440,6 +4484,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         if layer_name in self.kv_cache_whole_block_copy
                         else slice(nt)
                     )
+                    if layer_name in self.kv_cache_head_inner:
+                        dsts.append(kv_cache.select(axis, dst)[:, rows, :, :])
+                        srcs.append(kv_cache.select(axis, src)[:, rows, :, :])
+                        continue
                     dsts.append(kv_cache.select(axis, dst)[..., rows, :])
                     srcs.append(kv_cache.select(axis, src)[..., rows, :])
         torch._foreach_copy_(dsts, srcs)

@@ -148,6 +148,8 @@ def kv_cache_dynamic_axis(
     kv_cache_spec: Any,
     cache_dtype: str,
     stride_order: Sequence[int],
+    *,
+    head_inner: bool = False,
 ) -> int:
     """The axis of the backend's KV shape (in stride order) that grows with
     `num_blocks`: `attention_block_axis` for the paged layout, dim 0 for MLA's
@@ -160,6 +162,7 @@ def kv_cache_dynamic_axis(
             kv_cache_spec.num_kv_heads,
             kv_cache_spec.head_size,
             cache_dtype_str=cache_dtype,
+            **({"head_inner": True} if head_inner else {}),
         )
         return tuple(raw[i] for i in stride_order)
 
