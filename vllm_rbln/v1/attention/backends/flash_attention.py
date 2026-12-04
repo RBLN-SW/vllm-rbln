@@ -348,7 +348,7 @@ class RBLNFlashAttentionMetadataBuilder(
             block_tables_tensor = block_tables_tensor[0]
             # NOTE(RBLN): entries beyond num_blocks_per_row must stay 0 -- the
             # padded prefill's multi-block store can address block start_blk+1.
-            # See docs/sub_block_prefix_caching.md.
+            # See docs/prefix_match_unit.md.
             if not self.is_causal and not skip_attn_masks:
                 prefill_chunk_size = self.chunked_prefill_size
                 chunked_attention_mask = torch.zeros(

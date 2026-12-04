@@ -50,9 +50,10 @@ The count starts at the tightest chiplet's
 `floor((total * gpu_memory_utilization - base) / per_block)` and `max_num_blocks`
 scans down from there: the allocator rounds each shard up to a segment size, so
 the linear figure is an upper bound, not the answer (see Growth below). When the
-scheduler will run sub-block prefix caching, `base` also carries a fixed
+scheduler will hit the prefix cache below the block (see
+`docs/prefix_match_unit.md`), `base` also carries a fixed
 per-chiplet reserve (`DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES`) for the command
-streams its partial-block copies upload once requests flow; it is independent
+streams its block copies upload once requests flow; it is independent
 of `gpu_memory_utilization`, which is the only other slack. The worker then
 reallocates the KV tensors at that size and re-announces the count to the
 scheduler. No recompilation happens, because the affected dimension is already

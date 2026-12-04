@@ -21,14 +21,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.vllm.v1.core.utils import full_attention_spec, make_kv_cache_config
 from vllm_rbln.v1.core.utils import (
     decode_batch_size,
     is_strict_kv_producer,
     num_base_tokens,
     should_defer_spec_step,
     step_is_prefill,
-    sub_block_size_in_use,
 )
 
 
@@ -187,128 +185,3 @@ class TestShouldDeferSpecStep:
         assert should_defer_spec_step(3, [], -3) is True
         assert should_defer_spec_step(3, [], 0) is False
         assert should_defer_spec_step(3, [], 1) is False
-
-
-class TestSubBlockSizeInUse:
-    """The one place the sub-block configuration is decided: the scheduler's
-    manager choice, the worker's copy-stream reserve, and every rule."""
-
-    @pytest.fixture
-    def eligible(self, monkeypatch):
-        from vllm_rbln.v1.core.rbln_kv_cache_manager import RBLNKVCacheManager
-
-        def _set(value):
-            monkeypatch.setattr(
-                RBLNKVCacheManager,
-                "can_use_sub_block_caching",
-                staticmethod(lambda cfg, size: value),
-            )
-
-        return _set
-
-    @pytest.fixture(autouse=True)
-    def _not_cr13(self, monkeypatch):
-        # The runner's own card would otherwise decide the decoupled cases.
-        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR03")
-
-    def _call(self, **kw):
-        args = dict(
-            enable_prefix_caching=True,
-            sub_block_cache=True,
-            block_size=1024,
-            prefill_chunk_sizes=[512],
-            kv_cache_config=object(),
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-        )
-        args.update(kw)
-        return sub_block_size_in_use(**args)
-
-    def test_defaults_to_the_prefill_chunk(self, eligible):
-        eligible(True)
-        assert self._call() == 512
-
-    def test_defaults_to_the_longest_chunk_the_kv_cache_holds(self, cr13):
-        # 768 does not divide the 1024 block; 256 and 512 do.
-        kv = make_kv_cache_config([full_attention_spec(1024)])
-        sizes = [256, 512, 768]
-        assert self._call(prefill_chunk_sizes=sizes, kv_cache_config=kv) == 512
-
-    def test_a_default_below_the_longest_chunk_needs_cr13(self):
-        kv = make_kv_cache_config([full_attention_spec(1024)])
-        sizes = [256, 512, 768]
-        assert self._call(prefill_chunk_sizes=sizes, kv_cache_config=kv) is None
-
-    def test_none_without_prefix_caching(self, eligible):
-        eligible(True)
-        assert self._call(enable_prefix_caching=False) is None
-
-    def test_none_when_the_flag_is_off(self, eligible):
-        eligible(True)
-        assert self._call(sub_block_cache=False) is None
-
-    def test_none_when_the_config_is_ineligible(self, eligible):
-        eligible(False)
-        assert self._call() is None
-
-    def test_a_short_conv_ring_takes_whole_blocks(self, eligible):
-        # Inkling keeps the ring a block, from the last step that ended in it.
-        eligible(True)
-        inkling = SimpleNamespace(
-            hf_text_config=SimpleNamespace(sconv_kernel_size=4),
-            hf_config=SimpleNamespace(),
-        )
-        assert self._call(model_config=inkling) is None
-        with pytest.raises(ValueError, match="short-convolution ring"):
-            self._call(model_config=inkling, sub_block_size=512)
-
-    @pytest.mark.parametrize(
-        ("off", "named"),
-        [
-            ({"sub_block_cache": False}, "enable_sub_block_cache"),
-            ({"enable_prefix_caching": False}, "enable_prefix_caching"),
-        ],
-    )
-    def test_a_size_that_something_turns_off_is_rejected(self, eligible, off, named):
-        # Without this the size is dropped and the run quietly has no sub-block
-        # caching at all.
-        eligible(True)
-        with pytest.raises(ValueError, match=named):
-            self._call(sub_block_size=128, **off)
-
-    @pytest.mark.parametrize(("block_size", "chunk"), [(256, 512), (1024, 256)])
-    def test_a_size_above_the_block_or_the_chunk_is_rejected(
-        self, eligible, block_size, chunk
-    ):
-        eligible(True)
-        with pytest.raises(ValueError, match="at most block_size"):
-            self._call(
-                block_size=block_size, prefill_chunk_sizes=[chunk], sub_block_size=512
-            )
-
-    def test_a_chunk_longer_than_the_block_keeps_its_sub_blocks(self, cr13):
-        # An image of 1120 tokens runs in one chunk over 1024-token blocks.
-        kv = make_kv_cache_config([full_attention_spec(1024)])
-        sizes = [256, 1120]
-        assert self._call(prefill_chunk_sizes=sizes, kv_cache_config=kv) == 256
-
-    def test_a_size_the_kv_cache_cannot_hold_is_rejected(self, eligible):
-        # A size that is not a divisor of block_size, or a spec with no token
-        # axis to slice: without this the size is dropped and the run quietly
-        # has no sub-block caching at all.
-        eligible(False)
-        with pytest.raises(ValueError, match="not one this KV cache can hold"):
-            self._call(sub_block_size=128)
-
-    def test_the_derived_default_bows_out_where_it_does_not_fit(self, eligible):
-        # Nobody asked for sub-blocks here, so a chunk wider than the block
-        # steps aside rather than refusing to start.
-        eligible(True)
-        assert self._call(block_size=256, prefill_chunk_sizes=[512]) is None
-
-    def test_a_size_below_the_chunk_needs_cr13(self, eligible, monkeypatch):
-        # The multi-block store the decoupled size needs is CR13-only.
-        eligible(True)
-        with pytest.raises(ValueError, match="REBEL CR13"):
-            self._call(sub_block_size=128)
-        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
-        assert self._call(sub_block_size=128) == 128

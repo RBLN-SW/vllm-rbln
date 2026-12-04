@@ -894,7 +894,7 @@ class RBLNModelRunner:
         # request, `new_block_ids_to_zero`, is left as it is.
         assert isinstance(scheduler_output, RBLNSchedulerOutput)
         # A prefix-cache hit's copies, before the forward reads the blocks: the
-        # hit rows of a sub-block hit, the whole block of upstream's partial hit.
+        # hit rows of a DeepSeek-V4 page, the whole block of a hit below the block.
         copies = [
             (op.group_id, op.src_block_id, op.dst_block_id, op.num_tokens)
             for op in scheduler_output.kv_cache_copy_ops
@@ -933,7 +933,7 @@ class RBLNModelRunner:
                     srcs.append(cache.select(axis, src).narrow(token_axis, 0, rows))
             if num_tokens is None:
                 continue
-            # A sub-block hit's block-aux rows, which the whole-block copies
+            # A row copy's block-aux rows, which the whole-block copies
             # below take anyway: a row a block, its tokens the first axis.
             for name, aux in self.aux_kv_cache_specs.items():
                 if aux.prefix_cacheable and aux.owner in group.layer_names:

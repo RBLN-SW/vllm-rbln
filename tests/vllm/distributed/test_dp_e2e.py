@@ -33,8 +33,15 @@ from tests.vllm.utils import (
 DP_MODELS: list[CompileModelSpec] = [
     CompileModelSpec(
         "openai/gpt-oss-20b",
-        {"data_parallel_size": 4, "max_num_seqs": 2, "enable_expert_parallel": True},
-        {"VLLM_RBLN_SUB_BLOCK_CACHE": "0", "VLLM_RBLN_DECODE_BATCH_BUCKET_LIMIT": "2"},
+        {
+            "data_parallel_size": 4,
+            "max_num_seqs": 2,
+            "enable_expert_parallel": True,
+            # Prefix hits at the block alone.
+            "block_size": 1024,
+            "prefix_match_unit": 1024,
+        },
+        {"VLLM_RBLN_DECODE_BATCH_BUCKET_LIMIT": "2"},
         num_hidden_layers=4,
     ),
     # The prompt prefills on the 64 graph while the MoE pads to the 128 budget.
@@ -45,8 +52,10 @@ DP_MODELS: list[CompileModelSpec] = [
             "max_num_seqs": 2,
             "enable_expert_parallel": True,
             "additional_config": {"prefill_chunk_size": [64, 128]},
+            "block_size": 1024,
+            "prefix_match_unit": 1024,
         },
-        {"VLLM_RBLN_SUB_BLOCK_CACHE": "0", "VLLM_RBLN_DECODE_BATCH_BUCKET_LIMIT": "2"},
+        {"VLLM_RBLN_DECODE_BATCH_BUCKET_LIMIT": "2"},
         id="gpt-oss-20b-dp4-prefill-chunk-sizes",
         num_hidden_layers=4,
     ),

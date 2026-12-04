@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     # --- ATTENTION ---
     VLLM_RBLN_USE_CUSTOM_KERNEL: bool = False
     # --- MODEL INPUT / SCHEDULING ---
-    VLLM_RBLN_SUB_BLOCK_CACHE: bool = True
     VLLM_RBLN_SUB_BLOCK_SIZE: int | None = None
     # --- MOE ---
     VLLM_RBLN_SPECIALIZE_MOE_DECODE: bool = True
@@ -188,9 +187,11 @@ environment_variables = {
     # Decoder boundaries for the compiler to roll. Unset: on for --model-impl
     # vllm, off for the optimum path; set, it applies to both.
     "VLLM_RBLN_USE_NESTED_COMPILE_REGION": (
-        lambda: None
-        if (value := os.environ.get("VLLM_RBLN_USE_NESTED_COMPILE_REGION")) is None
-        else value.lower() in ("true", "1")
+        lambda: (
+            None
+            if (value := os.environ.get("VLLM_RBLN_USE_NESTED_COMPILE_REGION")) is None
+            else value.lower() in ("true", "1")
+        )
     ),
     # Number of NPU devices per local rank (was VLLM_RBLN_TP_SIZE).
     "VLLM_RBLN_NUM_DEVICES_PER_LOCAL_RANK": get_num_devices_per_local_rank,
@@ -292,11 +293,7 @@ environment_variables = {
         )
     ),
     # --- MODEL INPUT / SCHEDULING ---
-    # Enable sub-block prefix caching.
-    # Sub-block size defaults to the prefill chunk size.
-    "VLLM_RBLN_SUB_BLOCK_CACHE": lambda: (
-        os.environ.get("VLLM_RBLN_SUB_BLOCK_CACHE", "True").lower() in ("true", "1")
-    ),
+    # The unit of a prefix hit with model_impl="optimum".
     # Unset is None, not 0: RBLNConfig takes a size above zero or nothing.
     "VLLM_RBLN_SUB_BLOCK_SIZE": lambda: (
         int(size) if (size := os.environ.get("VLLM_RBLN_SUB_BLOCK_SIZE")) else None
@@ -382,7 +379,6 @@ RBLN_NON_COMPILE_ENV = frozenset(
         "VLLM_RBLN_COMPILE_ONLY",
         "VLLM_RBLN_DISABLE_OFFLOAD",
         "VLLM_RBLN_AUTO_PORT",
-        "VLLM_RBLN_SUB_BLOCK_CACHE",
         "VLLM_RBLN_SUB_BLOCK_SIZE",
         # RBLNConfig fields: the config hash keys the bundle on these
         "VLLM_RBLN_NUM_DEVICES_PER_LOCAL_RANK",

@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Sub-block prefix caching on a real compiled engine: the KV copy execution the
-# CPU tests cannot reach. Caching ON must match OFF greedily, and cached tokens
-# above len(PROMPTS) * BLOCK_SIZE prove the sub-block path really ran.
+# A prefix hit below the block on a real compiled engine: the KV copy execution
+# the CPU tests cannot reach. Caching ON must match OFF greedily, and cached
+# tokens above the full blocks of the shared prefix prove the hit below the
+# block ran.
 
 from __future__ import annotations
 
@@ -24,15 +25,18 @@ import pytest
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
+from tests.vllm.model_specs import CompileModelSpec, apply_spec_envs, spec_params
 from tests.vllm.utils import TokensTextLogprobs, check_outputs_almost_equal
 
 MODEL = "Qwen/Qwen3-0.6B"
-BLOCK_SIZE = 1024
+MODELS = [
+    CompileModelSpec(MODEL, engine_kwargs=dict(num_gpu_blocks_override=8)),
+]
 NUM_LOGPROBS = 5
 
-# Deterministic 1600-token shared prefix (spans one 1024 block + 576 trailing),
-# each prompt then diverging by 10 distinct tokens.
-_PREFIX = random.Random(0).sample(range(2000, 100000), 1600)
+# Deterministic 1700-token shared prefix, which ends inside a block, each
+# prompt then diverging by 10 distinct tokens.
+_PREFIX = random.Random(0).sample(range(2000, 100000), 1700)
 PROMPTS = [
     TokensPrompt(
         prompt_token_ids=_PREFIX + random.Random(i + 1).sample(range(2000, 100000), 10)
@@ -41,13 +45,8 @@ PROMPTS = [
 ]
 SAMPLING_PARAMS = SamplingParams(temperature=0.0, max_tokens=32)
 
-# On top of the shared runner defaults. A small KV budget keeps each engine
-# cheap while the shared prefix still spans more than one block.
-_ENGINE_OVERRIDES = dict(
-    max_model_len=4096,
-    num_gpu_blocks_override=8,
-    seed=0,
-)
+# On top of the shared runner defaults.
+_ENGINE_OVERRIDES = dict(max_model_len=4096, seed=0)
 
 
 def _generated_token_ids(outputs) -> list[list[int]]:
@@ -55,15 +54,20 @@ def _generated_token_ids(outputs) -> list[list[int]]:
 
 
 @pytest.mark.model_compile
-def test_sub_block_prefix_cache_matches_baseline(vllm_runner) -> None:
+@pytest.mark.parametrize("spec", spec_params(MODELS))
+def test_a_prefix_hit_below_the_block_matches_baseline(
+    vllm_runner, spec: CompileModelSpec, monkeypatch
+) -> None:
+    apply_spec_envs(spec, monkeypatch)
+    engine_kwargs = {**_ENGINE_OVERRIDES, **spec.engine_kwargs}
     with vllm_runner(
-        MODEL, enable_prefix_caching=False, **_ENGINE_OVERRIDES
+        spec.model, enable_prefix_caching=False, **engine_kwargs
     ) as baseline:
         baseline_tokens = _generated_token_ids(
             baseline.llm.generate(PROMPTS, SAMPLING_PARAMS)
         )
 
-    with vllm_runner(MODEL, enable_prefix_caching=True, **_ENGINE_OVERRIDES) as cached:
+    with vllm_runner(spec.model, enable_prefix_caching=True, **engine_kwargs) as cached:
         # Warm the prefix cache with the first prompt only.
         cached.llm.generate(PROMPTS[0], SAMPLING_PARAMS)
         outputs = cached.llm.generate(PROMPTS, SAMPLING_PARAMS)
@@ -74,8 +78,9 @@ def test_sub_block_prefix_cache_matches_baseline(vllm_runner) -> None:
         # Serving is unaffected - AsyncLLM records unconditionally.
         num_cached = sum(o.num_cached_tokens for o in outputs)
 
-    # Sub-block hits push the total past what full-block hits alone could reach.
-    assert num_cached > len(PROMPTS) * BLOCK_SIZE
+    # Hits below the block push the total past what full blocks alone reach.
+    block_size = engine_kwargs.get("block_size", 1024)
+    assert num_cached > len(PROMPTS) * (len(_PREFIX) // block_size * block_size)
     # The copied KV must reproduce the uncached greedy output exactly.
     assert cached_tokens == baseline_tokens
 
@@ -91,7 +96,7 @@ def _run_to_completion(engine, tag, sampling, *, reset_at=None):
     while engine.has_unfinished_requests():
         if reset_at is not None and step == reset_at:
             # reset_running_requests=True preempts in-flight requests and clears
-            # the sub-block index, forcing recompute.
+            # the prefix cache, forcing recompute.
             engine.reset_prefix_cache(reset_running_requests=True)
         for out in engine.step():
             if out.finished:
@@ -118,7 +123,12 @@ def test_reset_prefix_cache_mid_run_matches_baseline(vllm_runner) -> None:
     # cached continuation it replaces, so the two agree only up to rounding.
     # Only near-tie flips are tolerated.
     sampling = SamplingParams(temperature=0.0, max_tokens=16, logprobs=NUM_LOGPROBS)
-    with vllm_runner(MODEL, enable_prefix_caching=True, **_ENGINE_OVERRIDES) as runner:
+    with vllm_runner(
+        MODEL,
+        enable_prefix_caching=True,
+        num_gpu_blocks_override=8,
+        **_ENGINE_OVERRIDES,
+    ) as runner:
         engine = runner.llm.llm_engine
         baseline = _run_to_completion(engine, "gt", sampling)
         after_reset = _run_to_completion(engine, "rs", sampling, reset_at=10)

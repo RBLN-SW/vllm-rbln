@@ -41,6 +41,7 @@ from . import (
     multiproc_executor,
     nan_logprobs,
     oot,
+    prefix_match_unit,
     quantization,
     rotary_embedding,
 )

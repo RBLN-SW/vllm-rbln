@@ -508,8 +508,8 @@ def whole_model(pytestconfig) -> bool:
 def cr13(monkeypatch):
     """Report the host as REBEL CR13, whatever it really is.
 
-    A sub_block_size below the prefill chunk is CR13-only, so a test that picks
-    one has to name the device rather than inherit the runner's.
+    A prefix match unit below the prefill chunk is CR13-only, so a test that
+    picks one has to name the device rather than inherit the runner's.
     """
 
     monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")

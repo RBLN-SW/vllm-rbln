@@ -286,8 +286,8 @@ def test_encoder_token_budgets_are_positive_and_unique(budgets, error):
 
 @pytest.mark.parametrize("size", [0, -1])
 def test_a_sub_block_size_of_zero_or_less_is_rejected(size):
-    """`sub_block_size_in_use()` takes a size or None, so the field refuses
-    the values that would mean neither. Unset is None, not 0."""
+    """The optimum path takes a size or None, so the field refuses the values
+    that would mean neither. Unset is None, not 0."""
     with pytest.raises(ValueError, match="greater_than"):
         build_rbln_config({"sub_block_size": size})
     assert RBLNConfig().sub_block_size is None
@@ -379,7 +379,6 @@ def test_only_compile_fields_change_the_hash():
     base = hash_config(RBLNConfig())
     assert hash_config(RBLNConfig(use_custom_sampler=False)) == base
     assert hash_config(RBLNConfig(use_fused_sampling=False)) == base
-    assert hash_config(RBLNConfig(enable_sub_block_cache=False)) == base
     assert hash_config(RBLNConfig(sub_block_size=64)) == base
     # mega_cache keys on the buckets the model resolves from this one.
     encoder_budgets = RBLNConfig(encoder_token_budgets=[256, 576])
