@@ -14,6 +14,7 @@
 
 import re
 import types
+from collections import namedtuple
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_base_bindings,
     build_kv_cache_forward_context_kwargs,
     kv_cache_dynamic_axis,
+    kv_view_layouts_from_programs,
     materialize_kv_cache_view,
     sub_block_copy_pairs,
     validate_shared_attention_kv_cache_contiguity,
@@ -516,9 +518,51 @@ def test_sub_block_copy_pairs_move_only_the_prefix_rows(per_block, num_tokens):
     expected = kv.clone()
     for t in range(num_tokens):
         block, row = divmod(t, 128)
-        expected[2 * per_block + block, ..., row, :] = kv[per_block + block, ..., row, :]
+        expected[2 * per_block + block, ..., row, :] = kv[
+            per_block + block, ..., row, :
+        ]
 
     for dst, src in sub_block_copy_pairs(kv, 0, 1, 2, num_tokens, per_block):
         dst.copy_(src)
 
     torch.testing.assert_close(kv, expected)
+
+
+def test_kv_view_layouts_match_ports_by_view_and_dynamic_dim(monkeypatch):
+    from rebel._C import vmem
+
+    monkeypatch.setattr(
+        vmem, "create_view_layout", lambda config: config, raising=False
+    )
+    monkeypatch.setattr(
+        torch.rbln,
+        "ViewLayout",
+        namedtuple("ViewLayout", "id dtype shape placements"),
+        raising=False,
+    )
+    s = ("symbol", "s0")
+    dynamic = SimpleNamespace(shape=(s, 2, 64))
+
+    def port(shape, placement=None):
+        return SimpleNamespace(
+            dtype=torch.bfloat16, shape=shape, physical_placement=placement
+        )
+
+    specs = [port((1,)), port((4, 2, 64), dynamic), port((128, 2, 2))]
+    executor = SimpleNamespace(
+        has_input_device_config=lambda i: i > 0,
+        get_input_device_config=lambda i: 10 + i,
+    )
+    program = SimpleNamespace(
+        input_specs=specs, runtime=SimpleNamespace(_executor=executor)
+    )
+    full, window, other = (
+        (torch.bfloat16, (9, 2, 64)),
+        (torch.bfloat16, (128, 2, 2)),
+        (torch.bfloat16, (9, 2, 32)),
+    )
+    layouts = kv_view_layouts_from_programs([program], {full, window, other})
+    assert {view: layout.id for view, layout in layouts.items()} == {
+        full: 11,
+        window: 12,
+    }

@@ -434,7 +434,10 @@ class DynamicKvSizer:
         were traced with, and the device they run on."""
         programs = list(self.programs)
         selected = select_kv_inputs(
-            programs, self.model_runner.kv_cache_allocations, self.program_inputs
+            programs,
+            self.model_runner.kv_cache_allocations,
+            self.program_inputs,
+            getattr(self.model_runner, "kv_multi_view_allocations", ()),
         )
         hint_blocks = self.model_runner.kv_cache_config.num_blocks
         groups: dict[int, tuple[list[Any], Any]] = {}

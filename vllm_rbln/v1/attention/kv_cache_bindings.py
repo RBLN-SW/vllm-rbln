@@ -14,7 +14,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -313,27 +313,48 @@ def validate_shared_attention_kv_cache_contiguity(
 ViewKey = tuple[torch.dtype, tuple[int, ...]]
 
 
-def tag_kv_view_layouts(
-    names: Sequence[str],
-    views: Sequence[torch.Tensor],
-    infos: Sequence[KVCacheViewInfo],
-    layouts: Mapping[ViewKey, Any],
-) -> set[str]:
-    """Tag each layer's view with the device layout its kernel writes.
+def kv_view_layouts_from_programs(
+    programs: Sequence[Any], views: Collection[ViewKey]
+) -> dict[ViewKey, Any]:
+    """The device layout each KV view's input port declares, by (dtype, view shape).
 
-    Copies of a tagged view, and of every slice of it, then resolve bytes
-    through that layout. Returns the layers tagged.
+    A dynamic dim of a port matches any extent. A view whose ports declare more
+    than one layout is left out.
     """
-    tagged: set[str] = set()
-    for name, view, info in zip(names, views, infos, strict=True):
-        if info.view_shape is None:
-            continue
-        layout = layouts.get((info.view_dtype or view.dtype, tuple(info.view_shape)))
-        if layout is None:
-            continue
-        torch.rbln.set_view_layout(view, layout)
-        tagged.add(name)
-    return tagged
+    from rebel._C import vmem
+
+    found: dict[ViewKey, set[int]] = defaultdict(set)
+    for program in programs:
+        executor = program.runtime._executor
+        for port, spec in enumerate(program.input_specs):
+            pattern = _port_shape_pattern(spec)
+            matches = [
+                view
+                for view in views
+                if view[0] == spec.dtype
+                and len(view[1]) == len(pattern)
+                and all(p is None or p == d for p, d in zip(pattern, view[1]))
+            ]
+            if not matches or not executor.has_input_device_config(port):
+                continue
+            layout = vmem.create_view_layout(executor.get_input_device_config(port))
+            for view in matches:
+                found[view].add(layout)
+    return {
+        view: torch.rbln.ViewLayout(next(iter(ids)), view[0], view[1], ())
+        for view, ids in found.items()
+        if len(ids) == 1
+    }
+
+
+def _port_shape_pattern(spec: Any) -> tuple[int | None, ...]:
+    placement = spec.physical_placement
+    if placement is None or len(placement.shape) != len(spec.shape):
+        return tuple(spec.shape)
+    return tuple(
+        size if isinstance(dim, int) else None
+        for size, dim in zip(spec.shape, placement.shape)
+    )
 
 
 def sub_block_copy_pairs(
