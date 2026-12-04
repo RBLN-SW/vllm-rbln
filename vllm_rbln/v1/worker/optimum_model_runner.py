@@ -414,16 +414,17 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 )
             ec_connector_output = None
             if isinstance(self.model, RBLNOptimumMultimodalMixin):
-                model_input, ec_connector_output = self._preprocess(
+                preprocessed_input, ec_connector_output = self._preprocess(
                     model_input, scheduler_output
                 )
-                if model_input is None:
+                if preprocessed_input is None:
                     if metrics is not None:
                         metrics.end_pass()
                     return ModelRunnerOutput.with_ec_conn_output(
                         make_empty_encoder_model_runner_output(scheduler_output),
                         ec_connector_output,
                     )
+                model_input = preprocessed_input
 
         with record_function_or_nullcontext("rbln_model_runner: forward"):
             if metrics is not None:
