@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import ctypes
+import itertools
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -23,7 +25,9 @@ import torch
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector import (
     ECNixlAck,
+    ECNixlConnectorMetadata,
     ECNixlMetadata,
+    RblnECNixlConnectorScheduler,
     RblnECNixlConnectorWorker,
     _allocate_transfer_buffer,
 )
@@ -96,10 +100,8 @@ def _producer(agent):
     w._backends = ["UCX"]
     w._engine_id = "encoder"
     w._incoming_acks = queue.Queue()
-    w._registered_caches = {}
-    w._registered_descs = {}
-    w._registered_timestamps = {}
-    w._refcounts = {}
+    w._registrations = {}
+    w._generations = itertools.count(1)
     w._producer_cache_capacity = 4
     w._producer_cache_ttl_s = 60.0
     w._ack_host = "encoder-host"
@@ -140,9 +142,15 @@ def _acks(consumer):
 
 def _pull(consumer, meta, encoder_cache):
     consumer._incoming_metadata.put((meta, time.monotonic()))
-    consumer._process_pending_metadata()
+    assert consumer._process_pending_metadata() == {meta.mm_hash}
     consumer._pending_loads[meta.mm_hash] = consumer._initiate_pull(meta.mm_hash)
     consumer._wait_for_pulls(encoder_cache)
+
+
+def _ack(meta):
+    return ECNixlAck(
+        mm_hash=meta.mm_hash, engine_id=meta.engine_id, generation=meta.generation
+    )
 
 
 @pytest.mark.parametrize(
@@ -171,11 +179,8 @@ def test_pull_delivers_the_cached_tensor_as_is(dtype, values):
     assert meta.tensor.dtype_str == str(dtype)
     assert meta.tensor.nbytes == embeds.numel() * embeds.element_size()
 
-    consumer._incoming_metadata.put((meta, time.monotonic()))
-    assert consumer._process_pending_metadata() == {"img"}
-    consumer._pending_loads["img"] = consumer._initiate_pull("img")
     encoder_cache: dict[str, torch.Tensor] = {}
-    consumer._wait_for_pulls(encoder_cache)
+    _pull(consumer, meta, encoder_cache)
 
     assert not consumer._pending_loads
     received = encoder_cache["img"]
@@ -194,14 +199,56 @@ def test_producer_holds_a_repushed_buffer_until_every_push_is_acked():
     first, second = _decode_pushes(producer)
     assert first.tensor.base_addr == second.tensor.base_addr
 
-    ack = ECNixlAck(mm_hash="img", engine_id="encoder", status="ok")
-    producer._incoming_acks.put(ack)
+    producer._incoming_acks.put(_ack(first))
     producer._drain_acks()
-    assert "img" in producer._registered_caches
+    assert "img" in producer._registrations
 
-    producer._incoming_acks.put(ack)
+    producer._incoming_acks.put(_ack(second))
     producer._drain_acks()
-    assert "img" not in producer._registered_caches
+    assert "img" not in producer._registrations
+
+
+def test_an_ack_for_an_evicted_registration_does_not_free_its_successor():
+    producer = _producer(_FakeNixlAgent())
+    embeds = torch.ones(2, 2)
+    producer.save_caches({"img": embeds}, "img")
+    producer._evict_producer_entry("img")  # e.g. TTL with a push still unACKed
+    producer.save_caches({"img": embeds}, "img")
+    stale, fresh = _decode_pushes(producer)
+    assert stale.generation != fresh.generation
+
+    producer._incoming_acks.put(_ack(stale))
+    producer._drain_acks()
+
+    assert "img" in producer._registrations
+
+
+def test_producer_scheduler_lists_the_items_of_newly_scheduled_requests():
+    sched = object.__new__(RblnECNixlConnectorScheduler)
+    sched._is_producer, sched._is_consumer = True, False
+    sched._mm_datas_need_loads = {}
+    feature = lambda h: SimpleNamespace(identifier=h)  # noqa: E731
+    new_reqs = [
+        SimpleNamespace(mm_features=[feature("a"), feature("b"), feature("a")]),
+        SimpleNamespace(mm_features=[feature("a")]),
+    ]
+
+    meta = sched.build_connector_meta(SimpleNamespace(scheduled_new_reqs=new_reqs))
+
+    # One push per distinct item per request: each request is its own pull.
+    assert meta.mm_hashes_to_publish == ["a", "b", "a"]
+
+
+def test_start_save_caches_publishes_only_the_items_already_cached():
+    producer = _producer(_FakeNixlAgent())
+    producer._connector_metadata = ECNixlConnectorMetadata(
+        mm_hashes_to_publish=["cached", "to_encode"]
+    )
+
+    producer.start_save_caches(encoder_cache={"cached": torch.ones(2, 2)})
+
+    # "to_encode" is pushed by save_caches once the runner encodes it.
+    assert [m.mm_hash for m in _decode_pushes(producer)] == ["cached"]
 
 
 def test_consumer_pulls_each_push_once_and_acks_every_pull():

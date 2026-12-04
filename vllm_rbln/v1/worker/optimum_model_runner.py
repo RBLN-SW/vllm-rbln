@@ -847,15 +847,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         mm_hashes: list[str] = []
         mm_kwargs = []
         for feature in mm_features[lo:hi]:
-            if feature.identifier in self.encoder_cache:
-                # Every request is a separate pull on the consumer, so the
-                # producer publishes a cached item again.
-                if self.is_ec_producer:
-                    self.maybe_save_ec_to_connector(
-                        self.encoder_cache, feature.identifier
-                    )
-                continue
-            if feature.data is None:
+            if feature.data is None or feature.identifier in self.encoder_cache:
                 continue
             mm_hashes.append(feature.identifier)
             mm_kwargs.append((feature.modality, feature.data))
