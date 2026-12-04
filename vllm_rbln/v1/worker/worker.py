@@ -65,6 +65,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 import vllm_rbln.envs as envs
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
     finalize_kv_cache_registrations,
+    iter_kv_connector_names,
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
@@ -103,20 +104,6 @@ _KERNEL_PAGE_CONNECTORS = frozenset(
         "RBLNLMCacheConnectorV1",
     }
 )
-
-
-def _leaf_connectors(name: str, extra_config: dict) -> list[str]:
-    """The connectors a transfer config runs, MultiConnector children at any
-    depth in its place."""
-    if name != "MultiConnector":
-        return [name]
-    return [
-        leaf
-        for child in extra_config.get("connectors", [])
-        for leaf in _leaf_connectors(
-            child["kv_connector"], child.get("kv_connector_extra_config", {})
-        )
-    ]
 
 
 class RBLNWorker(WorkerBase):
@@ -313,8 +300,10 @@ class RBLNWorker(WorkerBase):
         transfer = self.vllm_config.kv_transfer_config
         self.model_runner.paged_window_layout = None
         if transfer is not None:
-            leaves = _leaf_connectors(
-                transfer.kv_connector, transfer.kv_connector_extra_config
+            leaves = list(
+                iter_kv_connector_names(
+                    transfer.kv_connector, transfer.kv_connector_extra_config
+                )
             )
             native = [name for name in leaves if name in _KERNEL_PAGE_CONNECTORS]
             if len(native) < len(leaves):
