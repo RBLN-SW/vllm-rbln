@@ -574,22 +574,19 @@ class RBLNDeepseekV4Attention(nn.Module):
             seq_idx,
             query_len,
         )
+        # cmla: compress_ratio names the layer. 0: the window alone (no compressed
+        # operands); 4: CSA, the indexer's top-k entries; 128: HCA, every completed
+        # entry.
+        compressed: tuple = ()
         if self.compress_ratio:
             assert self.compressor is not None and self.cmp_cache is not None
             kv_cmp = self.compressor(x, seq_idx).contiguous()
             cmp_cache, cmp_block_table = self.cmp_cache.inputs()
             compressed = (self.compress_ratio, kv_cmp, cmp_cache, cmp_block_table)
-            if self.indexer is not None:  # CSA: the indexer's top-k entries
+            if self.indexer is not None:
                 topk_index = self.indexer(x, qr, positions, seq_idx, query_len)
-                o = torch.ops.rbln_custom_ops.sparse_attn_deepseek_v4_csa(
-                    *common, *compressed, topk_index
-                )
-            else:  # HCA: every completed entry
-                o = torch.ops.rbln_custom_ops.sparse_attn_deepseek_v4_hca(
-                    *common, *compressed
-                )
-        else:
-            o = torch.ops.rbln_custom_ops.swa_mla_v1(*common)
+                compressed += (topk_index,)
+        o = torch.ops.rbln_custom_ops.cmla(*common, *compressed)
         # o [B, H, L, D]
         if seq_len > 1:
             o, _ = self.rope(positions, o, inverse=True, head_major=True)
