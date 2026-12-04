@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
@@ -537,6 +538,19 @@ class FakeNixlAgent:
 
     def check_xfer_state(self, *a: Any, **k: Any) -> str:
         return "DONE"
+
+
+def flat_descs(rows: Any) -> list[tuple[int, int, int]]:
+    """Descriptor rows as (address, length, device), one a block: upstream's
+    strided row (address, length, device, stride, count) stands for `count`."""
+    out = []
+    for row in np.asarray(rows).tolist():
+        if len(row) == 3:
+            out.append(tuple(row))
+            continue
+        addr, length, device, stride, count = row
+        out.extend((addr + i * stride, length, device) for i in range(count))
+    return out
 
 
 def area_slices(areas: int, slices: int, regions: int) -> list[list[int]]:
@@ -1039,9 +1053,19 @@ def build_worker(
         self.dst_region_num_blocks = {}
         self.dst_region_group_ids = {}
         self.dst_region_mem_types = {}
-        self.dst_uses_region_group_mapping = {}
         self._recving_transfers = defaultdict(list)
         self._engine_ttl = 0.0
+        # State vllm 0.34.0 added: the region pairs that replaced the group
+        # mapping flag, the peers a failed handshake marks, and what the
+        # registration leaves for a draft that shards by head.
+        self._dst_pairs = {}
+        self._failed_remote_engines = set()
+        self._invalid_remote_engines = set()
+        self._remote_registration_generations = {}
+        self._head_sharded_draft_kv_heads = None
+        self._head_sharded_draft_regions = set()
+        self._packed_member_layouts = {}
+        self.draft_tp_mappings = {}
 
     monkeypatch.setattr(NixlBaseConnectorWorker, "__init__", fake_super_init)
 

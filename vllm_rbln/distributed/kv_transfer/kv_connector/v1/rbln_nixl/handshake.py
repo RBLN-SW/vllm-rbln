@@ -13,10 +13,10 @@
 # limitations under the License.
 
 import time
+from collections.abc import Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import replace
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -284,18 +284,24 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         local_region_ids: Sequence[int] | None = None,
     ) -> np.ndarray:
         assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
-        # Upstream names the local region each of the peer's pairs with; this
-        # builder is reached from its `add_remote_agent` alone.
-        assert local_region_ids is not None
-        region_ids = list(local_region_ids)
+        # Upstream names the local region each of the peer's pairs with; a
+        # direct caller leaves the translation to this builder.
+        translated = (
+            self._peer_region_ids(nixl_agent_meta)
+            if local_region_ids is None
+            else list(local_region_ids)
+        )
+        region_ids = (
+            list(range(len(nixl_agent_meta.kv_caches_base_addr)))
+            if translated is None
+            else translated
+        )
         whole = super()._build_fa_remote(
-            plan, nixl_agent_meta, block_size_ratio, region_ids
+            plan, nixl_agent_meta, block_size_ratio, translated
         )
         # Upstream's builder is reached only by a peer this rank does not band
         # by head, so every region is one piece a block.
-        grid = self._shard_chunk_grid(
-            region_ids, block_size=nixl_agent_meta.block_size
-        )
+        grid = self._shard_chunk_grid(region_ids, block_size=nixl_agent_meta.block_size)
         if grid is None:
             return whole
         # The same addresses cut finer, appended after the whole-block range
@@ -2013,6 +2019,10 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             if len(self.region_group_ids) == num_remote_regions
             else [0] * num_remote_regions
         )
+        self.dst_region_mem_types[engine_id] = (
+            nixl_agent_meta.region_mem_types
+            or [self.nixl_memory_type] * num_remote_regions
+        )
         self._dst_pairs[engine_id] = self._pair_regions(nixl_agent_meta)
 
     def _pair_regions(self, nixl_agent_meta: NixlAgentMetadata) -> _RegionPairs:
@@ -2020,11 +2030,13 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         region names as upstream does: a region here is an area of a buffer,
         which every cache group indexes with its own blocks. So a region moves
         at every group's blocks, unless the regions name groups of their own."""
-        assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
         num_remote_regions = len(nixl_agent_meta.kv_caches_base_addr)
-        local = self._peer_region_ids(nixl_agent_meta) or list(
-            range(num_remote_regions)
+        translated = (
+            self._peer_region_ids(nixl_agent_meta)
+            if isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
+            else None
         )
+        local = translated or list(range(num_remote_regions))
         region_groups = nixl_agent_meta.region_group_ids or (
             self.region_group_ids
             if len(self.region_group_ids) == num_remote_regions
@@ -2043,10 +2055,6 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             group=[group for _, group in triples],
             remote_regions=list(range(num_remote_regions)),
             partner=local,
-        )
-        self.dst_region_mem_types[engine_id] = (
-            nixl_agent_meta.region_mem_types
-            or [self.nixl_memory_type] * num_remote_regions
         )
 
     def _validate_remote_agent_handshake(
@@ -2168,6 +2176,14 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 )
             # Equal TP, or host staging's one region per layer: local region i
             # IS remote region i, which upstream's descriptor math assumes.
+            if (
+                isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
+                and nixl_agent_meta.pp_size > 1
+            ):
+                # Upstream holds every rank of an engine to one pairing, and a
+                # pipeline stage is registered as a rank holding its own layers.
+                # The per-shard lists pair a stage; nothing reads this entry.
+                self._dst_pairs.pop(nixl_agent_meta.engine_id, None)
             return super().add_remote_agent(
                 nixl_agent_meta, remote_tp_rank, remote_tp_size, remote_dcp_size
             )

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector, KVConnector
 
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
@@ -50,6 +50,8 @@ class RBLNKVConnector(ActiveKVConnector, NoOpKVConnector):
         """Ahead of every write the step makes to a KV block, the block copies
         of `update_requests` included: a preempted request's blocks are still
         the source of a push until the connector has drained it."""
+        if self._disabled:
+            return
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
         self.kv_connector.handle_preemptions(kv_connector_metadata)
@@ -62,6 +64,8 @@ class RBLNKVConnector(ActiveKVConnector, NoOpKVConnector):
         input_batch: "InputBatch | None" = None,
         attn_metadata: dict[str, Any] | None = None,
     ) -> None:
+        if self._disabled:
+            return
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
@@ -69,12 +73,16 @@ class RBLNKVConnector(ActiveKVConnector, NoOpKVConnector):
         self._start_load_kv()
 
     def finish_forward(self) -> None:
+        if self._disabled:
+            return
         # Submitted behind the forward, so a held read runs against an idle host
         # and a held push releases blocks the forward has retired.
         flush_deferred_loads(self.kv_connector)
         self.kv_connector.finish_forward()
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
+        if self._disabled:
+            return EMPTY_MODEL_RUNNER_OUTPUT
         # No forward retires behind this step, so what it holds waits for the
         # next step's entry.
         self.pre_forward(scheduler_output)

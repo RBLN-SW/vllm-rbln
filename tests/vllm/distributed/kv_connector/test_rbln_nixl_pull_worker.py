@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlBaseConnectorWorker,
     NixlPullConnectorWorker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _RegionPairs
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import NixlKVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import TPMapping
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
@@ -357,8 +358,6 @@ class TestShardReadPath:
         # offsets by. One shard everywhere here, so no offset applies.
         w.dst_region_num_blocks = {"eng": [8, 8], "local": [8, 8]}
         w._mixed_mem_types = False
-        w._uses_region_group_mapping = False
-        w.dst_uses_region_group_mapping = {"eng": False, "local": False}
         w.dst_region_group_ids = {"eng": [0, 0], "local": [0, 0]}
         w.region_group_ids = [0, 0]
         w.dcp_size = 1
@@ -434,6 +433,7 @@ class TestShardReadPath:
     @staticmethod
     def _meta(local_ids, remote_ids, num_tokens=None):
         remote = MagicMock()
+        remote.registration_generation = 0
         remote.engine_id = "eng"
         remote.request_id = "r0"
         remote.block_ids = remote_ids
@@ -474,6 +474,46 @@ class TestShardReadPath:
         assert calls[1].args[1] == 101 and calls[1].args[3] == 201
         # completion: one handle per stage -> req done only when both finish.
         assert len(w._recving_transfers["r0"]) == 2
+
+    def test_a_peer_holding_no_agent_handshakes_before_it_is_read(self):
+        # Upstream moved the handshake from `start_load_kv` to the head of its
+        # read path, which the per-shard read replaces.
+        w = self._read_worker(pp_size=2)
+        w._remote_agents = {}
+        w._background_nixl_handshake = MagicMock()
+        meta = self._meta([[1, 2]], [[3, 4]])
+
+        TestShardReadPath._read(w, "r0", meta)
+
+        w._background_nixl_handshake.assert_called_once_with("r0", "eng", meta)
+        w.nixl_wrapper.make_prepped_xfer.assert_not_called()
+
+    def test_an_invalid_peer_fails_the_read(self):
+        w = self._read_worker(pp_size=2)
+        w._invalid_remote_engines = {"eng"}
+        w._handle_failed_transfer = MagicMock()
+
+        TestShardReadPath._read(w, "r0", self._meta([[1, 2]], [[3, 4]]))
+
+        w._handle_failed_transfer.assert_called_once_with(
+            "r0", None, w._recv_failures, record_failed_transfer=False
+        )
+        w.nixl_wrapper.make_prepped_xfer.assert_not_called()
+
+    def test_a_peer_that_registered_again_is_dropped_first(self):
+        w = self._read_worker(pp_size=2)
+        w._background_nixl_handshake = MagicMock()
+        w._cleanup_remote_engine = MagicMock(
+            side_effect=lambda engine_id, **_: w._remote_agents.pop(engine_id)
+        )
+        meta = self._meta([[1, 2]], [[3, 4]])
+        meta.remote.registration_generation = 1
+
+        TestShardReadPath._read(w, "r0", meta)
+
+        w._cleanup_remote_engine.assert_called_once_with("eng", log_eviction=False)
+        assert w._remote_registration_generations == {"eng": 1}
+        w._background_nixl_handshake.assert_called_once_with("r0", "eng", meta)
 
     def test_a_failed_stage_leaves_no_handles_behind(self):
         # A failed stage takes the request with it, so nothing may stay in
@@ -649,6 +689,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.num_tokens = None
 
         with patch.object(NixlPullConnectorWorker, "_read_blocks_for_req") as base_read:
@@ -675,6 +716,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.block_ids = [[1, 2]]
         meta.remote.num_tokens = 17
 
@@ -711,6 +753,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.block_ids = [[1, 2]]
         meta.remote.num_tokens = 17
 
@@ -743,6 +786,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.block_ids = [[1, 2]]
         meta.remote.num_tokens = 0
 
@@ -769,6 +813,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.num_tokens = None
 
         with pytest.raises(AssertionError):
@@ -895,6 +940,16 @@ class TestUpstreamReachesTheOverride:
                 all_source_ranks=(0,),
                 rank_to_attention_slot={0: 0},
                 rank_offset_factor=0,
+            )
+        }
+
+        w._dst_pairs = {
+            "eng": _RegionPairs(
+                remote=[0, 1],
+                local=[0, 1],
+                group=[0, 0],
+                remote_regions=[0, 1],
+                partner=[0, 1],
             )
         }
 

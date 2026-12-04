@@ -174,13 +174,17 @@ class RblnNixlPushConnectorScheduler(RblnNixlSchedulerBase, NixlPushConnectorSch
         # window by upstream. The worker reads the same field of the same shape.
         counted = self._shape.counted_group
         assert counted is not None
-        for req_id, new_block_id_groups, resumed in yield_req_data(scheduler_output):
+        for req_id, new_block_id_groups, is_full_table in yield_req_data(
+            scheduler_output
+        ):
             req = self._reqs_need_save.get(req_id)
             if req is None:
                 continue
             assert req.kv_transfer_params is not None
 
-            if self._accumulate_blocks_to_save(req_id, new_block_id_groups, resumed):
+            if self._accumulate_blocks_to_save(
+                req_id, new_block_id_groups, is_full_table
+            ):
                 self._released_tokens.pop(req_id, None)
 
             groups = self._block_ids_need_save.get(req_id)
@@ -189,7 +193,7 @@ class RblnNixlPushConnectorScheduler(RblnNixlSchedulerBase, NixlPushConnectorSch
             # neither the accumulation nor a delta.
             assert groups is not None, (
                 "RBLN push stream reached with no blocks: "
-                f"req_id={req_id} resumed={resumed} "
+                f"req_id={req_id} is_full_table={is_full_table} "
                 f"num_computed={req.num_computed_tokens} "
                 f"num_prompt={req.num_prompt_tokens}"
             )
