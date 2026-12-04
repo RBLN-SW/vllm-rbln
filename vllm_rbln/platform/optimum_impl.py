@@ -67,6 +67,10 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
         vllm_config.additional_config
     )
 
+    ec_config = vllm_config.ec_transfer_config
+    if ec_config is not None and ec_config.ec_connector == "RblnECNixlConnector":
+        ec_config.ec_connector_extra_config.setdefault("read_grants", True)
+
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     scheduler_config = vllm_config.scheduler_config

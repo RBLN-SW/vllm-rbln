@@ -22,6 +22,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
+    ECConnectorWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.kv_events import EventPublisherFactory
@@ -40,22 +41,29 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics
 from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.config import OptimumRBLNConfig
-from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
-    RblnECCPUConnector,
-)
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class OptimumECReadFailures(ECConnectorWorkerMetadata):
+    request_ids: set[str]
+
+    def aggregate(self, other: ECConnectorWorkerMetadata) -> "OptimumECReadFailures":
+        assert isinstance(other, OptimumECReadFailures)
+        return OptimumECReadFailures(self.request_ids | other.request_ids)
 
 
 @dataclass
@@ -167,7 +175,13 @@ class RBLNOptimumScheduler(Scheduler):
             self.parallel_config.data_parallel_rank,
         )
         self.ec_connector = None
-        if self.vllm_config.ec_transfer_config is not None:
+        ec_config = self.vllm_config.ec_transfer_config
+        self._ec_read_grants = (
+            ec_config is not None
+            and ec_config.ec_connector == "RblnECNixlConnector"
+            and ec_config.get_from_extra_config("read_grants", False)
+        )
+        if ec_config is not None:
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
@@ -303,8 +317,6 @@ class RBLNOptimumScheduler(Scheduler):
 
     def schedule(self, throttle_prefills: bool = False) -> RBLNSchedulerOutput:
         self.current_step += 1
-        connector = self.ec_connector
-        uses_cpu_ec = isinstance(connector, RblnECCPUConnector)
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -406,28 +418,6 @@ class RBLNOptimumScheduler(Scheduler):
                     skip_request(request_queue)
                     continue
 
-                if uses_cpu_ec and request.has_encoder_inputs:
-                    assert connector is not None
-                    if self._ec_transfer_pending(request, 0):
-                        skip_request(request_queue)
-                        continue
-                    if (
-                        connector.is_consumer
-                        and not connector.is_producer
-                        and not all(
-                            connector.has_cache_item(feature.identifier)
-                            for feature in request.mm_features
-                        )
-                    ):
-                        # The optimum consumer has no visual runtime for fallback.
-                        logger.warning(
-                            "EC consumer: no embedding available for request %s",
-                            request_id,
-                        )
-                        self.encoder_cache_mismatch_reqs.add(request_id)
-                        skip_request(request_queue)
-                        continue
-
                 assert request.num_computed_tokens == 0
 
                 # Number of tokens to be scheduled.
@@ -526,10 +516,10 @@ class RBLNOptimumScheduler(Scheduler):
 
                 # EC Connector: track multimodal features that need remote
                 # loading or local encoding for this request.
-                if connector is not None and request.has_encoder_inputs:
+                if self.ec_connector is not None and request.has_encoder_inputs:
                     for i, feature in enumerate(request.mm_features):
-                        if uses_cpu_ec or connector.has_cache_item(feature.identifier):
-                            connector.update_state_after_alloc(request, i)
+                        if self.ec_connector.has_cache_item(feature.identifier):
+                            self.ec_connector.update_state_after_alloc(request, i)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -707,15 +697,15 @@ class RBLNOptimumScheduler(Scheduler):
         # Build the connector meta for ECConnector.
         # Also pre-fetch mm_hashes from the waiting queue so the consumer
         # can pull encoder caches in the background before they are needed.
-        if connector is not None:
-            if not uses_cpu_ec:
+        if self.ec_connector is not None:
+            if not self._ec_read_grants:
                 for request in self.waiting:
                     if request.has_encoder_inputs:
                         for i, feature in enumerate(request.mm_features):
-                            if connector.has_cache_item(feature.identifier):
-                                connector.update_state_after_alloc(request, i)
+                            if self.ec_connector.has_cache_item(feature.identifier):
+                                self.ec_connector.update_state_after_alloc(request, i)
 
-            ec_meta: ECConnectorMetadata = connector.build_connector_meta(
+            ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
             )
             scheduler_output.ec_connector_metadata = ec_meta
@@ -727,6 +717,18 @@ class RBLNOptimumScheduler(Scheduler):
         self._pending_free_mm_hashes = []
         return scheduler_output
 
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        ec_output = model_runner_output.ec_connector_output
+        if ec_output is not None and isinstance(
+            ec_output.ec_connector_worker_meta, OptimumECReadFailures
+        ):
+            self.encoder_cache_mismatch_reqs.update(
+                ec_output.ec_connector_worker_meta.request_ids
+            )
+        return super().update_from_output(scheduler_output, model_runner_output)
+
     def add_request(self, request: Request) -> None:
         is_new = request.request_id not in self.requests
         super().add_request(request)
@@ -736,8 +738,12 @@ class RBLNOptimumScheduler(Scheduler):
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        # Capture mm hashes before the base class releases the request.
+        # Capture mm hashes and notify the EC connector before super()
+        # tears the request down — base._free_blocks deletes self.requests[id]
+        # so we can't recover mm_features afterwards.
         if request.mm_features:
+            if self.ec_connector is not None:
+                self.ec_connector.request_finished(request)
             for mm_hash in {f.identifier for f in request.mm_features}:
                 self._mm_hash_refs[mm_hash] -= 1
                 if self._mm_hash_refs[mm_hash] == 0:

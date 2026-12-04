@@ -89,7 +89,10 @@ from vllm_rbln.model_executor.models.optimum.model_base import (
 )
 from vllm_rbln.platform.optimum_impl import patch_upstream
 from vllm_rbln.utils.optimum.bucket import select_bucket_size
-from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+from vllm_rbln.v1.core.optimum_scheduler import (
+    OptimumECReadFailures,
+    RBLNSchedulerOutput,
+)
 from vllm_rbln.v1.metrics.performance import (
     PerformanceContext,
     Phase,
@@ -117,6 +120,10 @@ class ExecuteModelState(NamedTuple):
     logits: torch.Tensor
     is_prompt: bool
     ec_connector_output: "ECConnectorOutput | None" = None
+
+
+class MissingEncoderEmbedding(RuntimeError):
+    pass
 
 
 class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
@@ -269,6 +276,18 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         # between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
 
+        # EC role flags — ec_transfer_config is static, so cache once.
+        ec_cfg = getattr(self.vllm_config, "ec_transfer_config", None)
+        self.is_ec_producer: bool = ec_cfg is not None and ec_cfg.is_ec_producer
+        self._ec_read_grants = (
+            ec_cfg is not None
+            and ec_cfg.ec_connector == "RblnECNixlConnector"
+            and ec_cfg.get_from_extra_config("read_grants", False)
+        )
+        self._ec_consumer_only = (
+            ec_cfg is not None and ec_cfg.is_ec_consumer and not ec_cfg.is_ec_producer
+        )
+
         # FIXME async_scheduling?
 
     @property
@@ -358,22 +377,19 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             # The EC producer has no decoder: encode the new requests' items and
             # publish them. The scheduler finishes an encoder-only request once
             # its prompt is consumed.
-            if self.is_ec_producer_only:
+            if self.is_ec_producer:
                 with self.maybe_get_ec_connector_output(
                     scheduler_output, encoder_cache=self.encoder_cache
-                ) as ec_connector_output:
+                ):
                     for new_req in scheduler_output.scheduled_new_reqs:
                         self._execute_mm_encoder(
                             self.requests[new_req.req_id].mm_features,
                             0,
                             len(new_req.prompt_token_ids),
                         )
-                if metrics is not None:
-                    metrics.end_pass()
-                return ModelRunnerOutput.with_ec_conn_output(
-                    make_empty_encoder_model_runner_output(scheduler_output),
-                    ec_connector_output,
-                )
+                    if metrics is not None:
+                        metrics.end_pass()
+                    return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
                 # FIXME If the model keeps an attention manager (Gemma3),
@@ -401,6 +417,13 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 model_input, ec_connector_output = self._preprocess(
                     model_input, scheduler_output
                 )
+                if model_input is None:
+                    if metrics is not None:
+                        metrics.end_pass()
+                    return ModelRunnerOutput.with_ec_conn_output(
+                        make_empty_encoder_model_runner_output(scheduler_output),
+                        ec_connector_output,
+                    )
 
         with record_function_or_nullcontext("rbln_model_runner: forward"):
             if metrics is not None:
@@ -468,7 +491,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     def _preprocess(
         self, model_input: ModelInputForRBLN, scheduler_output: "SchedulerOutput"
-    ) -> tuple[ModelInputForRBLN, "ECConnectorOutput | None"]:
+    ) -> tuple[ModelInputForRBLN | None, "ECConnectorOutput | None"]:
         """Encode and gather this prefill's multimodal items, then let the model
         build its graph inputs. Runs inside the EC connector context, which
         loads the consumer's encoder outputs on entry."""
@@ -482,17 +505,33 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 return self.model.build_decode_forward_inputs(model_input), (
                     ec_connector_output
                 )
-            mm_features = self.requests[model_input.running_requests_ids[0]].mm_features
+            request_id = model_input.running_requests_ids[0]
+            mm_features = self.requests[request_id].mm_features
             start = int(model_input.input_positions[0, 0])
             end = start + model_input.input_tokens.shape[1]
-            self._execute_mm_encoder(mm_features, start, end)
-            mm_embeds, is_mm_embed = self._gather_mm_embeddings(mm_features, start, end)
-            model_input = replace(
-                model_input, mm_embeds=mm_embeds, is_mm_embed=is_mm_embed
-            )
-            return self.model.build_prefill_forward_inputs(model_input), (
-                ec_connector_output
-            )
+            if not (self._ec_read_grants and self._ec_consumer_only):
+                self._execute_mm_encoder(mm_features, start, end)
+            try:
+                mm_embeds, is_mm_embed = self._gather_mm_embeddings(
+                    mm_features, start, end
+                )
+            except MissingEncoderEmbedding as exc:
+                if not self._ec_read_grants:
+                    raise
+                logger.warning("EC Nixl: failing request %s: %s", request_id, exc)
+            else:
+                model_input = replace(
+                    model_input, mm_embeds=mm_embeds, is_mm_embed=is_mm_embed
+                )
+                return self.model.build_prefill_forward_inputs(model_input), (
+                    ec_connector_output
+                )
+
+        assert ec_connector_output is not None
+        ec_connector_output.ec_connector_worker_meta = OptimumECReadFailures(
+            {request_id}
+        )
+        return None, ec_connector_output
 
     @staticmethod
     def mask_block_table(block_ids: torch.Tensor, num_blocks: int) -> torch.Tensor:
@@ -805,7 +844,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
     def _init_mrope_positions(self, req_state: CachedRequestState) -> None:
         """Compute the prompt's MRoPE positions once, when the request arrives.
         Skipped on the EC producer, whose model proxy has no text config."""
-        if self.is_ec_producer_only or not supports_mrope(self.model):
+        if self.is_ec_producer or not supports_mrope(self.model):
             return
         assert req_state.prompt_token_ids is not None
         req_state.mrope_positions, req_state.mrope_position_delta = (
@@ -887,7 +926,9 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 continue
             encoder_output = self.encoder_cache.get(feature.identifier)
             if encoder_output is None:
-                raise RuntimeError(f"Encoder cache miss for {feature.identifier}.")
+                raise MissingEncoderEmbedding(
+                    f"Encoder cache miss for {feature.identifier}."
+                )
             mm_embeds.append(encoder_output[embeds_start:embeds_end])
             row = pos.offset + start_idx - start
             rows = slice(row, row + end_idx - start_idx)

@@ -17,11 +17,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import RequestStatus
 
-from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
-    RblnECCPUConnector,
-)
+from vllm_rbln.v1.core.optimum_scheduler import OptimumECReadFailures
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
 
@@ -117,36 +116,25 @@ def test_a_queued_free_is_dropped_when_a_new_request_uses_the_image():
     assert scheduler.schedule().free_encoder_mm_hashes == ["img"]
 
 
-@pytest.mark.parametrize("transfer_pending", [True, False])
-def test_optimum_ec_consumer_keeps_other_requests_running(
-    transfer_pending,
-):
+def test_optimum_fails_only_the_request_reported_by_the_ec_worker():
     scheduler = create_scheduler()
-    connector = Mock(spec=RblnECCPUConnector)
-    connector.is_consumer = True
-    connector.is_producer = False
-    connector.ensure_cache_available.return_value = not transfer_pending
-    connector.has_cache_item.return_value = False
-    connector.take_unavailable_requests.return_value = set()
-    connector.request_finished.return_value = (False, None)
-    scheduler.ec_connector = connector
-    image, text = create_requests(num_requests=2)
-    image.mm_features = [SimpleNamespace(identifier="img")]
-    for request in (image, text):
+    failed, next_request = create_requests(num_requests=2)
+    for request in (failed, next_request):
         scheduler.add_request(request)
 
-    output = scheduler.schedule()
-    assert [request.req_id for request in output.scheduled_new_reqs] == [
-        text.request_id
-    ]
-    scheduler.update_from_output(output, create_model_runner_output(output))
+    first_step = scheduler.schedule()
+    output = create_model_runner_output(first_step)
+    output.sampled_token_ids = [[]]
+    output.ec_connector_output = ECConnectorOutput(
+        ec_connector_worker_meta=OptimumECReadFailures({failed.request_id})
+    )
+    scheduler.update_from_output(first_step, output)
 
-    if transfer_pending:
-        assert image.request_id in scheduler.requests
-    else:
-        assert image.status == RequestStatus.FINISHED_ERROR
-        connector.request_finished.assert_called_once_with(image)
-    assert text.status == RequestStatus.RUNNING
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    next_step = scheduler.schedule()
+    assert [request.req_id for request in next_step.scheduled_new_reqs] == [
+        next_request.request_id
+    ]
 
 
 def test_get_num_unfinished_requests():

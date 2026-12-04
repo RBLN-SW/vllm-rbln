@@ -907,15 +907,7 @@ def test_execute_model_on_the_ec_producer_returns_the_empty_encoder_output(
     model_runner.vllm_config.ec_transfer_config = ECTransferConfig(
         ec_connector="RblnECNixlConnector", ec_role="ec_producer"
     )
-    ec_output = ECConnectorOutput(finished_sending={"img"})
-
-    @contextlib.contextmanager
-    def report_saved_embedding(*args, **kwargs):
-        yield ec_output
-
-    monkeypatch.setattr(
-        model_runner, "maybe_get_ec_connector_output", report_saved_embedding
-    )
+    model_runner.is_ec_producer = True
     encoded = []
     monkeypatch.setattr(
         model_runner,
@@ -933,7 +925,6 @@ def test_execute_model_on_the_ec_producer_returns_the_empty_encoder_output(
     assert encoded == [(0, 3)]
     assert output.req_ids == ["req_0"]
     assert output.sampled_token_ids == [[]]
-    assert output.ec_connector_output is ec_output
 
 
 def test_execute_model_on_the_ec_producer_enters_the_connector_on_an_idle_step(
@@ -942,6 +933,7 @@ def test_execute_model_on_the_ec_producer_enters_the_connector_on_an_idle_step(
     model_runner.vllm_config.ec_transfer_config = ECTransferConfig(
         ec_connector="RblnECNixlConnector", ec_role="ec_producer"
     )
+    model_runner.is_ec_producer = True
     entered = []
 
     @contextlib.contextmanager
@@ -959,6 +951,30 @@ def test_execute_model_on_the_ec_producer_enters_the_connector_on_an_idle_step(
     # must enter it even when nothing new was scheduled.
     assert entered == [idle_step]
     assert output is EMPTY_MODEL_RUNNER_OUTPUT
+
+
+def test_optimum_nixl_consumer_reports_a_missing_embedding():
+    @contextlib.contextmanager
+    def connector_output(*args, **kwargs):
+        yield ECConnectorOutput()
+
+    runner = _mm_runner([IMG_A], {})
+    runner._ec_read_grants = runner._ec_consumer_only = True
+    runner.requests = {"image": SimpleNamespace(mm_features=runner.mm_features)}
+    runner.maybe_get_ec_connector_output = connector_output
+    runner._execute_mm_encoder = Mock(side_effect=AssertionError("no vision runtime"))
+    model_input = SimpleNamespace(
+        is_prompt=True,
+        running_requests_ids=["image"],
+        input_positions=torch.tensor([[0]]),
+        input_tokens=torch.zeros((1, 8), dtype=torch.long),
+    )
+    schedule = SimpleNamespace(scheduled_new_reqs=[object()])
+
+    result, output = RBLNOptimumModelRunner._preprocess(runner, model_input, schedule)
+    assert result is None
+    assert output.ec_connector_worker_meta.request_ids == {"image"}
+    runner._execute_mm_encoder.assert_not_called()
 
 
 def test_update_states_rejects_a_streaming_request(model_runner):

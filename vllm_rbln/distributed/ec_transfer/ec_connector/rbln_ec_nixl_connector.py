@@ -97,6 +97,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -127,6 +128,8 @@ _DEFAULT_PULL_HOST = "0.0.0.0"
 _DEFAULT_PULL_PORT = 16100
 _DEFAULT_LLM_HOST = "127.0.0.1"
 _CACHE_WAIT_TIMEOUT_S = 30.0
+_READ_GRANT_TIMEOUT_MS = 2000
+_READ_GRANT_LEASE_S = 3 * _CACHE_WAIT_TIMEOUT_S
 _XFER_POLL_INTERVAL_S = 0.001
 _LLM_PROBE_TIMEOUT_S = 1.0
 
@@ -197,6 +200,18 @@ class ECNixlMetadata(msgspec.Struct):
     ack_port: int = 0
     # Producer registration this push belongs to; the ACK echoes it back.
     generation: int = 0
+    read_grant_port: int = 0
+
+
+class ECNixlReadRequest(msgspec.Struct):
+    engine_id: str
+    mm_hash: str
+    generation: int
+
+
+class ECNixlReadGrant(msgspec.Struct):
+    # An empty ID means the advertised registration is unavailable.
+    read_id: str = ""
 
 
 class ECNixlAck(msgspec.Struct):
@@ -219,6 +234,7 @@ class ECNixlAck(msgspec.Struct):
     status: str = "ok"
     consumer_engine_id: str = ""
     generation: int = 0
+    read_id: str = ""
 
 
 @dataclass
@@ -231,6 +247,7 @@ class _Registration:
     last_push: float
     # Pushes not yet ACKed; the buffer is freed when this hits 0.
     refcount: int = 1
+    read_leases: dict[str, float] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +347,26 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             "RblnECNixlConnector requires `ec_transfer_config` to be set."
         )
 
+        self._read_grants = ec_cfg.get_from_extra_config("read_grants", False)
+        self._read_errors: tuple[type[Exception], ...] = ()
+        if self._read_grants:
+            bindings = import_module(NixlAgent.__module__).nixlBind
+            self._read_errors = (
+                RuntimeError,
+                bindings.nixlBackendError,
+                bindings.nixlCancelledError,
+                bindings.nixlInvalidParamError,
+                bindings.nixlMismatchError,
+                bindings.nixlNotFoundError,
+                bindings.nixlNotPostedError,
+                bindings.nixlRemoteDisconnectError,
+                bindings.nixlUnknownError,
+            )
+        self._read_ids: dict[str, str] = {}
+        self._timed_out_reads: set[str] = set()
+        self._read_grant_sock = None
+        self._read_grant_port = 0
+
         self._backends: list[str] = ec_cfg.get_from_extra_config("backends", ["UCX"])
         self._engine_id: str = str(uuid.uuid4())
         self._nixl_agent = NixlAgent(self._engine_id, None)
@@ -367,6 +404,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         # -- Encoder state --
         # Insertion order is the LRU order; a re-push moves the entry to the end.
         self._registrations: dict[str, _Registration] = {}
+        self._registrations_lock = threading.Lock()
         self._generations = itertools.count(1)
         # Liveness tracking keyed by consumer_engine_id. Updated by the ACK
         # receiver thread on every incoming message (including pings).
@@ -455,6 +493,12 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             self._incoming_acks: queue.Queue[ECNixlAck] = queue.Queue(
                 maxsize=self._ack_queue_max
             )
+            if self._read_grants:
+                self._read_grant_sock = self._zmq_ctx.socket(zmq.REP)
+                self._read_grant_sock.setsockopt(zmq.LINGER, 0)
+                self._read_grant_port = self._read_grant_sock.bind_to_random_port(
+                    f"tcp://{self._ack_host}"
+                )
             self._ack_receiver_thread = threading.Thread(
                 target=self._ack_receiver_loop,
                 daemon=True,
@@ -567,22 +611,8 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             engine_id = meta.engine_id
             mm_hash = meta.mm_hash
 
-            # Re-register the remote NIXL agent on every incoming metadata.
-            # agent_metadata is NOT stable across mm_hashes: the encoder
-            # allocates fresh aligned buffers per save_caches (new base
-            # addresses), so NIXL needs to drop the stale view of this
-            # agent and re-add with the latest memory map before any
-            # prep_xfer_dlist can resolve the new addresses. Skipping this
-            # (the earlier "once per engine_id" shortcut) crashes the
-            # consumer with NIXL_ERR_NOT_FOUND on the encoder's 2nd+
-            # request. remove+add must be paired — add-only without
-            # remove triggers NIXL_ERR_REMOTE_DISCONNECT when UCX state
-            # gets confused.
-            if engine_id in self._remote_agents:
-                self._nixl_agent.remove_remote_agent(self._remote_agents[engine_id])
-            self._remote_agents[engine_id] = self._nixl_agent.add_remote_agent(
-                meta.agent_metadata
-            )
+            if not self._read_grants:
+                self._register_remote_agent(meta)
 
             replaced = self._tensor_registry.get(mm_hash)
             if replaced is not None:
@@ -612,6 +642,15 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             )
 
         return new_mm_hashes
+
+    def _register_remote_agent(self, meta: ECNixlMetadata) -> None:
+        # Registration changes invalidate the previous remote memory map.
+        remote_agent = self._remote_agents.pop(meta.engine_id, None)
+        if remote_agent is not None:
+            self._nixl_agent.remove_remote_agent(remote_agent)
+        self._remote_agents[meta.engine_id] = self._nixl_agent.add_remote_agent(
+            meta.agent_metadata
+        )
 
     def _get_or_create_event(self, mm_hash: str) -> threading.Event:
         with self._cache_events_lock:
@@ -668,7 +707,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
     # LLM: ACK sender
     # ------------------------------------------------------------------
 
-    def _send_ack(self, meta: ECNixlMetadata, status: str) -> None:
+    def _send_ack(self, meta: ECNixlMetadata, status: str, read_id: str = "") -> None:
         """Best-effort ACK of one push. Skips producers that did not
         advertise an ACK address."""
         if not (meta.ack_host and meta.ack_port):
@@ -688,6 +727,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             status=status,
             consumer_engine_id=self._engine_id,
             generation=meta.generation,
+            read_id=read_id,
         )
         try:
             sock.send(msgspec.msgpack.Encoder().encode(ack), zmq.NOBLOCK)
@@ -773,10 +813,52 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                     self._dead_threshold_s,
                 )
 
+    def _grant_read(self, request: ECNixlReadRequest) -> ECNixlReadGrant:
+        with self._registrations_lock:
+            reg = self._registrations.get(request.mm_hash)
+            if (
+                request.engine_id != self._engine_id
+                or reg is None
+                or reg.generation != request.generation
+            ):
+                return ECNixlReadGrant()
+            now = time.monotonic()
+            self._expire_read_grants(reg, now)
+            if reg.refcount <= len(reg.read_leases):
+                return ECNixlReadGrant()
+            read_id = uuid.uuid4().hex
+            reg.read_leases[read_id] = now + _READ_GRANT_LEASE_S
+            return ECNixlReadGrant(read_id)
+
+    def _request_read_grant(self, meta: ECNixlMetadata) -> str:
+        if not meta.ack_host or not meta.read_grant_port:
+            logger.warning("EC Nixl: no read-grant endpoint for %s", meta.mm_hash)
+            return ""
+        request = ECNixlReadRequest(meta.engine_id, meta.mm_hash, meta.generation)
+        with self._zmq_ctx.socket(zmq.REQ) as sock:
+            sock.setsockopt(zmq.LINGER, 0)
+            sock.setsockopt(zmq.SNDTIMEO, _READ_GRANT_TIMEOUT_MS)
+            sock.setsockopt(zmq.RCVTIMEO, _READ_GRANT_TIMEOUT_MS)
+            sock.connect(f"tcp://{meta.ack_host}:{meta.read_grant_port}")
+            try:
+                sock.send(msgspec.msgpack.encode(request))
+                reply = msgspec.msgpack.decode(sock.recv(), type=ECNixlReadGrant)
+            except (zmq.ZMQError, msgspec.DecodeError) as exc:
+                logger.warning(
+                    "EC Nixl: read grant for %s failed: %s", meta.mm_hash, exc
+                )
+                return ""
+        if not reply.read_id:
+            logger.warning("EC Nixl: NACK_MISSING for %s", meta.mm_hash)
+        return reply.read_id
+
     def _ack_receiver_loop(self) -> None:
         """Background thread on producer: receive ACKs from llm."""
         poller = zmq.Poller()
         poller.register(self._ack_pull_sock, zmq.POLLIN)
+        grant_sock = self._read_grant_sock
+        if grant_sock is not None:
+            poller.register(grant_sock, zmq.POLLIN)
         decoder = msgspec.msgpack.Decoder(ECNixlAck)
 
         while not self._stop_event.is_set():
@@ -784,6 +866,15 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             # Scan for alive->dead transitions every poll tick so the
             # threshold triggers promptly even when no ACKs are arriving.
             self._check_engine_liveness()
+            if grant_sock is not None and grant_sock in events:
+                raw_grant = grant_sock.recv()
+                try:
+                    request = msgspec.msgpack.decode(raw_grant, type=ECNixlReadRequest)
+                except msgspec.DecodeError:
+                    reply = ECNixlReadGrant()
+                else:
+                    reply = self._grant_read(request)
+                grant_sock.send(msgspec.msgpack.encode(reply))
             if self._ack_pull_sock not in events:
                 continue
             try:
@@ -820,18 +911,23 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 ack = self._incoming_acks.get_nowait()
             except queue.Empty:
                 break
-            reg = self._registrations.get(ack.mm_hash)
-            # An ACK for an evicted registration must not free its successor.
-            if reg is None or reg.generation != ack.generation:
-                continue
-            reg.refcount -= 1
-            if reg.refcount == 0:
-                logger.debug(
-                    "EC Nixl: last ACK status=%s for mm_hash=%s, evicting",
-                    ack.status,
-                    ack.mm_hash,
-                )
-                self._evict_producer_entry(ack.mm_hash)
+            with self._registrations_lock:
+                reg = self._registrations.get(ack.mm_hash)
+                if reg is None or reg.generation != ack.generation:
+                    continue
+                if ack.read_id:
+                    if reg.read_leases.pop(ack.read_id, None) is None:
+                        continue
+                elif reg.refcount <= len(reg.read_leases):
+                    continue
+                reg.refcount -= 1
+                if reg.refcount == 0:
+                    logger.debug(
+                        "EC Nixl: last ACK status=%s for mm_hash=%s, evicting",
+                        ack.status,
+                        ack.mm_hash,
+                    )
+                    self._evict_producer_entry(ack.mm_hash)
 
     # ------------------------------------------------------------------
     # Producer-side cache admission (LRU + TTL)
@@ -852,39 +948,29 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                     exc,
                 )
 
-    def _sweep_expired_producer_entries(self) -> None:
-        """Drop any registered producer entries older than the TTL."""
+    @staticmethod
+    def _expire_read_grants(reg: _Registration, now: float) -> None:
+        for read_id, deadline in list(reg.read_leases.items()):
+            if deadline <= now:
+                del reg.read_leases[read_id]
+
+    def _admit_producer_entry(self) -> bool:
+        """Make room without evicting a registration with a live read grant."""
         now = time.monotonic()
-        expired = [
-            h
-            for h, reg in self._registrations.items()
-            if now - reg.last_push > self._producer_cache_ttl_s
-        ]
-        for h in expired:
-            logger.warning(
-                "EC Nixl: TTL-evicting producer cache for mm_hash=%s "
-                "(ttl=%.1fs since the last push, not every push was ACKed)",
-                h,
-                self._producer_cache_ttl_s,
-            )
-            self._evict_producer_entry(h)
+        for mm_hash, reg in list(self._registrations.items()):
+            self._expire_read_grants(reg, now)
+            if not reg.read_leases and now - reg.last_push > self._producer_cache_ttl_s:
+                logger.warning("EC Nixl: TTL-evicting producer cache for %s", mm_hash)
+                self._evict_producer_entry(mm_hash)
 
-    def _admit_producer_entry(self) -> None:
-        """Make room before inserting a new producer cache entry.
-
-        Runs a lazy TTL sweep first, then evicts LRU entries (insertion
-        order) until the capacity budget allows one more insertion.
-        """
-        self._sweep_expired_producer_entries()
-        while len(self._registrations) >= self._producer_cache_capacity:
-            oldest = next(iter(self._registrations))
-            logger.warning(
-                "EC Nixl: LRU-evicting producer cache for mm_hash=%s "
-                "(capacity=%d reached)",
-                oldest,
-                self._producer_cache_capacity,
-            )
-            self._evict_producer_entry(oldest)
+        if len(self._registrations) < self._producer_cache_capacity:
+            return True
+        for mm_hash, reg in self._registrations.items():
+            if not reg.read_leases:
+                logger.warning("EC Nixl: LRU-evicting producer cache for %s", mm_hash)
+                self._evict_producer_entry(mm_hash)
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # NIXL pull
@@ -911,7 +997,11 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         mm_hash: str,
     ) -> tuple[Any, torch.Tensor, Any, ECNixlMetadata]:
         """Take the latest push of mm_hash and start the async NIXL pull."""
-        meta = self._tensor_registry.pop(mm_hash)
+        return self._post_pull(self._tensor_registry.pop(mm_hash))
+
+    def _post_pull(
+        self, meta: ECNixlMetadata
+    ) -> tuple[Any, torch.Tensor, Any, ECNixlMetadata]:
         tinfo = meta.tensor
         remote_agent_name = self._remote_agents[meta.engine_id]
 
@@ -926,29 +1016,34 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         local_descs = self._nixl_agent.get_reg_descs(local_reg_data, "DRAM")
         self._nixl_agent.register_memory(local_descs, backends=self._backends)
 
-        # Prepare transfer descriptors
-        local_prepped = self._nixl_agent.prep_xfer_dlist(
-            "NIXL_INIT_AGENT", local_xfer_data, "DRAM"
-        )
-        remote_prepped = self._nixl_agent.prep_xfer_dlist(
-            remote_agent_name, remote_xfer_data, "DRAM"
-        )
-
-        # Initiate async READ (llm pulls from encoder)
-        indices = [0]
-        handle = self._nixl_agent.make_prepped_xfer(
-            "READ",
-            local_prepped,
-            indices,
-            remote_prepped,
-            indices,
-            notif_msg=b"",
-        )
-        status = self._nixl_agent.transfer(handle)
-        if status not in ("DONE", "PROC"):
-            raise RuntimeError(
-                f"EC Nixl: transfer initiation failed for mm_hash={mm_hash}"
+        with contextlib.ExitStack() as cleanup:
+            cleanup.callback(self._nixl_agent.deregister_memory, local_descs)
+            # Prepare transfer descriptors
+            local_prepped = self._nixl_agent.prep_xfer_dlist(
+                "NIXL_INIT_AGENT", local_xfer_data, "DRAM"
             )
+            remote_prepped = self._nixl_agent.prep_xfer_dlist(
+                remote_agent_name, remote_xfer_data, "DRAM"
+            )
+
+            # Initiate async READ (llm pulls from encoder)
+            indices = [0]
+            handle = self._nixl_agent.make_prepped_xfer(
+                "READ",
+                local_prepped,
+                indices,
+                remote_prepped,
+                indices,
+                notif_msg=b"",
+            )
+            cleanup.callback(self._nixl_agent.release_xfer_handle, handle)
+            status = self._nixl_agent.transfer(handle)
+            if status not in ("DONE", "PROC"):
+                raise RuntimeError(
+                    f"EC Nixl: transfer initiation failed for mm_hash={meta.mm_hash}"
+                )
+
+            cleanup.pop_all()
 
         return handle, local_buf, local_descs, meta
 
@@ -970,33 +1065,32 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         # make room before we potentially admit a new entry.
         self._drain_acks()
 
-        reg = self._registrations.pop(mm_hash, None)
-        if reg is not None:
-            reg.refcount += 1
-            reg.last_push = time.monotonic()
-            self._registrations[mm_hash] = reg
-            self._push_metadata(mm_hash)
-            return
-
-        t = encoder_cache[mm_hash].detach().cpu()
-        nbytes = t.numel() * t.element_size()
-        buf = _allocate_transfer_buffer(nbytes, str(t.dtype)).reshape(t.shape)
-        buf.copy_(t)
-
-        # Enforce LRU capacity + TTL before registering a new entry.
-        self._admit_producer_entry()
-
-        descs = self._nixl_agent.get_reg_descs(
-            [(buf.data_ptr(), nbytes, 0, "")], "DRAM"
-        )
-        self._nixl_agent.register_memory(descs, backends=self._backends)
-
-        self._registrations[mm_hash] = _Registration(
-            buf=buf,
-            descs=descs,
-            generation=next(self._generations),
-            last_push=time.monotonic(),
-        )
+        with self._registrations_lock:
+            reg = self._registrations.pop(mm_hash, None)
+            if reg is not None:
+                reg.refcount += 1
+                reg.last_push = time.monotonic()
+                self._registrations[mm_hash] = reg
+            elif self._admit_producer_entry():
+                t = encoder_cache[mm_hash].detach().cpu()
+                nbytes = t.numel() * t.element_size()
+                buf = _allocate_transfer_buffer(nbytes, str(t.dtype)).reshape(t.shape)
+                buf.copy_(t)
+                descs = self._nixl_agent.get_reg_descs(
+                    [(buf.data_ptr(), nbytes, 0, "")], "DRAM"
+                )
+                self._nixl_agent.register_memory(descs, backends=self._backends)
+                self._registrations[mm_hash] = _Registration(
+                    buf=buf,
+                    descs=descs,
+                    generation=next(self._generations),
+                    last_push=time.monotonic(),
+                )
+            else:
+                logger.warning(
+                    "EC Nixl: all producer entries pinned, skipping %s", mm_hash
+                )
+                return
         self._push_metadata(mm_hash)
 
     def start_save_caches(
@@ -1030,6 +1124,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             ack_host=self._ack_host,
             ack_port=self._ack_port,
             generation=reg.generation,
+            read_grant_port=self._read_grant_port,
         )
         self._push_sock.send(msgspec.msgpack.Encoder().encode(push_meta))
         logger.debug("EC Nixl: pushed mm_hash=%s", mm_hash)
@@ -1050,6 +1145,10 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
 
         # Process any pending metadata from encoders
         self._process_pending_metadata()
+
+        if self._read_grants:
+            self._load_granted_caches(encoder_cache, metadata)
+            return
 
         # Merge fresh scheduler asks with hashes deferred from previous steps
         # due to the concurrent-pull cap. Dedup via set so the scheduler's
@@ -1090,6 +1189,44 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         if self._pending_loads and blocking:
             self._wait_for_pulls(encoder_cache)
 
+    def _load_granted_caches(
+        self, encoder_cache: dict[str, Any], metadata: ECNixlConnectorMetadata
+    ) -> None:
+        self._poll_pulls(encoder_cache)
+        for item in metadata.mm_datas_to_load:
+            mm_hash = item.mm_hash
+            if mm_hash in encoder_cache:
+                continue
+            if mm_hash in self._pending_loads:
+                return
+            if mm_hash not in self._tensor_registry and not self._wait_for_cache(
+                mm_hash
+            ):
+                return
+            meta = self._tensor_registry[mm_hash]
+            # Replacing a remote agent can disrupt a READ from that producer.
+            if any(
+                active.engine_id == meta.engine_id
+                for _, _, _, active in self._pending_loads.values()
+            ):
+                return
+            del self._tensor_registry[mm_hash]
+            read_id = self._request_read_grant(meta)
+            if not read_id:
+                self._send_ack(meta, "fail")
+                return
+            try:
+                self._register_remote_agent(meta)
+                self._pending_loads[mm_hash] = self._post_pull(meta)
+            except self._read_errors as exc:
+                logger.warning("EC Nixl: failed to start READ for %s: %s", mm_hash, exc)
+                self._send_ack(meta, "fail", read_id)
+                return
+            self._read_ids[mm_hash] = read_id
+            self._wait_for_pulls(encoder_cache, target=mm_hash)
+            if mm_hash not in encoder_cache:
+                return
+
     def _poll_pulls(self, encoder_cache: dict[str, Any]) -> set[str]:
         """One pass over the pending pulls: finish the done ones and ACK
         every push whose pull ended. Returns the completed mm_hashes."""
@@ -1097,28 +1234,48 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         for mm_hash, (handle, local_buf, local_descs, meta) in list(
             self._pending_loads.items()
         ):
-            status = self._nixl_agent.check_xfer_state(handle)
+            try:
+                status = self._nixl_agent.check_xfer_state(handle)
+            except self._read_errors as exc:
+                logger.warning("EC Nixl: READ failed for %s: %s", mm_hash, exc)
+                status = "ERR"
             if status == "PROC":
                 continue
             self._release_pull(handle, local_descs)
             del self._pending_loads[mm_hash]
+            read_id = self._read_ids.pop(mm_hash, "")
+            timed_out = mm_hash in self._timed_out_reads
+            self._timed_out_reads.discard(mm_hash)
             if status == "DONE":
-                encoder_cache[mm_hash] = local_buf
-                completed.add(mm_hash)
-                self._send_ack(meta, "ok")
+                if not timed_out:
+                    encoder_cache[mm_hash] = local_buf
+                    completed.add(mm_hash)
+                self._send_ack(meta, "ok", read_id)
                 logger.debug("EC Nixl: pull complete for mm_hash=%s", mm_hash)
             else:
                 logger.error("EC Nixl: transfer failed for mm_hash=%s", mm_hash)
-                self._send_ack(meta, "fail")
+                self._send_ack(meta, "fail", read_id)
         return completed
 
-    def _wait_for_pulls(self, encoder_cache: dict[str, Any]) -> None:
-        """Block until all pending NIXL pulls complete."""
+    def _wait_for_pulls(
+        self, encoder_cache: dict[str, Any], target: str | None = None
+    ) -> None:
+        """Wait for the selected READ, or for the legacy batch of READs."""
         deadline = time.monotonic() + _CACHE_WAIT_TIMEOUT_S
         while self._pending_loads and time.monotonic() < deadline:
             self._poll_pulls(encoder_cache)
-            if self._pending_loads:
-                time.sleep(_XFER_POLL_INTERVAL_S)
+            if not self._pending_loads or (
+                target is not None and target not in self._pending_loads
+            ):
+                return
+            time.sleep(_XFER_POLL_INTERVAL_S)
+
+        if target is not None:
+            # Keep the destination and producer pin while DMA is in flight.
+            if target in self._pending_loads:
+                self._timed_out_reads.add(target)
+                logger.warning("EC Nixl: READ timed out for %s", target)
+            return
 
         if self._pending_loads:
             logger.warning(
@@ -1243,6 +1400,11 @@ class RblnECNixlConnector(ECConnectorBase):
 
     def clear_connector_metadata(self) -> None:
         self._impl.clear_connector_metadata()
+
+    def shutdown(self) -> None:
+        config = self._vllm_config.ec_transfer_config
+        if config is not None and config.get_from_extra_config("read_grants", False):
+            self._impl.shutdown()
 
 
 # ---------------------------------------------------------------------------
