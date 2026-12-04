@@ -19,3 +19,9 @@ ECConnectorFactory.register_connector(
     "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector",
     "RblnECNixlConnector",
 )
+
+ECConnectorFactory.register_connector(
+    "RblnECCPUConnector",
+    "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector",
+    "RblnECCPUConnector",
+)

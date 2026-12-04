@@ -907,7 +907,6 @@ def test_execute_model_on_the_ec_producer_returns_the_empty_encoder_output(
     model_runner.vllm_config.ec_transfer_config = ECTransferConfig(
         ec_connector="RblnECNixlConnector", ec_role="ec_producer"
     )
-    model_runner.is_ec_producer = True
     encoded = []
     monkeypatch.setattr(
         model_runner,
@@ -933,7 +932,6 @@ def test_execute_model_on_the_ec_producer_enters_the_connector_on_an_idle_step(
     model_runner.vllm_config.ec_transfer_config = ECTransferConfig(
         ec_connector="RblnECNixlConnector", ec_role="ec_producer"
     )
-    model_runner.is_ec_producer = True
     entered = []
 
     @contextlib.contextmanager
