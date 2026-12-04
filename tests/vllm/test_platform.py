@@ -675,6 +675,28 @@ class TestRejectedConfigs:
         assert config.cache_config.mamba_cache_mode == "none"
         assert config.cache_config.mamba_block_size == config.model_config.max_model_len
 
+    def test_inkling_prefix_caching_ends_a_step_on_every_block(self, reconfigure):
+        # Its short-convolution ring is stored a block, by the step ending there.
+        def inkling(prefix_caching=True, chunks=None, threshold=0):
+            def mutate(config):
+                config.model_config.hf_text_config.sconv_kernel_size = 4
+                config.cache_config.enable_prefix_caching = prefix_caching
+                config.scheduler_config.long_prefill_token_threshold = threshold
+                rbln_config = config.additional_config
+                config.additional_config = replace(
+                    rbln_config,
+                    prefill_chunk_size=chunks or rbln_config.prefill_chunk_size,
+                )
+
+            return mutate
+
+        reconfigure(inkling())
+        reconfigure(inkling(threshold=64))
+        reconfigure(inkling(prefix_caching=False, threshold=96))
+        for refused in (inkling(chunks=[96]), inkling(threshold=96)):
+            with pytest.raises(ValueError, match="every block boundary"):
+                reconfigure(refused)
+
     @pytest.mark.parametrize("gemma4_mtp", [True, False])
     def test_gemma4_mtp_keeps_the_last_block_of_a_prefix_hit(
         self, reconfigure, gemma4_mtp

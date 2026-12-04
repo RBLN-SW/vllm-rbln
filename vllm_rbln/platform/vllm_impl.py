@@ -204,7 +204,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "not supported on RBLN. Use a pre-quantized checkpoint."
         )
 
-    from vllm_rbln.v1.core.utils import has_dsa_indexer
+    from vllm_rbln.v1.core.utils import has_dsa_indexer, has_short_conv_ring
 
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
     # Upstream ignores the knob on a model without an indexer.
@@ -462,6 +462,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 "multiple of the prefill chunk on RBLN; got "
                 f"--prefix-match-unit {unit}, --block-size {block_size}, "
                 f"prefill_chunk_size={chunks}."
+            )
+    if cache_config.enable_prefix_caching and has_short_conv_ring(model_config):
+        threshold = scheduler_config.long_prefill_token_threshold
+        chunk = min(max(chunks), threshold) if threshold > 0 else max(chunks)
+        if block_size % chunk:
+            raise ValueError(
+                "Prefix caching on Inkling resumes the short-convolution ring that "
+                "the step ending a KV block stored there, so prefill steps have to "
+                f"end on every block boundary; got --block-size {block_size}, "
+                f"prefill_chunk_size={chunks}, "
+                f"long_prefill_token_threshold={threshold}."
             )
 
     if envs.VLLM_RBLN_COMPILE_ONLY and envs.VLLM_DISABLE_COMPILE_CACHE:
