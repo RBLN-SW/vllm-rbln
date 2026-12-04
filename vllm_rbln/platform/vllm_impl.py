@@ -267,7 +267,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             num_v_heads
             * text_config.linear_key_head_dim
             * text_config.linear_value_head_dim
-            * get_dtype_size(model_config.dtype)
+            * 2
         )
         if cache_config.block_size * token_bytes < state_bytes:
             raise ValueError(
@@ -630,6 +630,11 @@ def _override(vllm_config: "VllmConfig") -> None:
 
     logger.info("Using model_config.dtype for RBLN: %s", model_config.dtype)
 
+    if _runs_gated_delta_net(vllm_config) and model_config.dtype.itemsize != 2:
+        raise ValueError(
+            "The GatedDeltaNet kernels take 16-bit activations on RBLN; got dtype "
+            f"{model_config.dtype}."
+        )
     if (
         _keeps_recurrent_state(vllm_config)
         and vllm_config.speculative_config is not None
