@@ -771,11 +771,15 @@ def _feature(mm_hash, offset, length, is_embed=None):
     )
 
 
-def _mm_runner(mm_features, encoder_cache):
+def _mm_runner(mm_features, encoder_cache, is_ec_producer=False):
     """The runner's encoder/gather steps on a fake self: they read only the
     encoder cache (and the model, for encoding)."""
     fake = SimpleNamespace(
-        mm_features=mm_features, encoder_cache=encoder_cache, device="cpu", saved=[]
+        mm_features=mm_features,
+        encoder_cache=encoder_cache,
+        device="cpu",
+        saved=[],
+        is_ec_producer=is_ec_producer,
     )
     fake.maybe_save_ec_to_connector = lambda cache, mm_hash: fake.saved.append(mm_hash)
     for name in ("_execute_mm_encoder", "_gather_mm_embeddings"):
@@ -858,6 +862,19 @@ class TestExecuteMmEncoder:
         assert calls == ["pixels:imgB"]
         assert set(runner.encoder_cache) == {"imgA", "imgB"}
         assert runner.saved == ["imgB"]
+
+    @pytest.mark.parametrize("is_ec_producer, saved", [(True, ["imgA"]), (False, [])])
+    def test_only_the_producer_publishes_a_cached_item_again(
+        self, is_ec_producer, saved
+    ):
+        # Each request is its own pull on the consumer, so a cached item must
+        # still reach the connector on the producer.
+        runner = _mm_runner([IMG_A], {"imgA": _rows(4, 100)}, is_ec_producer)
+        runner.model = SimpleNamespace()
+
+        runner._execute_mm_encoder(runner.mm_features, 0, 12)
+
+        assert runner.saved == saved
 
     def test_items_inside_the_cached_prefix_are_not_encoded(self):
         runner = _mm_runner([IMG_A, IMG_B], {})

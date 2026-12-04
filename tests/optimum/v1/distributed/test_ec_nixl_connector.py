@@ -15,12 +15,14 @@
 import ctypes
 import queue
 import threading
+import time
 
 import msgspec
 import pytest
 import torch
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector import (
+    ECNixlAck,
     ECNixlMetadata,
     RblnECNixlConnectorWorker,
     _allocate_transfer_buffer,
@@ -82,7 +84,7 @@ class _Sink:
     def __init__(self):
         self.messages = []
 
-    def send(self, data):
+    def send(self, data, flags=0):
         self.messages.append(data)
 
 
@@ -97,10 +99,11 @@ def _producer(agent):
     w._registered_caches = {}
     w._registered_descs = {}
     w._registered_timestamps = {}
+    w._refcounts = {}
     w._producer_cache_capacity = 4
     w._producer_cache_ttl_s = 60.0
-    w._ack_host = ""
-    w._ack_port = 0
+    w._ack_host = "encoder-host"
+    w._ack_port = 1
     w._push_sock = _Sink()
     return w
 
@@ -111,17 +114,35 @@ def _consumer(agent):
     w._is_consumer = True
     w._nixl_agent = agent
     w._backends = ["UCX"]
+    w._engine_id = "llm"
     w._incoming_metadata = queue.Queue()
     w._remote_agents = {}
     w._tensor_registry = {}
-    w._mm_hash_ack_addr = {}
+    w._ack_push_sockets = {("encoder-host", 1): _Sink()}
     w._known_ack_addrs = {}
     w._known_ack_addrs_lock = threading.Lock()
     w._cache_events = {}
     w._cache_events_lock = threading.Lock()
     w._pending_loads = {}
-    w._ack_sent = set()
     return w
+
+
+def _decode_pushes(producer):
+    decoder = msgspec.msgpack.Decoder(ECNixlMetadata)
+    return [decoder.decode(m) for m in producer._push_sock.messages]
+
+
+def _acks(consumer):
+    decoder = msgspec.msgpack.Decoder(ECNixlAck)
+    sink = consumer._ack_push_sockets[("encoder-host", 1)]
+    return [(a.mm_hash, a.status) for a in map(decoder.decode, sink.messages)]
+
+
+def _pull(consumer, meta, encoder_cache):
+    consumer._incoming_metadata.put((meta, time.monotonic()))
+    consumer._process_pending_metadata()
+    consumer._pending_loads[meta.mm_hash] = consumer._initiate_pull(meta.mm_hash)
+    consumer._wait_for_pulls(encoder_cache)
 
 
 @pytest.mark.parametrize(
@@ -150,7 +171,7 @@ def test_pull_delivers_the_cached_tensor_as_is(dtype, values):
     assert meta.tensor.dtype_str == str(dtype)
     assert meta.tensor.nbytes == embeds.numel() * embeds.element_size()
 
-    consumer._incoming_metadata.put(meta)
+    consumer._incoming_metadata.put((meta, time.monotonic()))
     assert consumer._process_pending_metadata() == {"img"}
     consumer._pending_loads["img"] = consumer._initiate_pull("img")
     encoder_cache: dict[str, torch.Tensor] = {}
@@ -161,3 +182,67 @@ def test_pull_delivers_the_cached_tensor_as_is(dtype, values):
     assert received.dtype == embeds.dtype
     assert received.shape == embeds.shape
     assert torch.equal(received.view(torch.uint8), embeds.view(torch.uint8))
+
+
+def test_producer_holds_a_repushed_buffer_until_every_push_is_acked():
+    producer = _producer(_FakeNixlAgent())
+    embeds = torch.ones(2, 2)
+
+    producer.save_caches({"img": embeds}, "img")
+    producer.save_caches({"img": embeds}, "img")
+
+    first, second = _decode_pushes(producer)
+    assert first.tensor.base_addr == second.tensor.base_addr
+
+    ack = ECNixlAck(mm_hash="img", engine_id="encoder", status="ok")
+    producer._incoming_acks.put(ack)
+    producer._drain_acks()
+    assert "img" in producer._registered_caches
+
+    producer._incoming_acks.put(ack)
+    producer._drain_acks()
+    assert "img" not in producer._registered_caches
+
+
+def test_consumer_pulls_each_push_once_and_acks_every_pull():
+    agent = _FakeNixlAgent()
+    producer, consumer = _producer(agent), _consumer(agent)
+    embeds = torch.ones(2, 2)
+
+    for _ in range(2):
+        producer.save_caches({"img": embeds}, "img")
+        _pull(consumer, _decode_pushes(producer)[-1], {})
+        # The next request for img must wait for its own push.
+        assert "img" not in consumer._tensor_registry
+
+    assert _acks(consumer) == [("img", "ok"), ("img", "ok")]
+
+
+def test_consumer_acks_a_push_replaced_before_it_was_pulled():
+    agent = _FakeNixlAgent()
+    producer, consumer = _producer(agent), _consumer(agent)
+    embeds = torch.ones(2, 2)
+    producer.save_caches({"img": embeds}, "img")
+    producer.save_caches({"img": embeds}, "img")
+    first, second = _decode_pushes(producer)
+
+    consumer._incoming_metadata.put((first, time.monotonic()))
+    consumer._incoming_metadata.put((second, time.monotonic()))
+    consumer._process_pending_metadata()
+
+    assert _acks(consumer) == [("img", "fail")]
+    assert consumer._tensor_registry["img"][0] == second
+
+
+def test_consumer_drops_a_push_past_half_the_producer_ttl():
+    agent = _FakeNixlAgent()
+    producer, consumer = _producer(agent), _consumer(agent)
+    producer._producer_cache_ttl_s = 2.0
+    producer.save_caches({"img": torch.ones(2, 2)}, "img")
+    (meta,) = _decode_pushes(producer)
+
+    consumer._incoming_metadata.put((meta, time.monotonic() - 1.5))
+
+    assert consumer._process_pending_metadata() == set()
+    assert "img" not in consumer._tensor_registry
+    assert _acks(consumer) == [("img", "fail")]
