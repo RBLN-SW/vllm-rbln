@@ -661,7 +661,12 @@ class RBLNOptimumScheduler(Scheduler):
             # It contains the request IDs that are finished in between
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self._pending_free_mm_hashes,
+            # A request added since the free was queued may use the image again.
+            free_encoder_mm_hashes=[
+                h
+                for h in dict.fromkeys(self._pending_free_mm_hashes)
+                if h not in self._mm_hash_refs
+            ],
             new_block_ids_to_zero=None,  # It is used for Mamba models
             block_table_dict=block_table_dict,
             cached_block_table=cached_block_table,

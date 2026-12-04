@@ -96,6 +96,23 @@ def test_a_shared_image_is_freed_with_the_last_request_using_it():
     assert scheduler._pending_free_mm_hashes == ["img"]
 
 
+def test_a_queued_free_is_dropped_when_a_new_request_uses_the_image():
+    scheduler = create_scheduler()
+    first, second = create_requests(num_requests=2)
+    first.mm_features = [SimpleNamespace(identifier="img")]
+    second.mm_features = [SimpleNamespace(identifier="img")]
+    scheduler.add_request(first)
+    scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler._pending_free_mm_hashes == ["img"]
+
+    # second arrives before the free reaches the worker.
+    scheduler.add_request(second)
+    assert scheduler.schedule().free_encoder_mm_hashes == []
+
+    scheduler.finish_requests(second.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.schedule().free_encoder_mm_hashes == ["img"]
+
+
 def test_get_num_unfinished_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)
