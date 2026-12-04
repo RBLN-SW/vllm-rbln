@@ -175,6 +175,13 @@ class RBLNConfig(RBLNConfigBase):
     """dtype the compiled graphs run in on the device. Empty keeps the
     compiler's per-target default."""
 
+    multi_block_store: bool | None = field(default=None, metadata=_NO_FLAG)
+    """Whether the NPU stores a step longer than a block across blocks (REBEL
+    CR13). The platform's config hook sets it from the host's NPU when unset,
+    and to False on a host that cannot name its NPU. No flag: a serve runs on
+    the NPU it finds. A tool that runs the config hooks or the scheduler without
+    an NPU gives it here."""
+
     def compute_hash(self) -> str:
         """Hash of the fields that change the compiled artifact.
 
@@ -189,6 +196,8 @@ class RBLNConfig(RBLNConfigBase):
             "enable_sub_block_cache",
             "sub_block_size",
             "encoder_token_budgets",
+            # Follows the host's NPU, which mega_cache keys its bundle on.
+            "multi_block_store",
         }
         factors = get_hash_factors(self, ignored_factors)
         # Unset and True build the same graph; only False changes the artifact.
