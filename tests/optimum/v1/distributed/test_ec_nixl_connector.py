@@ -16,7 +16,6 @@ import ctypes
 import itertools
 import queue
 import threading
-import time
 from types import SimpleNamespace
 
 import msgspec
@@ -143,7 +142,7 @@ def _acks(consumer):
 
 
 def _pull(consumer, meta, encoder_cache):
-    consumer._incoming_metadata.put((meta, time.monotonic()))
+    consumer._incoming_metadata.put(meta)
     assert consumer._process_pending_metadata() == {meta.mm_hash}
     consumer._pending_loads[meta.mm_hash] = consumer._initiate_pull(meta.mm_hash)
     consumer._wait_for_pulls(encoder_cache)
@@ -285,23 +284,9 @@ def test_consumer_acks_a_push_replaced_before_it_was_pulled():
     producer.save_caches({"img": embeds}, "img")
     first, second = _decode_pushes(producer)
 
-    consumer._incoming_metadata.put((first, time.monotonic()))
-    consumer._incoming_metadata.put((second, time.monotonic()))
+    consumer._incoming_metadata.put(first)
+    consumer._incoming_metadata.put(second)
     consumer._process_pending_metadata()
 
     assert _acks(consumer) == [("img", first.generation, "fail")]
-    assert consumer._tensor_registry["img"][0] == second
-
-
-def test_consumer_drops_a_push_past_half_the_producer_ttl():
-    agent = _FakeNixlAgent()
-    producer, consumer = _producer(agent), _consumer(agent)
-    producer._producer_cache_ttl_s = 2.0
-    producer.save_caches({"img": torch.ones(2, 2)}, "img")
-    (meta,) = _decode_pushes(producer)
-
-    consumer._incoming_metadata.put((meta, time.monotonic() - 1.5))
-
-    assert consumer._process_pending_metadata() == set()
-    assert "img" not in consumer._tensor_registry
-    assert _acks(consumer) == [("img", meta.generation, "fail")]
+    assert consumer._tensor_registry["img"] == second

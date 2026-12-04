@@ -195,8 +195,6 @@ class ECNixlMetadata(msgspec.Struct):
     # Empty host means the producer did not enable ACKs (backward compat).
     ack_host: str = ""
     ack_port: int = 0
-    # Producer TTL for this buffer, counted from this push. 0 means unknown.
-    ttl_s: float = 0.0
     # Producer registration this push belongs to; the ACK echoes it back.
     generation: int = 0
 
@@ -206,8 +204,8 @@ class ECNixlAck(msgspec.Struct):
 
     status is one of:
       - "ok":   NIXL pull finished cleanly; producer may deregister.
-      - "fail": transfer failed or timed out, or the llm dropped this push
-                unused; producer may deregister.
+      - "fail": transfer failed or timed out, or a newer push replaced this
+                one unpulled; producer may deregister.
       - "ping": idle liveness beacon; carries no mm_hash, the producer
                 uses it only to refresh the consumer's last_seen.
 
@@ -379,9 +377,8 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         # Incoming metadata queue (filled by background PULL thread). Bounded
         # so receiver.put() blocks when the main thread is slow, which in
         # turn fills the ZMQ PULL HWM and back-pressures encoders via PUSH.
-        # Items are (metadata, monotonic receive time).
-        self._incoming_metadata: queue.Queue[tuple[ECNixlMetadata, float]] = (
-            queue.Queue(maxsize=self._metadata_queue_max)
+        self._incoming_metadata: queue.Queue[ECNixlMetadata] = queue.Queue(
+            maxsize=self._metadata_queue_max
         )
         # mm_hashes the scheduler asked us to load but for which we deferred
         # initiating the pull because _pending_loads hit the concurrency cap.
@@ -404,10 +401,9 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         self._cache_events_lock = threading.Lock()
         # engine_id -> remote NIXL agent name
         self._remote_agents: dict[str, str] = {}
-        # mm_hash -> (latest unpulled push, monotonic expiry). Each push is
-        # pulled at most once and ACKed exactly once, since the producer
-        # refcounts its buffer by pushes.
-        self._tensor_registry: dict[str, tuple[ECNixlMetadata, float]] = {}
+        # mm_hash -> latest unpulled push. Each push is pulled at most once and
+        # ACKed exactly once, since the producer refcounts its buffer by pushes.
+        self._tensor_registry: dict[str, ECNixlMetadata] = {}
         # Pending async NIXL transfers:
         # mm_hash -> (handle, local_buf, local_descs, the push being pulled)
         self._pending_loads: dict[
@@ -535,9 +531,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             # stop_event so shutdown is never stuck behind a saturated queue.
             while not self._stop_event.is_set():
                 try:
-                    self._incoming_metadata.put(
-                        (meta, time.monotonic()), timeout=_QUEUE_PUT_TIMEOUT_S
-                    )
+                    self._incoming_metadata.put(meta, timeout=_QUEUE_PUT_TIMEOUT_S)
                     break
                 except queue.Full:
                     continue
@@ -566,7 +560,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
 
         while True:
             try:
-                meta, received_at = self._incoming_metadata.get_nowait()
+                meta = self._incoming_metadata.get_nowait()
             except queue.Empty:
                 break
 
@@ -592,12 +586,8 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
 
             replaced = self._tensor_registry.get(mm_hash)
             if replaced is not None:
-                self._send_ack(replaced[0], "fail")
-            # Half the producer TTL leaves room for the push's time in flight.
-            expires_at = (
-                received_at + meta.ttl_s / 2 if meta.ttl_s > 0 else float("inf")
-            )
-            self._tensor_registry[mm_hash] = (meta, expires_at)
+                self._send_ack(replaced, "fail")
+            self._tensor_registry[mm_hash] = meta
             if meta.ack_host and meta.ack_port:
                 addr = (meta.ack_host, meta.ack_port)
                 # Track this encoder for liveness pings. Log when we see an
@@ -620,13 +610,6 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
                 engine_id,
                 mm_hash,
             )
-
-        now = time.monotonic()
-        for mm_hash, (meta, expires_at) in list(self._tensor_registry.items()):
-            if expires_at < now:
-                del self._tensor_registry[mm_hash]
-                new_mm_hashes.discard(mm_hash)
-                self._send_ack(meta, "fail")
 
         return new_mm_hashes
 
@@ -928,7 +911,7 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         mm_hash: str,
     ) -> tuple[Any, torch.Tensor, Any, ECNixlMetadata]:
         """Take the latest push of mm_hash and start the async NIXL pull."""
-        meta, _ = self._tensor_registry.pop(mm_hash)
+        meta = self._tensor_registry.pop(mm_hash)
         tinfo = meta.tensor
         remote_agent_name = self._remote_agents[meta.engine_id]
 
@@ -1046,7 +1029,6 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
             ),
             ack_host=self._ack_host,
             ack_port=self._ack_port,
-            ttl_s=self._producer_cache_ttl_s,
             generation=reg.generation,
         )
         self._push_sock.send(msgspec.msgpack.Encoder().encode(push_meta))
