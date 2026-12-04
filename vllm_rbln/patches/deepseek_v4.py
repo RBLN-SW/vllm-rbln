@@ -31,14 +31,15 @@ from vllm_rbln.patches.registry import register_patch
     build=True,
 )
 def _build_deepseek_v4_cache_coordinator():
-    from vllm.v1.core import kv_cache_manager
-
+    from vllm_rbln.patches import prefix_match_unit
     from vllm_rbln.v1.kv_cache import (
         RBLNDeepseekV4CacheCoordinator,
         RBLNDeepseekV4WindowSpec,
     )
 
-    original = kv_cache_manager.get_kv_cache_coordinator
+    # prefix_match_unit's replacement of the same target, unregistered: the
+    # registry takes one patch a target.
+    original = prefix_match_unit.get_kv_cache_coordinator
 
     @functools.wraps(original)
     def get_kv_cache_coordinator(kv_cache_config, *args, **kwargs):
@@ -100,12 +101,13 @@ def _build_deepseek_v4_prefix_block_sizes():
     from copy import copy
     from math import lcm
 
-    from vllm.v1.engine import core
     from vllm.v1.kv_cache_interface import iter_layer_specs
 
+    from vllm_rbln.patches import prefix_match_unit
     from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
-    original = core.resolve_kv_cache_block_sizes
+    # As get_kv_cache_coordinator above.
+    original = prefix_match_unit.resolve_kv_cache_block_sizes
 
     @functools.wraps(original)
     def resolve_kv_cache_block_sizes(kv_cache_config, vllm_config):

@@ -45,7 +45,7 @@ from tests.vllm.v1.worker.utils import (
     schedule_cached,
     schedule_new,
 )
-from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
+from vllm_rbln.v1.core.rbln_scheduler import KVCacheCopyOp
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.attn_utils import KVCaches
 from vllm_rbln.v1.worker.dp_utils import (
@@ -532,7 +532,7 @@ def test_a_whole_block_copy_takes_the_block_aux_rows_too():
     assert (ring[2] == 2).all()
 
 
-def test_a_sub_block_copy_reads_the_block_axis_of_a_kv_first_layout():
+def test_a_row_copy_reads_the_block_axis_of_a_kv_first_layout():
     # [kv, blocks, tokens, head_dim]: the block axis is 1.
     cache = torch.zeros(2, 4, 8, 2)
     _copy([(8, 8, [("l", cache, 1)])], [KVCacheCopyOp(0, 1, 2, num_tokens=3)])
@@ -548,7 +548,7 @@ def test_a_group_with_smaller_kernel_blocks_copies_the_whole_manager_block():
     assert cache[6].eq(6).all()
 
 
-def test_a_sub_block_copy_cuts_the_hit_rows_of_a_flat_scale_cache():
+def test_a_row_copy_cuts_the_hit_rows_of_a_flat_scale_cache():
     # The DSA indexer's scale cache is [blocks, tokens], beside its key cache.
     keys, scales = torch.zeros(4, 8, 2), torch.zeros(4, 8)
     _copy(
@@ -1164,7 +1164,7 @@ class TestStep:
         ]
 
     def test_a_prefix_hit_s_copies_land_before_the_step(self, runner):
-        # Block b holds b in every row. A sub-block hit copies the first rows of
+        # Block b holds b in every row. A row copy takes the first rows of
         # block 1 into block 2; upstream's partial hit copies all of block 3.
         kv = runner.kv_caches
         for cache, name in zip(kv.caches, kv.names, strict=True):

@@ -86,8 +86,9 @@ class RBLNConfigBase:
     vocab chunks they touch, and min_p. Needs `use_custom_sampler`."""
 
     sub_block_size: int | None = Field(default=None, gt=0)
-    """Token granularity for prefix cache hit calculation.
-    If None, uses the longest prefill_chunk_size that divides block_size.
+    """Token granularity of a prefix cache hit with `model_impl="optimum"`.
+    If None, uses the prefill chunk size. The vLLM path takes vLLM's
+    `--prefix-match-unit`.
     """
 
     prefill_chunk_size: list[int] | None = None
@@ -121,9 +122,6 @@ class RBLNConfig(RBLNConfigBase):
     the pre-compile estimate. Unset, a configuration the path cannot size turns
     it off on its own; True refuses such a configuration at start-up; False
     keeps the estimate."""
-
-    enable_sub_block_cache: bool = True
-    """Enable sub-block prefix caching, at `sub_block_size` granularity."""
 
     prefill_chunk_size: list[int] | None = None
     """Lengths the prefill graphs are compiled at. A prefill step runs the
@@ -185,8 +183,7 @@ class RBLNConfig(RBLNConfigBase):
         from vllm.config.utils import get_compile_factors
 
         ignored_factors = _UNHASHED_SAMPLER_FIELDS | {
-            # Sub-block caching changes what runs, not what is built.
-            "enable_sub_block_cache",
+            # The unit of a prefix hit changes what runs, not what is built.
             "sub_block_size",
             "encoder_token_budgets",
         }
@@ -354,7 +351,6 @@ _ENV_NAME: dict[str, str] = {
     "use_custom_sampler": "VLLM_RBLN_SAMPLER",
     "use_all2all_dispatch": "VLLM_RBLN_DISPATCH_ALL2ALL",
     "use_all2all_combine": "VLLM_RBLN_COMBINE_ALL2ALL",
-    "enable_sub_block_cache": "VLLM_RBLN_SUB_BLOCK_CACHE",
 }
 
 _ENV_PROBE: dict[str, tuple[str, ...]] = {

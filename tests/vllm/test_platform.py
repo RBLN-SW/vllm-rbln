@@ -673,7 +673,7 @@ class TestRejectedConfigs:
                 )
             )
         chunk = max(_build().additional_config.prefill_chunk_size)
-        # Set by the user, never derived from sub-block caching.
+        # Set by the user, never derived from the prefix match unit.
         assert (
             reconfigure(
                 glm5_next(enable_prefix_caching=True)
@@ -1213,7 +1213,7 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="divisible"):
             reconfigure(_ranks(data_parallel_size=2, max_num_seqs=5))
 
-    def test_glm5_next_prefill_buckets_without_sub_blocks(self, reconfigure):
+    def test_glm5_next_prefill_buckets_off_the_block(self, reconfigure):
         def mutate(config):
             _as_glm5_next(config)
             config.model_config.hf_text_config.index_topk = 2048
@@ -1305,7 +1305,7 @@ class TestRejectedConfigs:
 
         reconfigure(mutate)
 
-    def test_a_prefill_chunk_below_the_token_budget_takes_sub_block_caching(
+    def test_a_prefill_chunk_below_the_token_budget_takes_prefix_caching(
         self, reconfigure
     ):
         def mutate(config):
@@ -1368,7 +1368,7 @@ def _ranks(
 
 
 def _prefill_chunk(size: int | list[int]):
-    """A mutator that sets --rbln-prefill-chunk-size, with sub-block caching off."""
+    """A mutator that sets --rbln-prefill-chunk-size, with prefix caching off."""
 
     def mutate(config: VllmConfig) -> None:
         config.additional_config = replace(

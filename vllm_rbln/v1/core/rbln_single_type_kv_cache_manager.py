@@ -1,0 +1,109 @@
+# Copyright 2026 Rebellions Inc. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at:
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The single-type manager for a prefix hit below the block of full attention.
+
+Upstream keys one boundary below the block, the prompt's last, and drops it
+once the block fills. The manager here keys every unit boundary.
+`RBLNHybridKVCacheCoordinator` builds it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from vllm.v1.core.kv_cache_utils import (
+    make_block_hash_with_group_id,
+    maybe_convert_block_hash,
+)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.request import Request
+
+
+class RBLNFullAttentionManager(FullAttentionManager):
+    """Keys every unit boundary of a request's blocks, generated tokens too."""
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        pool = self.block_pool
+        unit = pool.hash_block_size
+        # A hit below the block is copied before the forward runs, so a key may name
+        # only rows a finished step wrote. A count that runs ahead of those, as the
+        # one given at scheduling, keys nothing: RBLNScheduler asks again afterwards.
+        if num_tokens > request.num_computed_tokens - request.num_in_flight_tokens:
+            return
+        num_units = min(num_tokens // unit, len(request.block_hashes))
+        if num_units <= 0 or not self.kv_cache_spec.prefix_cacheable:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        cached = pool.cached_block_hash_to_block
+        fresh: list[int] = []
+        # Downwards to the first boundary this request's block is keyed at already:
+        # every boundary below that one went in on an earlier call.
+        for index in range(num_units - 1, -1, -1):
+            block = blocks[index * unit // self.block_size]
+            key = make_block_hash_with_group_id(
+                request.block_hashes[index], self.kv_cache_group_id
+            )
+            if block.is_null or cached.contain(key, block.block_id):
+                break
+            if cached.get_one_block(key) is None:
+                fresh.append(index)
+            pool._insert_block_hash(key, block, num_tokens=(index + 1) * unit)
+        num_full_blocks = num_units * unit // self.block_size
+        if num_full_blocks > self.num_cached_block.get(request.request_id, 0):
+            self.num_cached_block[request.request_id] = num_full_blocks
+        if not fresh or not pool.enable_kv_cache_events:
+            return
+        # One event for the units no block held before, each one hashed and keyed as
+        # a router that hashes at the unit expects.
+        first, end = fresh[-1], fresh[0] + 1
+        extra_keys_list = []
+        mm_index = 0
+        for index in range(first, end):
+            extra_keys, mm_index = pool.generate_event_extra_keys(
+                request, index * unit, (index + 1) * unit, mm_index
+            )
+            extra_keys_list.append(extra_keys)
+        pool.kv_event_queue.append(
+            pool._build_block_stored_event(
+                request,
+                block_hashes=[
+                    maybe_convert_block_hash(block_hash)
+                    for block_hash in request.block_hashes[first:end]
+                ],
+                parent_block_hash=maybe_convert_block_hash(
+                    request.block_hashes[first - 1]
+                )
+                if first
+                else None,
+                start_token_idx=first * unit,
+                end_token_idx=end * unit,
+                block_size=unit,
+                kv_cache_group_id=self.kv_cache_group_id,
+                extra_keys_list=extra_keys_list,
+                lookahead_token_ids=[
+                    pool.get_lookahead_token_ids(request, (index + 1) * unit)
+                    for index in range(first, end)
+                ]
+                if pool.num_hash_lookahead_tokens
+                else None,
+            )
+        )

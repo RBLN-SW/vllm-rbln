@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Receive sub-block KV cache events from an offline RBLN engine over ZeroMQ.
+"""Receive KV cache events at the prefix match unit from an offline RBLN engine.
+
+The events arrive over ZeroMQ.
 
 Generation publishes BlockStored events with block_size=128. Resetting the
 prefix cache and generating again publishes AllBlocksCleared and BlockStored.
 The script runs the engine and subscriber together on a local ephemeral port.
-See docs/sub_block_prefix_caching.md for sub-block caching device requirements.
+See docs/prefix_match_unit.md for the device requirements of the unit.
 """
 
 import argparse
@@ -35,15 +37,13 @@ from vllm.distributed.kv_events import (
 )
 from vllm.utils.network_utils import get_open_port
 
-from vllm_rbln.config import RBLNConfig
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="meta-llama/Llama-3.2-1B")
     args = parser.parse_args()
 
-    sub_block_size = 128
+    prefix_match_unit = 128
     topic = "kv-events"
     decoder = msgspec.msgpack.Decoder(type=KVEventBatch)
     with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
@@ -58,9 +58,7 @@ def main() -> None:
             max_num_batched_tokens=512,
             max_num_seqs=1,
             enable_prefix_caching=True,
-            additional_config=RBLNConfig(
-                enable_sub_block_cache=True, sub_block_size=sub_block_size
-            ),
+            prefix_match_unit=prefix_match_unit,
             kv_events_config=KVEventsConfig(
                 enable_kv_cache_events=True,
                 publisher="zmq",
@@ -71,8 +69,8 @@ def main() -> None:
         token_ids = llm.get_tokenizer().encode(
             "A robot may not injure a human being " * 50
         )
-        assert sub_block_size < len(token_ids) < 1024, (
-            "The prompt must span sub-blocks while fitting within one KV block."
+        assert prefix_match_unit < len(token_ids) < 1024, (
+            "The prompt must span units while fitting within one KV block."
         )
         prompt = TokensPrompt(prompt_token_ids=token_ids)
         sampling_params = SamplingParams(temperature=0.0, max_tokens=1)
@@ -98,8 +96,8 @@ def main() -> None:
                 batch = decoder.decode(payload)
                 for event in batch.events:
                     if isinstance(event, BlockStored):
-                        assert event.block_size == sub_block_size, (
-                            "Stored events must use sub-block granularity."
+                        assert event.block_size == prefix_match_unit, (
+                            "Stored events must use the prefix match unit."
                         )
                         if saw_cleared:
                             saw_stored = True
@@ -114,7 +112,7 @@ def main() -> None:
                         saw_cleared = True
                         saw_stored = False
                         print("  AllBlocksCleared")
-        print("KV cache events: PASS; sub-block storage and cache reset observed.")
+        print("KV cache events: PASS; unit storage and cache reset observed.")
 
 
 if __name__ == "__main__":

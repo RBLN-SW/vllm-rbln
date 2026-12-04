@@ -18,10 +18,11 @@
 import dataclasses
 import inspect
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
-from vllm.distributed.kv_events import BlockStored, KVEventBatch
+from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVEventBatch
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFeatureSpec,
@@ -31,6 +32,9 @@ from vllm.multimodal.inputs import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.metrics.stats import PrefixCacheStats
@@ -49,15 +53,11 @@ from tests.vllm.v1.core.utils import (
     make_kv_cache_config,
     make_model_runner_output,
     make_request,
-    prefill_request,
-    sliding_window_spec,
 )
 from vllm_rbln.v1.core import rbln_scheduler
-from vllm_rbln.v1.core.rbln_kv_cache_manager import RBLNKVCacheManager
 from vllm_rbln.v1.core.rbln_scheduler import (
     RBLNEncoderCacheManager,
     RBLNScheduler,
-    RBLNSchedulerOutput,
 )
 from vllm_rbln.v1.core.utils import is_prefill, step_is_prefill
 from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
@@ -555,31 +555,17 @@ class TestSchedulerInit:
                 kv_cache_config=config,
             )
 
-    @pytest.mark.usefixtures("cr13")
-    def test_sub_block_caching_enabled_uses_rbln_manager(self):
-        # prefix caching + eligible config + sub_block_size -> RBLNKVCacheManager.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=16,
-            max_num_batched_tokens=16,
-            max_model_len=8192,
-            sub_block_size=8,
-        )
-        assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-
-    def test_sub_block_size_defaults_to_max_num_batched_tokens(self):
-        # enable_sub_block_cache is on by default, so with no explicit
-        # sub_block_size the scheduler uses max_num_batched_tokens.
+    def test_a_lone_group_hits_at_the_prefill_chunk_by_default(self):
         sched = create_rbln_scheduler(
             enable_prefix_caching=True,
             block_size=1024,
             max_num_batched_tokens=128,
             max_model_len=2048,
         )
-        assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-        assert sched.kv_cache_manager.sub_block_size == 128
+        assert type(sched.kv_cache_manager) is KVCacheManager
+        assert sched.hash_block_size == 128
 
-    def test_sub_block_size_defaults_to_the_prefill_chunk_below_the_budget(self):
+    def test_the_default_unit_follows_a_prefill_chunk_below_the_budget(self):
         sched = create_rbln_scheduler(
             enable_prefix_caching=True,
             block_size=1024,
@@ -587,91 +573,17 @@ class TestSchedulerInit:
             max_model_len=2048,
             additional_config={"prefill_chunk_size": 64},
         )
-        assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-        assert sched.kv_cache_manager.sub_block_size == 64
+        assert sched.hash_block_size == 64
 
-    @pytest.mark.usefixtures("cr13")
-    def test_additional_config_sets_the_sub_block_size(self):
-        # RBLNConfig.sub_block_size decouples the sub-block from the chunk.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=1024,
-            max_num_batched_tokens=128,
-            max_model_len=2048,
-            additional_config={"sub_block_size": 64},
-        )
-        assert sched.kv_cache_manager.sub_block_size == 64
-
-    def test_additional_config_turns_sub_block_caching_off(self):
-        # Eligible otherwise, so the plain manager is the option's doing.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=1024,
-            max_num_batched_tokens=128,
-            max_model_len=2048,
-            additional_config={"enable_sub_block_cache": False},
-        )
-        assert not isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-
-    def test_sub_block_manager_hashes_at_the_engine_hash_block_size(self):
-        # Mixed group block sizes: the engine hashes requests at the gcd and
-        # schedules at the lcm, and the manager must be told the gcd.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=2048,
-            hash_block_size=1024,
-            max_num_batched_tokens=128,
-            max_model_len=4096,
-            kv_cache_config=make_kv_cache_config(
-                [full_attention_spec(2048), sliding_window_spec(1024, 1024)],
-                num_blocks=64,
-            ),
-        )
-        assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-
-    def test_sub_block_manager_admits_what_the_sliding_window_recycles(self):
-        # The pool holds the prompt's full-attention blocks plus the few a
-        # sliding window keeps, not a second full-length copy of the prompt.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=16,
-            sub_block_size=8,
-            max_num_batched_tokens=16,
-            max_model_len=2048,
-            kv_cache_config=make_kv_cache_config(
-                [full_attention_spec(16), sliding_window_spec(16, 16)],
-                num_blocks=32,
-            ),
-        )
-        assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-        sched.add_request(make_request("0", list(range(320)), 16))
-        assert sched.schedule().num_scheduled_tokens == {"0": 16}
-
-    def test_disabled_falls_back_to_base_manager(self):
-        # prefix caching off -> plain KVCacheManager.
-        sched = create_rbln_scheduler(enable_prefix_caching=False)
-        assert not isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-
-    def test_sub_block_size_above_token_budget_is_rejected(self):
-        with pytest.raises(ValueError, match="block_size=512, prefill_chunk_size=128"):
+    def test_a_sub_block_size_is_refused_on_this_path(self):
+        # It is the optimum path's field; here --prefix-match-unit is the unit.
+        with pytest.raises(ValueError, match="--prefix-match-unit"):
             create_rbln_scheduler(
                 enable_prefix_caching=True,
-                block_size=512,
+                block_size=1024,
                 max_num_batched_tokens=128,
-                max_model_len=128,
-                sub_block_size=256,
-            )
-
-    def test_equal_block_and_sub_block_size_is_rejected(self):
-        # sub_block_size == block_size leaves no sub-block to match, and the
-        # size was asked for, so it is refused rather than dropped.
-        with pytest.raises(ValueError, match="not one this KV cache can hold"):
-            create_rbln_scheduler(
-                enable_prefix_caching=True,
-                block_size=128,
-                max_num_batched_tokens=128,
-                max_model_len=128,
-                sub_block_size=128,
+                max_model_len=2048,
+                additional_config={"sub_block_size": 64},
             )
 
 
@@ -738,7 +650,7 @@ class TestUpdateFromOutput:
             enable_prefix_caching=True,
             enable_kv_cache_events=True,
             block_size=16,
-            sub_block_size=8,
+            hash_block_size=8,
             max_num_batched_tokens=16,
             max_model_len=128,
             async_scheduling=async_scheduling,
@@ -746,7 +658,7 @@ class TestUpdateFromOutput:
         )
         published: list[KVEventBatch] = []
         monkeypatch.setattr(sched.kv_event_publisher, "publish", published.append)
-        request = make_request("remote", list(range(40)), 16)
+        request = make_request("remote", list(range(40)), 8)
         request.kv_transfer_params = {"do_remote_prefill": True}
         sched.add_request(request)
         out = sched.schedule()
@@ -776,12 +688,12 @@ class TestUpdateFromOutput:
             enable_prefix_caching=True,
             enable_kv_cache_events=True,
             block_size=16,
-            sub_block_size=8,
+            hash_block_size=8,
             max_num_batched_tokens=16,
             max_model_len=128,
             use_kv_connector=MockKVConfig(matched_tokens=32),
         )
-        request = make_request("remote", list(range(40)), 16)
+        request = make_request("remote", list(range(40)), 8)
         request.kv_transfer_params = {"do_remote_prefill": True}
         sched.add_request(request)
         out = sched.schedule()
@@ -804,222 +716,6 @@ class TestUpdateFromOutput:
         assert [h for e in restored for h in e.block_hashes] == [
             h for e in initial for h in e.block_hashes
         ]
-
-    def test_asserts_rbln_scheduler_output(self):
-        # A non-RBLNSchedulerOutput trips the assert on the first line.
-        sched = create_rbln_scheduler()
-        with pytest.raises(AssertionError):
-            sched.update_from_output(object(), None)
-
-    @pytest.mark.usefixtures("cr13")
-    def test_calls_do_pending_indexing_with_rbln_manager(self):
-        # With the RBLN manager, update_from_output runs sub-block indexing so
-        # the full block's sub-blocks land in the index.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=16,
-            max_num_batched_tokens=16,
-            max_model_len=8192,
-            sub_block_size=8,
-        )
-        req = create_requests(1, num_tokens=16, block_size=16)[0]
-        sched.add_request(req)
-        out = sched.schedule()
-        sched.update_from_output(out, make_model_runner_output(out, 1))
-        idx = sched.kv_cache_manager._group_infos[0].sub_block_index
-        assert len(idx._block_hashes) > 0
-
-    def test_non_rbln_manager_skips_sub_block_steps(self):
-        # With a plain manager, update_from_output completes without touching the
-        # sub-block machinery.
-        sched = create_rbln_scheduler(enable_prefix_caching=False)
-        req = create_requests(1, num_tokens=10)[0]
-        sched.add_request(req)
-        out = sched.schedule()
-        sched.update_from_output(out, make_model_runner_output(out, 1))
-        assert not isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-
-
-@pytest.mark.usefixtures("cr13")
-class TestSubBlockIndexAfterSpecDecodeStop:
-    # A request whose last decode step accepts drafts past its stop. Upstream
-    # trims num_computed_tokens to the tokens the stop keeps, so the step ends
-    # inside block 1 and free gives that block its synthetic hash, as a step
-    # without drafts does.
-    _BS = 16
-    _SUB = 4
-    _PROMPT = list(range(1000, 1024))  # one full block and 8 tokens
-    _PROBE = list(range(2000, 2009))  # two sub-blocks and one token
-    _FILLER = list(range(4000, 4009))
-
-    def _scheduler(self):
-        return create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=self._BS,
-            max_num_batched_tokens=self._BS,
-            sub_block_size=self._SUB,
-            max_model_len=128,
-            num_blocks=20,
-            num_speculative_tokens=3,
-        )
-
-    @staticmethod
-    def _step(sched, sampled=None, spec=None):
-        for req_id, ids in (spec or {}).items():
-            sched.requests[req_id].spec_token_ids = list(ids)
-        out = sched.schedule()
-        req_ids = list(out.num_scheduled_tokens)
-        sched.update_from_output(
-            out,
-            ModelRunnerOutput(
-                req_ids=req_ids,
-                sampled_token_ids=[list((sampled or {}).get(r, [])) for r in req_ids],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-            ),
-        )
-        return out
-
-    def _run_long_request(self, sched, *, last_step_spec):
-        # Prefill in two chunks, then one decode step with 3 drafts all accepted
-        # (computed 28, 3 sub-blocks of block 1 indexed), then the last step.
-        req = make_request("long", self._PROMPT, self._BS, max_tokens=6)
-        sched.add_request(req)
-        self._step(sched)
-        self._step(sched, sampled={"long": [7]})
-        self._step(sched, sampled={"long": [7] * 4}, spec={"long": [7] * 3})
-        block1 = sched.kv_cache_manager.coordinator.get_blocks("long")[0][1]
-        n = len(last_step_spec)
-        self._step(
-            sched, sampled={"long": [7] * (n + 1)}, spec={"long": last_step_spec}
-        )
-        assert req.is_finished()
-        return req, block1
-
-    def _run_probe(self, sched, req_id, tokens=None):
-        tokens = self._PROBE if tokens is None else tokens
-        sched.add_request(make_request(req_id, tokens, self._BS, max_tokens=1))
-        out = self._step(sched, sampled={req_id: [7]})
-        return out.scheduled_new_reqs[0].block_ids[0][0]
-
-    def test_probe_after_the_long_request_matches(self):
-        sched = self._scheduler()
-        self._run_long_request(sched, last_step_spec=[7] * 3)
-        # The block past the boundary went back to the queue head after block 1.
-        self._run_probe(sched, "filler", self._FILLER)
-        self._run_probe(sched, "probe")
-        repeat = make_request("repeat", self._PROBE, self._BS, max_tokens=1)
-        match = sched.kv_cache_manager.get_computed_blocks_sub_block(repeat, 0)
-        assert match is not None and match.num_tokens == 2 * self._SUB
-        sched.kv_cache_manager.release_sub_block_match(match)
-
-    def test_old_prefix_does_not_match_a_block_overwritten_by_the_probe(self):
-        sched = self._scheduler()
-        self._run_long_request(sched, last_step_spec=[7] * 3)
-        self._run_probe(sched, "filler", self._FILLER)
-        probe_block = self._run_probe(sched, "probe")
-        query = make_request("old", self._PROMPT[: 16 + 12] + [3000] * 4, self._BS)
-        m = sched.kv_cache_manager
-        _, num_computed, _ = m.get_computed_blocks(query)
-        match = m.get_computed_blocks_sub_block(query, num_computed)
-        if match is not None:
-            src = match.group_matches[0].src_block.block_id
-            m.release_sub_block_match(match)
-            assert src != probe_block, "matched KV the probe overwrote"
-
-    def test_without_overshoot_the_probe_matches(self):
-        # Control: the last step schedules no drafts, so num_computed_tokens stops
-        # inside block 1 and free gives it the synthetic hash.
-        sched = self._scheduler()
-        req, _ = self._run_long_request(sched, last_step_spec=[])
-        assert req.num_computed_tokens == req.num_tokens - 1
-        self._run_probe(sched, "filler", self._FILLER)
-        self._run_probe(sched, "probe")
-        repeat = make_request("repeat", self._PROBE, self._BS, max_tokens=1)
-        match = sched.kv_cache_manager.get_computed_blocks_sub_block(repeat, 0)
-        assert match is not None and match.num_tokens == 2 * self._SUB
-        sched.kv_cache_manager.release_sub_block_match(match)
-
-
-# The `False` row is `disable_eagle_block_drop`; n-gram stands in for EAGLE/MTP.
-@pytest.mark.usefixtures("cr13")
-@pytest.mark.parametrize(("drops_eagle_block", "hit"), [(True, 16), (False, 32)])
-def test_sub_block_manager_drops_the_last_hit_block_only_with_the_eagle_drop(
-    monkeypatch, drops_eagle_block, hit
-):
-    from vllm.config import SpeculativeConfig
-
-    monkeypatch.setattr(SpeculativeConfig, "use_eagle", lambda self: True)
-    monkeypatch.setattr(
-        SpeculativeConfig, "use_eagle_block_drop", lambda self: drops_eagle_block
-    )
-    sched = create_rbln_scheduler(
-        enable_prefix_caching=True,
-        block_size=16,
-        max_num_batched_tokens=16,
-        sub_block_size=4,
-        max_model_len=128,
-        num_speculative_tokens=1,
-    )
-    assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager)
-    sched.add_request(make_request("a", list(range(1000, 1040)), 16, max_tokens=1))
-    step = TestSubBlockIndexAfterSpecDecodeStop._step
-    step(sched)
-    step(sched)
-    step(sched, sampled={"a": [7]})
-    query = make_request("b", list(range(1000, 1032)) + [3000] * 8, 16)
-    _, num_computed, _ = sched.kv_cache_manager.get_computed_blocks(query)
-    assert num_computed == hit
-
-
-@pytest.mark.usefixtures("cr13")
-class TestTrySubBlockMatch:
-    @staticmethod
-    def _seeded_scheduler():
-        # RBLN manager seeded (via its own prefill flow) with a cached block
-        # whose first sub-block a query request will share.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=16,
-            sub_block_size=8,
-            max_num_batched_tokens=16,
-            max_model_len=128,
-        )
-        m = sched.kv_cache_manager
-        seed = make_request("seed", list(range(16)), 16)
-        prefill_request(m, seed)
-        m.free(seed)
-        return sched
-
-    def test_no_rbln_manager_returns_none(self):
-        sched = create_rbln_scheduler(enable_prefix_caching=False)
-        req = create_requests(1)[0]
-        assert sched._try_sub_block_match(req, 0, 0) == (None, 0)
-
-    def test_match_wins_on_ge_connector_tokens(self):
-        # match.num_tokens >= external -> match wins (ties favor local copy).
-        sched = self._seeded_scheduler()
-        query = make_request("q", list(range(8)) + [100] * 16, 16)
-        _, local, _ = sched.kv_cache_manager.get_computed_blocks(query)
-        match, n = sched._try_sub_block_match(query, local, 8)
-        assert match is not None
-        assert n == 8
-        sched.kv_cache_manager.release_sub_block_match(match)
-
-    def test_connector_better_releases_and_returns_none(self):
-        # external > match -> the match is released and (None, 0) returned.
-        sched = self._seeded_scheduler()
-        query = make_request("q", list(range(8)) + [100] * 16, 16)
-        _, local, _ = sched.kv_cache_manager.get_computed_blocks(query)
-        assert sched._try_sub_block_match(query, local, 12) == (None, 0)
-
-    def test_no_match_returns_none(self):
-        # No sub-block match at all -> (None, 0).
-        sched = self._seeded_scheduler()
-        query = make_request("q", [500] * 16, 16)
-        _, local, _ = sched.kv_cache_manager.get_computed_blocks(query)
-        assert sched._try_sub_block_match(query, local, 0) == (None, 0)
 
 
 class TestIsPrefill:
@@ -1155,20 +851,20 @@ class TestScheduleBasic:
         assert not sched.deferred_waiting
 
     @pytest.mark.usefixtures("cr13")
-    @pytest.mark.parametrize("sub_block", [False, True])
+    @pytest.mark.parametrize("below_block", [False, True])
     @pytest.mark.parametrize("preempted", [False, True])
     def test_prefix_cache_stats_recorded_once_at_admission(
-        self, monkeypatch, sub_block, preempted
+        self, monkeypatch, below_block, preempted
     ):
         sched = create_rbln_scheduler(
             enable_prefix_caching=True,
             block_size=16,
             max_num_batched_tokens=16,
             max_model_len=128,
-            sub_block_size=8 if sub_block else None,
-            additional_config={"enable_sub_block_cache": sub_block},
+            hash_block_size=8 if below_block else None,
         )
-        seed = make_request("seed", list(range(32)), 16, max_tokens=1)
+        unit = sched.hash_block_size
+        seed = make_request("seed", list(range(32)), unit, max_tokens=1)
         sched.add_request(seed)
         out = sched.schedule()
         sched.update_from_output(out, make_model_runner_output(out))
@@ -1178,7 +874,7 @@ class TestScheduleBasic:
         manager = sched.kv_cache_manager
         manager.make_prefix_cache_stats()
 
-        query = make_request("query", list(range(24)) + [100] * 16, 16)
+        query = make_request("query", list(range(24)) + [100] * 16, unit)
         if preempted:
             query.status = RequestStatus.PREEMPTED
             query.num_preemptions = 1
@@ -1190,7 +886,7 @@ class TestScheduleBasic:
 
         out = sched.schedule()
         assert query.request_id in out.num_scheduled_tokens
-        hits = 24 if sub_block else 16
+        hits = 24 if below_block else 16
         if preempted:
             expected = PrefixCacheStats(
                 preempted_requests=1,
@@ -1202,14 +898,14 @@ class TestScheduleBasic:
         assert manager.make_prefix_cache_stats() == expected
 
     def test_admits_and_counts_tokens(self):
-        # add -> schedule returns RBLNSchedulerOutput scheduling one prefill with
+        # add -> schedule returns a SchedulerOutput scheduling one prefill with
         # the exact prompt length (also smokes the ported schedule() on 0.22.0).
         sched = create_rbln_scheduler()
         reqs = create_requests(3, num_tokens=10)
         for r in reqs:
             sched.add_request(r)
         out = sched.schedule()
-        assert isinstance(out, RBLNSchedulerOutput)
+        assert isinstance(out, SchedulerOutput)
         assert len(out.scheduled_new_reqs) == 1
         _, n = next(iter(out.num_scheduled_tokens.items()))
         assert n == 10
@@ -2214,13 +1910,13 @@ class TestSpecDecodeReadyJoin:
         sched = create_rbln_scheduler(
             enable_prefix_caching=True,
             block_size=16,
-            sub_block_size=8,
+            hash_block_size=8,
             num_speculative_tokens=4,
             max_num_batched_tokens=16,
             max_model_len=128,
             num_blocks=10000,
         )
-        req0 = make_request("0", list(range(16)), 16, max_tokens=50)
+        req0 = make_request("0", list(range(16)), 8, max_tokens=50)
         sched.add_request(req0)
         for _ in range(4):
             out = sched.schedule()
@@ -2233,7 +1929,7 @@ class TestSpecDecodeReadyJoin:
     @pytest.mark.parametrize("prefix_len", [16, 8])
     def test_a_decode_ready_join_keeps_the_batch_on_spec(self, prefix_len):
         sched, req0 = self._running_decoder_with_spec()
-        req1 = make_request("1", list(range(prefix_len)) + [999], 16, max_tokens=50)
+        req1 = make_request("1", list(range(prefix_len)) + [999], 8, max_tokens=50)
         sched.add_request(req1)
         out = sched.schedule()
         assert out.num_scheduled_tokens[req1.request_id] == 1  # decode-ready join
@@ -2488,40 +2184,6 @@ class TestDeferredBlockFree:
         assert output.total_num_scheduled_tokens == 0
         assert sched.sched_step_seq == 0
 
-    @pytest.mark.usefixtures("cr13")
-    def test_deferred_free_settles_sub_block_state(self):
-        # The fenced path releases blocks through pop_blocks_for_free(), so the
-        # sub-block bookkeeping has to be settled there as free() settles it.
-        # Otherwise the request's hashes outlive it, and its partial block never
-        # gets the synthetic hash that keeps it in the LRU.
-        sched = create_rbln_scheduler(
-            enable_prefix_caching=True,
-            block_size=16,
-            sub_block_size=8,
-            max_num_batched_tokens=16,
-            max_model_len=8192,
-            pipeline_parallel_size=2,
-            use_kv_connector=MockKVConfig(),
-        )
-        manager = sched.kv_cache_manager
-        # 24 tokens over a 16-token block with 8-token sub-blocks, prefilled in
-        # two chunks: one full block plus an 8-token partial. Ordinary caching
-        # hashes the full block only, so the partial one's hash can come from
-        # nothing but this path -- a multiple of the block size would leave no
-        # partial block at all and the assert below would hold either way.
-        request = create_requests(1, num_tokens=24)[0]
-        sched.add_request(request)
-        sched.schedule()
-        sched.schedule()
-        partial_block = manager.coordinator.get_blocks(request.request_id)[0][-1]
-
-        sched.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-
-        assert sched.deferred_frees, "blocks must be fenced, not freed"
-        assert request.request_id not in manager._req_sub_hashes
-        assert request.request_id not in manager._pending_indexing
-        assert partial_block.block_hash is not None
-
 
 class TestDraftingLookahead:
     """A first chunk was allocated with no drafting lookahead at all, so a
@@ -2609,7 +2271,9 @@ class TestAdmissionCoversFirstDecodeStep:
         )
         for n in range(2):
             prompt = [100 * (n + 1) + i for i in range(self.BLOCK + 1)]
-            sched.add_request(make_request(f"d{n}", prompt, self.BLOCK, max_tokens=8))
+            sched.add_request(
+                make_request(f"d{n}", prompt, sched.hash_block_size, max_tokens=8)
+            )
         while any(
             r.num_computed_tokens < r.num_prompt_tokens for r in sched.requests.values()
         ):
@@ -2661,19 +2325,12 @@ class TestAdmissionCoversFirstDecodeStep:
     # block. 26: 26 + 3 fits two blocks, but the first decode step needs
     # 26 + 1 + 3 + 3 slots.
     @pytest.mark.parametrize("prompt_len", [32, 26])
-    @pytest.mark.parametrize("sub_block_cache", [False, True])
+    @pytest.mark.parametrize("unit", [None, 8])
     def test_prompt_finishes_unpreempted_while_decodes_hold_the_pool(
-        self, prompt_len, sub_block_cache
+        self, prompt_len, unit
     ):
         sched, request = self._admit_beside_decodes(
-            prompt_len,
-            enable_prefix_caching=True,
-            sub_block_size=8 if sub_block_cache else None,
-            additional_config={"enable_sub_block_cache": sub_block_cache},
-        )
-        # The check sits in the scheduler so it covers both managers.
-        assert isinstance(sched.kv_cache_manager, RBLNKVCacheManager) == (
-            sub_block_cache
+            prompt_len, enable_prefix_caching=True, hash_block_size=unit
         )
         self._run(sched)
 
@@ -2737,7 +2394,9 @@ class TestAdmissionCoversMambaBoundaryBlock:
         sched = self._scheduler(num_speculative_tokens)
         for n in range(2):
             prompt = [100 * (n + 1) + i for i in range(self.BLOCK + 1)]
-            sched.add_request(make_request(f"d{n}", prompt, self.BLOCK, max_tokens=8))
+            sched.add_request(
+                make_request(f"d{n}", prompt, sched.hash_block_size, max_tokens=8)
+            )
         while any(
             r.num_computed_tokens < r.num_prompt_tokens for r in sched.requests.values()
         ):
@@ -3408,3 +3067,134 @@ def test_a_step_s_drafts_come_with_its_output():
     # The last prompt chunk sampled a token, so the request takes its drafts.
     assert sched.requests["a"].spec_token_ids == [5, 6]
     assert sched.schedule().scheduled_spec_decode_tokens == {"a": [5, 6]}
+
+
+class TestLoneGroupFineGrainedPrefixHit:
+    """One full-attention group, which upstream hashes at the block alone, hits
+    inside a block: RBLNHybridKVCacheCoordinator takes it on the partial-hit path."""
+
+    _SCHEDULER: dict[str, Any] = dict(
+        enable_prefix_caching=True,
+        block_size=64,
+        max_num_batched_tokens=16,
+        max_model_len=256,
+        num_blocks=64,
+        hash_block_size=16,
+    )
+
+    def test_a_sibling_shares_the_full_block_and_copies_the_tail(self):
+        sched = create_rbln_scheduler(**self._SCHEDULER)
+        # Sub-block caching would hit beside upstream's partial entries.
+        assert type(sched.kv_cache_manager) is KVCacheManager
+        prompt = list(range(100, 200))
+        sched.add_request(make_request("first", prompt, 16, max_tokens=1))
+        while "first" in sched.requests:
+            (first_blocks,) = sched.kv_cache_manager.get_block_ids("first")
+            out = TestFineGrainedPrefixHit._step(sched)
+            # Attention appends to its block, so the prompt's own tail needs none.
+            assert not out.kv_cache_block_copies
+
+        sched.add_request(make_request("sibling", prompt + [1] * 20, 16, max_tokens=1))
+        out = TestFineGrainedPrefixHit._step(sched)
+        # The prompt's last unit boundary, 99 // 16 * 16, then one chunk.
+        assert sched.requests["sibling"].num_computed_tokens == 96 + 16
+        (sibling_blocks,) = sched.kv_cache_manager.get_block_ids("sibling")
+        assert sibling_blocks[0] == first_blocks[0]
+        assert out.kv_cache_block_copies == [(first_blocks[1], sibling_blocks[1])]
+
+    @staticmethod
+    def _finish(sched, request):
+        sched.add_request(request)
+        while request.request_id in sched.requests:
+            (blocks,) = sched.kv_cache_manager.get_block_ids(request.request_id)
+            TestFineGrainedPrefixHit._step(sched)
+        return blocks
+
+    @pytest.mark.parametrize("shared, hit", [(40, 32), (90, 80)])
+    def test_a_sibling_that_leaves_before_the_last_boundary_hits_at_its_unit(
+        self, shared, hit
+    ):
+        # Upstream keys a prompt at its last boundary alone, 96 here, and a
+        # full block at its end: 40 shared tokens would hit 0, and 90 would 64.
+        sched = create_rbln_scheduler(**self._SCHEDULER)
+        prompt = list(range(100, 200))
+        first_blocks = self._finish(sched, make_request("first", prompt, 16))
+        sibling = prompt[:shared] + [1] * 30
+        sched.add_request(make_request("sibling", sibling, 16))
+        out = TestFineGrainedPrefixHit._step(sched)
+        assert sched.requests["sibling"].num_computed_tokens == hit + 16
+        (sibling_blocks,) = sched.kv_cache_manager.get_block_ids("sibling")
+        tail = hit // 64
+        assert sibling_blocks[:tail] == first_blocks[:tail]
+        assert out.kv_cache_block_copies == [(first_blocks[tail], sibling_blocks[tail])]
+
+    # 90 shared tokens hit at 80 locally, 16 past the block boundary at 64, and
+    # the connector is asked from 64. A preemption resume keeps its answer.
+    @pytest.mark.parametrize(
+        ("matched", "preempted", "local", "external"),
+        [(16, False, 80, 0), (32, False, 64, 32), (16, True, 64, 16)],
+    )
+    def test_a_request_takes_the_hit_inside_the_block_or_the_connector_tokens(
+        self, monkeypatch, matched, preempted, local, external
+    ):
+        scheduler = self._SCHEDULER | {"hash_block_size": None}
+        sched = create_rbln_scheduler(
+            **scheduler, use_kv_connector=MockKVConfig(matched_tokens=matched)
+        )
+        assert sched.hash_block_size == 16
+        prompt = list(range(100, 200))
+        first_blocks = self._finish(sched, make_request("first", prompt, 16))
+        asked_from = []
+        matched_tokens = sched.connector.get_num_new_matched_tokens
+
+        def asked(request, num_computed_tokens):
+            asked_from.append(num_computed_tokens)
+            return matched_tokens(request, num_computed_tokens)
+
+        monkeypatch.setattr(sched.connector, "get_num_new_matched_tokens", asked)
+        sibling = make_request("sibling", prompt[:90] + [1] * 30, 16)
+        sibling.kv_transfer_params = {"do_remote_prefill": True}
+        if preempted:
+            sibling.status = RequestStatus.PREEMPTED
+        sched.add_request(sibling)
+        out = TestFineGrainedPrefixHit._step(sched)
+        assert asked_from == [64]
+        assert sibling.num_external_computed_tokens == external
+        assert sibling.num_computed_tokens == local + external + 16
+        (sibling_blocks,) = sched.kv_cache_manager.get_block_ids("sibling")
+        copies = [(first_blocks[1], sibling_blocks[1])] if local == 80 else None
+        assert out.kv_cache_block_copies == copies
+
+    def test_kv_events_name_each_unit_once_and_drop_it_with_its_last_block(
+        self, monkeypatch
+    ):
+        sched = create_rbln_scheduler(**self._SCHEDULER, enable_kv_cache_events=True)
+        published: list[KVEventBatch] = []
+        monkeypatch.setattr(sched.kv_event_publisher, "publish", published.append)
+
+        def take_hashes(kind):
+            events = [e for batch in published for e in batch.events]
+            events.extend(sched.kv_cache_manager.take_events())
+            published.clear()
+            assert all(isinstance(e, kind) for e in events)
+            assert all(e.block_size == 16 for e in events if kind is BlockStored)
+            return [h for e in events for h in e.block_hashes]
+
+        prompt = list(range(100, 200))
+        first = make_request("first", prompt, 16, max_tokens=1)
+        first_blocks = self._finish(sched, first)
+        units = [maybe_convert_block_hash(h) for h in first.block_hashes[:6]]
+        assert take_hashes(BlockStored) == units
+
+        # A sibling that hits at 80 copies block 1, which then repeats its keys.
+        sibling = make_request("sibling", prompt[:90] + [1] * 30, 16, max_tokens=1)
+        sibling_blocks = self._finish(sched, sibling)
+        assert not set(take_hashes(BlockStored)) & set(units)
+
+        pool = sched.kv_cache_manager.block_pool
+        pool.evict_blocks({first_blocks[1]})
+        # The copy still holds the 80 tokens it took, so only 96 is gone.
+        assert take_hashes(BlockRemoved) == units[5:]
+        pool.evict_blocks({sibling_blocks[1]})
+        removed = take_hashes(BlockRemoved)
+        assert units[4] in removed and not set(units[:4]) & set(removed)

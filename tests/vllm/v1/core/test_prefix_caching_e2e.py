@@ -91,7 +91,7 @@ def test_prefix_cache_matches_baseline(
         cached.llm.generate(PROMPTS[0], SAMPLING_PARAMS)
         outputs = cached.llm.generate(PROMPTS, SAMPLING_PARAMS)
         cached_outputs = _tokens_and_logprobs(outputs)
-        # Per request, as in test_sub_block_prefix_caching_e2e: the engine drops
+        # Per request, as in test_prefix_match_unit_e2e: the engine drops
         # the stats of a step that produced no request output.
         num_cached = [o.num_cached_tokens for o in outputs]
 
@@ -175,4 +175,44 @@ def test_fine_grained_prefix_hit_matches_baseline(
         num_cached = [o.num_cached_tokens for o in outputs]
 
     assert num_cached == [hit] * len(prompts)
+    assert cached_outputs == baseline_outputs
+
+
+# The same hit for a model with one KV cache group, which upstream hashes at
+# the block alone (patches/prefix_match_unit.py): a key at every unit boundary
+# and upstream's whole-block copy serve the hit.
+LONE_GROUP_BLOCK_SIZE = 1024
+
+
+@pytest.mark.model_compile
+def test_lone_group_fine_grained_prefix_hit_matches_baseline(vllm_runner) -> None:
+    prompts = _prompts_sharing(1600)
+    engine_kwargs = {
+        "block_size": LONE_GROUP_BLOCK_SIZE,
+        "max_model_len": 4096,
+        "max_num_batched_tokens": CHUNK,
+        "num_gpu_blocks_override": 8,
+        "seed": 0,
+    }
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B", enable_prefix_caching=False, **engine_kwargs
+    ) as baseline:
+        baseline_outputs = _tokens_and_logprobs(
+            baseline.llm.generate(prompts, SAMPLING_PARAMS)
+        )
+
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        enable_prefix_caching=True,
+        prefix_match_unit=CHUNK,
+        **engine_kwargs,
+    ) as cached:
+        cached.llm.generate(prompts[0], SAMPLING_PARAMS)
+        outputs = cached.llm.generate(prompts, SAMPLING_PARAMS)
+        cached_outputs = _tokens_and_logprobs(outputs)
+        num_cached = [o.num_cached_tokens for o in outputs]
+
+    # The first prompt's last unit boundary, 1609 // 128 * 128, inside the
+    # second block. A whole-block hit stops at 1024.
+    assert num_cached == [1536] * len(prompts)
     assert cached_outputs == baseline_outputs

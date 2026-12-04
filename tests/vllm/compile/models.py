@@ -64,9 +64,8 @@ MODELS: list[CompileModelSpec] = [
             "max_num_batched_tokens": 512,
             "data_parallel_size": 4,
             "enable_expert_parallel": True,
-        },
-        {
-            "VLLM_RBLN_SUB_BLOCK_CACHE": "0",
+            # Prefix hits at the block alone.
+            "prefix_match_unit": 1024,
         },
         chips=REBEL,
         num_hidden_layers=4,

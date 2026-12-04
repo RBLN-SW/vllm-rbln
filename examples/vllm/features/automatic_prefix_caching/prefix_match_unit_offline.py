@@ -12,17 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Extend full-block prefix cache hits by reusing sub-blocks on RBLN.
+"""Extend full-block prefix cache hits below the block on RBLN.
 
-See docs/sub_block_prefix_caching.md for configuration and device requirements.
+See docs/prefix_match_unit.md for configuration and device requirements.
 """
 
 import argparse
 
 from automatic_prefix_caching_offline import make_prompt
 from vllm import LLM, SamplingParams
-
-from vllm_rbln.config import RBLNConfig
 
 
 def main() -> None:
@@ -37,10 +35,7 @@ def main() -> None:
         block_size=block_size,
         max_num_batched_tokens=512,
         enable_prefix_caching=True,
-        additional_config=RBLNConfig(
-            enable_sub_block_cache=True,
-            sub_block_size=128,
-        ),
+        prefix_match_unit=128,
     )
     sampling_params = SamplingParams(temperature=0.0, max_tokens=64)
     tokenizer = llm.get_tokenizer()
@@ -57,17 +52,17 @@ def main() -> None:
         prompt = make_prompt(tokenizer, question)
         output = llm.generate([prompt], sampling_params)[0]
         cached_tokens.append(output.num_cached_tokens)
-        sub_block_tokens = output.num_cached_tokens % block_size
+        tokens_past_blocks = output.num_cached_tokens % block_size
         print("-" * 60)
         print(f"Question: {question}")
         print(f"Generated text: {output.outputs[0].text!r}")
         print(f"Cached prompt tokens: {output.num_cached_tokens}")
-        print(f"Cached tokens beyond full blocks: {sub_block_tokens}")
+        print(f"Cached tokens beyond full blocks: {tokens_past_blocks}")
 
     assert cached_tokens[0] == 0, "The first request should have a cold cache."
     assert all(
         count >= block_size and count % block_size > 0 for count in cached_tokens[1:]
-    ), "Later requests should reuse complete KV blocks and additional sub-blocks."
+    ), "Later requests should reuse complete KV blocks and tokens of the next one."
 
 
 if __name__ == "__main__":
