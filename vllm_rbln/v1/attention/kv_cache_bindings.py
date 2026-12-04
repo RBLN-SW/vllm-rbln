@@ -71,12 +71,17 @@ def build_kv_cache_base_bindings(
     canonical_layers: Collection[str],
     *,
     layer_names: Sequence[str],
+    per_view: bool = False,
 ) -> tuple[list[torch.Tensor], list[KVCacheViewInfo]]:
     """Deduplicate KV cache inputs by storage and capture per-layer view info.
 
     Each storage is bound in the shape of its layer in `canonical_layers` rather
     than the first layer's; every storage needs a layer there, and layers named
     for one storage must view it in one shape. The other layers view the base.
+
+    With `per_view`, layers share an input only where they also view the storage
+    in one dtype and shape, so every input is bound in the shape its layers read.
+    `canonical_layers` is not consulted then.
     """
     assert len(layer_names) == len(kv_cache_view_infos_by_layer) and set(
         layer_names
@@ -85,7 +90,7 @@ def build_kv_cache_base_bindings(
     )
     base_tensors: list[torch.Tensor] = []
     view_infos: list[KVCacheViewInfo] = []
-    base_index_by_view: dict[tuple[torch.device, int, int, int, int], int] = {}
+    base_index_by_view: dict[tuple, int] = {}
     canonical_bases = {
         kv_cache_tensor_key(kv_cache_bases_by_layer[name]): kv_cache_bases_by_layer[
             name
@@ -98,15 +103,24 @@ def build_kv_cache_base_bindings(
         # The byte window and not just the storage: layers share a buffer only
         # where they are the same cache, and collapsing distinct windows would
         # hand every one of them the first window's bytes.
-        view_key = kv_cache_tensor_key(base_tensor)
+        window = kv_cache_tensor_key(base_tensor)
+        view_key = (
+            (*window, base_tensor.dtype, tuple(base_tensor.shape))
+            if per_view
+            else window
+        )
         base_index = base_index_by_view.get(view_key)
         if base_index is None:
             base_index = len(base_tensors)
             base_index_by_view[view_key] = base_index
-            assert view_key in canonical_bases, (
-                f"the KV cache storage of {layer_name} has no layer in canonical_layers"
-            )
-            base_tensors.append(canonical_bases[view_key])
+            if per_view:
+                base_tensors.append(base_tensor)
+            else:
+                assert window in canonical_bases, (
+                    f"the KV cache storage of {layer_name} has no layer in "
+                    "canonical_layers"
+                )
+                base_tensors.append(canonical_bases[window])
 
         view_info = kv_cache_view_infos_by_layer[layer_name]
         if view_info.view_dtype == base_tensors[base_index].dtype:

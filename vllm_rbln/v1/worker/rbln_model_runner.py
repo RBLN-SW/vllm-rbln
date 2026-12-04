@@ -3650,12 +3650,24 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_view_infos,
             bound | set(self.aux_kv_cache_specs),
         )
-        # Empty unless a drafter shares the target's KV.
+        # Empty unless a drafter shares the target's KV. Compared with the bound
+        # layer's shape and not the input's: a per-view input matches its layers,
+        # while host copies still address the buffer in one view.
+        bound_shapes = {
+            kv_cache_tensor_key(kv_cache_bases_by_layer[name]): tuple(
+                kv_cache_bases_by_layer[name].shape
+            )
+            for name in bound
+        }
         self.kv_cache_whole_block_copy = {
             name
-            for name, info in zip(self.kv_cache_names, self.kv_cache_view_infos)
+            for name in self.kv_cache_names
             if drafter_shares_kv
-            and info.view_shape != tuple(self.kv_cache_bases[info.base_index].shape)
+            and tuple(kv_cache_bases_by_layer[name].shape)
+            != bound_shapes.get(
+                kv_cache_tensor_key(kv_cache_bases_by_layer[name]),
+                tuple(kv_cache_bases_by_layer[name].shape),
+            )
         }
         if dynamic_kv_enabled(self.vllm_config) and self.kv_cache_bases:
             # With shared bases these are the graph inputs and the per-layer
@@ -4084,6 +4096,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_view_infos_by_layer,
             canonical_layers,
             layer_names=self.kv_cache_names,
+            per_view=envs.VLLM_RBLN_KV_INPUT_PER_VIEW,
         )
         # If no deduplication occurred (each layer has its own unique base),
         # the new system adds overhead without benefit — disable it.

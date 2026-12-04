@@ -245,6 +245,53 @@ class TestBuildKvCacheBaseBindings:
         assert [vi.select_index for vi in view_infos] == [0, 1, 2]
         assert [vi.base_index for vi in view_infos] == [0, 0, 0]
 
+    @staticmethod
+    def _hybrid():
+        # One buffer read in two shapes, as sliding and full layers of a hybrid
+        # model share one extent: swa [NB, 2, 8, 4], full [NB/2, 2, 2, 32].
+        raw = torch.arange(4 * 2 * 8 * 4, dtype=torch.float32)
+        swa = raw.view(4, 2, 8, 4)
+        full = raw.view(2, 2, 2, 32)
+        names = [_layer(0), _layer(1), _layer(2)]
+        bases = {names[0]: swa, names[1]: full, names[2]: swa}
+        infos = {
+            name: KVCacheViewInfo(view_shape=tuple(base.shape))
+            for name, base in bases.items()
+        }
+        return raw, names, bases, infos
+
+    def test_per_view_binds_each_shape_as_its_own_input(self):
+        raw, names, bases, infos = self._hybrid()
+        base_tensors, view_infos = build_kv_cache_base_bindings(
+            bases, infos, {names[1]}, layer_names=names, per_view=True
+        )
+        assert [tuple(b.shape) for b in base_tensors] == [(4, 2, 8, 4), (2, 2, 2, 32)]
+        assert [vi.base_index for vi in view_infos] == [0, 1, 0]
+        for base in base_tensors:
+            assert base.data_ptr() == raw.data_ptr()
+        for name, vi in zip(names, view_infos):
+            got = materialize_kv_cache_view(base_tensors, vi)
+            assert got.shape == bases[name].shape
+            assert torch.equal(got, bases[name])
+
+    def test_without_per_view_the_canonical_shape_is_the_only_input(self):
+        _, names, bases, infos = self._hybrid()
+        base_tensors, view_infos = build_kv_cache_base_bindings(
+            bases, infos, {names[1]}, layer_names=names
+        )
+        assert [tuple(b.shape) for b in base_tensors] == [(2, 2, 2, 32)]
+        assert [vi.base_index for vi in view_infos] == [0, 0, 0]
+
+    def test_per_view_keeps_distinct_windows_apart(self):
+        pool = torch.zeros(2, 4, 8)
+        bases = {_layer(0): pool[0], _layer(1): pool[1]}
+        infos = {name: KVCacheViewInfo() for name in bases}
+        base_tensors, view_infos = build_kv_cache_base_bindings(
+            bases, infos, (), layer_names=list(infos), per_view=True
+        )
+        assert len(base_tensors) == 2
+        assert [vi.base_index for vi in view_infos] == [0, 1]
+
     @pytest.mark.parametrize(
         "names", [[], ["first"], ["first", "first"], ["first", "unknown"]]
     )
