@@ -124,6 +124,7 @@ from vllm_rbln.v1.worker.dp_utils import (
 from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.input_stager import InputLayout, InputStager
 from vllm_rbln.v1.worker.kv_connector import RBLNKVConnector
+from vllm_rbln.v1.worker.kv_transfer_layout import PagedWindowTransferLayout
 from vllm_rbln.v1.worker.model_states import init_model_state
 from vllm_rbln.v1.worker.pool.pooling_runner import RBLNPoolingRunner
 from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
@@ -349,6 +350,7 @@ class RBLNModelRunner:
         # Fixed-capacity caches, kept across a dynamic-KV resize.
         self.fixed_kv_cache_tensors: dict[str, torch.Tensor] = {}
         self.aux_kv_cache_specs: dict[str, RBLNBlockAuxSpec] = {}
+        self.paged_window_layout: PagedWindowTransferLayout | None = None
         # Indexed by KV cache group id.
         self.attn_groups: list[list[AttentionGroup]] = []
         self.kernel_block_sizes: list[int] = []
@@ -596,13 +598,15 @@ class RBLNModelRunner:
         assert kv_caches is not None
         # Every layer in layer-index order. The DSA indexer scale cache stays
         # flat for the kernels; a connector gets [num_blocks, block_size, 1].
-        self.kv_connector = RBLNKVConnector(
-            self.vllm_config,
-            {
+        named_caches = dict(zip(kv_caches.names, kv_caches.caches, strict=True))
+        if self.paged_window_layout is not None:
+            registered = self.paged_window_layout.register_caches(named_caches)
+        else:
+            registered = {
                 name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
-                for name, cache in zip(kv_caches.names, kv_caches.caches, strict=True)
-            },
-        )
+                for name, cache in named_caches.items()
+            }
+        self.kv_connector = RBLNKVConnector(self.vllm_config, registered)
         # Upstream's copy indexes a block on dim 0, which is not every layer's.
         get_kv_transfer_group().set_host_xfer_buffer_ops(
             partial(copy_host_device_kv_blocks, block_axes=kv_caches.block_axes)

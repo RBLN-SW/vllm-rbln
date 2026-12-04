@@ -1244,9 +1244,10 @@ class TestKVConnectorScopes:
         worker = SimpleNamespace(
             vllm_config=vllm_config,
             model_runner=SimpleNamespace(
+                paged_window_layout=None,
                 register_kv_caches_with_connector=lambda: seen.append(
                     ("register", get_current_vllm_config())
-                )
+                ),
             ),
             dynamic_kv=SimpleNamespace(
                 apply_num_blocks=lambda n: n, defers_kv_registration=True

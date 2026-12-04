@@ -1,0 +1,297 @@
+# Copyright 2026 Rebellions Inc. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at:
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+    SlidingWindowSpec,
+)
+
+import vllm_rbln.v1.worker.worker as wm
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.worker.kv_transfer_layout import PagedWindowTransferLayout
+from vllm_rbln.v1.worker.worker import RBLNWorker
+
+
+def _inputs(connector="LMCacheMPConnector", pp=1):
+    attention = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    state = MambaSpec(
+        block_size=16,
+        shapes=((2, 3, 4),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    native = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attention"], attention),
+            KVCacheGroupSpec(["state"], state),
+        ],
+    )
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector=connector, kv_connector_extra_config={}
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+    )
+    caches = {
+        "attention": torch.zeros(4, 2, 1, 1, 16, 4, dtype=torch.float16),
+        "state": torch.zeros(4, 2, 3, 4, dtype=torch.float16),
+    }
+    return config, native, caches
+
+
+def _worker(config):
+    return SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(
+            initialize_kv_cache=lambda _: None,
+            register_kv_caches_with_connector=lambda: None,
+        ),
+        dynamic_kv=SimpleNamespace(
+            shrink_for_compile=lambda cfg: cfg, defers_kv_registration=False
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "connector", ["RblnNixlConnector", "LMCacheMPConnector", "MultiConnector"]
+)
+def test_recurrent_states_keep_the_native_config(monkeypatch, connector):
+    config, native, _ = _inputs(connector)
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {"kv_connector": "LMCacheMPConnector"},
+            {"kv_connector": "RblnNixlConnector"},
+        ]
+    }
+    received: list = []
+    worker = _worker(config)
+    monkeypatch.setattr(
+        wm, "ensure_kv_transfer_initialized", lambda _, cfg: received.append(cfg)
+    )
+    RBLNWorker.initialize_from_config(worker, native)
+    assert received[0] is native
+    assert worker.model_runner.paged_window_layout is None
+
+
+def test_completely_empty_stage_is_rejected():
+    config, native, _ = _inputs(pp=4)
+    for group in native.kv_cache_groups:
+        group.layer_names = []
+    with pytest.raises(ValueError, match="no transferable caches"):
+        PagedWindowTransferLayout(config, native)
+
+
+def _paged_window_inputs(spec_cls=SlidingWindowSpec, connector="LMCacheMPConnector"):
+    config, _, _ = _inputs(connector=connector)
+    window = spec_cls(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.float16,
+        sliding_window=4,
+    )
+    native = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16
+                ),
+            ),
+            KVCacheGroupSpec(["window"], window),
+        ],
+    )
+    caches = {
+        "attention": torch.zeros(4, 2, 1, 1, 16, 4, dtype=torch.float16),
+        "window": torch.arange(16 * 2 * 4 * 4, dtype=torch.float16).view(
+            16, 2, 1, 1, 4, 4
+        ),
+    }
+    return config, native, caches
+
+
+def test_sub_block_window_reports_whole_blocks_to_the_stock_connector(monkeypatch):
+    config, native, _ = _paged_window_inputs()
+    received: list = []
+    worker = SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(
+            initialize_kv_cache=lambda _: None,
+            register_kv_caches_with_connector=lambda: None,
+        ),
+        dynamic_kv=SimpleNamespace(
+            shrink_for_compile=lambda cfg: cfg, defers_kv_registration=False
+        ),
+    )
+    monkeypatch.setattr(
+        wm, "ensure_kv_transfer_initialized", lambda _, cfg: received.append(cfg)
+    )
+    RBLNWorker.initialize_from_config(worker, native)
+    assert worker.model_runner.paged_window_layout is not None
+    assert received[0].kv_cache_groups[0] is native.kv_cache_groups[0]
+    assert received[0].kv_cache_groups[1].kv_cache_spec.sliding_window == 16
+    assert native.kv_cache_groups[1].kv_cache_spec.sliding_window == 4
+
+
+def test_window_kernel_pages_register_as_their_scheduler_blocks():
+    config, native, caches = _paged_window_inputs()
+    layout = PagedWindowTransferLayout(config, native)
+    registered = layout.register_caches(caches)
+    window = caches["window"]
+    assert registered["window"].shape == (4, 2, 1, 1, 16, 4)
+    assert registered["window"].data_ptr() == window.data_ptr()
+    assert torch.equal(registered["window"][1].flatten(), window[4:8].flatten())
+    assert registered["attention"] is caches["attention"]
+    caches["window"] = window[:6]
+    with pytest.raises(ValueError, match="kernel pages tiling 4 blocks"):
+        layout.register_caches(caches)
+
+
+def test_in_place_window_is_rejected_for_the_mp_connector():
+    config, native, _ = _paged_window_inputs(RBLNSlidingWindowSpec)
+    with pytest.raises(ValueError, match="shifted in place"):
+        PagedWindowTransferLayout(config, native)
+
+
+def test_multi_connector_rejects_a_window_its_mp_child_cannot_take():
+    config, native, _ = _paged_window_inputs(connector="MultiConnector")
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [{"kv_connector": "LMCacheMPConnector"}]
+    }
+    worker = SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(),
+    )
+    with pytest.raises(ValueError, match="cannot share a MultiConnector"):
+        RBLNWorker.initialize_from_config(worker, native)
+
+
+def test_pp_group_gap_passes_when_nothing_is_projected():
+    config, native, _ = _inputs(pp=4)
+    window = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.float16,
+        sliding_window=16,
+    )
+    native = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                [],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16
+                ),
+            ),
+            KVCacheGroupSpec(["window"], window),
+        ],
+    )
+    layout = PagedWindowTransferLayout(config, native)
+    assert not layout.projects
+
+
+def test_nested_multi_connector_rejects_a_window_its_mp_child_cannot_take():
+    config, native, _ = _paged_window_inputs(connector="MultiConnector")
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {
+                "kv_connector": "MultiConnector",
+                "kv_connector_extra_config": {
+                    "connectors": [{"kv_connector": "LMCacheMPConnector"}]
+                },
+            }
+        ]
+    }
+    worker = SimpleNamespace(
+        fail_fast=False,
+        cache_config=SimpleNamespace(),
+        vllm_config=config,
+        model_runner=SimpleNamespace(),
+    )
+    with pytest.raises(ValueError, match="cannot share a MultiConnector"):
+        RBLNWorker.initialize_from_config(worker, native)
+
+
+def test_pp_group_gap_is_rejected_when_the_window_is_projected():
+    config, native, _ = _paged_window_inputs()
+    config.parallel_config.pipeline_parallel_size = 4
+    native.kv_cache_groups[0].layer_names = []
+    with pytest.raises(ValueError, match="group 0 before group 1"):
+        PagedWindowTransferLayout(config, native)
+
+
+def test_projected_layout_excludes_scratch_groups():
+    config, native, caches = _paged_window_inputs()
+    scratch = KVCacheGroupSpec(
+        ["scratch"], native.kv_cache_groups[0].kv_cache_spec, enable_kv_transfer=False
+    )
+    native.kv_cache_groups.append(scratch)
+    caches["scratch"] = torch.zeros(4, 2, 1, 1, 16, 4, dtype=torch.float16)
+    layout = PagedWindowTransferLayout(config, native)
+    assert layout.kv_cache_config.kv_cache_groups[0] is native.kv_cache_groups[0]
+    assert layout.kv_cache_config.kv_cache_groups[2].layer_names == []
+    assert list(layout.register_caches(caches)) == ["attention", "window"]
+
+
+def test_final_block_count_precedes_immediate_connector_registration(monkeypatch):
+    config, native, caches = _paged_window_inputs()
+    layout = PagedWindowTransferLayout(config, native)
+    final = {
+        "attention": torch.zeros(8, 2, 1, 1, 16, 4, dtype=torch.float16),
+        "window": torch.zeros(32, 2, 1, 1, 4, 4, dtype=torch.float16),
+    }
+    received: list = []
+    worker = SimpleNamespace(
+        vllm_config=config,
+        connector_kv_cache_config=layout.kv_cache_config,
+        model_runner=SimpleNamespace(
+            paged_window_layout=layout,
+            register_kv_caches_with_connector=lambda: received.append(
+                layout.register_caches(final)
+            ),
+        ),
+        dynamic_kv=SimpleNamespace(
+            apply_num_blocks=lambda n: n, defers_kv_registration=True
+        ),
+    )
+    monkeypatch.setattr(wm, "set_current_vllm_config", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: object())
+    monkeypatch.setattr(wm, "finalize_kv_cache_registrations", lambda _: None)
+    RBLNWorker.apply_dynamic_kv_num_blocks(worker, 8)
+    assert layout.kv_cache_config.num_blocks == 8
+    assert received[0]["window"].shape == (8, 2, 1, 1, 16, 4)
+    assert received[0]["window"].data_ptr() == final["window"].data_ptr()

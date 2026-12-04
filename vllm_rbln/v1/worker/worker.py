@@ -68,6 +68,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
+from vllm_rbln.v1.worker.kv_transfer_layout import PagedWindowTransferLayout
 from vllm_rbln.v1.worker.mm_encoder_model_runner import RBLNMMEncoderModelRunner
 from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
 from vllm_rbln.v1.worker.spec_decode.speculator import DraftModelSpeculator
@@ -90,6 +91,18 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+
+def _has_mp_child(extra_config: dict) -> bool:
+    """Whether a MultiConnector config holds an LMCacheMPConnector at any depth."""
+    for child in extra_config.get("connectors", []):
+        if child["kv_connector"] == "LMCacheMPConnector":
+            return True
+        if child["kv_connector"] == "MultiConnector" and _has_mp_child(
+            child.get("kv_connector_extra_config", {})
+        ):
+            return True
+    return False
 
 
 class RBLNWorker(WorkerBase):
@@ -282,8 +295,26 @@ class RBLNWorker(WorkerBase):
             kv_cache_config.cache_hit_alignment_tokens
         )
         # As upstream, before the runner injects the groups no connector moves.
-        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        self.connector_kv_cache_config = kv_cache_config
+        connector_config = kv_cache_config
+        transfer = self.vllm_config.kv_transfer_config
+        self.model_runner.paged_window_layout = None
+        if transfer is not None:
+            shared_mp = transfer.kv_connector == "MultiConnector" and _has_mp_child(
+                transfer.kv_connector_extra_config
+            )
+            if shared_mp or transfer.kv_connector == "LMCacheMPConnector":
+                layout = PagedWindowTransferLayout(self.vllm_config, kv_cache_config)
+                if layout.projects and shared_mp:
+                    raise ValueError(
+                        "LMCacheMPConnector moves a sliding window narrower than "
+                        "a block through a KV cache configuration of its own and "
+                        "cannot share a MultiConnector with native caches"
+                    )
+                if layout.projects:
+                    self.model_runner.paged_window_layout = layout
+                    connector_config = layout.kv_cache_config
+        ensure_kv_transfer_initialized(self.vllm_config, connector_config)
+        self.connector_kv_cache_config = connector_config
         self.model_runner.initialize_kv_cache(
             self.dynamic_kv.shrink_for_compile(kv_cache_config)
         )
@@ -319,6 +350,11 @@ class RBLNWorker(WorkerBase):
         with set_current_vllm_config(self.vllm_config, check_compile=False):
             applied = self.dynamic_kv.apply_num_blocks(n)
             if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
+                if (
+                    applied is not None
+                    and self.model_runner.paged_window_layout is not None
+                ):
+                    rescale_kv_cache_config(self.connector_kv_cache_config, applied)
                 self.model_runner.register_kv_caches_with_connector()
                 finalize_kv_cache_registrations(get_kv_transfer_group())
             return applied
