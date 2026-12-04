@@ -949,16 +949,16 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         """Deregister NIXL memory and drop the producer-side cache entry."""
         reg = self._registrations.pop(mm_hash, None)
         if reg is not None:
-            try:
-                self._nixl_agent.deregister_memory(reg.descs)
-            except Exception as exc:
-                # Never let cleanup failures abort eviction. Log so
-                # descriptor-pool leaks don't go silent.
-                logger.warning(
-                    "EC Nixl: deregister_memory failed for mm_hash=%s: %s",
-                    mm_hash,
-                    exc,
-                )
+            self._deregister_producer_memory(mm_hash, reg.descs)
+
+    def _deregister_producer_memory(self, mm_hash: str, descs: Any) -> None:
+        try:
+            self._nixl_agent.deregister_memory(descs)
+        except Exception as exc:
+            # Never let cleanup failures hide a descriptor-pool leak.
+            logger.warning(
+                "EC Nixl: deregister_memory failed for mm_hash=%s: %s", mm_hash, exc
+            )
 
     @staticmethod
     def _expire_read_grants(reg: _Registration, now: float) -> None:
@@ -1077,35 +1077,42 @@ class RblnECNixlConnectorWorker(ECConnectorBase):
         # make room before we potentially admit a new entry.
         self._drain_acks()
 
+        # Only the worker thread inserts and removes registrations. Grant
+        # processing can update leases while a new buffer is being prepared.
+        reg = self._registrations.get(mm_hash)
+        is_new = reg is None
+        if reg is None:
+            t = encoder_cache[mm_hash].detach().cpu()
+            nbytes = t.numel() * t.element_size()
+            buf = _allocate_transfer_buffer(nbytes, str(t.dtype)).reshape(t.shape)
+            buf.copy_(t)
+            descs = self._nixl_agent.get_reg_descs(
+                [(buf.data_ptr(), nbytes, 0, "")], "DRAM"
+            )
+            self._nixl_agent.register_memory(descs, backends=self._backends)
+            reg = _Registration(
+                buf=buf,
+                descs=descs,
+                generation=next(self._generations),
+                last_push=time.monotonic(),
+            )
+
+        read_id = uuid.uuid4().hex if self._read_grant_port else ""
         with self._registrations_lock:
-            reg = self._registrations.pop(mm_hash, None)
-            if reg is not None:
-                reg.refcount += 1
-                reg.last_push = time.monotonic()
+            admitted = not is_new or self._admit_producer_entry()
+            if admitted:
+                if not is_new:
+                    self._registrations.pop(mm_hash)
+                    reg.refcount += 1
+                    reg.last_push = time.monotonic()
+                if read_id:
+                    reg.pending_read_ids.add(read_id)
                 self._registrations[mm_hash] = reg
-            elif self._admit_producer_entry():
-                t = encoder_cache[mm_hash].detach().cpu()
-                nbytes = t.numel() * t.element_size()
-                buf = _allocate_transfer_buffer(nbytes, str(t.dtype)).reshape(t.shape)
-                buf.copy_(t)
-                descs = self._nixl_agent.get_reg_descs(
-                    [(buf.data_ptr(), nbytes, 0, "")], "DRAM"
-                )
-                self._nixl_agent.register_memory(descs, backends=self._backends)
-                reg = self._registrations[mm_hash] = _Registration(
-                    buf=buf,
-                    descs=descs,
-                    generation=next(self._generations),
-                    last_push=time.monotonic(),
-                )
-            else:
-                logger.warning(
-                    "EC Nixl: all producer entries pinned, skipping %s", mm_hash
-                )
-                return
-            read_id = uuid.uuid4().hex if self._read_grant_port else ""
-            if read_id:
-                reg.pending_read_ids.add(read_id)
+
+        if not admitted:
+            self._deregister_producer_memory(mm_hash, reg.descs)
+            logger.warning("EC Nixl: all producer entries pinned, skipping %s", mm_hash)
+            return
         self._push_metadata(mm_hash, read_id)
 
     def start_save_caches(

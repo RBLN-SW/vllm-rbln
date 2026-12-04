@@ -327,6 +327,34 @@ def test_a_read_grant_protects_the_buffer_until_completion(ttl_expired):
     assert not producer._grant_read(read).read_id
 
 
+def test_grant_during_registration_protects_current_buffer(monkeypatch):
+    agent = _FakeNixlAgent()
+    producer = _producer(agent)
+    producer._producer_cache_capacity = 1
+    producer._read_grant_port = 2
+    embeds = torch.ones(2, 2)
+    producer.save_caches({"img": embeds}, "img")
+    (meta,) = _decode_pushes(producer)
+    request = ECNixlReadRequest(
+        meta.engine_id, meta.mm_hash, meta.generation, meta.read_id
+    )
+
+    def register_memory(descs, backends):
+        assert not producer._registrations_lock.locked()
+        assert producer._grant_read(request).read_id == meta.read_id
+
+    register = Mock(side_effect=register_memory)
+    deregister = Mock()
+    monkeypatch.setattr(agent, "register_memory", register)
+    monkeypatch.setattr(agent, "deregister_memory", deregister)
+    producer.save_caches({"other": embeds}, "other")
+
+    assert list(producer._registrations) == ["img"]
+    assert _decode_pushes(producer) == [meta]
+    assert register.call_count == 1
+    deregister.assert_called_once_with(register.call_args.args[0])
+
+
 def test_consumer_does_not_read_an_evicted_registration(monkeypatch):
     agent = _FakeNixlAgent()
     producer, consumer = _producer(agent), _consumer(agent)
