@@ -1249,7 +1249,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             input_batch.presence_penalties_reqs.clear()
 
         def dummy_run_batches(base_config):
-            for batch_size in self.bucket_sizes:
+            for batch_size in reversed(self.bucket_sizes):
                 input_batch = self.input_batch
                 populate_reqs(input_batch, base_config, batch_size)
 

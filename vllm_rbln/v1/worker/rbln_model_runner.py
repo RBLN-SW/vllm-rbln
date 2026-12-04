@@ -4208,7 +4208,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         fused_plans = (
             [
                 state.identity_plan(fused_shape, self.device, k)
-                for k in state.k_buckets(fused_shape)
+                for k in reversed(state.k_buckets(fused_shape))
             ]
             if state is not None and supports_vocab(vocab_size)
             else []
@@ -4318,9 +4318,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     def run_model_graphs(self) -> None:
         """Every model graph once, at the shapes serving will ask for."""
-        for chunk in self.prefill_chunk_sizes:
+        for chunk in sorted(self.prefill_chunk_sizes, reverse=True):
             self._dummy_run(1, chunk, True)
-        for num_reqs, query_len, override in self.decode_graph_shapes():
+        decode_shapes = sorted(
+            self.decode_graph_shapes(),
+            key=lambda shape: (shape[2] or shape[0] * shape[1], shape[0]),
+            reverse=True,
+        )
+        for num_reqs, query_len, override in decode_shapes:
             self._dummy_run(
                 num_reqs, query_len, False, num_tokens_padded_override=override
             )
@@ -4358,7 +4363,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     )
                     # 4-1. sampler
                     if not self.is_pooling_model:
-                        for size in batch_buckets:
+                        for size in sorted(batch_buckets, reverse=True):
                             self._dummy_sampler_run(size)
 
                     # 4-2. rejection sampler -- a producer verifies no drafts.

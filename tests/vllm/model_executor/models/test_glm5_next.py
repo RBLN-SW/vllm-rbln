@@ -223,7 +223,16 @@ def test_image_encoding_reuses_the_compiled_encoder(monkeypatch):
     assert "_mm_encoder" not in model._modules
 
 
-def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
+def _build_with_token_budgets(
+    monkeypatch,
+    budgets,
+    limits,
+    is_first_rank=True,
+    *,
+    max_tokens=None,
+    prefill_chunk_size=512,
+):
+    max_tokens = max_tokens or {"image": 4, "video": 16}
     import vllm_rbln.model_executor.models.glm5_next as glm
     from vllm_rbln.config import RBLNConfig
 
@@ -251,9 +260,7 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
         glm.MULTIMODAL_REGISTRY,
         "create_processor",
         lambda model_config: SimpleNamespace(
-            info=SimpleNamespace(
-                get_max_frame_tokens={"image": 4, "video": 16}.__getitem__
-            )
+            info=SimpleNamespace(get_max_frame_tokens=max_tokens.__getitem__)
         ),
     )
     config = SimpleNamespace(
@@ -266,7 +273,9 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
                 image_token_id=1,
             ),
         ),
-        additional_config=RBLNConfig(encoder_token_budgets=budgets),
+        additional_config=RBLNConfig(
+            encoder_token_budgets=budgets, prefill_chunk_size=prefill_chunk_size
+        ),
     )
     return cls(vllm_config=config)
 
@@ -307,7 +316,7 @@ def test_encoder_buckets_are_initialized_and_warmed(
     build_encoder.assert_called_once_with(model.visual, torch.bfloat16)
     compile_fn.assert_called_once_with(encoder)
     assert encoder.call_count == len(buckets)
-    for call, bucket in zip(encoder.call_args_list, buckets, strict=True):
+    for call, bucket in zip(encoder.call_args_list, reversed(buckets), strict=True):
         for actual, expected in zip(
             call.args,
             (
@@ -319,6 +328,36 @@ def test_encoder_buckets_are_initialized_and_warmed(
             strict=True,
         ):
             torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("prefill_chunk_size", "image_tokens", "max_tokens", "buckets"),
+    [
+        # 128, 256 and 512 output tokens, then the processor's largest frame.
+        (128, 16384, 16384, [512, 1024, 2048, 65536]),
+        # A longer prefill chunk extends the budgets to its own length.
+        (1024, 16384, 16384, [512, 1024, 2048, 4096, 65536]),
+        ([512, 1536], 16384, 16384, [512, 1024, 2048, 4096, 6144, 65536]),
+        # Only the budgets below the largest frame are kept.
+        (512, 256, 256, [512, 1024]),
+        (512, 64, 64, [256]),
+        # The image bound is a budget of its own below the video bound.
+        (512, 8000, 30000, [512, 1024, 2048, 32000, 120000]),
+        (512, 4, 16384, [16, 512, 1024, 2048, 65536]),
+    ],
+)
+def test_unset_token_budgets_reach_the_prefill_chunk_and_the_largest_frame(
+    monkeypatch, prefill_chunk_size, image_tokens, max_tokens, buckets
+):
+    model = _build_with_token_budgets(
+        monkeypatch,
+        [],
+        {"image": 1, "video": 1},
+        max_tokens={"image": image_tokens, "video": max_tokens},
+        prefill_chunk_size=prefill_chunk_size,
+    )
+
+    assert model.mm_encoder_patch_buckets == buckets
 
 
 @pytest.mark.parametrize("modality,limit", [("image", 4), ("video", 16)])
