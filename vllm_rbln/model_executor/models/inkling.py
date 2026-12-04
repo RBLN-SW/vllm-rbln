@@ -61,9 +61,14 @@ from vllm.v1.kv_cache_interface import (
 from vllm_rbln.v1.attention.backends.inkling import (
     RBLNInklingAttentionBackend,
     RBLNInklingAttentionMetadata,
+    RBLNInklingConvRingBackend,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import (
+    RBLNSideAttentionSpec,
+    RBLNSideSlidingWindowSpec,
+    window_splits_block,
+)
 
 _NVFP4_INPUT_SCALE_DENOMINATOR = torch.finfo(torch.float8_e4m3fn).max * 6.0
 
@@ -125,35 +130,55 @@ class RBLNInklingConvRing(_RBLNInklingCache):
         self,
         prefix: str,
         owner: str,
-        num_inputs: int,
         channels: int,
         kernel_size: int,
+        sliding_window: int | None,
     ) -> None:
         super().__init__(prefix)
         assert channels % CONV_LANES == 0, (
             f"kda_conv takes channels in blocks of {CONV_LANES}, got {channels}"
         )
         self.owner = owner
+        self.channels = channels
         self.width = kernel_size - 1
+        self.sliding_window = sliding_window
         self.block_shape = (
             self.width,
-            num_inputs,
+            RBLNInklingConvRingBackend.num_inputs,
             channels // CONV_LANES,
             CONV_LANES,
         )
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
-        return None
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        # A ring a kernel block: a window that splits a block makes it several.
+        block_size = vllm_config.cache_config.block_size
+        common = dict(
+            block_size=block_size,
+            num_kv_heads=self.width,
+            head_size=self.channels,
+            dtype=torch.bfloat16,
+            state_content_bytes=RBLNInklingConvRingBackend.num_inputs
+            * self.channels
+            * torch.bfloat16.itemsize,
+            tokens_per_state=block_size,
+            owner=self.owner,
+        )
+        if self.sliding_window is None:
+            return RBLNSideAttentionSpec(**common)
+        common["sliding_window"] = self.sliding_window
+        if window_splits_block(RBLNSideSlidingWindowSpec(**common)):
+            common["tokens_per_state"] = self.sliding_window
+        return RBLNSideSlidingWindowSpec(**common)
 
-    def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
-        return RBLNBlockAuxSpec(self.owner, self.block_shape, torch.bfloat16)
+    def get_attn_backend(self) -> type[RBLNInklingConvRingBackend]:
+        return RBLNInklingConvRingBackend
 
     def convolve(
         self, xs: list[torch.Tensor], weights: list[torch.Tensor]
     ) -> list[torch.Tensor]:
         """`x + conv(x)` for each `[B, T, C]` stream; taps `[C, K]`, the last on
         the current token."""
-        metadata = get_forward_context().attn_metadata[self.owner]
+        metadata = get_forward_context().attn_metadata[self.prefix]
         assert isinstance(metadata, RBLNInklingAttentionMetadata), type(metadata)
         out = torch.ops.rbln_custom_ops.kda_conv(
             torch.stack(xs, dim=2),
@@ -233,7 +258,11 @@ class RBLNInklingAttention(nn.Module):
             sliding_window=self.extent if is_local else None,
         )
         self.kv_ring = RBLNInklingConvRing(
-            f"{prefix}.kv_ring", prefix, 2, kv_size, kernel_size
+            f"{prefix}.kv_ring",
+            prefix,
+            kv_size,
+            kernel_size,
+            sliding_window=self.extent if is_local else None,
         )
         self.scale = torch.tensor(
             1.0 / head_dim,

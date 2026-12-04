@@ -13,8 +13,10 @@
 # limitations under the License.
 
 from dataclasses import dataclass, fields
+from typing import ClassVar
 
 import torch
+from rebel.ops.torch_custom_ops.kda import CONV_LANES
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
 import vllm_rbln.utils as rbln_utils
@@ -43,6 +45,35 @@ class RBLNInklingAttentionBackend(RBLNFlashAttentionBackend):
     @staticmethod
     def get_builder_cls() -> type["RBLNInklingAttentionMetadataBuilder"]:
         return RBLNInklingAttentionMetadataBuilder
+
+
+class RBLNInklingConvRingBackend(RBLNInklingAttentionBackend):
+    """A layer's short-conv ring: one ring a kernel block, a (k | v) row a slot.
+    The spec gives the slots as its heads and a row's channels as its head size.
+    """
+
+    num_inputs: ClassVar[int] = 2
+
+    @staticmethod
+    def get_name() -> str:
+        return "RBLN_INKLING_CONV_RING"
+
+    @classmethod
+    def get_kv_cache_shape(
+        cls,
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        return (
+            num_blocks,
+            num_kv_heads,
+            cls.num_inputs,
+            head_size // CONV_LANES,
+            CONV_LANES,
+        )
 
 
 class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
@@ -106,11 +137,10 @@ class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         context_lens = seq_lens - valid_lens
         block_table = m.block_table_tensor[:num_reqs].long()
         block_size = self.kv_cache_spec.block_size
-        kernel_blocks = self.cache_config.block_size // block_size
 
         def block_of(num_tokens: torch.Tensor) -> torch.Tensor:
             column = ((num_tokens - 1).clamp(min=0) // block_size).long()
-            return block_table.gather(1, column[:, None])[:, 0] // kernel_blocks
+            return block_table.gather(1, column[:, None])[:, 0]
 
         batch = 1 if is_prefill else batch_pad
 

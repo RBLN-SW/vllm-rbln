@@ -169,7 +169,7 @@ class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
 class RBLNGlm5NextCacheBackend(AttentionBackend):
     """A GLM-5.3 cache with no attention of its own: a KDA head group's state (one
     ``MambaSpec`` block a request, which the runner shapes from the spec), the MLA
-    latent cache (one 512-wide row per token) and the block-aux caches."""
+    latent cache (one 512-wide row per token) and the buffers beside a state."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[str]] = ["fp8", "fp8_e4m3"]
@@ -207,3 +207,42 @@ class RBLNGlm5NextIndexerBackend(RBLNGlm5NextCacheBackend):
     @staticmethod
     def get_name() -> str:
         return "RBLN_GLM5_NEXT_INDEXER"
+
+
+class RBLNGlm5NextScaleBackend(RBLNGlm5NextIndexerBackend):
+    """The indexer key's fp16 scales, one a pooled row; the kernels take them flat."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "RBLN_GLM5_NEXT_INDEXER_SCALE"
+
+    @classmethod
+    def get_kv_cache_shape(
+        cls,
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        assert num_kv_heads == 1 and head_size == 1
+        return (num_blocks, block_size // cls.compress_ratio)
+
+
+class RBLNGlm5NextTailBackend(RBLNGlm5NextCacheBackend):
+    """The indexer's tail ring: one state a block, a (key | gate) row a ring slot."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "RBLN_GLM5_NEXT_INDEXER_TAIL"
+
+    @classmethod
+    def get_kv_cache_shape(
+        cls,
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        return (num_blocks, num_kv_heads, head_size)

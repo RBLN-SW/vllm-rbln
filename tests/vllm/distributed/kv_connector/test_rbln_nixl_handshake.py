@@ -8095,8 +8095,8 @@ class TestKdaPairsByHeadGroupEndToEnd:
     """GLM-5.3's KDA layer with the real numbers, through the plan a peer of
     another TP degree gets: 64 heads, a 1024-token page holding 16 of them, so
     the TP1 producer registers four state caches a layer and a TP4 rank one,
-    each beside its conv ring and its MTP draft, every cache over four chiplet
-    slices. The KDA group counts and cache names are the backend's own."""
+    each beside its conv ring, every cache over four chiplet slices. The KDA
+    group counts and cache names are the backend's own."""
 
     PREFIX = "model.layers.0.self_attn"
     QUARTER = 128 * 1024
@@ -8104,16 +8104,13 @@ class TestKdaPairsByHeadGroupEndToEnd:
     # (taps, q / k / v of every group, 32 x 64 lanes) bf16, a run per row.
     RING_TP1 = RblnBlockTransferSpec(1024, 4 * 12 * 32 * 64 * 2, 64, 256, 48)
     RING_TP4 = RblnBlockTransferSpec(1024, 4 * 3 * 32 * 64 * 2, 64, 256, 12)
-    # (16 heads, one draft, 4, 128) bf16, K=1.
-    DRAFT = RblnBlockTransferSpec(1024, 16 * 4 * 128 * 2, 64, 4 * 128 * 2)
-    DRAFT_QUARTER = 4 * 4 * 128 * 2
 
     @classmethod
     def _side(cls, tp_size):
         groups = 4 // tp_size
-        names = [f"{cls.PREFIX}.attn.{k}" for k in range(2 * groups + 1)]
+        names = [f"{cls.PREFIX}.attn.{k}" for k in range(groups + 1)]
         ring = cls.RING_TP1 if tp_size == 1 else cls.RING_TP4
-        specs = [cls.STATE] * groups + [ring] + [cls.DRAFT] * groups
+        specs = [cls.STATE] * groups + [ring]
         return names, specs, groups
 
     @classmethod
@@ -8132,11 +8129,7 @@ class TestKdaPairsByHeadGroupEndToEnd:
         w._kv_areas = 4
         w.num_regions = 4 * len(names)
         w.region_names = [name for name in names for _ in range(4)]
-        w._block_state_layers = set(names[:groups])
-        w._block_aux_specs = {names[groups]: SimpleNamespace(owner=names[0])} | {
-            names[groups + 1 + j]: SimpleNamespace(owner=names[j])
-            for j in range(groups)
-        }
+        w._block_state_layers = set(names)
         w._logical_region_block_spec = specs
         w._logical_region_kv_heads = [None] * len(names)
         w._logical_region_latent = [False] * len(names)
@@ -8187,57 +8180,37 @@ class TestKdaPairsByHeadGroupEndToEnd:
     @classmethod
     def _tp1_plan(cls, rank):
         """The TP1 side's plan with TP4 rank `rank`, whichever side moves the
-        bytes: every area of that group's state and draft, its ring runs."""
-        return (
-            [
-                (rank * 4 + area, [Piece(0, area, 0, cls.QUARTER, 4, (0, 1))])
-                for area in range(4)
-            ]
-            + [
-                (
-                    16 + area,
-                    [
-                        Piece(ours * 1024, 4 + area, theirs * 1024, 1024, 1, (0, 1))
-                        for ours, theirs in cls._ring_runs(rank)
-                    ],
-                )
-                for area in range(4)
-            ]
-            + [
-                (
-                    (5 + rank) * 4 + area,
-                    [Piece(0, 8 + area, 0, cls.DRAFT_QUARTER, 4, (0, 1))],
-                )
-                for area in range(4)
-            ]
-        )
+        bytes: every area of that group's state, its ring runs."""
+        return [
+            (rank * 4 + area, [Piece(0, area, 0, cls.QUARTER, 4, (0, 1))])
+            for area in range(4)
+        ] + [
+            (
+                16 + area,
+                [
+                    Piece(ours * 1024, 4 + area, theirs * 1024, 1024, 1, (0, 1))
+                    for ours, theirs in cls._ring_runs(rank)
+                ],
+            )
+            for area in range(4)
+        ]
 
     @classmethod
     def _tp4_plan(cls, rank):
         """TP4 rank `rank`'s plan with the TP1 side, the same pairs seen from it."""
-        return (
-            [
-                (area, [Piece(0, rank * 4 + area, 0, cls.QUARTER, 4, (0, 1))])
-                for area in range(4)
-            ]
-            + [
-                (
-                    4 + area,
-                    [
-                        Piece(theirs * 1024, 16 + area, ours * 1024, 1024, 1, (0, 1))
-                        for ours, theirs in cls._ring_runs(rank)
-                    ],
-                )
-                for area in range(4)
-            ]
-            + [
-                (
-                    8 + area,
-                    [Piece(0, (5 + rank) * 4 + area, 0, cls.DRAFT_QUARTER, 4, (0, 1))],
-                )
-                for area in range(4)
-            ]
-        )
+        return [
+            (area, [Piece(0, rank * 4 + area, 0, cls.QUARTER, 4, (0, 1))])
+            for area in range(4)
+        ] + [
+            (
+                4 + area,
+                [
+                    Piece(theirs * 1024, 16 + area, ours * 1024, 1024, 1, (0, 1))
+                    for ours, theirs in cls._ring_runs(rank)
+                ],
+            )
+            for area in range(4)
+        ]
 
     @classmethod
     def _handshaken(cls, cls_, tp_rank, tp_size, remote_tp):
@@ -8260,7 +8233,6 @@ class TestKdaPairsByHeadGroupEndToEnd:
             "num_regions",
             "region_names",
             "_block_state_layers",
-            "_block_aux_specs",
             "_logical_region_block_spec",
             "_logical_region_kv_heads",
             "_logical_region_latent",

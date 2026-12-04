@@ -24,27 +24,37 @@ import torch
 from transformers import LlamaConfig
 from vllm.config import set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 
 import vllm_rbln.v1.worker.rbln_model_runner as mr
 from tests.vllm.v1.worker.utils import BLOCK_SIZE, make_kv_cache_config, schedule_new
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-    RBLNGDNBlockAuxCache,
+    RBLNGDNSideCache,
     RBLNQwenGatedDeltaNetAttention,
 )
-from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
+from vllm_rbln.v1.attention.backends.flash_attention import (
+    RBLNFlashAttentionBackend,
+    RBLNFlashAttentionMetadata,
+)
 from vllm_rbln.v1.attention.backends.gdn_attn import RBLNGDNAttentionMetadata
 from vllm_rbln.v1.attention.backends.glm5_next import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
 from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
-    KVCacheViewInfo,
     kv_cache_tensor_key,
     materialize_kv_cache_view,
     resolve_kv_cache,
 )
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNSideMLASpec
 
 pytestmark = pytest.mark.use_device
 
@@ -403,177 +413,6 @@ class TestCachePositionsFollowCacheOrder:
         assert runner.kv_caches[2] is ctx[names[-1]].kv_cache
 
 
-class TestBlockAuxKVCaches:
-    def test_initialization_inventories_shared_main_and_aux_allocations(
-        self, make_model_runner, monkeypatch
-    ):
-        runner = make_model_runner(layers=("layer.0", "layer.1"), init_kv_cache=False)
-        context = runner.compilation_config.static_forward_context
-        for i, owner in ((2, "layer.0"), (3, "layer.1")):
-            monkeypatch.setitem(context, f"layer.{i}", self._aux(owner))
-        config = make_kv_cache_config(runner, groups=[("layer.0",), ("layer.1",)])
-        runner.initialize_kv_cache(config)
-        assert runner.kv_cache_allocations == {
-            kv_cache_tensor_key(runner.kv_caches[0]): "layer.0",
-            kv_cache_tensor_key(runner.kv_caches[2]): "layer.2",
-        }
-
-        old_allocations = runner.kv_cache_allocations.copy()
-        replacement = make_kv_cache_config(
-            runner, groups=[("layer.0",), ("layer.1",)], num_blocks=20
-        )
-        runner.initialize_kv_cache_tensors(replacement, runner._kernel_block_sizes)
-        assert list(runner.kv_cache_allocations.values()) == list(
-            old_allocations.values()
-        )
-        assert runner.kv_cache_allocations.keys().isdisjoint(old_allocations)
-        for key, name in runner.kv_cache_allocations.items():
-            assert key == kv_cache_tensor_key(context[name].kv_cache)
-
-    def test_connectors_register_only_the_transferred_aux_specs(
-        self, make_model_runner, monkeypatch
-    ):
-        # The GLM-5.3 kinds: a conv ring, a tail ring that is not prefix-cacheable
-        # but must still move, and a KDA draft only this engine's verify reads.
-        aux_specs: list = []
-        connector = SimpleNamespace(register_block_aux_kv_caches=aux_specs.append)
-        monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: True)
-        monkeypatch.setattr(mr, "get_kv_transfer_group", lambda: connector)
-        runner = self._runner_with_aux(
-            make_model_runner,
-            monkeypatch,
-            [
-                self._aux("layer.0"),
-                self._aux("layer.0", prefix_cacheable=False),
-                self._aux("layer.0", prefix_cacheable=False, verify_only=True),
-            ],
-        )
-        assert set(runner.aux_kv_cache_specs) == {"layer.1", "layer.2", "layer.3"}
-        assert [set(specs) for specs in aux_specs] == [{"layer.1", "layer.2"}]
-
-    @pytest.mark.parametrize("strict_producer", [False, True])
-    def test_a_strict_producer_does_not_allocate_a_verify_only_aux(
-        self, make_model_runner, monkeypatch, strict_producer
-    ):
-        draft = self._aux("layer.0", verify_only=True)
-        runner = self._runner_with_aux(
-            make_model_runner,
-            monkeypatch,
-            [self._aux("layer.0"), draft],
-            strict_producer=strict_producer,
-        )
-        if strict_producer:
-            assert set(runner.aux_kv_cache_specs) == {"layer.1"}
-            assert "layer.2" not in runner.kv_cache_names
-            assert "layer.2" not in runner.kv_cache_positions
-        else:
-            assert set(runner.aux_kv_cache_specs) == {"layer.1", "layer.2"}
-            assert runner.kv_cache_positions["layer.2"] == 2
-
-    def _runner_with_aux(
-        self, make_model_runner, monkeypatch, auxes, strict_producer=False
-    ):
-        """A runner whose `layer.{1..}` are `auxes`, KV cache initialized."""
-        runner = make_model_runner(init_kv_cache=False)
-        runner.is_strict_kv_producer = strict_producer
-        context = runner.compilation_config.static_forward_context
-        for i, module in enumerate(auxes, start=1):
-            monkeypatch.setitem(context, f"layer.{i}", module)
-        runner.initialize_kv_cache(make_kv_cache_config(runner, groups=[("layer.0",)]))
-        return runner
-
-    @staticmethod
-    def _aux(
-        owner,
-        shape=(4, 64),
-        dtype=torch.bfloat16,
-        prefix_cacheable=True,
-        verify_only=False,
-    ):
-        spec = RBLNBlockAuxSpec(
-            owner,
-            shape,
-            dtype,
-            prefix_cacheable=prefix_cacheable,
-            verify_only=verify_only,
-        )
-        return SimpleNamespace(get_aux_cache_spec=lambda _config: spec)
-
-    def _allocate(self, runner, config, monkeypatch, auxes, views=None):
-        # GLM-5.3, the one model with aux caches, runs a static KV cache.
-        monkeypatch.setattr(mr, "dynamic_kv_enabled", lambda _config: False)
-        context = runner.compilation_config.static_forward_context
-        for name, module in auxes.items():
-            monkeypatch.setitem(context, name, module)
-        caches: dict = {}
-        bases: dict = {}
-        infos = {
-            layer: KVCacheViewInfo(
-                view_shape=(views or {}).get(layer, (config.num_blocks,))
-            )
-            for tensor in config.kv_cache_tensors
-            for layer in tensor.layers
-        }
-        axes: dict = {}
-        runner._allocate_aux_kv_caches(config, caches, bases, infos, axes)
-        return caches, infos, axes
-
-    def test_owners_on_one_extent_share_by_ordinal(
-        self, make_model_runner, monkeypatch
-    ):
-        # Two groups overlay one extent: their layers never hold one block at
-        # once, so an owner's k-th aux cache of a kind shares the other's k-th.
-        runner = make_model_runner(layers=("layer.0", "layer.1"), init_kv_cache=False)
-        config = make_kv_cache_config(runner, groups=[("layer.0",), ("layer.1",)])
-        caches, infos, axes = self._allocate(
-            runner,
-            config,
-            monkeypatch,
-            {
-                "aux.0.a": self._aux("layer.0"),
-                "aux.0.b": self._aux("layer.0"),
-                "aux.1.a": self._aux("layer.1"),
-                "aux.1.f": self._aux("layer.1", dtype=torch.float16),
-            },
-        )
-        assert tuple(caches["aux.0.a"].shape) == (config.num_blocks, 4, 64)
-        assert caches["aux.0.a"] is not caches["aux.0.b"]
-        assert caches["aux.1.a"] is caches["aux.0.a"]
-        assert caches["aux.1.f"].dtype == torch.float16
-        assert infos["aux.1.f"].view_shape == (config.num_blocks, 4, 64)
-        assert set(axes.values()) == {0}
-
-    def test_owners_viewing_one_extent_differently_do_not_share(
-        self, make_model_runner, monkeypatch
-    ):
-        # A sliding window views the extent in kernel blocks, a full layer in
-        # cache blocks.
-        runner = make_model_runner(layers=("layer.0", "layer.1"), init_kv_cache=False)
-        config = make_kv_cache_config(runner, groups=[("layer.0",), ("layer.1",)])
-        n = config.num_blocks
-        caches, _, _ = self._allocate(
-            runner,
-            config,
-            monkeypatch,
-            {"aux.0": self._aux("layer.0"), "aux.1": self._aux("layer.1")},
-            views={"layer.0": (2 * n, 8), "layer.1": (n, 16)},
-        )
-        assert caches["aux.0"] is not caches["aux.1"]
-
-    def test_owners_on_distinct_extents_do_not_share(
-        self, make_model_runner, monkeypatch
-    ):
-        runner = make_model_runner(layers=("layer.0", "layer.1"), init_kv_cache=False)
-        config = make_kv_cache_config(runner, groups=[("layer.0", "layer.1")])
-        caches, _, _ = self._allocate(
-            runner,
-            config,
-            monkeypatch,
-            {"aux.0": self._aux("layer.0"), "aux.1": self._aux("layer.1")},
-        )
-        assert caches["aux.0"] is not caches["aux.1"]
-
-
 class TestHostBufferCopyOp:
     def test_the_registered_op_reads_the_axes_at_call_time(
         self, make_model_runner, monkeypatch
@@ -725,6 +564,66 @@ class TestRegisterKvCachesWithConnector:
         )
         assert [id(t) for t in second.values()] == [id(t) for t in runner.kv_caches]
 
+    @staticmethod
+    def _register(caches: dict, groups: list) -> None:
+        runner = SimpleNamespace(
+            cross_layers_kv_cache=None,
+            kv_cache_names=list(caches),
+            kv_caches=list(caches.values()),
+            kv_cache_config=KVCacheConfig(
+                num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+            ),
+            _copy_host_device_kv_blocks=lambda *args: None,
+        )
+        mr.RBLNModelRunner.register_kv_caches_with_connector(runner)
+
+    def test_recurrent_states_register_as_byte_rows_of_live_storage(self, monkeypatch):
+        registered = self._registrations(monkeypatch)
+        state = MambaSpec(
+            block_size=16,
+            shapes=((2, 3, 4),),
+            dtypes=(torch.float16,),
+            mamba_cache_mode="align",
+        )
+        source = torch.zeros(4, 2, 3, 4, dtype=torch.float16)
+        self._register({"state": source}, [KVCacheGroupSpec(["state"], state)])
+        view = registered[0]["state"]
+        assert view.shape == (4, 1, source[0].numel() * source.element_size())
+        assert view.dtype == torch.int8
+        assert view.data_ptr() == source.data_ptr()
+        source[1].fill_(1)
+        assert torch.equal(view[1].flatten(), source[1].view(torch.int8).flatten())
+
+    def test_mla_side_buffers_register_as_their_specs_states(self, monkeypatch):
+        def mla(cls, num_kv_heads, head_size, tokens_per_state):
+            return cls(
+                block_size=16,
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+                dtype=torch.bfloat16,
+                tokens_per_state=tokens_per_state,
+            )
+
+        registered = self._registrations(monkeypatch)
+        # The latent, a key scale a 4-token pool, and a ring of 4 rows a block.
+        specs = {
+            "latent": mla(MLAAttentionSpec, 1, 8, 1),
+            "scale": mla(RBLNSideMLASpec, 1, 1, 4),
+            "tail": mla(RBLNSideMLASpec, 4, 8, 16),
+        }
+        caches = {
+            "latent": torch.zeros(4, 16, 1, 8, dtype=torch.bfloat16),
+            "scale": torch.zeros(4, 4, dtype=torch.bfloat16),
+            "tail": torch.zeros(4, 4, 8, dtype=torch.bfloat16),
+        }
+        group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(16, specs))
+        self._register(caches, [group])
+        views = registered[0]
+        assert views["latent"].shape == (4, 16, 1, 8)
+        assert views["scale"].shape == (4, 4, 1)
+        assert views["tail"].shape == (4, 1, 32)
+        assert views["tail"].data_ptr() == caches["tail"].data_ptr()
+
 
 class TestBuildAttentionMetadata:
     def test_one_build_per_group_shared_across_its_layers(
@@ -758,8 +657,8 @@ class TestBuildAttentionMetadata:
 
 class TestGatedDeltaNetOnTheAttentionPool:
     """A GatedDeltaNet state on the pool of a full-attention cache, with its
-    conv ring beside it: the caches in decoder order, and a step built from
-    each group's own block table over the one base both views share."""
+    conv ring in a group of its own: the caches in decoder order, and a step
+    built from each group's own block table."""
 
     GDN = "model.layers.0.linear_attn"
     RING = "model.layers.0.linear_attn.conv_ring"
@@ -772,12 +671,25 @@ class TestGatedDeltaNetOnTheAttentionPool:
             make_model_runner, tmp_path, 256, self.ATTN, self.GDN
         )
         with set_current_vllm_config(runner.vllm_config):
-            RBLNGDNBlockAuxCache(
-                self.RING,
-                owner=self.GDN,
-                block_shape=(3, 1, 2, 64),
-                dtype=torch.bfloat16,
+            RBLNGDNSideCache(self.RING, (3, 1, 2, 64), torch.bfloat16)
+        state = cache_config.kv_cache_groups[1].kv_cache_spec
+        ring = MambaSpec(
+            block_size=state.block_size,
+            shapes=((3, 1, 2, 64),),
+            dtypes=(torch.bfloat16,),
+            mamba_type=state.mamba_type,
+        )
+        main = cache_config.kv_cache_tensors[0]
+        cache_config.kv_cache_groups.append(KVCacheGroupSpec([self.RING], ring))
+        cache_config.kv_cache_tensors.append(
+            KVCacheTensor(
+                size=main.size,
+                layers=[self.RING],
+                layer_stride=ring.page_size_bytes * cache_config.num_blocks,
+                block_stride=ring.page_size_bytes,
+                offset=main.layer_stride,
             )
+        )
         runner.initialize_kv_cache(cache_config)
         return runner
 
@@ -793,9 +705,9 @@ class TestGatedDeltaNetOnTheAttentionPool:
         monkeypatch.setattr(
             mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
         )
-        # A request's (attention blocks, state blocks).
+        # A request's (attention blocks, state blocks, ring blocks).
         runner._update_states(
-            schedule_new("a", "b", block_ids=[([1], [2]), ([3], [1])])
+            schedule_new("a", "b", block_ids=[([1], [2], [3]), ([3], [1], [2])])
         )
         runner.query_start_loc[:3] = torch.tensor([0, 1, 2], dtype=torch.int32)
         runner.seq_lens[:2] = torch.tensor([4, 4], dtype=torch.int32)
@@ -808,6 +720,9 @@ class TestGatedDeltaNetOnTheAttentionPool:
         assert attention.block_tables[:2, 0].tolist() == [1, 3]
         assert isinstance(state, RBLNGDNAttentionMetadata)
         assert state.load_blocks.tolist() == [2, 1, 0, 0]
+        ring = attn_metadata[self.RING]
+        assert isinstance(ring, RBLNGDNAttentionMetadata)
+        assert ring.conv_load_blocks.tolist() == [3, 2, 0, 0]
         # The two views are recipes over one base, which reaches the graph once.
         infos = runner.kv_cache_view_infos
         assert state.kv_cache_view_infos is attention.kv_cache_view_infos is infos
@@ -815,6 +730,107 @@ class TestGatedDeltaNetOnTheAttentionPool:
         assert state_info.base_index == attention_info.base_index
         assert state_info.view_shape == attention_info.view_shape
         assert ring_info.base_index != state_info.base_index
+
+
+class TestInklingConvRings:
+    """Inkling's conv rings on their attention layers' block tables: each ring joins
+    its owner's group and holds a ring a kernel block."""
+
+    LOCAL = "model.layers.0.attn"
+    FULL = "model.layers.1.attn"
+
+    @pytest.fixture
+    def runner(self, make_model_runner, monkeypatch):
+        import vllm.distributed.parallel_state as parallel_state
+        from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+        from vllm.v1.core import kv_cache_utils
+
+        from vllm_rbln.model_executor.models.inkling import RBLNInklingAttention
+
+        # A 64-token window splits a 128-token block into two kernel blocks.
+        runner = make_model_runner(layers=(), block_size=128, init_kv_cache=False)
+        text = SimpleNamespace(
+            hidden_size=128,
+            rms_norm_eps=1e-6,
+            sconv_kernel_size=4,
+            d_rel=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=64,
+            sliding_window_size=64,
+            rel_extent=128,
+            log_scaling_n_floor=128,
+            log_scaling_alpha=0.1,
+        )
+        monkeypatch.setattr(
+            parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+        )
+        for prefix, is_local in ((self.LOCAL, True), (self.FULL, False)):
+            RBLNInklingAttention(text, is_local, None, prefix)
+        # The engine core resolves the layout, which this test stands in for.
+        resolve_kv_cache_layout(
+            runner.vllm_config,
+            [
+                [
+                    layout.name
+                    for layout in RBLNFlashAttentionBackend.supported_kv_cache_layouts()
+                ]
+            ],
+        )
+        groups = kv_cache_utils.get_kv_cache_groups(
+            runner.vllm_config, runner.get_kv_cache_spec()
+        )
+        per_block = kv_cache_utils._get_kv_cache_bytes_per_block(groups)
+        runner.initialize_kv_cache(
+            kv_cache_utils.get_kv_cache_config_from_groups(
+                runner.vllm_config, groups, 4 * per_block
+            )
+        )
+        return runner
+
+    def _group_of(self, runner, name):
+        groups = runner.kv_cache_config.kv_cache_groups
+        return next(i for i, g in enumerate(groups) if name in g.layer_names)
+
+    def test_each_ring_joins_its_owners_group(self, runner):
+        for owner in (self.LOCAL, self.FULL):
+            assert self._group_of(runner, f"{owner}.kv_ring") == self._group_of(
+                runner, owner
+            )
+
+    def test_a_ring_a_kernel_block(self, runner):
+        context = runner.compilation_config.static_forward_context
+        num_blocks = runner.kv_cache_config.num_blocks
+        for owner, kernel_blocks in ((self.LOCAL, 2), (self.FULL, 1)):
+            ring = context[f"{owner}.kv_ring"]
+            assert tuple(ring.kv_cache.shape) == (
+                kernel_blocks * num_blocks,
+                *ring.block_shape,
+            )
+
+    def test_a_ring_stores_to_its_owners_blocks(self, runner, monkeypatch):
+        monkeypatch.setattr(
+            mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+        )
+        # Block 1 of the local group is kernel blocks 2 and 3, of the full one 1.
+        block_ids: list[list[int]] = [[], []]
+        block_ids[self._group_of(runner, self.LOCAL)] = [1]
+        block_ids[self._group_of(runner, self.FULL)] = [3]
+        runner._update_states(schedule_new("a", block_ids=[tuple(block_ids)]))
+        runner.query_start_loc[:2] = torch.tensor([0, 1], dtype=torch.int32)
+        runner.seq_lens[:1] = torch.tensor([70], dtype=torch.int32)
+
+        attn_metadata, _ = runner._build_attention_metadata(
+            num_tokens=1, num_reqs=1, max_query_len=1, num_reqs_padded=4
+        )
+
+        for owner, block in ((self.LOCAL, 3), (self.FULL, 3)):
+            ring = attn_metadata[f"{owner}.kv_ring"]
+            assert ring.conv_store_blocks.tolist()[0] == block
+            assert ring.conv_load_blocks.tolist()[0] == block
 
 
 class TestCacheNameResolution:
