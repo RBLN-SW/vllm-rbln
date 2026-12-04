@@ -242,25 +242,35 @@ class RBLNFlashAttnMLAImpl(MLAAttentionImpl[RBLNFlashAttentionMetadata]):
             [decode_ql_nope, decode_q_pe], dim=-1
         )  # [B, H, S, lora_rank+rope]
 
-        # One op for dense and sparse MLA: topk_indices picks the DSA kernel; without
-        # it every causal key is attended.
-        seq_idx = attn_metadata.seq_lens
         if topk_indices is not None:
-            # seq_lens is int32 only on the custom-kernel path (see
-            # RBLNFlashAttentionMetadata); the DSA kernel always took it as int32.
-            seq_idx = seq_idx.to(torch.int32)
-        attn_output = torch.ops.rbln_custom_ops.mla(
-            q,
-            kv_c_normed,
-            k_pe,
-            kv_cache,
-            seq_idx,
-            self.scale,
-            attn_metadata.block_tables,
-            topk_index=topk_indices,
-            is_prompt_sorted=attn_metadata.is_prompt_sorted,
-            null_block_id=NULL_BLOCK_ID,
-        )
+            # Sparse MLA (DSA): attend the indexer's picks. The DSA kernel always took
+            # seq_lens as int32, which it is only on the custom-kernel path (see
+            # RBLNFlashAttentionMetadata).
+            attn_output = torch.ops.rbln_custom_ops.sparse_mla(
+                q,
+                kv_c_normed,
+                k_pe,
+                kv_cache,
+                attn_metadata.seq_lens.to(torch.int32),
+                self.scale,
+                attn_metadata.block_tables,
+                topk_indices,
+                is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                null_block_id=NULL_BLOCK_ID,
+            )
+        else:
+            # Dense MLA: every causal key, prefill and decode.
+            attn_output = torch.ops.rbln_custom_ops.mla(
+                q,
+                kv_c_normed,
+                k_pe,
+                kv_cache,
+                attn_metadata.seq_lens,
+                self.scale,
+                attn_metadata.block_tables,
+                is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                null_block_id=NULL_BLOCK_ID,
+            )
 
         # attn_output: [B, H, S, kv_lora_rank] → V-up projection → [B, S, H*v_head_dim]
         return self._v_up_proj(attn_output, layer.W_UV)

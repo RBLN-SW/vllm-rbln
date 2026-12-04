@@ -284,20 +284,26 @@ class TestIndexerCacheBackends:
 
 
 class TestMlaForward:
-    # forward() calls the one mla op for dense and sparse layers alike; the
-    # indexer's topk_indices, when given, become its topk_index.
+    # forward() calls mla for a dense layer and sparse_mla when the indexer's
+    # topk_indices are given; they become sparse_mla's topk_index.
     @pytest.mark.parametrize("sparse", [False, True])
-    def test_calls_mla(self, monkeypatch, sparse):
+    def test_calls_mla_or_sparse_mla(self, monkeypatch, sparse):
         from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
         b, t, h, nope, rope, rank, v = 2, 1, 4, 128, 64, 512, 128
         calls = []
 
-        def mla(*args, **kwargs):
-            calls.append((args, kwargs))
-            return torch.zeros(b, h, t, rank)
+        def recorder(name):
+            def op(*args, **kwargs):
+                calls.append((name, args, kwargs))
+                return torch.zeros(b, h, t, rank)
 
-        monkeypatch.setattr(torch.ops.rbln_custom_ops, "mla", mla, raising=False)
+            return op
+
+        for name in ("mla", "sparse_mla"):
+            monkeypatch.setattr(
+                torch.ops.rbln_custom_ops, name, recorder(name), raising=False
+            )
         impl = object.__new__(RBLNFlashAttnMLAImpl)
         impl.qk_nope_head_dim, impl.qk_rope_head_dim, impl.v_head_dim = nope, rope, v
         impl.scale = 0.125
@@ -323,15 +329,17 @@ class TestMlaForward:
             topk_indices=topk,
         )
 
-        ((args, kwargs),) = calls
+        ((name, args, kwargs),) = calls
+        assert name == ("sparse_mla" if sparse else "mla")
         assert args[1] is kv_c and args[2] is k_pe and args[3] is kv_cache
         assert args[6] is metadata.block_tables
-        # The DSA call always cast seq_lens to int32; the dense call passes it as is.
-        assert (args[4] is metadata.seq_lens) is not sparse
-        if sparse:
-            assert args[4].dtype == torch.int32
         assert args[5] == 0.125 and isinstance(args[5], float)
-        assert kwargs["topk_index"] is topk
-        assert kwargs["is_prompt_sorted"] is True
-        assert kwargs["null_block_id"] == NULL_BLOCK_ID
+        if sparse:
+            # The DSA call always cast seq_lens to int32.
+            assert args[4].dtype == torch.int32
+            assert args[7] is topk
+        else:
+            assert args[4] is metadata.seq_lens
+            assert len(args) == 7
+        assert kwargs == {"is_prompt_sorted": True, "null_block_id": NULL_BLOCK_ID}
         assert out.shape == (b, t, h * v)
