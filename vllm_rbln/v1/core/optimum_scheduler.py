@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -170,6 +170,9 @@ class RBLNOptimumScheduler(Scheduler):
             )
 
         self._pending_free_mm_hashes: list[str] = []
+        # mm_hash -> unfinished requests using it. The worker's copy is freed
+        # with the last one: an EC consumer cannot re-encode it for the rest.
+        self._mm_hash_refs: Counter[str] = Counter()
 
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
@@ -658,7 +661,12 @@ class RBLNOptimumScheduler(Scheduler):
             # It contains the request IDs that are finished in between
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self._pending_free_mm_hashes,
+            # A request added since the free was queued may use the image again.
+            free_encoder_mm_hashes=[
+                h
+                for h in dict.fromkeys(self._pending_free_mm_hashes)
+                if h not in self._mm_hash_refs
+            ],
             new_block_ids_to_zero=None,  # It is used for Mamba models
             block_table_dict=block_table_dict,
             cached_block_table=cached_block_table,
@@ -691,6 +699,12 @@ class RBLNOptimumScheduler(Scheduler):
         self._pending_free_mm_hashes = []
         return scheduler_output
 
+    def add_request(self, request: Request) -> None:
+        is_new = request.request_id not in self.requests
+        super().add_request(request)
+        if is_new and request.mm_features:
+            self._mm_hash_refs.update({f.identifier for f in request.mm_features})
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -700,9 +714,11 @@ class RBLNOptimumScheduler(Scheduler):
         if request.mm_features:
             if self.ec_connector is not None:
                 self.ec_connector.request_finished(request)
-            self._pending_free_mm_hashes.extend(
-                f.identifier for f in request.mm_features
-            )
+            for mm_hash in {f.identifier for f in request.mm_features}:
+                self._mm_hash_refs[mm_hash] -= 1
+                if self._mm_hash_refs[mm_hash] == 0:
+                    del self._mm_hash_refs[mm_hash]
+                    self._pending_free_mm_hashes.append(mm_hash)
         # A request aborted while WAITING was never admitted and holds no id.
         self._cache_slot_ids.pop(request.request_id, None)
         return super()._free_request(request, delay_free_blocks=delay_free_blocks)
