@@ -17,6 +17,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -26,6 +29,9 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import vllm_rbln.v1.worker.worker as wm
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_multi_connector import (
+    RBLNMultiConnector,
+)
 from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 from vllm_rbln.v1.worker.kv_transfer_layout import PagedWindowTransferLayout
 from vllm_rbln.v1.worker.worker import RBLNWorker
@@ -297,9 +303,8 @@ def test_final_block_count_precedes_immediate_connector_registration(monkeypatch
     received: list = []
     worker = SimpleNamespace(
         vllm_config=config,
-        connector_kv_cache_config=layout.kv_cache_config,
+        paged_window_config=layout.kv_cache_config,
         model_runner=SimpleNamespace(
-            paged_window_layout=layout,
             register_kv_caches_with_connector=lambda: received.append(
                 layout.register_caches(final)
             ),
@@ -316,3 +321,83 @@ def test_final_block_count_precedes_immediate_connector_registration(monkeypatch
     assert layout.kv_cache_config.num_blocks == 8
     assert received[0]["window"].shape == (8, 2, 1, 1, 16, 4)
     assert received[0]["window"].data_ptr() == final["window"].data_ptr()
+
+
+class _Child:
+    """A connector that records the configuration and caches it is given."""
+
+    def __init__(self, config, role, kv_cache_config):
+        self.name = config.kv_transfer_config.kv_connector
+        self.kv_cache_config = kv_cache_config
+        self.registered = None
+
+    def register_kv_caches(self, kv_caches):
+        self.registered = kv_caches
+
+
+def _rbln_multi(monkeypatch, role, children=None):
+    config, native, caches = _paged_window_inputs()
+    children = children or [
+        {"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"},
+        {"kv_connector": "RblnNixlConnector", "kv_role": "kv_both"},
+    ]
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="RBLNMultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": children},
+    )
+    config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=True)
+    config.kv_events_config = None
+    monkeypatch.setattr(KVConnectorFactory, "get_connector_class", lambda _: _Child)
+    return RBLNMultiConnector(config, role, native), native, caches
+
+
+def test_rbln_multi_connector_hands_each_child_the_view_it_addresses(monkeypatch):
+    connector, native, caches = _rbln_multi(monkeypatch, KVConnectorRole.WORKER)
+    mp, nixl = connector._connectors
+    assert (mp.name, nixl.name) == ("LMCacheMPConnector", "RblnNixlConnector")
+    assert mp.kv_cache_config is connector.paged_window_config
+    assert mp.kv_cache_config.kv_cache_groups[1].kv_cache_spec.sliding_window == 16
+    assert nixl.kv_cache_config is native
+    connector.register_kv_caches(caches)
+    assert mp.registered["window"].shape == (4, 2, 1, 1, 16, 4)
+    assert nixl.registered is caches
+
+
+def test_rbln_multi_connector_scheduler_children_take_the_native_config(
+    monkeypatch,
+):
+    connector, native, _ = _rbln_multi(monkeypatch, KVConnectorRole.SCHEDULER)
+    assert connector.paged_window_config is None
+    assert all(child.kv_cache_config is native for child in connector._connectors)
+
+
+def test_rbln_multi_connector_rejects_a_child_that_mixes_both_kinds(monkeypatch):
+    nested = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {"kv_connector": "LMCacheMPConnector"},
+                {"kv_connector": "RblnNixlConnector"},
+            ]
+        },
+    }
+    with pytest.raises(ValueError, match="list them as children of their own"):
+        _rbln_multi(monkeypatch, KVConnectorRole.WORKER, [nested])
+
+
+def test_worker_leaves_the_views_to_rbln_multi_connector(monkeypatch):
+    connector, native, _ = _rbln_multi(monkeypatch, KVConnectorRole.WORKER)
+    received: list = []
+    worker = _worker(connector._vllm_config)
+    monkeypatch.setattr(
+        wm, "ensure_kv_transfer_initialized", lambda _, cfg: received.append(cfg)
+    )
+    monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: connector)
+    RBLNWorker.initialize_from_config(worker, native)
+    assert received[0] is native
+    assert worker.model_runner.paged_window_layout is None
+    assert connector.paged_window_config is not None
+    assert worker.paged_window_config is connector.paged_window_config

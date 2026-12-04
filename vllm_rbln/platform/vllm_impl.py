@@ -551,11 +551,20 @@ def _validate(vllm_config: "VllmConfig") -> None:
     # max_num_batched_tokens as the prefill chunk. Lifting the refusal means
     # pointing its sites at prefill_chunk_size; #1372 lists them.
     if min(chunks) < max_num_batched_tokens:
+        from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
+            iter_kv_connector_names,
+        )
+
         kv_transfer = vllm_config.kv_transfer_config
-        connectors = [] if kv_transfer is None else [kv_transfer.kv_connector]
-        if connectors == ["MultiConnector"]:
-            children = kv_transfer.kv_connector_extra_config.get("connectors", [])
-            connectors = [child.get("kv_connector") for child in children]
+        connectors = (
+            []
+            if kv_transfer is None
+            else list(
+                iter_kv_connector_names(
+                    kv_transfer.kv_connector, kv_transfer.kv_connector_extra_config
+                )
+            )
+        )
         unsupported = [
             name
             for name, on in (
