@@ -93,16 +93,30 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
-def _has_mp_child(extra_config: dict) -> bool:
-    """Whether a MultiConnector config holds an LMCacheMPConnector at any depth."""
-    for child in extra_config.get("connectors", []):
-        if child["kv_connector"] == "LMCacheMPConnector":
-            return True
-        if child["kv_connector"] == "MultiConnector" and _has_mp_child(
-            child.get("kv_connector_extra_config", {})
-        ):
-            return True
-    return False
+# Connectors that read a sub-block window's kernel pages themselves. Every other
+# one maps one page to one block id, so it gets those pages as whole blocks.
+_KERNEL_PAGE_CONNECTORS = frozenset(
+    {
+        "RblnNixlConnector",
+        "RblnNixlPullConnector",
+        "RblnNixlPushConnector",
+        "RBLNLMCacheConnectorV1",
+    }
+)
+
+
+def _leaf_connectors(name: str, extra_config: dict) -> list[str]:
+    """The connectors a transfer config runs, MultiConnector children at any
+    depth in its place."""
+    if name != "MultiConnector":
+        return [name]
+    return [
+        leaf
+        for child in extra_config.get("connectors", [])
+        for leaf in _leaf_connectors(
+            child["kv_connector"], child.get("kv_connector_extra_config", {})
+        )
+    ]
 
 
 class RBLNWorker(WorkerBase):
@@ -299,16 +313,19 @@ class RBLNWorker(WorkerBase):
         transfer = self.vllm_config.kv_transfer_config
         self.model_runner.paged_window_layout = None
         if transfer is not None:
-            shared_mp = transfer.kv_connector == "MultiConnector" and _has_mp_child(
-                transfer.kv_connector_extra_config
+            leaves = _leaf_connectors(
+                transfer.kv_connector, transfer.kv_connector_extra_config
             )
-            if shared_mp or transfer.kv_connector == "LMCacheMPConnector":
+            native = [name for name in leaves if name in _KERNEL_PAGE_CONNECTORS]
+            if len(native) < len(leaves):
                 layout = PagedWindowTransferLayout(self.vllm_config, kv_cache_config)
-                if layout.projects and shared_mp:
+                if layout.projects and native:
                     raise ValueError(
-                        "LMCacheMPConnector moves a sliding window narrower than "
-                        "a block through a KV cache configuration of its own and "
-                        "cannot share a MultiConnector with native caches"
+                        "A sliding window narrower than a block reaches "
+                        f"{', '.join(n for n in leaves if n not in native)} as "
+                        "whole blocks through a KV cache configuration of its "
+                        f"own, which cannot be shared with {', '.join(native)} "
+                        "in one MultiConnector"
                     )
                 if layout.projects:
                     self.model_runner.paged_window_layout = layout
