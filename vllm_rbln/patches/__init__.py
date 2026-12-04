@@ -43,6 +43,7 @@ from . import (
     kv_cache_ready,
     kv_connector_factory,
     kv_connector_utils,
+    mamba_manager,
     metrics,
     minimax_m2,
     minimax_m3,
