@@ -1259,11 +1259,7 @@ class TestEnsureRblnHostThreadsBeforeCompile:
             "vllm_rbln.v1.worker.utils.get_cgroup_cpu_quota", lambda: None
         )
         # Neutralise the numba<->torch thread juggling (global-state side effect).
-        monkeypatch.setattr(
-            wm,
-            "numba",
-            SimpleNamespace(set_num_threads=lambda n: None, get_num_threads=lambda: 1),
-        )
+        monkeypatch.setattr(wm, "sync_numba_threads", lambda: None)
         return captured
 
     @pytest.mark.parametrize("planned, expected", [(8, 4), (10, 5), (2, 2), (1, 2)])
