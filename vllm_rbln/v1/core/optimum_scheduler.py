@@ -22,6 +22,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
+    ECConnectorWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.kv_events import EventPublisherFactory
@@ -40,19 +41,32 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics
 from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
+    resolve_nixl_read_grants,
+)
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class OptimumECReadFailures(ECConnectorWorkerMetadata):
+    request_ids: set[str]
+
+    def aggregate(self, other: ECConnectorWorkerMetadata) -> "OptimumECReadFailures":
+        assert isinstance(other, OptimumECReadFailures)
+        return OptimumECReadFailures(self.request_ids | other.request_ids)
 
 
 @dataclass
@@ -164,7 +178,9 @@ class RBLNOptimumScheduler(Scheduler):
             self.parallel_config.data_parallel_rank,
         )
         self.ec_connector = None
-        if self.vllm_config.ec_transfer_config is not None:
+        ec_config = self.vllm_config.ec_transfer_config
+        self._ec_read_grants = resolve_nixl_read_grants(ec_config)
+        if ec_config is not None:
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
@@ -681,11 +697,12 @@ class RBLNOptimumScheduler(Scheduler):
         # Also pre-fetch mm_hashes from the waiting queue so the consumer
         # can pull encoder caches in the background before they are needed.
         if self.ec_connector is not None:
-            for request in self.waiting:
-                if request.has_encoder_inputs:
-                    for i, feature in enumerate(request.mm_features):
-                        if self.ec_connector.has_cache_item(feature.identifier):
-                            self.ec_connector.update_state_after_alloc(request, i)
+            if not self._ec_read_grants:
+                for request in self.waiting:
+                    if request.has_encoder_inputs:
+                        for i, feature in enumerate(request.mm_features):
+                            if self.ec_connector.has_cache_item(feature.identifier):
+                                self.ec_connector.update_state_after_alloc(request, i)
 
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
@@ -698,6 +715,18 @@ class RBLNOptimumScheduler(Scheduler):
 
         self._pending_free_mm_hashes = []
         return scheduler_output
+
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        ec_output = model_runner_output.ec_connector_output
+        if ec_output is not None and isinstance(
+            ec_output.ec_connector_worker_meta, OptimumECReadFailures
+        ):
+            self.encoder_cache_mismatch_reqs.update(
+                ec_output.ec_connector_worker_meta.request_ids
+            )
+        return super().update_from_output(scheduler_output, model_runner_output)
 
     def add_request(self, request: Request) -> None:
         is_new = request.request_id not in self.requests
