@@ -31,6 +31,20 @@ from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
 logger = init_logger(__name__)
 
+# The connectors that run their children: upstream's, and the RBLN one that
+# hands each child the KV cache view it addresses.
+MULTI_CONNECTORS = ("MultiConnector", "RBLNMultiConnector")
+# Connectors that read a sub-block window's kernel pages themselves. Every other
+# one maps one page to one block id, so it gets those pages as whole blocks.
+KERNEL_PAGE_CONNECTORS = frozenset(
+    {
+        "RblnNixlConnector",
+        "RblnNixlPullConnector",
+        "RblnNixlPushConnector",
+        "RBLNLMCacheConnectorV1",
+    }
+)
+
 
 @runtime_checkable
 class SupportsKVCacheRegistrationFinalize(Protocol):
@@ -88,8 +102,8 @@ def iter_kv_connectors(
 
 def iter_kv_connector_names(name: str, extra_config: dict) -> Iterator[str]:
     """Yield the leaf connector names of a transfer config, expanding
-    ``MultiConnector`` children recursively, before any connector is built."""
-    if name == "MultiConnector":
+    ``MULTI_CONNECTORS`` children recursively, before any connector is built."""
+    if name in MULTI_CONNECTORS:
         for child in extra_config.get("connectors", []):
             yield from iter_kv_connector_names(
                 child["kv_connector"], child.get("kv_connector_extra_config", {})

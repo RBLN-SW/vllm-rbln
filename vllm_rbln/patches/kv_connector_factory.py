@@ -44,6 +44,11 @@ def register_rbln_kv_connectors() -> None:
         "RblnNixlPushConnector",
     )
     KVConnectorFactory.register_connector(
+        "RBLNMultiConnector",
+        "vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_multi_connector",
+        "RBLNMultiConnector",
+    )
+    KVConnectorFactory.register_connector(
         "RBLNLMCacheConnectorV1",
         "vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_lmcache_connector",
         "RBLNLMCacheConnectorV1",
