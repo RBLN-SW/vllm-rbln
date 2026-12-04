@@ -284,10 +284,10 @@ class TestIndexerCacheBackends:
 
 
 class TestMlaForward:
-    # forward() calls mla for a dense layer and sparse_mla when the indexer's
-    # topk_indices are given; they become sparse_mla's topk_index.
+    # forward() calls mla for a dense layer and dsa when the indexer's
+    # topk_indices are given; they become dsa's topk_index.
     @pytest.mark.parametrize("sparse", [False, True])
-    def test_calls_mla_or_sparse_mla(self, monkeypatch, sparse):
+    def test_calls_mla_or_dsa(self, monkeypatch, sparse):
         from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
         b, t, h, nope, rope, rank, v = 2, 1, 4, 128, 64, 512, 128
@@ -300,7 +300,7 @@ class TestMlaForward:
 
             return op
 
-        for name in ("mla", "sparse_mla"):
+        for name in ("mla", "dsa"):
             monkeypatch.setattr(
                 torch.ops.rbln_custom_ops, name, recorder(name), raising=False
             )
@@ -330,7 +330,7 @@ class TestMlaForward:
         )
 
         ((name, args, kwargs),) = calls
-        assert name == ("sparse_mla" if sparse else "mla")
+        assert name == ("dsa" if sparse else "mla")
         assert args[1] is kv_c and args[2] is k_pe and args[3] is kv_cache
         assert args[6] is metadata.block_tables
         assert args[5] == 0.125 and isinstance(args[5], float)

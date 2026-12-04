@@ -243,10 +243,10 @@ class RBLNFlashAttnMLAImpl(MLAAttentionImpl[RBLNFlashAttentionMetadata]):
         )  # [B, H, S, lora_rank+rope]
 
         if topk_indices is not None:
-            # Sparse MLA (DSA): attend the indexer's picks. The DSA kernel always took
-            # seq_lens as int32, which it is only on the custom-kernel path (see
-            # RBLNFlashAttentionMetadata).
-            attn_output = torch.ops.rbln_custom_ops.sparse_mla(
+            # DSA (DeepSeek Sparse Attention): attend the indexer's picks. The DSA
+            # kernel always took seq_lens as int32, which it is only on the
+            # custom-kernel path (see RBLNFlashAttentionMetadata).
+            attn_output = torch.ops.rbln_custom_ops.dsa(
                 q,
                 kv_c_normed,
                 k_pe,
