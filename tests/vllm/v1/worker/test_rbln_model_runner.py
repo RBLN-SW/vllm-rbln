@@ -971,49 +971,14 @@ def test_rbln_sampler_warms_up_every_config(num_reqs):
         assert call.kwargs["logits"].dtype == torch.float32
 
 
-def test_rejection_sampler_warmup_asks_for_the_synthetic_variant():
-    """Synthetic mode feeds the graph one more input and dynamo specializes on
-    it, so a warm-up forced to `synthetic_mode=False` would compile a variant the
-    real steps never ask for -- and the first of them would recompile."""
-    rejection_sample = MagicMock()
-    rates = torch.tensor([0.9, 0.8])
-    runner = _make_runner_stub(
-        rbln_config=RBLNConfig(use_custom_sampler=True),
-        speculative_config=object(),
-        num_spec_tokens=2,
-        is_pooling_model=False,
-        model_config=SimpleNamespace(
-            get_vocab_size=lambda: 10, head_dtype=torch.bfloat16
-        ),
-        device=torch.device("cpu"),
-        dtype=torch.bfloat16,
-        bucketing_manager=SimpleNamespace(
-            decode_batch_buckets=[2, 4], max_batch_size=4
-        ),
-        max_num_reqs=8,
-        input_batch=SimpleNamespace(
-            top_p=torch.ones(8), top_k=torch.ones(8, dtype=torch.int32)
-        ),
-        rejection_sampler=SimpleNamespace(
-            impl=SimpleNamespace(rejection_sample=rejection_sample),
-            synthetic_mode=True,
-            synthetic_conditional_rates=rates,
-            penalty_state=None,
-        ),
-    )
-
-    runner._warmup_sampler_decode_batches()
-
-    assert rejection_sample.call_args_list
-    for call in rejection_sample.call_args_list:
-        assert call.kwargs["synthetic_mode"] is True
-        assert call.kwargs["synthetic_conditional_rates"] is rates
-
-
-@pytest.mark.parametrize("head_dtype", [torch.bfloat16, torch.float32])
-def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
-    rejection_sample = MagicMock()
-    runner = _make_runner_stub(
+def _rejection_warmup_runner(
+    rejection_sample,
+    head_dtype=torch.bfloat16,
+    synthetic_mode=False,
+    synthetic_conditional_rates=None,
+    penalty_state=None,
+):
+    return _make_runner_stub(
         rbln_config=RBLNConfig(use_custom_sampler=True),
         speculative_config=object(),
         num_spec_tokens=2,
@@ -1030,11 +995,35 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
         ),
         rejection_sampler=SimpleNamespace(
             impl=SimpleNamespace(rejection_sample=rejection_sample),
-            synthetic_mode=False,
-            synthetic_conditional_rates=None,
-            penalty_state=None,
+            synthetic_mode=synthetic_mode,
+            synthetic_conditional_rates=synthetic_conditional_rates,
+            penalty_state=penalty_state,
         ),
     )
+
+
+def test_rejection_sampler_warmup_asks_for_the_synthetic_variant():
+    """Synthetic mode feeds the graph one more input and dynamo specializes on
+    it, so a warm-up forced to `synthetic_mode=False` would compile a variant the
+    real steps never ask for -- and the first of them would recompile."""
+    rejection_sample = MagicMock()
+    rates = torch.tensor([0.9, 0.8])
+    runner = _rejection_warmup_runner(
+        rejection_sample, synthetic_mode=True, synthetic_conditional_rates=rates
+    )
+
+    runner._warmup_sampler_decode_batches()
+
+    assert rejection_sample.call_args_list
+    for call in rejection_sample.call_args_list:
+        assert call.kwargs["synthetic_mode"] is True
+        assert call.kwargs["synthetic_conditional_rates"] is rates
+
+
+@pytest.mark.parametrize("head_dtype", [torch.bfloat16, torch.float32])
+def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
+    rejection_sample = MagicMock()
+    runner = _rejection_warmup_runner(rejection_sample, head_dtype=head_dtype)
 
     runner._warmup_sampler_decode_batches()
 
@@ -1078,6 +1067,35 @@ def test_rejection_sampler_warmup_uses_per_stage_batch_bound(head_dtype):
             (True, False, False, False, False, False),  # random, top_k+top_p, cat
         ]
     )
+
+
+def test_rejection_sampler_warmup_feeds_fresh_inputs_per_graph(monkeypatch):
+    """Serving makes the logits and the penalty plan anew each step. A warm-up
+    graph fed a tensor another graph already ran on is compiled for that
+    tensor's device layout, and recompiles at the first real step."""
+    monkeypatch.setattr(mr, "supports_vocab", lambda vocab_size: True)
+    penalty_state = SimpleNamespace(
+        k_buckets=lambda shape: (1, 2),
+        identity_plan=lambda shape, device, k: SimpleNamespace(
+            cidx=torch.zeros(shape[0], k, dtype=torch.int32),
+            lanes=torch.zeros(shape[0], 3, k, 4, dtype=torch.float16),
+        ),
+    )
+    rejection_sample = MagicMock()
+    runner = _rejection_warmup_runner(rejection_sample, penalty_state=penalty_state)
+
+    runner._warmup_sampler_decode_batches()
+
+    calls = rejection_sample.call_args_list
+    plans = [c.kwargs["penalty"] for c in calls if c.kwargs["penalty"] is not None]
+    assert len(plans) == 4  # two k under each of the greedy and random configs
+    inputs = (
+        [c.args[5] for c in calls]
+        + [c.kwargs["bonus_logits"] for c in calls]
+        + [t for plan in plans for t in (plan.cidx, plan.lanes)]
+    )
+    inputs = [t for t in inputs if t is not None]
+    assert len({t.data_ptr() for t in inputs}) == len(inputs)
 
 
 class TestPredicates:
