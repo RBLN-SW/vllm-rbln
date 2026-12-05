@@ -74,9 +74,11 @@ def build_kv_cache_base_bindings(
 ) -> tuple[list[torch.Tensor], list[KVCacheViewInfo]]:
     """Deduplicate KV cache inputs by storage and capture per-layer view info.
 
-    Each storage is bound in the shape of its layer in `canonical_layers` rather
-    than the first layer's; every storage needs a layer there, and layers named
-    for one storage must view it in one shape. The other layers view the base.
+    Layers share an input only where they also view the storage in one shape, so
+    every input is bound in the shape its layers read and each view of a storage
+    is its own graph input. A storage its layers view in more than one dtype is
+    bound once, in the shape of its layer in `canonical_layers` (every such
+    storage needs one), and the other layers view that base.
     """
     assert len(layer_names) == len(kv_cache_view_infos_by_layer) and set(
         layer_names
@@ -85,7 +87,7 @@ def build_kv_cache_base_bindings(
     )
     base_tensors: list[torch.Tensor] = []
     view_infos: list[KVCacheViewInfo] = []
-    base_index_by_view: dict[tuple[torch.device, int, int, int, int], int] = {}
+    base_index_by_view: dict[tuple, int] = {}
     canonical_bases = {
         kv_cache_tensor_key(kv_cache_bases_by_layer[name]): kv_cache_bases_by_layer[
             name
@@ -93,20 +95,31 @@ def build_kv_cache_base_bindings(
         for name in canonical_layers
     }
 
+    dtypes_by_window: dict[tuple, set[torch.dtype]] = defaultdict(set)
+    for layer_name in layer_names:
+        base_tensor = kv_cache_bases_by_layer[layer_name]
+        dtypes_by_window[kv_cache_tensor_key(base_tensor)].add(base_tensor.dtype)
+
     for layer_name in layer_names:
         base_tensor = kv_cache_bases_by_layer[layer_name]
         # The byte window and not just the storage: layers share a buffer only
         # where they are the same cache, and collapsing distinct windows would
         # hand every one of them the first window's bytes.
-        view_key = kv_cache_tensor_key(base_tensor)
+        window = kv_cache_tensor_key(base_tensor)
+        per_view = len(dtypes_by_window[window]) == 1
+        view_key = (*window, tuple(base_tensor.shape)) if per_view else window
         base_index = base_index_by_view.get(view_key)
         if base_index is None:
             base_index = len(base_tensors)
             base_index_by_view[view_key] = base_index
-            assert view_key in canonical_bases, (
-                f"the KV cache storage of {layer_name} has no layer in canonical_layers"
-            )
-            base_tensors.append(canonical_bases[view_key])
+            if per_view:
+                base_tensors.append(base_tensor)
+            else:
+                assert window in canonical_bases, (
+                    f"the KV cache storage of {layer_name} has no layer in "
+                    "canonical_layers"
+                )
+                base_tensors.append(canonical_bases[window])
 
         view_info = kv_cache_view_infos_by_layer[layer_name]
         if view_info.view_dtype == base_tensors[base_index].dtype:
@@ -294,3 +307,83 @@ def validate_shared_attention_kv_cache_contiguity(
             "Shared attention KV cache tensors must be contiguous. "
             f"Non-contiguous layers: {layer_summaries}"
         )
+
+
+ViewKey = tuple[torch.dtype, tuple[int, ...]]
+
+
+def kv_view_layouts_from_programs(
+    programs: Sequence[Any], views: Collection[ViewKey]
+) -> dict[ViewKey, Any]:
+    """The device layout each KV view's input port declares, by (dtype, view shape).
+
+    A dynamic dim of a port matches any extent. A view whose ports declare more
+    than one layout is left out.
+    """
+    found: dict[ViewKey, set[int]] = defaultdict(set)
+    for program in programs:
+        for port, spec in enumerate(program.input_specs):
+            pattern = _port_shape_pattern(spec)
+            matches = [
+                view
+                for view in views
+                if view[0] == spec.dtype
+                and len(view[1]) == len(pattern)
+                and all(p is None or p == d for p, d in zip(pattern, view[1]))
+            ]
+            if not matches:
+                continue
+            layout = program.input_view_layout(port)
+            if layout is None:
+                continue
+            for view in matches:
+                found[view].add(layout)
+    return {
+        view: torch.rbln.ViewLayout(next(iter(ids)), view[0], view[1], ())
+        for view, ids in found.items()
+        if len(ids) == 1
+    }
+
+
+def _port_shape_pattern(spec: Any) -> tuple[int | None, ...]:
+    placement = spec.physical_placement
+    if placement is None or len(placement.shape) != len(spec.shape):
+        return tuple(spec.shape)
+    return tuple(
+        size if isinstance(dim, int) else None
+        for size, dim in zip(spec.shape, placement.shape)
+    )
+
+
+def sub_block_copy_pairs(
+    kv_cache: torch.Tensor,
+    axis: int,
+    src: int,
+    dst: int,
+    num_tokens: int,
+    per_block: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """(dst, src) views of the first num_tokens rows of a manager block.
+
+    A manager block is per_block kernel blocks on `axis`: the leading whole
+    kernel blocks go as they are, the rest as the head rows of the next one.
+    """
+    kernel_rows = kv_cache.shape[-2]
+    whole, tail = divmod(num_tokens, kernel_rows)
+    whole = min(whole, per_block)
+    pairs = []
+    if whole:
+        pairs.append(
+            (
+                kv_cache.narrow(axis, dst * per_block, whole),
+                kv_cache.narrow(axis, src * per_block, whole),
+            )
+        )
+    if tail and whole < per_block:
+        pairs.append(
+            (
+                kv_cache.narrow(axis, dst * per_block + whole, 1)[..., :tail, :],
+                kv_cache.narrow(axis, src * per_block + whole, 1)[..., :tail, :],
+            )
+        )
+    return pairs

@@ -20,7 +20,7 @@ from __future__ import annotations
 import bisect
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -142,7 +142,11 @@ def select_kv_inputs(
     programs: Sequence[Any],
     allocations: Mapping[tuple, str],
     program_inputs: Mapping[int, Sequence[tuple]],
+    multi_view: Collection[tuple] = (),
 ) -> list[tuple[Any, Any]]:
+    """One dynamic KV input per allocation. The views of a `multi_view`
+    allocation are separate inputs whose shapes may carry layouts of their own;
+    any one of them gives the allocation's growth."""
     selected: dict[tuple, tuple[Any, Any]] = {}
     for program in programs:
         if not any(s.physical_placement is not None for s in program.input_specs):
@@ -163,7 +167,9 @@ def select_kv_inputs(
             previous = selected.get(key)
             if previous is None:
                 selected[key] = (spec, program)
-            elif _input_key(previous[0]) != _input_key(spec):
+            elif (
+                key not in multi_view or tuple(previous[0].shape) == tuple(spec.shape)
+            ) and _input_key(previous[0]) != _input_key(spec):
                 raise RuntimeError(
                     "compiled programs disagree on KV cache "
                     f"{allocations[key]!r}: "

@@ -224,12 +224,12 @@ def _inventory(*caches):
     return {kv_cache_tensor_key(t): f"cache.{i}" for i, t in enumerate(caches)}
 
 
-def _select(programs, allocations):
+def _select(programs, allocations, multi_view=()):
     bindings = {
         id(p.runtime): tuple(kv_cache_tensor_key(t) for t in p.bindings)
         for p in programs
     }
-    return select_kv_inputs(programs, allocations, bindings)
+    return select_kv_inputs(programs, allocations, bindings, multi_view)
 
 
 class TestSelectKvInputs:
@@ -286,6 +286,27 @@ class TestSelectKvInputs:
             _inventory(cache),
         )
         assert len(selected) == 1
+
+    def test_views_of_a_multi_view_allocation_may_differ(self):
+        cache = torch.empty(8)
+        full, window = cache.view(8), cache.view(2, 4)
+        programs = [_program([HEAD_SHARDED, WINDOWED], bindings=[full, window])]
+        selected = _select(
+            programs, _inventory(full), multi_view={kv_cache_tensor_key(full)}
+        )
+        assert selected == [(programs[0].input_specs[1], programs[0])]
+
+    def test_one_view_of_a_multi_view_allocation_must_agree(self):
+        cache = torch.empty(8)
+        with pytest.raises(RuntimeError, match="disagree"):
+            _select(
+                [
+                    _program([HEAD_SHARDED], bindings=[cache]),
+                    _program([REPLICATED], bindings=[cache]),
+                ],
+                _inventory(cache),
+                multi_view={kv_cache_tensor_key(cache)},
+            )
 
     def test_one_allocation_with_conflicting_placements_is_refused(self):
         cache = torch.empty(8)

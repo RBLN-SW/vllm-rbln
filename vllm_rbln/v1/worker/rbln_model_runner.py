@@ -146,11 +146,14 @@ from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBa
 from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
+    ViewKey,
     attach_kv_cache_bindings,
     build_kv_cache_base_bindings,
     build_kv_cache_forward_context_kwargs,
     kv_cache_dynamic_axis,
     kv_cache_tensor_key,
+    kv_view_layouts_from_programs,
+    sub_block_copy_pairs,
     validate_shared_attention_kv_cache_contiguity,
 )
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
@@ -356,6 +359,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_cache_allocations: dict[tuple, str] = {}
         # Layers a sub-block hit copies as whole blocks, not just the hit rows.
         self.kv_cache_whole_block_copy: set[str] = set()
+        # Device layout each KV view's kernel writes, by (dtype, view shape).
+        # Filled from the compiled programs once the compiler exports them.
+        self.kv_view_layouts: dict[ViewKey, Any] = {}
+        # Allocations whose views are separate graph inputs, and the programs
+        # whose ports give each view its layout.
+        self.kv_multi_view_allocations: set[tuple] = set()
+        self.kv_view_programs: list[Any] = []
+        self.kv_cache_tagged_layers: set[str] = set()
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -3650,12 +3661,24 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_view_infos,
             bound | set(self.aux_kv_cache_specs),
         )
-        # Empty unless a drafter shares the target's KV.
+        # Empty unless a drafter shares the target's KV. Compared with the bound
+        # layer's shape and not the input's: a per-view input matches its layers,
+        # while host copies still address the buffer in one view.
+        bound_shapes = {
+            kv_cache_tensor_key(kv_cache_bases_by_layer[name]): tuple(
+                kv_cache_bases_by_layer[name].shape
+            )
+            for name in bound
+        }
         self.kv_cache_whole_block_copy = {
             name
-            for name, info in zip(self.kv_cache_names, self.kv_cache_view_infos)
+            for name in self.kv_cache_names
             if drafter_shares_kv
-            and info.view_shape != tuple(self.kv_cache_bases[info.base_index].shape)
+            and tuple(kv_cache_bases_by_layer[name].shape)
+            != bound_shapes.get(
+                kv_cache_tensor_key(kv_cache_bases_by_layer[name]),
+                tuple(kv_cache_bases_by_layer[name].shape),
+            )
         }
         if dynamic_kv_enabled(self.vllm_config) and self.kv_cache_bases:
             # With shared bases these are the graph inputs and the per-layer
@@ -3675,6 +3698,18 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 tuple(self.kv_cache_bases[0].shape),
             )
         self.kv_caches = [kv_caches[name] for name in self.kv_cache_names]
+        self.kv_multi_view_allocations = set()
+        # A storage read in several shapes is several graph inputs, one per view.
+        # The compiled programs bind them as one buffer; tagging a view with its
+        # layout marks the storage multi-view for host copies.
+        shapes_by_storage: dict[Any, set[tuple[int, ...]]] = defaultdict(set)
+        for kv in self.kv_caches:
+            shapes_by_storage[kv_cache_tensor_key(kv)].add(tuple(kv.shape))
+        self.kv_multi_view_allocations = {
+            key for key, shapes in shapes_by_storage.items() if len(shapes) > 1
+        }
+        # Fresh caches carry no layout tags; warm-up or the resize tags them.
+        self.kv_cache_tagged_layers = set()
         # The runner owns the cache storage until sizing finishes. Rebuild keys
         # on allocation so addresses are never matched across cache generations.
         self.kv_cache_allocations = {}
@@ -4069,6 +4104,35 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             )
         return batch_desc, route, num_tokens_across_dp
 
+    def record_kv_view_layouts(self, programs: Sequence[Any]) -> None:
+        """Tag each KV view with the layout its own input port declares."""
+        self.kv_view_programs = list(programs)
+        view_keys = {(kv.dtype, tuple(kv.shape)) for kv in self.kv_caches}
+        self.kv_view_layouts = kv_view_layouts_from_programs(programs, view_keys)
+        self.kv_cache_tagged_layers = set()
+        for name, kv in zip(self.kv_cache_names, self.kv_caches, strict=True):
+            layout = self.kv_view_layouts.get((kv.dtype, tuple(kv.shape)))
+            if layout is None or not kv.is_contiguous():
+                continue
+            torch.rbln.set_view_layout(kv, layout)
+            self.kv_cache_tagged_layers.add(name)
+        untagged = sorted(
+            name
+            for name, kv in zip(self.kv_cache_names, self.kv_caches, strict=True)
+            if kv_cache_tensor_key(kv) in self.kv_multi_view_allocations
+            and name not in self.kv_cache_tagged_layers
+        )
+        if untagged:
+            raise RuntimeError(
+                "No single compiled layout for the KV views of "
+                f"{untagged}; a copy of them could not name a layout."
+            )
+        logger.info(
+            "KV view layouts from compiled ports: %d views, %d layers tagged",
+            len(self.kv_view_layouts),
+            len(self.kv_cache_tagged_layers),
+        )
+
     def _update_kv_cache_base_bindings(
         self,
         kv_cache_bases_by_layer: dict[str, torch.Tensor],
@@ -4418,6 +4482,23 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 self.kv_cache_names, self.kv_caches, strict=True
             ):
                 if layer_name not in layer_names:
+                    continue
+                if (
+                    layer_name in self.kv_cache_tagged_layers
+                    and not self.model_config.use_mla
+                ):
+                    # The tag reads each view in the layout its kernel wrote,
+                    # so only the prefix rows move.
+                    for dst_view, src_view in sub_block_copy_pairs(
+                        kv_cache,
+                        self.kv_cache_block_axes[layer_name],
+                        src,
+                        dst,
+                        nt,
+                        per_block,
+                    ):
+                        dsts.append(dst_view)
+                        srcs.append(src_view)
                     continue
                 if per_block > 1:
                     # The op names a manager block, which this view holds as

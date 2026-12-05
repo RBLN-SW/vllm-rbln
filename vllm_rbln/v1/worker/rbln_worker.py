@@ -13,6 +13,7 @@
 # limitations under the License.
 """A RBLN worker class."""
 
+import contextlib
 import os
 import time
 from types import NoneType
@@ -93,6 +94,16 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+
+@contextlib.contextmanager
+def kv_view_capture(enabled: bool):
+    """Programs warm-up builds, when some KV storage is several graph inputs."""
+    if not enabled:
+        yield None
+        return
+    with torch.rbln.capture_programs() as programs:
+        yield programs
 
 
 class RBLNWorker(WorkerBase):
@@ -484,6 +495,11 @@ class RBLNWorker(WorkerBase):
             self.dynamic_kv.shrink_for_compile(kv_cache_config)
         )
         if not self.dynamic_kv.defers_kv_registration:
+            if self.model_runner.kv_multi_view_allocations and has_kv_transfer_group():
+                raise NotImplementedError(
+                    "A KV connector that registers before warm-up with a KV cache "
+                    "read in several views: its views would carry no layout."
+                )
             self.model_runner.register_kv_caches_with_connector()
 
     def compute_dynamic_kv_num_blocks(self) -> int | None:
@@ -504,6 +520,11 @@ class RBLNWorker(WorkerBase):
         # which these RPCs arrive outside of -- warm-up has already returned.
         with set_current_vllm_config(self.vllm_config, check_compile=False):
             applied = self.dynamic_kv.apply_num_blocks(n)
+            if self.model_runner.kv_view_programs:
+                # The resize put new, untagged caches in place.
+                self.model_runner.record_kv_view_layouts(
+                    self.model_runner.kv_view_programs
+                )
             if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
                 self.model_runner.register_kv_caches_with_connector()
                 finalize_kv_cache_registrations(get_kv_transfer_group())
@@ -540,12 +561,24 @@ class RBLNWorker(WorkerBase):
 
         try:
             if (skip := compile_and_warmup_skip_reason()) is not None:
+                if self.model_runner.kv_multi_view_allocations:
+                    raise RuntimeError(
+                        "Each view of a shared KV cache takes its layout from "
+                        f"warm-up, which is skipped ({skip})."
+                    )
                 logger.info("Skipping compile_or_warm_up_model (%s).", skip)
             else:
-                with self.dynamic_kv.capture_programs() as programs:
+                with (
+                    self.dynamic_kv.capture_programs() as programs,
+                    kv_view_capture(
+                        bool(self.model_runner.kv_multi_view_allocations)
+                    ) as view_programs,
+                ):
                     self.model_runner.warmup_model()
                 if programs is not None:
                     self.dynamic_kv.record_programs(programs)
+                if view_programs is not None:
+                    self.model_runner.record_kv_view_layouts(view_programs)
 
                 # Connectors that defer KV-cache registration (RBLN NIXL D2D
                 # and LMCache) finalize it here: the KV cache physical views
