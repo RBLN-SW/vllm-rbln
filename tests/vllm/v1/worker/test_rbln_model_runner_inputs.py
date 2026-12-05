@@ -529,9 +529,12 @@ class TestGatherMultimodalEmbeddings:
         )
         torch.testing.assert_close(mask[:, 0], (expected != 0).to(runner.dtype))
 
-    @pytest.mark.parametrize("padded_storage", [True, False])
+    @pytest.mark.parametrize(
+        ("padded_storage", "modality", "direct"),
+        [(True, "image", True), (False, "image", False), (True, "video", False)],
+    )
     def test_prefill_routes_cache_and_chunk_indices(
-        self, make_model_runner, monkeypatch, padded_storage
+        self, make_model_runner, monkeypatch, padded_storage, modality, direct
     ):
         monkeypatch.setattr(
             mr,
@@ -549,7 +552,7 @@ class TestGatherMultimodalEmbeddings:
         step.scheduled_new_reqs[0].mm_features = [
             MultiModalFeatureSpec(
                 data=None,
-                modality="image",
+                modality=modality,
                 identifier="image-hash",
                 mm_position=PlaceholderRange(
                     offset=2, length=4, is_embed=torch.tensor([True, False, True, True])
@@ -570,7 +573,7 @@ class TestGatherMultimodalEmbeddings:
             step, 1, 1, 3, torch.tensor([2], dtype=torch.int32)
         )
 
-        if not padded_storage:
+        if not direct:
             assert "mm_cache_rows" not in kwargs
             assert kwargs["mm_mask"].flatten().tolist() == [0, 1, 1]
             return

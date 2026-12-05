@@ -1469,7 +1469,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             positions = self.mrope_positions[:, :num_input_tokens].view(3, num_reqs, -1)
         inputs_embeds = None
 
-        if get_pp_group().is_first_rank:
+        is_first_pp_rank = get_pp_group().is_first_rank
+        if is_first_pp_rank:
             intermediate_tensors = None
         else:
             assert intermediate_tensors is not None
@@ -1503,9 +1504,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         ec_connector_output = None
         # The EC connector's loads feed the gather, so they run on the same
         # prefill steps instead of on every step.
-        if self.supports_mm_inputs and is_prefill and get_pp_group().is_first_rank:
+        if self.supports_mm_inputs and is_prefill and is_first_pp_rank:
             cache_rows = cast(SupportsRBLNMultiModal, self.model).mm_encoder_output_rows
-            cache_ranges: list[tuple[torch.Tensor, int, int] | None] = []
+            cache_ranges: list[tuple[torch.Tensor, int, int] | None] | None = (
+                [] if cache_rows else None
+            )
             with self.maybe_get_ec_connector_output(
                 scheduler_output, encoder_cache=self.encoder_cache
             ) as ec_connector_output:
@@ -1513,11 +1516,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 mm_rows, mm_mask = self._gather_mm_embeddings(
                     scheduler_output,
                     num_input_tokens,
-                    cache_ranges=cache_ranges if cache_rows else None,
+                    cache_ranges=cache_ranges,
                 )
-            if len(cache_ranges) == 1 and (entry := cache_ranges[0]) is not None:
-                cache, start, end = entry
-                if (
+            match cache_ranges:
+                case [(torch.Tensor() as cache, start, end)] if (
                     cache.device.type == self.device.type == "rbln"
                     and cache.device.index
                     == (
@@ -1542,9 +1544,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                         torch.arange(start, end, dtype=torch.int32),
                     )
                     model_kwargs["mm_cache_rows"] = rows.to(self.device)
-            if "mm_cache_rows" not in model_kwargs:
-                model_kwargs["mm_embeds"] = mm_rows
-                model_kwargs["mm_mask"] = mm_mask.view(num_reqs, -1, 1)
+                case _:
+                    model_kwargs["mm_embeds"] = mm_rows
+                    model_kwargs["mm_mask"] = mm_mask.view(num_reqs, -1, 1)
 
         return (
             model_inputs,
