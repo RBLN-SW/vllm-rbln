@@ -12,45 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import torch
-from vllm.model_executor.layers.fused_moe import RoutedExperts
+"""Upstream's quantization hooks, pointed at the RBLN methods in
+model_executor/layers/quantization: register_quantization_config replaces a
+whole config, LINEAR_METHOD_BUILDERS a ModelOpt linear algo."""
+
 from vllm.model_executor.layers.quantization import register_quantization_config
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-from vllm.model_executor.layers.quantization.modelopt import (
-    LINEAR_METHOD_BUILDERS,
-    ModelOptMixedPrecisionConfig,
-)
+from vllm.model_executor.layers.quantization.modelopt import LINEAR_METHOD_BUILDERS
 from vllm.platforms import current_platform
 
+from vllm_rbln.model_executor.layers.quantization.fp8 import RBLNFp8Config
 from vllm_rbln.model_executor.layers.quantization.modelopt_fp8 import (
     RBLNModelOptFp8LinearMethod,
 )
 from vllm_rbln.model_executor.layers.quantization.modelopt_mxfp8 import (
     RBLNModelOptMxFp8LinearMethod,
 )
+from vllm_rbln.model_executor.layers.quantization.mxfp4 import RBLNGptOssMxfp4Config
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+    RBLNModelOptMixedPrecisionConfig,
     RBLNModelOptNvFp4Config,
-    RBLNModelOptNvFp4FusedMoE,
     RBLNModelOptNvFp4LinearMethod,
 )
-from vllm_rbln.patches import add_registration
+from vllm_rbln.patches.registry import add_registration
 
 
-class RBLNModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
-    """ModelOpt MIXED_PRECISION config for RBLN."""
-
-    def get_quant_method(
-        self, layer: torch.nn.Module, prefix: str
-    ) -> QuantizeMethodBase | None:
-        if isinstance(layer, RoutedExperts):
-            quant_algo = self._resolve_quant_algo(prefix)
-            if quant_algo == "NVFP4":
-                return RBLNModelOptNvFp4FusedMoE(self.nvfp4_config, layer.moe_config)
-            if quant_algo == "W4A16_NVFP4":
-                return RBLNModelOptNvFp4FusedMoE(
-                    self.w4a16_nvfp4_config, layer.moe_config
-                )
-        return super().get_quant_method(layer, prefix)
+@add_registration(
+    reason=(
+        "Fp8MoEMethod is no CustomOp to register_oot, and upstream's FP8 MoE "
+        "oracle takes no out-of-tree backend yet (its TODO in "
+        "fused_moe/oracle/fp8.py), so an Fp8Config whose MoE layers take the "
+        "RBLN block-fp8 MoE method replaces 'fp8'; other layers keep upstream's."
+    ),
+)
+def register_rbln_fp8_config() -> None:
+    register_quantization_config("fp8")(RBLNFp8Config)
 
 
 @add_registration(
@@ -73,6 +68,17 @@ def register_rbln_modelopt_mixed_config() -> None:
 )
 def register_rbln_modelopt_fp4_config() -> None:
     register_quantization_config("modelopt_fp4")(RBLNModelOptNvFp4Config)
+
+
+@add_registration(
+    reason=(
+        "Override the built-in GPT-OSS MXFP4 quantization config so GPT-OSS "
+        "MoE layers use the RBLN MXFP4 custom-op method while preserving "
+        "upstream quantization detection and non-MoE fallbacks."
+    )
+)
+def register_rbln_gpt_oss_mxfp4_config() -> None:
+    register_quantization_config("gpt_oss_mxfp4")(RBLNGptOssMxfp4Config)
 
 
 @add_registration(

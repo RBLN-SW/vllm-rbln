@@ -865,7 +865,7 @@ class TestStage:
         from vllm.platforms import current_platform
         from vllm.v1.kv_cache_interface import MambaSpec
 
-        from vllm_rbln.v1.attention.backends.glm5_next import (
+        from vllm_rbln.models.glm5_next.attention import (
             RBLNGlm5NextMetadataBuilder,
         )
 

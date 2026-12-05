@@ -22,7 +22,7 @@ from tests.vllm.v1.attention.utils import (
     make_common_attn_metadata,
 )
 from tests.vllm.vllm_config import make_vllm_config
-from vllm_rbln.v1.attention.backends.glm5_next import (
+from vllm_rbln.models.glm5_next.attention import (
     RBLNGlm5NextMetadataBuilder,
     RBLNGlm5NextStateMetadata,
 )

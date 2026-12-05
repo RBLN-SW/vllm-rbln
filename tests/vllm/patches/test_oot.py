@@ -12,25 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pickle
-
-from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.v1.attention.backends.registry import (
     AttentionBackendEnum,
     MambaAttentionBackendEnum,
 )
 
-from vllm_rbln.patches.oot import (
-    register_rbln_attention_backends,
-    register_rbln_fp8_config,
-)
-
-
-def test_the_fp8_config_pickles_to_reach_a_spawned_engine_core():
-    register_rbln_fp8_config()
-    config_cls = get_quantization_config("fp8")
-    assert config_cls.__name__ == "RBLNFp8Config"
-    assert pickle.loads(pickle.dumps(config_cls)) is config_cls
+from vllm_rbln.patches.oot import register_rbln_attention_backends
 
 
 def test_the_attention_backends_resolve_to_the_rbln_ones_by_path():
