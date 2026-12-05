@@ -23,10 +23,6 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.base import (
-    ECConnectorBase,
-    ECConnectorRole,
-)
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
@@ -115,8 +111,10 @@ class RblnECCPUWorker(ECCPUWorker):
         encoder_cache: dict[str, torch.Tensor],
         connector_metadata: ECCPUConnectorMetadata,
     ) -> None:
-        for mm_hash, (transfer_id, block_ids) in connector_metadata.loads.items():
-            encoder_cache[mm_hash] = self._region.blocks[block_ids].view(self._dtype)
+        for mm_hash, load in connector_metadata.loads.items():
+            transfer_id, block_ids, shape = load
+            flat = self._region.blocks[block_ids].view(self._dtype).view(-1)
+            encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
             self._completed_loads.append(transfer_id)
 
     def build_connector_worker_meta(self) -> ECCPUWorkerMetadata | None:
@@ -132,20 +130,6 @@ class RblnECCPUWorker(ECCPUWorker):
 
 class RblnECCPUConnector(ECCPUConnector):
     """ECCPUConnector whose worker copies on the host."""
-
-    def __init__(self, vllm_config: "VllmConfig", role: ECConnectorRole) -> None:
-        # NOTE(RBLN): skip ECCPUConnector.__init__, which accepts only the V2
-        # model runner; the RBLN runner returns the EC output on every step,
-        # which is what that check asks for.
-        ECConnectorBase.__init__(self, vllm_config=vllm_config, role=role)
-        self.connector_worker = None
-        self.connector_scheduler = None
-        if role == ECConnectorRole.WORKER:
-            self.connector_worker = self._make_worker(vllm_config)
-        elif role == ECConnectorRole.SCHEDULER:
-            self.connector_scheduler = self._make_scheduler(vllm_config)
-        else:
-            raise ValueError(f"Unknown ECConnectorRole: {role}")
 
     def _make_worker(self, vllm_config: "VllmConfig") -> RblnECCPUWorker:
         return RblnECCPUWorker(vllm_config)
@@ -174,9 +158,9 @@ class RblnECCPUConnector(ECCPUConnector):
     def start_save_caches(
         self, encoder_cache: dict[str, torch.Tensor] | None = None, **kwargs
     ) -> None:
-        # NOTE(RBLN): ECConnectorModelRunnerMixin._get_ec_connector_output() calls
-        # this before encoding to save outputs already in the runner cache.
-        # The runner saves new outputs later through maybe_save_ec_to_connector().
+        # NOTE(RBLN): the runner's EC wrapper calls this before encoding, to
+        # save outputs already in the runner cache; it saves the new ones itself
+        # once the step has encoded them.
         if encoder_cache is None:
             return
         metadata = self._get_connector_metadata()

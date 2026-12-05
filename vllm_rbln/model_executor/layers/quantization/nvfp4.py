@@ -23,12 +23,14 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.modelopt import (
     ACT,
     WEIGHT,
     CkptCtx,
     KNvfp4Dynamic,
     KNvfp4Static,
+    ModelOptMixedPrecisionConfig,
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
     Shapes,
@@ -201,3 +203,20 @@ class RBLNModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
 
 class RBLNModelOptNvFp4Config(ModelOptNvFp4Config):
     FusedMoEMethodCls = RBLNModelOptNvFp4FusedMoE
+
+
+class RBLNModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
+    """ModelOpt MIXED_PRECISION config for RBLN."""
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if isinstance(layer, RoutedExperts):
+            quant_algo = self._resolve_quant_algo(prefix)
+            if quant_algo == "NVFP4":
+                return RBLNModelOptNvFp4FusedMoE(self.nvfp4_config, layer.moe_config)
+            if quant_algo == "W4A16_NVFP4":
+                return RBLNModelOptNvFp4FusedMoE(
+                    self.w4a16_nvfp4_config, layer.moe_config
+                )
+        return super().get_quant_method(layer, prefix)

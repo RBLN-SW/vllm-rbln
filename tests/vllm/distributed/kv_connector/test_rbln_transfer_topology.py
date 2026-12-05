@@ -31,8 +31,8 @@ from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology import (
     RblnTransferTopology,
 )
+from vllm_rbln.models.glm5_next.attention import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
-from vllm_rbln.v1.attention.backends.glm5_next import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.mla.flashattn_mla import RBLNFlashAttnMLABackend
 from vllm_rbln.v1.attention.backends.mla.indexer import (
     RBLNDeepseekV32IndexerBackend,

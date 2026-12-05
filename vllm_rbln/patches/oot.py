@@ -103,3 +103,33 @@ def register_rbln_oot_implementations() -> None:
     _register_oot(QwenGatedDeltaNetAttention, RBLNQwenGatedDeltaNetAttention)
     _register_fp8_block_kernel()
     _register_unpacked_wna16_linear_kernel()
+
+
+@add_registration(
+    reason=(
+        "Upstream resolves an attention backend through its enum's path, so the "
+        "RBLN backends take over FLASH_ATTN, FLASH_ATTN_MLA and GDN_ATTN by "
+        "path; each module loads only when a layer selects it."
+    ),
+)
+def register_rbln_attention_backends() -> None:
+    from vllm.v1.attention.backends.registry import (
+        AttentionBackendEnum,
+        MambaAttentionBackendEnum,
+        register_backend,
+    )
+
+    backends = "vllm_rbln.v1.attention.backends"
+    register_backend(
+        AttentionBackendEnum.FLASH_ATTN,
+        f"{backends}.flash_attention.RBLNFlashAttentionBackend",
+    )
+    register_backend(
+        AttentionBackendEnum.FLASH_ATTN_MLA,
+        f"{backends}.mla.flashattn_mla.RBLNFlashAttnMLABackend",
+    )
+    register_backend(
+        MambaAttentionBackendEnum.GDN_ATTN,
+        f"{backends}.gdn_attn.RBLNGDNAttentionBackend",
+        is_mamba=True,
+    )

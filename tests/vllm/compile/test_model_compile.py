@@ -26,7 +26,7 @@ from tests.vllm.runners import DPRequest
 from tests.vllm.utils import devices_needed, rbln_device_count
 
 if TYPE_CHECKING:
-    from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
+    from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
 
 PROMPT = "The quick brown fox jumps over the lazy dog."
 MAX_TOKENS = 8
@@ -74,10 +74,10 @@ def test_compile_and_generate(
 def test_minimax_m3_small_config_compiles_and_generates(
     vllm_runner, tmp_path, kv_cache_dtype
 ):
+    from transformers import MiniMaxM3VLTextConfig
     from vllm import SamplingParams
-    from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
 
-    config = MiniMaxM3TextConfig(
+    config = MiniMaxM3VLTextConfig(
         architectures=["MiniMaxM3SparseForCausalLM"],
         vocab_size=256,
         hidden_size=512,
@@ -91,7 +91,16 @@ def test_minimax_m3_small_config_compiles_and_generates(
         num_experts_per_tok=2,
         max_position_embeddings=4096,
         num_mtp_modules=0,
+        # Read from the checkpoint's own fields; this config class has no default.
+        scoring_func="sigmoid",
+        use_routing_bias=True,
+        n_shared_experts=1,
         moe_layer_freq=[0, 1],
+        sparse_attention_config={
+            "sparse_num_index_heads": 1,
+            "sparse_attention_freq": [0, 1],
+            "sparse_disable_index_value": [0, 1],
+        },
         quantization_config={
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
@@ -102,11 +111,6 @@ def test_minimax_m3_small_config_compiles_and_generates(
                 },
             },
         },
-    )
-    config.sparse_attention_config.update(
-        sparse_num_index_heads=1,
-        sparse_attention_freq=[0, 1],
-        sparse_disable_index_value=[0, 1],
     )
     config.save_pretrained(tmp_path)
 

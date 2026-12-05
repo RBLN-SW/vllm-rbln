@@ -26,6 +26,7 @@ import torch
 from vllm.config import set_current_vllm_config
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.vllm.v1.attention.utils import build_metadata
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.v1.attention.backends.gdn_attn import (
     RBLNGDNAttentionMetadataBuilder,
@@ -136,7 +137,8 @@ class TestBuilder:
         copy_tensor = Mock(wraps=builder._stage)
         monkeypatch.setattr(builder, "_stage", copy_tensor)
         query_len = 2 if is_prefill else 1
-        metadata = builder.build(
+        metadata = build_metadata(
+            builder,
             _common([query_len], [256 + query_len], [[7, 8]]),
             torch.arange(256, 256 + query_len),
             batch_pad=1 if is_prefill else 4,
@@ -172,7 +174,7 @@ class TestBuilder:
 
     def test_first_prefill_chunk(self, builder):
         positions = torch.arange(128)
-        md = builder.build(_common([70], [70], [[7]]), positions, 1, True)
+        md = build_metadata(builder, _common([70], [70], [[7]]), positions, 1, True)
         assert (md.num_prefills, md.num_prefill_tokens, md.num_decodes) == (1, 70, 0)
         assert md.is_prefill
         assert md.num_actual_tokens == 70
@@ -185,15 +187,15 @@ class TestBuilder:
         assert md.valid_mask.sum() == 70 and md.valid_mask[..., :70].all()
 
     def test_the_valid_mask_spans_the_largest_prefill_chunk(self):
-        md = _builder([128, 256]).build(
-            _common([70], [70], [[7]]), torch.arange(128), 1, True
+        md = build_metadata(
+            _builder([128, 256]), _common([70], [70], [[7]]), torch.arange(128), 1, True
         )
         assert md.valid_mask.shape == (1, 1, 256)
         assert md.valid_mask.sum() == 70 and md.valid_mask[..., :70].all()
 
     def test_later_prefill_chunk_carries_state(self, builder):
         positions = torch.arange(70, 70 + 58)
-        md = builder.build(_common([58], [128], [[7]]), positions, 1, True)
+        md = build_metadata(builder, _common([58], [128], [[7]]), positions, 1, True)
         assert md.num_prefill_tokens == 58
         assert md.load_blocks.tolist() == [7]
         _assert_conv_rows(md, [7], [70], [58], [1])
@@ -201,15 +203,14 @@ class TestBuilder:
     def test_group_shared_staging_shares_only_the_group_independent_rows(self):
         group_shared: dict = {}
         positions = torch.tensor([128, 5])
+        builders = [_builder(), _builder()]
+        for builder in builders:
+            builder.set_group_shared_staging(group_shared)
         mds = [
-            _builder().build(
-                _common([1, 1], [129, 6], table),
-                positions,
-                4,
-                False,
-                group_shared=group_shared,
+            build_metadata(
+                builder, _common([1, 1], [129, 6], table), positions, 4, False
             )
-            for table in ([[7], [3]], [[8], [2]])
+            for builder, table in zip(builders, ([[7], [3]], [[8], [2]]))
         ]
         for name in (
             "conv_start_positions",
@@ -224,7 +225,9 @@ class TestBuilder:
 
     def test_decode_pads_the_batch_onto_the_null_block(self, builder):
         positions = torch.tensor([128, 5])
-        md = builder.build(_common([1, 1], [129, 6], [[7], [3]]), positions, 4, False)
+        md = build_metadata(
+            builder, _common([1, 1], [129, 6], [[7], [3]]), positions, 4, False
+        )
         assert (md.num_prefills, md.num_decodes, md.num_decode_tokens) == (0, 2, 2)
         assert not md.is_prefill
         assert md.batch_size == 4
@@ -240,13 +243,14 @@ class TestBuilder:
         positions = torch.arange(128, 128 + query_len)
         common = _common([query_len], [128 + query_len], [[7]])
         with pytest.raises(AssertionError, match=f"takes {1 + num_drafts} tokens"):
-            _builder(num_drafts=num_drafts).build(common, positions, 4, False)
+            build_metadata(_builder(num_drafts=num_drafts), common, positions, 4, False)
 
     def test_verify_window_is_padded_at_the_back(self):
         # Two drafts a step. Row 0 carries its token and both drafts (positions
         # 128 .. 130); row 1 only its token (5), padded to the window at the back.
         positions = torch.tensor([128, 129, 130, 5, 6, 7])
-        md = _builder(num_drafts=2).build(
+        md = build_metadata(
+            _builder(num_drafts=2),
             _common([3, 3], [131, 6], [[7], [3]]),
             positions,
             4,
@@ -277,7 +281,7 @@ class TestBuilder:
     ):
         positions = torch.arange(computed, computed + 128)
         common = _common([query_len], [computed + query_len], [[10, 11, 12, 13]])
-        md = aligned.build(common, positions, 1, True)
+        md = build_metadata(aligned, common, positions, 1, True)
         assert md.load_blocks.tolist() == [load]
         assert md.store_blocks.tolist() == [store]
         _assert_conv_rows(
@@ -288,7 +292,7 @@ class TestBuilder:
         # Token 255 ends block 0 in place; token 256 starts block 1 from block 0.
         positions = torch.tensor([255, 256])
         common = _common([1, 1], [256, 257], [[10, 11], [20, 21]])
-        md = aligned.build(common, positions, 4, False)
+        md = build_metadata(aligned, common, positions, 4, False)
         assert md.load_blocks.tolist() == [10, 20, 0, 0]
         assert md.store_blocks.tolist() == [10, 21, 0, 0]
         _assert_conv_rows(
@@ -309,7 +313,8 @@ class TestBuilder:
         # rejected this step starts at 255, back in block 0; with both accepted
         # it starts at 257, in block 1 too.
         aligned = _builder(block_size=256, mamba_cache_mode="align", num_drafts=2)
-        md = aligned.build(
+        md = build_metadata(
+            aligned,
             _common([3], [first + 3], [[10, 11]]),
             torch.arange(first, first + 3),
             4,
