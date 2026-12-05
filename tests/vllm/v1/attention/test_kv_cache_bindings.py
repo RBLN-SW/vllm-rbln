@@ -535,11 +535,6 @@ def test_sub_block_copy_pairs_move_only_the_prefix_rows(per_block, num_tokens):
 
 
 def test_kv_view_layouts_match_ports_by_view_and_dynamic_dim(monkeypatch):
-    from rebel._C import vmem
-
-    monkeypatch.setattr(
-        vmem, "create_view_layout", lambda config: config, raising=False
-    )
     monkeypatch.setattr(
         torch.rbln,
         "ViewLayout",
@@ -555,12 +550,8 @@ def test_kv_view_layouts_match_ports_by_view_and_dynamic_dim(monkeypatch):
         )
 
     specs = [port((1,)), port((4, 2, 64), dynamic), port((128, 2, 2))]
-    executor = SimpleNamespace(
-        has_input_device_config=lambda i: i > 0,
-        get_input_device_config=lambda i: 10 + i,
-    )
     program = SimpleNamespace(
-        input_specs=specs, runtime=SimpleNamespace(_executor=executor)
+        input_specs=specs, input_view_layout=lambda i: 10 + i if i > 0 else None
     )
     full, window, other = (
         (torch.bfloat16, (9, 2, 64)),

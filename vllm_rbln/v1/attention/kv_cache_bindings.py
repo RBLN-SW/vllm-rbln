@@ -320,11 +320,8 @@ def kv_view_layouts_from_programs(
     A dynamic dim of a port matches any extent. A view whose ports declare more
     than one layout is left out.
     """
-    from rebel._C import vmem
-
     found: dict[ViewKey, set[int]] = defaultdict(set)
     for program in programs:
-        executor = program.runtime._executor
         for port, spec in enumerate(program.input_specs):
             pattern = _port_shape_pattern(spec)
             matches = [
@@ -334,9 +331,11 @@ def kv_view_layouts_from_programs(
                 and len(view[1]) == len(pattern)
                 and all(p is None or p == d for p, d in zip(pattern, view[1]))
             ]
-            if not matches or not executor.has_input_device_config(port):
+            if not matches:
                 continue
-            layout = vmem.create_view_layout(executor.get_input_device_config(port))
+            layout = program.input_view_layout(port)
+            if layout is None:
+                continue
             for view in matches:
                 found[view].add(layout)
     return {
