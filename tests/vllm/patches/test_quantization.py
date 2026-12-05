@@ -12,20 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from vllm_rbln.patches.registry import add_registration
+import pickle
 
-_MODULE = "vllm_rbln.model_executor.models.inkling"
+from vllm.model_executor.layers.quantization import get_quantization_config
+
+from vllm_rbln.patches.quantization import register_rbln_fp8_config
 
 
-@add_registration(
-    reason=(
-        "Upstream's Inkling binds CUDA / Triton / FA4 kernels"
-        "attention kernel takes its per-head relative-position bias, so the RBLN"
-        "need to replace"
-    )
-)
-def register_inkling() -> None:
-    from vllm.model_executor.models import ModelRegistry
-
-    for arch in ("InklingForCausalLM", "InklingForConditionalGeneration"):
-        ModelRegistry.register_model(arch, f"{_MODULE}:RBLNInklingForCausalLM")
+def test_the_fp8_config_pickles_to_reach_a_spawned_engine_core():
+    register_rbln_fp8_config()
+    config_cls = get_quantization_config("fp8")
+    assert config_cls.__name__ == "RBLNFp8Config"
+    assert pickle.loads(pickle.dumps(config_cls)) is config_cls

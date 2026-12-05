@@ -49,7 +49,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     RblnBlockTransferSpec,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.attention.backends.glm5_next import kda_state_band
+from vllm_rbln.models.glm5_next.attention import kda_state_band
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
 if TYPE_CHECKING:

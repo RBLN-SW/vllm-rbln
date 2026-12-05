@@ -41,6 +41,8 @@ SUPPORTED_MODELS: dict[str, str] = {
     "Glm5NextForConditionalGeneration": "vllm_rbln.models.glm5_next.model:Glm5NextForConditionalGeneration",
     "Glm5NextMTPModel": "vllm_rbln.models.glm5_next.model:Glm5NextMTP",
     "GptOssForCausalLM": "vllm_rbln.models.gpt_oss.model:GptOssForCausalLM",
+    "InklingForCausalLM": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
+    "InklingForConditionalGeneration": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
     "LlamaForCausalLM": "vllm_rbln.models.llama.model:LlamaForCausalLM",
     "MiniMaxM2ForCausalLM": "vllm_rbln.models.minimax_m2.model:MiniMaxM2ForCausalLM",
     "MiniMaxM3SparseForCausalLM": "vllm_rbln.models.minimax_m3.model:RBLNMiniMaxM3SparseForCausalLM",

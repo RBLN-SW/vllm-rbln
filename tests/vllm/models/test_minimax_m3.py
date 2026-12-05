@@ -854,12 +854,12 @@ def test_minimax_m3_index_cache_follows_indexer_kv_dtype(
 def test_pp_ranks_report_the_same_kv_cache_layouts():
     from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
 
-    from vllm_rbln.v1.attention.backends.flash_attention import (
-        RBLNFlashAttentionBackend,
-    )
-    from vllm_rbln.v1.attention.backends.minimax_m3 import (
+    from vllm_rbln.models.minimax_m3.attention import (
         RBLNMiniMaxM3IndexerBackend,
         RBLNMiniMaxM3SparseBackend,
+    )
+    from vllm_rbln.v1.attention.backends.flash_attention import (
+        RBLNFlashAttentionBackend,
     )
 
     msa = [RBLNMiniMaxM3SparseBackend, RBLNMiniMaxM3IndexerBackend]

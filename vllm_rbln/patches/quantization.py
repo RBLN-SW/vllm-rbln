@@ -12,45 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import torch
-from vllm.model_executor.layers.fused_moe import RoutedExperts
+"""Upstream's quantization hooks, pointed at the RBLN methods in
+model_executor/layers/quantization: register_quantization_config replaces a
+whole config, LINEAR_METHOD_BUILDERS a ModelOpt linear algo, and the OOT
+entries of the linear kernel lists an FP8 block or wNa16 kernel."""
+
 from vllm.model_executor.layers.quantization import register_quantization_config
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-from vllm.model_executor.layers.quantization.modelopt import (
-    LINEAR_METHOD_BUILDERS,
-    ModelOptMixedPrecisionConfig,
-)
+from vllm.model_executor.layers.quantization.modelopt import LINEAR_METHOD_BUILDERS
 from vllm.platforms import current_platform
 
+from vllm_rbln.logger import init_logger
+from vllm_rbln.model_executor.layers.quantization.fp8 import RBLNFp8Config
 from vllm_rbln.model_executor.layers.quantization.modelopt_fp8 import (
     RBLNModelOptFp8LinearMethod,
 )
 from vllm_rbln.model_executor.layers.quantization.modelopt_mxfp8 import (
     RBLNModelOptMxFp8LinearMethod,
 )
+from vllm_rbln.model_executor.layers.quantization.mxfp4 import RBLNGptOssMxfp4Config
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+    RBLNModelOptMixedPrecisionConfig,
     RBLNModelOptNvFp4Config,
-    RBLNModelOptNvFp4FusedMoE,
     RBLNModelOptNvFp4LinearMethod,
 )
-from vllm_rbln.patches import add_registration
+from vllm_rbln.patches.registry import add_registration
+
+logger = init_logger(__name__)
 
 
-class RBLNModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
-    """ModelOpt MIXED_PRECISION config for RBLN."""
-
-    def get_quant_method(
-        self, layer: torch.nn.Module, prefix: str
-    ) -> QuantizeMethodBase | None:
-        if isinstance(layer, RoutedExperts):
-            quant_algo = self._resolve_quant_algo(prefix)
-            if quant_algo == "NVFP4":
-                return RBLNModelOptNvFp4FusedMoE(self.nvfp4_config, layer.moe_config)
-            if quant_algo == "W4A16_NVFP4":
-                return RBLNModelOptNvFp4FusedMoE(
-                    self.w4a16_nvfp4_config, layer.moe_config
-                )
-        return super().get_quant_method(layer, prefix)
+@add_registration(
+    reason=(
+        "Fp8MoEMethod is no CustomOp to register_oot, and upstream's FP8 MoE "
+        "oracle takes no out-of-tree backend yet (its TODO in "
+        "fused_moe/oracle/fp8.py), so an Fp8Config whose MoE layers take the "
+        "RBLN block-fp8 MoE method replaces 'fp8'; other layers keep upstream's."
+    ),
+)
+def register_rbln_fp8_config() -> None:
+    register_quantization_config("fp8")(RBLNFp8Config)
 
 
 @add_registration(
@@ -73,6 +72,17 @@ def register_rbln_modelopt_mixed_config() -> None:
 )
 def register_rbln_modelopt_fp4_config() -> None:
     register_quantization_config("modelopt_fp4")(RBLNModelOptNvFp4Config)
+
+
+@add_registration(
+    reason=(
+        "Override the built-in GPT-OSS MXFP4 quantization config so GPT-OSS "
+        "MoE layers use the RBLN MXFP4 custom-op method while preserving "
+        "upstream quantization detection and non-MoE fallbacks."
+    )
+)
+def register_rbln_gpt_oss_mxfp4_config() -> None:
+    register_quantization_config("gpt_oss_mxfp4")(RBLNGptOssMxfp4Config)
 
 
 @add_registration(
@@ -125,3 +135,48 @@ def _build_nvfp4_linear_method(config, prefix) -> RBLNModelOptNvFp4LinearMethod:
 def register_rbln_modelopt_nvfp4_linear_method() -> None:
     for algo in ("NVFP4", "W4A16_NVFP4"):
         LINEAR_METHOD_BUILDERS[algo] = _build_nvfp4_linear_method
+
+
+def _register_fp8_block_kernel() -> None:
+    from vllm.model_executor.kernels import linear
+    from vllm.platforms import PlatformEnum
+
+    from vllm_rbln.model_executor.kernels.linear.block_fp8 import (
+        RBLNW8A8BlockFp8LinearKernel,
+        RBLNW8A16BlockFp8LinearKernel,
+    )
+
+    block_kernels = linear._POSSIBLE_FP8_BLOCK_KERNELS.setdefault(PlatformEnum.OOT, [])
+    for kernel_cls in (RBLNW8A16BlockFp8LinearKernel, RBLNW8A8BlockFp8LinearKernel):
+        if kernel_cls not in block_kernels:
+            block_kernels.insert(0, kernel_cls)
+
+
+def _register_unpacked_wna16_linear_kernel() -> None:
+    from vllm.model_executor.kernels import linear
+    from vllm.platforms import PlatformEnum
+
+    from vllm_rbln.model_executor.kernels.linear.mixed_precision.unpacked_wna16 import (
+        RBLNUnpackedwNa16LinearKernel,
+    )
+
+    kernels = linear._POSSIBLE_KERNELS.setdefault(PlatformEnum.OOT, [])
+    if RBLNUnpackedwNa16LinearKernel not in kernels:
+        kernels.insert(0, RBLNUnpackedwNa16LinearKernel)
+
+        logger.debug(
+            "Registered RBLN unpacked wna16 linear kernel for OOT platform: %s",
+            RBLNUnpackedwNa16LinearKernel.__name__,
+        )
+
+
+@add_registration(
+    reason=(
+        "vLLM picks a linear kernel from a per-platform list, "
+        "_POSSIBLE_FP8_BLOCK_KERNELS for block FP8 and _POSSIBLE_KERNELS for "
+        "mixed precision; the RBLN kernels go first under PlatformEnum.OOT."
+    )
+)
+def register_rbln_linear_kernels() -> None:
+    _register_fp8_block_kernel()
+    _register_unpacked_wna16_linear_kernel()

@@ -883,8 +883,8 @@ class TestStep:
             module,
             "mega_cache",
             SimpleNamespace(
-                config_signature=lambda vllm_config, extra_hash_factors: (
-                    factors.append(extra_hash_factors)
+                config_signature=lambda vllm_config, extra_hash_factors: factors.append(
+                    extra_hash_factors
                 ),
                 load=lambda model, sig: None,
                 save=lambda model, sig: None,
@@ -1733,7 +1733,9 @@ class TestGatedDeltaNetOnTheAttentionPool:
     conv rings beside them, as `init_kv_cache` lays them out."""
 
     @staticmethod
-    def _init(groups, block_size=BLOCK_SIZE, rings=(), padded=False):
+    def _init(
+        groups, block_size=BLOCK_SIZE, rings=(), padded=False, kernel_block_size=None
+    ):
         """Allocate `groups` (layer names a group, a full-attention group first,
         GatedDeltaNet groups after) with a conv ring a name in `rings`."""
         from vllm.config import set_current_vllm_config
@@ -1795,7 +1797,7 @@ class TestGatedDeltaNetOnTheAttentionPool:
                 config,
                 kv_cache_config,
                 attn_groups,
-                [block_size] * len(groups),
+                [kernel_block_size or block_size] + [block_size] * (len(groups) - 1),
                 torch.device(current_platform.device_type),
             )
         return kv, kv_cache_config, state
@@ -1822,6 +1824,18 @@ class TestGatedDeltaNetOnTheAttentionPool:
 
         caches = dict(zip(kv.names, kv.caches, strict=True))
         assert caches["gdn.1.conv"] is not caches["gdn.2.conv"]
+
+    def test_owners_viewing_one_extent_differently_do_not_share(self):
+        # The attention layer views the extent in kernel blocks, the state in
+        # cache blocks.
+        kv, _, _ = self._init(
+            [("full.0",), ("gdn.1",)],
+            rings=[("full.0", "full.0.conv"), ("gdn.1", "gdn.1.conv")],
+            kernel_block_size=BLOCK_SIZE // 2,
+        )
+
+        caches = dict(zip(kv.names, kv.caches, strict=True))
+        assert caches["full.0.conv"] is not caches["gdn.1.conv"]
 
     def test_caches_follow_the_decoder_order(self):
         gdn = "model.layers.0.linear_attn"
