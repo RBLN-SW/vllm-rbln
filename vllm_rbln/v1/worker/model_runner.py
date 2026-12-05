@@ -27,7 +27,6 @@ Two compiled functions serve every step: the forward, whose prefill and decode
 graphs the attention metadata tells apart, and `compute_logits`.
 """
 
-import importlib
 from contextlib import nullcontext
 from functools import partial
 from typing import Any, NamedTuple
@@ -93,6 +92,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
     SupportsBlockAuxKVCaches,
     flush_deferred_loads,
     iter_kv_connectors,
+    warm_up_kv_transfers,
 )
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
@@ -604,39 +604,16 @@ class RBLNModelRunner:
         )
 
     def warm_up_kv_connector_transfers(self) -> None:
-        """Build the transfer programs of `LMCacheMPConnector` on this thread.
-
-        LMCache moves RBLN KV with compiled device programs, which torch-rbln
-        builds the first time each one runs. LMCache stores on its own commit
-        worker threads, so without this the build happens there while this
-        thread runs the model. Building flips torch's process-wide export and
-        compile state, which a `torch._dynamo.disable` frame on this thread
-        then trips over, and it holds the GIL long enough to stall the forward.
+        """Let the KV connectors build their device transfer programs here.
 
         The worker calls this on the thread that drives the model, right after
         the model warm-up (or where it would run) and before the dynamic-KV
-        memory snapshot, so the transfer staging is counted when the KV cache
-        is sized. The programs depend on the KV layout, not the block count,
-        so the resize leaves them valid. An LMCache without the hook leaves the
-        build to its first transfer, as before.
+        memory snapshot, so what the connectors allocate is counted when the KV
+        cache is sized. The programs depend on the KV layout, not the block
+        count, so the resize leaves them valid. See `warm_up_kv_transfers`.
         """
-        if not has_kv_transfer_group():
-            return
-        connectors = iter_kv_connectors(get_kv_transfer_group())
-        if not any(type(c).__name__ == "LMCacheMPConnector" for c in connectors):
-            return
-        try:
-            platform = importlib.import_module("lmcache.v1.platform.devices.rbln")
-        except ModuleNotFoundError:
-            platform = None
-        warm_up = getattr(platform, "warm_up_kv_transfer", None)
-        if warm_up is None:
-            logger.info(
-                "The installed LMCache has no RBLN transfer warm-up; its first "
-                "transfer builds the transfer programs."
-            )
-            return
-        warm_up(self._connector_kv_caches())
+        if has_kv_transfer_group():
+            warm_up_kv_transfers(get_kv_transfer_group(), self._connector_kv_caches())
 
     def _connector_kv_caches(self) -> dict[str, torch.Tensor]:
         """The per-layer KV caches as connectors get them: every layer in

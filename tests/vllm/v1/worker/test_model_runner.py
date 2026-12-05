@@ -1435,7 +1435,7 @@ class TestKVConnector:
 
 
 class LMCacheMPConnector:
-    """Stands in for LMCache's connector, which the runner recognizes by name."""
+    """Stands in for LMCache's connector, which is recognized by name."""
 
     def __init__(self) -> None:
         self.registered: list[dict] = []
@@ -1447,13 +1447,9 @@ class LMCacheMPConnector:
         pass
 
 
-class RblnNixlConnector(LMCacheMPConnector):
-    """Any connector other than LMCache's."""
-
-
 class TestWarmUpKvConnectorTransfers:
-    """LMCache builds its RBLN transfer programs on the thread the worker calls
-    from, for the caches the connector was handed."""
+    """The connectors build their transfer programs for the caches they were
+    handed; which connectors build is covered by `warm_up_kv_transfers`."""
 
     @staticmethod
     def _connect(monkeypatch, connector, platform) -> None:
@@ -1482,28 +1478,6 @@ class TestWarmUpKvConnectorTransfers:
         (caches,) = warmed
         assert list(caches) == list(registered)
         assert [id(t) for t in caches.values()] == [id(t) for t in registered.values()]
-
-    def test_other_connectors_build_nothing(self, make_model_runner, monkeypatch):
-        warmed: list = []
-        self._connect(
-            monkeypatch,
-            RblnNixlConnector(),
-            SimpleNamespace(warm_up_kv_transfer=warmed.append),
-        )
-        runner = make_model_runner(layers=("layer.0", "layer.1"))
-
-        runner.warm_up_kv_connector_transfers()
-
-        assert warmed == []
-
-    def test_an_lmcache_without_the_hook_leaves_it_to_the_first_transfer(
-        self, make_model_runner, monkeypatch
-    ):
-        # An older LMCache still serves; its first transfer builds the programs.
-        self._connect(monkeypatch, LMCacheMPConnector(), SimpleNamespace())
-        runner = make_model_runner(layers=("layer.0", "layer.1"))
-
-        runner.warm_up_kv_connector_transfers()
 
 
 class TestStrictKVProducer:

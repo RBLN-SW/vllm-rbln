@@ -17,8 +17,10 @@
 # flight. Under MultiConnector those hooks live on nested children, so the helpers
 # flatten the tree and drive each on the children that support it.
 
+import sys
 import types
 
+import pytest
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
@@ -27,6 +29,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
     finalize_kv_cache_registrations,
     flush_deferred_loads,
     iter_kv_connectors,
+    warm_up_kv_transfers,
 )
 
 
@@ -141,3 +144,54 @@ class TestFlushDeferredLoads:
         flush_deferred_loads(_FakeMultiConnector([other, holder]))
         assert holder.calls == 1
         assert other.calls == 0
+
+
+class LMCacheMPConnector:
+    """Stands in for LMCache's connector, which the helper recognizes by name."""
+
+
+class TestWarmUpKvTransfers:
+    """LMCache builds its RBLN transfer programs on the calling thread, for the
+    caches it is given; no other connector does anything."""
+
+    _CACHES = {"layer.0": object(), "layer.1": object()}
+
+    @staticmethod
+    def _lmcache_platform(monkeypatch, platform) -> None:
+        monkeypatch.setitem(sys.modules, "lmcache.v1.platform.devices.rbln", platform)
+
+    @pytest.mark.parametrize(
+        "wrap",
+        [lambda c: c, lambda c: _FakeMultiConnector([_Plain(), c])],
+        ids=["leaf", "multi"],
+    )
+    def test_lmcache_warms_up_the_given_caches(self, monkeypatch, wrap):
+        warmed: list[dict] = []
+        self._lmcache_platform(
+            monkeypatch, types.SimpleNamespace(warm_up_kv_transfer=warmed.append)
+        )
+
+        warm_up_kv_transfers(wrap(LMCacheMPConnector()), self._CACHES)
+
+        assert warmed == [self._CACHES]
+
+    def test_other_connectors_build_nothing(self, monkeypatch):
+        # LMCache installed but not configured must not take its staging.
+        warmed: list[dict] = []
+        self._lmcache_platform(
+            monkeypatch, types.SimpleNamespace(warm_up_kv_transfer=warmed.append)
+        )
+
+        warm_up_kv_transfers(
+            _FakeMultiConnector([_Plain(), _Finalizable()]), self._CACHES
+        )
+
+        assert warmed == []
+
+    def test_an_lmcache_without_the_hook_leaves_it_to_the_first_transfer(
+        self, monkeypatch
+    ):
+        # An older LMCache still serves; its first transfer builds the programs.
+        self._lmcache_platform(monkeypatch, types.SimpleNamespace())
+
+        warm_up_kv_transfers(LMCacheMPConnector(), self._CACHES)
