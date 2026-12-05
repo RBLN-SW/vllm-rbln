@@ -1536,9 +1536,10 @@ class TestDynamicKvBlockCountRpcs:
         worker = SimpleNamespace(
             vllm_config=vllm_config,
             model_runner=SimpleNamespace(
+                block_state_transfer_layout=None,
                 register_kv_caches_with_connector=(
                     lambda: seen.append(get_current_vllm_config())
-                )
+                ),
             ),
             dynamic_kv=SimpleNamespace(
                 apply_num_blocks=lambda n: n,
