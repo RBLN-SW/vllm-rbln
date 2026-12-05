@@ -4350,7 +4350,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         cache_rows = getattr(getattr(self, "model", None), "mm_encoder_output_rows", 0)
         for chunk in sorted(self.prefill_chunk_sizes, reverse=True):
             self._dummy_run(1, chunk, True)
-            if cache_rows:
+            if cache_rows and get_pp_group().is_first_rank:
                 self._dummy_run(1, chunk, True, mm_encoder_output_rows=cache_rows)
         decode_shapes = sorted(
             self.decode_graph_shapes(),

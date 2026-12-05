@@ -25,6 +25,7 @@ import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
+from unittest.mock import call as mock_call
 
 import numpy as np
 import pytest
@@ -876,6 +877,28 @@ def test_warmup_compiles_prefill_at_every_prefill_chunk_size():
     runner.run_model_graphs()
 
     assert calls[:2] == [((1, 256, True), {}), ((1, 128, True), {})]
+
+
+@pytest.mark.parametrize("first_rank", [False, True])
+def test_warmup_compiles_direct_image_prefill_only_on_the_first_pp_rank(
+    monkeypatch, first_rank
+):
+    monkeypatch.setattr(
+        mr, "get_pp_group", lambda: SimpleNamespace(is_first_rank=first_rank)
+    )
+    runner = _make_runner_stub(
+        model=SimpleNamespace(mm_encoder_output_rows=140),
+        prefill_chunk_sizes=[256],
+        decode_graph_shapes=lambda: [],
+        _dummy_run=Mock(),
+    )
+
+    runner.run_model_graphs()
+
+    expected = [mock_call(1, 256, True)]
+    if first_rank:
+        expected.append(mock_call(1, 256, True, mm_encoder_output_rows=140))
+    assert runner._dummy_run.call_args_list == expected
 
 
 @pytest.mark.parametrize(("query_len", "padded"), [(100, 128), (128, 128), (129, 256)])

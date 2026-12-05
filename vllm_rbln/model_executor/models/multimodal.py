@@ -42,12 +42,7 @@ def direct_image_cache_rows(vllm_config: VllmConfig, output_rows: int) -> int:
         torch.ops.rbln_custom_ops, "merge_mm_embeddings"
     ):
         return 0
-    parallel = vllm_config.parallel_config
-    if (
-        vllm_config.ec_transfer_config is not None
-        or parallel.pipeline_parallel_size != 1
-        or parallel.data_parallel_size != 1
-    ):
+    if vllm_config.ec_transfer_config is not None:
         return 0
     mm_config = vllm_config.model_config.get_multimodal_config()
     return output_rows if mm_config.get_limit_per_prompt("image") > 0 else 0
