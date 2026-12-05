@@ -3701,14 +3701,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.kv_multi_view_allocations = set()
         if envs.VLLM_RBLN_KV_INPUT_PER_VIEW:
             # Each view is its own graph input, so the layer tensors are the inputs.
+            # The compiled programs bind a storage's views as one buffer; tagging a
+            # view with its layout marks the storage multi-view for host copies.
             shapes_by_storage: dict[Any, set[tuple[int, ...]]] = defaultdict(set)
             for kv in self.kv_caches:
                 shapes_by_storage[kv_cache_tensor_key(kv)].add(tuple(kv.shape))
-            for kv in self.kv_caches:
-                key = kv_cache_tensor_key(kv)
-                if len(shapes_by_storage.pop(key, ())) > 1:
-                    torch.rbln.mark_multi_view(kv)
-                    self.kv_multi_view_allocations.add(key)
+            self.kv_multi_view_allocations = {
+                key for key, shapes in shapes_by_storage.items() if len(shapes) > 1
+            }
         # Fresh caches carry no layout tags; warm-up or the resize tags them.
         self.kv_cache_tagged_layers = set()
         # The runner owns the cache storage until sizing finishes. Rebuild keys
