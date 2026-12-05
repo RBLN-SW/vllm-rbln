@@ -126,6 +126,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
     SupportsBlockAuxKVCaches,
     flush_deferred_loads,
     iter_kv_connectors,
+    warm_up_kv_transfers,
 )
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
@@ -3889,21 +3890,35 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 self.cross_layers_kv_cache, self.cross_layers_attn_backend
             )
         else:
-            # Every layer, in layer-index order: a token-level connector (LMCache)
-            # addresses each layer through its own view, and RBLN NIXL registers
-            # storage and picks one layer per buffer. The DSA indexer scale cache
-            # stays flat for the kernels (no squeeze on a dynamic input); connectors
-            # get it as [num_blocks, block_size, 1], like the other RBLN MLA caches.
-            kv_transfer_group.register_kv_caches(
-                {
-                    name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
-                    for name, cache in zip(
-                        self.kv_cache_names, self.kv_caches, strict=True
-                    )
-                }
-            )
+            kv_transfer_group.register_kv_caches(self._connector_kv_caches())
 
         kv_transfer_group.set_host_xfer_buffer_ops(self._copy_host_device_kv_blocks)
+
+    def warm_up_kv_connector_transfers(self) -> None:
+        """Let the KV connectors build their device transfer programs here.
+
+        The worker calls this on the thread that drives the model, right after
+        the model warm-up (or where it would run) and before the dynamic-KV
+        memory snapshot, so what the connectors allocate is counted when the KV
+        cache is sized. The programs depend on the KV layout, not the block
+        count, so the resize leaves them valid. See `warm_up_kv_transfers`.
+        """
+        if has_kv_transfer_group() and self.cross_layers_kv_cache is None:
+            warm_up_kv_transfers(get_kv_transfer_group(), self._connector_kv_caches())
+
+    def _connector_kv_caches(self) -> dict[str, torch.Tensor]:
+        """The per-layer KV caches as connectors get them.
+
+        Every layer, in layer-index order: a token-level connector (LMCache)
+        addresses each layer through its own view, and RBLN NIXL registers
+        storage and picks one layer per buffer. The DSA indexer scale cache
+        stays flat for the kernels (no squeeze on a dynamic input); connectors
+        get it as [num_blocks, block_size, 1], like the other RBLN MLA caches.
+        """
+        return {
+            name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
+            for name, cache in zip(self.kv_cache_names, self.kv_caches, strict=True)
+        }
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
