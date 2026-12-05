@@ -45,6 +45,9 @@ class SupportsRBLNMultiModal(Protocol):
     merges_mm_embeds_in_graph: ClassVar[Literal[True]] = True
     mm_encoder_patch_buckets: list[int]
     """Resolved, sorted, unique patch counts used by encoder warmup."""
+    mm_encoder_output_rows: int = 0
+    """Fixed image-cache row extent, or zero when using staging."""
+    mm_encoder_has_video: bool = True
 
     def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
         """Compile the multimodal encoder with the runner's compile wrapper. A

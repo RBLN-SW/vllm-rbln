@@ -539,6 +539,7 @@ def _build_with_token_budgets(
         text_config=SimpleNamespace(hidden_size=8),
     )
     vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device=torch.device("cpu")),
         model_config=SimpleNamespace(
             hf_config=config,
             dtype=torch.bfloat16,

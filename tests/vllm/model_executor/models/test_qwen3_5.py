@@ -187,6 +187,7 @@ def _build_with_token_budgets(
         is_multimodal_pruning_enabled=lambda: False,
     )
     vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device=torch.device("cpu")),
         model_config=SimpleNamespace(
             get_multimodal_config=lambda: mm_config, max_model_len=8192
         ),

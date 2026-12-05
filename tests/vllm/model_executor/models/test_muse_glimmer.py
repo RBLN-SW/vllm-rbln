@@ -93,7 +93,8 @@ def model(tmp_path):
             destroy_distributed_environment()
 
 
-def test_images_and_a_video_group_match_upstream(model):
+@pytest.mark.parametrize("direct_cache", [False, True])
+def test_images_and_a_video_group_match_upstream(model, direct_cache):
     # A 10 x 12 patch image first (bucket 128), then a 6 x 10 one (bucket 64)
     # and a video group of 8 x 8, so the padding of each bucket holds an earlier
     # input's stale rows. Neither image's sides are whole blocks.
@@ -102,19 +103,48 @@ def test_images_and_a_video_group_match_upstream(model):
         torch.randn(3, 6 * PATCH, 10 * PATCH),
     ]
     video = [torch.randn(3 * TEMPORAL, 8 * PATCH, 8 * PATCH)]
+    if direct_cache:
+        model.mm_encoder_output_rows = 128 // MERGE**2
     model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
+    buffered = model._mm_encoder
 
     with torch.inference_mode():
         for groups in (images, video):
             sizes = [g.shape[-2] * g.shape[-1] // (PATCH * MERGE) ** 2 for g in groups]
-            got = model._encode_pixel_groups(groups, sizes)
+            if groups is images:
+                got = model._process_image_input(
+                    {"pixel_values": groups, "feature_sizes": torch.tensor(sizes)}
+                )
+                if direct_cache:
+                    for output in got:
+                        assert output.untyped_storage().nbytes() == (
+                            model.mm_encoder_output_rows
+                            * HIDDEN
+                            * output.element_size()
+                        )
+            else:
+                got = model._encode_pixel_groups(groups, sizes)
             want = MuseGlimmerForCausalLM._encode_pixel_groups(model, groups, sizes)
             assert len(got) == len(want)
             for g, w in zip(got, want):
                 torch.testing.assert_close(g, w, rtol=1e-4, atol=1e-5)
 
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [128, 64, 64]
+    if direct_cache:
+        assert [
+            call.args[0].shape[0] for call in buffered.image_encoder.call_args_list
+        ] == [
+            128,
+            64,
+        ]
+        assert [call.args[0].shape[0] for call in buffered.encoder.call_args_list] == [
+            64
+        ]
+    else:
+        assert [call.args[0].shape[0] for call in buffered.encoder.call_args_list] == [
+            128,
+            64,
+            64,
+        ]
 
 
 def test_warmup_runs_the_encoder_once_over_each_bucket(model):
@@ -151,6 +181,7 @@ def _build_with_token_budgets(monkeypatch, budgets, *, max_tokens=256):
     )
     mm_config = SimpleNamespace(get_limit_per_prompt=lambda modality: 1)
     vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device=torch.device("cpu")),
         model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config),
         additional_config=RBLNConfig(
             encoder_token_budgets=budgets, prefill_chunk_size=512

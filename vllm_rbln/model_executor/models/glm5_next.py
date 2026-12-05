@@ -95,6 +95,11 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
+from vllm_rbln.model_executor.models.multimodal import (
+    compile_vision_encoder,
+    direct_image_cache_rows,
+    merge_mm_embeddings,
+)
 from vllm_rbln.utils import is_prefill_step
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
@@ -1405,6 +1410,10 @@ class RBLNGlm5NextForConditionalGeneration(
                 )
             merge = self.visual.spatial_merge_size
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+            self.mm_encoder_output_rows = direct_image_cache_rows(
+                vllm_config, budgets[-1]
+            )
+            self.mm_encoder_has_video = mm_config.get_limit_per_prompt("video") > 0
         else:
             self.visual = PPMissingLayer()
         self.config.image_token_index = hf_config.image_token_id
@@ -1418,8 +1427,11 @@ class RBLNGlm5NextForConditionalGeneration(
         if isinstance(self.visual, PPMissingLayer):
             return
         encoder = _RBLNGlm5NextVisionEncoder(self.visual, self.mm_embeds_dtype).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
+        self._mm_encoder = compile_vision_encoder(
+            encoder,
+            compile_fn,
+            image_output_rows=self.mm_encoder_output_rows,
+            has_video=self.mm_encoder_has_video,
             specs_by_bucket={
                 size: self._mm_input_specs(size)
                 for size in self.mm_encoder_patch_buckets
@@ -1441,7 +1453,7 @@ class RBLNGlm5NextForConditionalGeneration(
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
                 )
-                buffered_encoder.encoder(*inputs)
+                buffered_encoder.warmup(inputs)
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         visual = self.visual
@@ -1527,6 +1539,11 @@ class RBLNGlm5NextForConditionalGeneration(
                     continue
                 buffered_encoder = self._mm_encoder
                 assert buffered_encoder is not None
+                encoder = (
+                    buffered_encoder.image_encoder
+                    if modality == "image"
+                    else buffered_encoder.encoder
+                )
                 grid_thw = kwargs[f"{modality}_grid_thw"]
                 assert isinstance(pixel_values, torch.Tensor)
                 assert isinstance(grid_thw, torch.Tensor)
@@ -1538,7 +1555,7 @@ class RBLNGlm5NextForConditionalGeneration(
                     # patch. Encoding these independently preserves that mask.
                     frames = [
                         rbln_utils.run_mm_encoder(
-                            buffered_encoder.encoder,
+                            encoder,
                             self._encoder_inputs(buffered_encoder, frame, [1, h, w]),
                             h * w // merge2,
                             dtype=self.mm_embeds_dtype,
@@ -1556,12 +1573,14 @@ class RBLNGlm5NextForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         mm_embeds: torch.Tensor | None = None,
         mm_mask: torch.Tensor | None = None,
+        mm_cache_rows: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
         if mm_embeds is not None and inputs_embeds is None:
-            assert mm_mask is not None
             text_embeds = self.embed_input_ids(input_ids)
-            inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
+            inputs_embeds = merge_mm_embeddings(
+                text_embeds, mm_embeds, mm_mask, mm_cache_rows
+            )
             input_ids = None
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 

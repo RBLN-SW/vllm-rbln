@@ -231,11 +231,18 @@ class BufferedVisionEncoder:
         specs_by_bucket: Mapping[int, Sequence[EncoderInput]],
         device: torch.device | str,
         dtype: torch.dtype,
+        image_encoder: Callable[..., torch.Tensor] | None = None,
     ) -> None:
         self.encoder = encoder
+        self.image_encoder = image_encoder if image_encoder is not None else encoder
         self.input_buffers = EncoderInputBuffers(
             device, dtype, specs_by_bucket=specs_by_bucket
         )
+
+    def warmup(self, inputs: list[torch.Tensor]) -> None:
+        self.encoder(*inputs)
+        if self.image_encoder is not self.encoder:
+            self.image_encoder(*inputs)
 
 
 def pad(

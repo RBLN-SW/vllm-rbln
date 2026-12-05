@@ -104,6 +104,11 @@ from vllm.v1.kv_cache_interface import (
 
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
+from vllm_rbln.model_executor.models.multimodal import (
+    compile_vision_encoder,
+    direct_image_cache_rows,
+    merge_mm_embeddings,
+)
 from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
 from vllm_rbln.v1.attention.backends.minimax_m3 import (
     MSA_SPARSE_BLOCK_SIZE,
@@ -1296,6 +1301,10 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
                     "the resize limits in --mm-processor-kwargs."
                 )
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+            self.mm_encoder_output_rows = direct_image_cache_rows(
+                vllm_config, budgets[-1]
+            )
+            self.mm_encoder_has_video = mm_config.get_limit_per_prompt("video") > 0
 
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self._rotary_tables: tuple[rbln_utils.RotaryTable, ...] | None = None
@@ -1335,7 +1344,7 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
                 )
-                buffered_encoder.encoder(*inputs)
+                buffered_encoder.warmup(inputs)
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         tower = self.vision_tower
@@ -1367,8 +1376,11 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         if self.vision_tower is None:
             return
         encoder = _RBLNVisionEncoder(self.vision_tower, self.mm_embeds_dtype).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
+        self._mm_encoder = compile_vision_encoder(
+            encoder,
+            compile_fn,
+            image_output_rows=self.mm_encoder_output_rows,
+            has_video=self.mm_encoder_has_video,
             specs_by_bucket={
                 size: self._mm_input_specs(size)
                 for size in self.mm_encoder_patch_buckets
@@ -1453,6 +1465,11 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         buffered_encoder = self._mm_encoder
         assert buffered_encoder is not None
         t, h, w = grid_thw
+        encoder = (
+            buffered_encoder.image_encoder
+            if modality == "image"
+            else buffered_encoder.encoder
+        )
         frames = tower.vision_model.vision_segment_max_frames
         if frames is None:
             frames = t
@@ -1463,7 +1480,7 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
             seg_pixels = pixel_values[start * h * w : (start + seg_t) * h * w]
             segments.append(
                 rbln_utils.run_mm_encoder(
-                    buffered_encoder.encoder,
+                    encoder,
                     self._encoder_inputs(
                         buffered_encoder, seg_pixels, [seg_t, h, w], modality
                     ),
@@ -1505,6 +1522,7 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         mm_embeds: torch.Tensor | None = None,
         mm_mask: torch.Tensor | None = None,
+        mm_cache_rows: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
         if (
@@ -1512,9 +1530,10 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
             and inputs_embeds is None
             and get_pp_group().is_first_rank
         ):
-            assert mm_mask is not None
             text_embeds = self.language_model.embed_input_ids(input_ids)
-            inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
+            inputs_embeds = merge_mm_embeddings(
+                text_embeds, mm_embeds, mm_mask, mm_cache_rows
+            )
             input_ids = None
         return self.language_model(
             input_ids, positions, intermediate_tensors, inputs_embeds

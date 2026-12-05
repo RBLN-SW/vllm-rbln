@@ -259,6 +259,7 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
         ),
     )
     config = SimpleNamespace(
+        device_config=SimpleNamespace(device=torch.device("cpu")),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             multimodal_config=SimpleNamespace(get_limit_per_prompt=limits.get),

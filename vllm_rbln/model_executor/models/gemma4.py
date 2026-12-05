@@ -20,7 +20,6 @@ from collections.abc import Iterable
 
 import torch
 import torch.nn.functional as F
-from rebel.core.custom_converter import pytorch as rbln_converter
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -45,25 +44,16 @@ from vllm_rbln.model_executor.models.interfaces import (
     SupportsRBLNMmPrefix,
     SupportsRBLNMultiModal,
 )
+from vllm_rbln.model_executor.models.multimodal import (
+    compile_vision_encoder,
+    direct_image_cache_rows,
+    merge_mm_embeddings,
+)
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 
 # fp32 like upstream: the patch embedder scales by 2 * (x - 0.5) before
 # casting to the weight dtype, which keeps precision near mid-gray.
 _PATCH_DTYPE = torch.float32
-
-
-@torch.library.custom_op("rbln_custom_ops::merge_mm_cache", mutates_args=())
-def _merge_mm_cache(
-    cache: torch.Tensor, text: torch.Tensor, rows: torch.Tensor
-) -> torch.Tensor:
-    indices = rows.clamp_min(0).to(torch.long).unsqueeze(-1)
-    image = torch.gather(cache, 0, indices.expand_as(text))
-    return torch.where(rows.unsqueeze(-1) >= 0, image, text)
-
-
-@_merge_mm_cache.register_fake
-def _merge_mm_cache_fake(cache, text, rows):
-    return torch.empty_like(text)
 
 
 def _build_mm_prefix_sliding_mask(
@@ -205,20 +195,6 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         return self.embed_vision(inputs_embeds=pooled.to(dtype))
 
 
-class _PaddedVisionEncoder(nn.Module):
-    """Give cached images one row extent across all encoder input buckets."""
-
-    def __init__(self, encoder: nn.Module, output_rows: int):
-        super().__init__()
-        self.encoder = encoder
-        self.output_rows = output_rows
-
-    def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
-        embeds = self.encoder(*inputs)
-        padding = self.output_rows - embeds.size(1)
-        return F.pad(embeds, (0, 0, 0, padding)) if padding else embeds
-
-
 def split_gate_up_weights(model: nn.Module) -> set[str]:
     """Give every Gemma4MLP its gate and up weights apart, as the patched
     Gemma4MLP.forward reads them, and return their names for the loader's
@@ -351,7 +327,6 @@ class RBLNGemma4ForConditionalGeneration(
             ):
                 self.mm_prefix_attn_layers.append(module.attn)
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
-        self._mm_image_encoder = None
         self.mm_encoder_output_rows = 0
         self.mm_encoder_patch_buckets: list[int] = []
         mm_config = vllm_config.model_config.get_multimodal_config()
@@ -360,12 +335,9 @@ class RBLNGemma4ForConditionalGeneration(
             return
         budgets = self.encoder_token_budgets(vllm_config)
         if mm_config.get_limit_per_prompt("image") > 0:
-            if (
-                hasattr(rbln_converter, "extend_merge_mm_cache")
-                and vllm_config.ec_transfer_config is None
-                and vllm_config.parallel_config.pipeline_parallel_size == 1
-            ):
-                self.mm_encoder_output_rows = budgets[-1]
+            self.mm_encoder_output_rows = direct_image_cache_rows(
+                vllm_config, budgets[-1]
+            )
             default = mm_soft_token_default(
                 MULTIMODAL_REGISTRY.create_processor(vllm_config.model_config).info
             )
@@ -426,18 +398,11 @@ class RBLNGemma4ForConditionalGeneration(
         ):
             return
         encoder = _RBLNGemma4VisionEncoder(self.vision_tower, self.embed_vision)
-        if self.mm_encoder_output_rows:
-            self._mm_image_encoder = compile_fn(
-                _PaddedVisionEncoder(encoder, self.mm_encoder_output_rows).eval()
-            )
-        frame_encoder = (
-            self._mm_image_encoder
-            if self._mm_image_encoder is not None
-            and self.multimodal_config.get_limit_per_prompt("video") == 0
-            else compile_fn(encoder.eval())
-        )
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            frame_encoder,
+        self._mm_encoder = compile_vision_encoder(
+            encoder,
+            compile_fn,
+            image_output_rows=self.mm_encoder_output_rows,
+            has_video=self.multimodal_config.get_limit_per_prompt("video") > 0,
             specs_by_bucket={
                 size: self._mm_input_specs(size)
                 for size in self.mm_encoder_patch_buckets
@@ -512,9 +477,7 @@ class RBLNGemma4ForConditionalGeneration(
         # pool into the leading cells, in order.
         num_soft_tokens = num_patches // tower.config.pooling_kernel_size**2
         encoder = (
-            self._mm_image_encoder
-            if is_image and self._mm_image_encoder is not None
-            else buffered_encoder.encoder
+            buffered_encoder.image_encoder if is_image else buffered_encoder.encoder
         )
         return rbln_utils.run_mm_encoder(
             lambda *inputs: encoder(*inputs)[0],
@@ -638,13 +601,9 @@ class RBLNGemma4ForConditionalGeneration(
                 and get_pp_group().is_first_rank
             ):
                 text_embeds = self.language_model.embed_input_ids(input_ids)
-                if mm_cache_rows is None:
-                    assert mm_mask is not None
-                    inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
-                else:
-                    inputs_embeds = _merge_mm_cache(
-                        mm_embeds, text_embeds.flatten(0, 1), mm_cache_rows.flatten()
-                    ).view_as(text_embeds)
+                inputs_embeds = merge_mm_embeddings(
+                    text_embeds, mm_embeds, mm_mask, mm_cache_rows
+                )
                 input_ids = None
             return super().forward(
                 input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs

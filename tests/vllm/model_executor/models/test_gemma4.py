@@ -51,7 +51,6 @@ def _bare_model(**attrs) -> RBLNGemma4ForConditionalGeneration:
     nn.Module.__init__(model)
     model.mm_prefix_attn_layers = []
     model._mm_encoder = None
-    model._mm_image_encoder = None
     model.mm_encoder_output_rows = 0
     for key, value in attrs.items():
         setattr(model, key, value)
@@ -375,6 +374,7 @@ def _vllm_config(
     limits = {"image": 1, "video": 1} if limits is None else limits
     mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: limits.get(m, 0))
     return SimpleNamespace(
+        device_config=SimpleNamespace(device=torch.device("cpu")),
         parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1),
         speculative_config=None,
         ec_transfer_config=None,

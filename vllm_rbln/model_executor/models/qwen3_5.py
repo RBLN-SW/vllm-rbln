@@ -51,6 +51,11 @@ from vllm.sequence import IntermediateTensors
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
+from vllm_rbln.model_executor.models.multimodal import (
+    compile_vision_encoder,
+    direct_image_cache_rows,
+    merge_mm_embeddings,
+)
 from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
 
@@ -228,6 +233,10 @@ class RBLNQwen3_5ForConditionalGeneration(
                     "--mm-processor-kwargs."
                 )
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+            self.mm_encoder_output_rows = direct_image_cache_rows(
+                vllm_config, budgets[-1]
+            )
+            self.mm_encoder_has_video = mm_config.get_limit_per_prompt("video") > 0
             logger.info(
                 "Vision encoder buckets: patches=%s",
                 self.mm_encoder_patch_buckets,
@@ -282,8 +291,11 @@ class RBLNQwen3_5ForConditionalGeneration(
         if not self.has_vision:
             return
         encoder = _RBLNQwen3VisionEncoder(self.visual).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
+        self._mm_encoder = compile_vision_encoder(
+            encoder,
+            compile_fn,
+            image_output_rows=self.mm_encoder_output_rows,
+            has_video=self.mm_encoder_has_video,
             specs_by_bucket={
                 size: self._mm_input_specs(size)
                 for size in self.mm_encoder_patch_buckets
@@ -303,7 +315,7 @@ class RBLNQwen3_5ForConditionalGeneration(
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
                 )
-                buffered_encoder.encoder(*inputs)
+                buffered_encoder.warmup(inputs)
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         visual = self.visual
@@ -375,11 +387,18 @@ class RBLNQwen3_5ForConditionalGeneration(
         )
 
     def _encode(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+        *,
+        is_image: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Encode each temporal patch independently to preserve attention boundaries."""
         buffered_encoder = self._mm_encoder
         assert buffered_encoder is not None
+        encoder = (
+            buffered_encoder.image_encoder if is_image else buffered_encoder.encoder
+        )
         grids = grid_thw.tolist()
         sizes = [math.prod(g) for g in grids]
         tokens = [h * w // self.visual.spatial_merge_size**2 for _, h, w in grids]
@@ -390,7 +409,7 @@ class RBLNQwen3_5ForConditionalGeneration(
             for pixels, (_, h, w), n in zip(pixel_values.split(sizes), grids, tokens):
                 frames = [
                     rbln_utils.run_mm_encoder(
-                        buffered_encoder.encoder,
+                        encoder,
                         self._encoder_inputs(buffered_encoder, frame, [1, h, w]),
                         n,
                     )
@@ -402,7 +421,9 @@ class RBLNQwen3_5ForConditionalGeneration(
     def _process_image_input(self, image_input) -> tuple[torch.Tensor, ...]:
         if image_input["type"] == "image_embeds":
             return super()._process_image_input(image_input)
-        return self._encode(image_input["pixel_values"], image_input["image_grid_thw"])
+        return self._encode(
+            image_input["pixel_values"], image_input["image_grid_thw"], is_image=True
+        )
 
     def _process_video_input(self, video_input) -> tuple[torch.Tensor, ...]:
         if video_input["type"] == "video_embeds":
@@ -419,12 +440,14 @@ class RBLNQwen3_5ForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         mm_embeds: torch.Tensor | None = None,
         mm_mask: torch.Tensor | None = None,
+        mm_cache_rows: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         if mm_embeds is not None and inputs_embeds is None:
-            assert mm_mask is not None
             text_embeds = self.language_model.embed_input_ids(input_ids)
-            inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
+            inputs_embeds = merge_mm_embeddings(
+                text_embeds, mm_embeds, mm_mask, mm_cache_rows
+            )
             input_ids = None
         return super().forward(
             input_ids, positions, intermediate_tensors, inputs_embeds

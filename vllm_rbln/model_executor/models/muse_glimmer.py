@@ -23,6 +23,7 @@ from vllm.distributed import get_pp_group
 from vllm.model_executor.models.muse_glimmer import (
     MuseGlimmerDummyInputsBuilder,
     MuseGlimmerForCausalLM,
+    MuseGlimmerImagePixelInputs,
     MuseGlimmerMultiModalProcessor,
     MuseGlimmerProcessingInfo,
     MuseGlimmerVisionEncoder,
@@ -33,6 +34,11 @@ from vllm.sequence import IntermediateTensors
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
+from vllm_rbln.model_executor.models.multimodal import (
+    compile_vision_encoder,
+    direct_image_cache_rows,
+    merge_mm_embeddings,
+)
 from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
 
 logger = init_logger(__name__)
@@ -167,6 +173,8 @@ class RBLNMuseGlimmerForConditionalGeneration(
                 "frame group. Add a budget that large."
             )
         self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+        self.mm_encoder_output_rows = direct_image_cache_rows(vllm_config, budgets[-1])
+        self.mm_encoder_has_video = mm_config.get_limit_per_prompt("video") > 0
         logger.info("Vision encoder buckets: patches=%s", self.mm_encoder_patch_buckets)
 
     def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
@@ -184,8 +192,11 @@ class RBLNMuseGlimmerForConditionalGeneration(
             positional_embedding_vlm=tower.positional_embedding_vlm.detach().cpu(),
         )
         encoder = _RBLNMuseGlimmerVisionEncoder(self).eval()
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder),
+        self._mm_encoder = compile_vision_encoder(
+            encoder,
+            compile_fn,
+            image_output_rows=self.mm_encoder_output_rows,
+            has_video=self.mm_encoder_has_video,
             specs_by_bucket={
                 size: self._mm_input_specs(size)
                 for size in self.mm_encoder_patch_buckets
@@ -204,7 +215,7 @@ class RBLNMuseGlimmerForConditionalGeneration(
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
                 )
-                buffered_encoder.encoder(*inputs)
+                buffered_encoder.warmup(inputs)
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
         tower = self.vision_encoder
@@ -294,21 +305,36 @@ class RBLNMuseGlimmerForConditionalGeneration(
         self,
         pixel_groups: Sequence[torch.Tensor],
         feature_sizes: Sequence[int],
+        *,
+        is_image: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         buffered_encoder = self._mm_encoder
         assert buffered_encoder is not None
+        encoder = (
+            buffered_encoder.image_encoder if is_image else buffered_encoder.encoder
+        )
         embeds = []
         with torch.inference_mode():
             for pixels in pixel_groups:
                 inputs, num_tokens = self._encoder_inputs(pixels)
-                embeds.append(
-                    rbln_utils.run_mm_encoder(
-                        buffered_encoder.encoder, inputs, num_tokens
-                    )
-                )
+                embeds.append(rbln_utils.run_mm_encoder(encoder, inputs, num_tokens))
+        if is_image:
+            assert [emb.shape[0] for emb in embeds] == list(feature_sizes)
+            return tuple(embeds)
         features = embeds[0] if len(embeds) == 1 else torch.cat(embeds)
         assert features.shape[0] == sum(feature_sizes)
         return features.split(list(feature_sizes))
+
+    def _process_image_input(
+        self, image_input: MuseGlimmerImagePixelInputs
+    ) -> tuple[torch.Tensor, ...]:
+        if not self.mm_encoder_output_rows:
+            return super()._process_image_input(image_input)
+        images = list(image_input["pixel_values"])
+        sizes = [int(size) for size in image_input["feature_sizes"].tolist()]
+        if len(images) != len(sizes):
+            raise ValueError("MuseGlimmer image batch metadata does not match pixels")
+        return self._encode_pixel_groups(images, sizes, is_image=True)
 
     def forward(
         self,
@@ -318,6 +344,7 @@ class RBLNMuseGlimmerForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         mm_embeds: torch.Tensor | None = None,
         mm_mask: torch.Tensor | None = None,
+        mm_cache_rows: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         if (
@@ -325,8 +352,9 @@ class RBLNMuseGlimmerForConditionalGeneration(
             and inputs_embeds is None
             and get_pp_group().is_first_rank
         ):
-            assert mm_mask is not None
             text_embeds = self.model.embed_input_ids(input_ids)
-            inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
+            inputs_embeds = merge_mm_embeddings(
+                text_embeds, mm_embeds, mm_mask, mm_cache_rows
+            )
             input_ids = None
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
