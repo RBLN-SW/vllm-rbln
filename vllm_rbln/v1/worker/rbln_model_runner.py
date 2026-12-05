@@ -4137,18 +4137,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         num_tokens = batch_size * num_spec
         num_draft_tokens = [num_spec] * batch_size
         draft_token_ids = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
-        target_logits = torch.zeros(
-            num_tokens, vocab_size, dtype=head_dtype, device=self.device
-        )
         cu_num_draft_tokens = torch.arange(
             num_spec,
             num_tokens + 1,
             num_spec,
             dtype=torch.int32,
             device=self.device,
-        )
-        bonus_logits = torch.zeros(
-            batch_size, vocab_size, dtype=head_dtype, device=self.device
         )
         dummy_sampling_metadata = SamplingMetadata(
             temperature=None,
@@ -4183,11 +4177,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # One identity plan per k.
         state = self.rejection_sampler.penalty_state
         fused_shape = torch.Size((batch_size * (num_spec + 1), vocab_size))
-        fused_plans = (
-            [
-                state.identity_plan(fused_shape, self.device, k)
-                for k in reversed(state.k_buckets(fused_shape))
-            ]
+        plan_ks = (
+            list(reversed(state.k_buckets(fused_shape)))
             if state is not None and supports_vocab(vocab_size)
             else []
         )
@@ -4206,12 +4197,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     self.input_batch.top_k, batch_size, config.get("top_k")
                 ),
             )
-            variants.append(({"bonus_logits": bonus_logits}, metadata))
+            variants.append(({"bonus_logits": True}, metadata))
             if (metadata.top_p, metadata.top_k) == (None, None):
                 # A plan fills unused filters, so these two configs cover it.
                 variants.extend(
-                    ({"bonus_logits": bonus_logits, "penalty": plan}, metadata)
-                    for plan in fused_plans
+                    ({"bonus_logits": True, "penalty_k": k}, metadata) for k in plan_ks
                 )
 
             if batch_size > 1 and (metadata.top_p, metadata.top_k) != (None, None):
@@ -4219,7 +4209,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 # not a buffer view.
                 variants.append(
                     (
-                        {"bonus_logits": bonus_logits},
+                        {"bonus_logits": True},
                         _pad_sampling_metadata(
                             dataclasses.replace(
                                 metadata,
@@ -4234,21 +4224,37 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         variants.sort(key=lambda variant: variant[1].all_greedy)
         # Synthetic mode feeds one more input, i.e. a distinct compiled variant.
         for bonus_kwargs, sampling_metadata in variants:
+            # New logits and plan tensors per graph, as every serving step makes
+            # them. A graph warmed on another graph's inputs recompiles at the
+            # first real step.
+            k = bonus_kwargs.get("penalty_k")
             self.rejection_sampler.impl.rejection_sample(
                 draft_token_ids,
                 num_draft_tokens,
                 num_spec,
                 cu_num_draft_tokens,
                 None,
-                target_logits,
+                torch.zeros(
+                    num_tokens, vocab_size, dtype=head_dtype, device=self.device
+                ),
                 bonus_kwargs.get("bonus_token_ids"),
                 sampling_metadata,
                 synthetic_mode=self.rejection_sampler.synthetic_mode,
                 synthetic_conditional_rates=(
                     self.rejection_sampler.synthetic_conditional_rates
                 ),
-                bonus_logits=bonus_kwargs.get("bonus_logits"),
-                penalty=bonus_kwargs.get("penalty"),
+                bonus_logits=(
+                    torch.zeros(
+                        batch_size, vocab_size, dtype=head_dtype, device=self.device
+                    )
+                    if bonus_kwargs.get("bonus_logits")
+                    else None
+                ),
+                penalty=(
+                    None
+                    if k is None
+                    else state.identity_plan(fused_shape, self.device, k)
+                ),
             )
 
     def decode_graph_shapes(self) -> list[tuple[int, int, int | None]]:
