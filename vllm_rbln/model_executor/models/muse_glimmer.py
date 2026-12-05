@@ -126,6 +126,11 @@ class RBLNMuseGlimmerForConditionalGeneration(
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.config.image_token_index = getattr(
+            self.config,
+            "image_token_id",
+            getattr(self.config, "patch_token_id", 200092),
+        )
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self._host_tower: SimpleNamespace | None = None
         self.mm_encoder_patch_buckets: list[int] = []
@@ -168,6 +173,9 @@ class RBLNMuseGlimmerForConditionalGeneration(
             )
         self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
         logger.info("Vision encoder buckets: patches=%s", self.mm_encoder_patch_buckets)
+
+    def get_language_model(self) -> nn.Module:
+        return self
 
     def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
         if not (self.has_vision and get_pp_group().is_first_rank):
