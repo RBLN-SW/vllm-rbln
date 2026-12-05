@@ -245,15 +245,21 @@ class RBLNDFlashProposer(DFlashProposer):
         # compiles twice: one draft block per request in decode, one prefill
         # chunk otherwise.
         self._proj_buckets = (1 + self.num_speculative_tokens, self.max_num_tokens)
-        self._proj_states = torch.zeros(
-            self.max_num_tokens,
-            self.hidden_size,
-            dtype=self.model.model.layers[0].self_attn.qkv_proj.weight.dtype,
-            device=self.device,
-        )
-        self._proj_positions = torch.zeros(
-            1, self.max_num_tokens, dtype=torch.int64, device=self.device
-        )
+        # Keep each input storage at one shape across gen/reuse compilations,
+        # as InputStager does for the other drafters' hidden states.
+        self._proj_states = {
+            bucket: torch.zeros(
+                bucket,
+                self.hidden_size,
+                dtype=self.model.model.layers[0].self_attn.qkv_proj.weight.dtype,
+                device=self.device,
+            )
+            for bucket in self._proj_buckets
+        }
+        self._proj_positions = {
+            bucket: torch.zeros(1, bucket, dtype=torch.int64, device=self.device)
+            for bucket in self._proj_buckets
+        }
 
         # The projection has to be compiled: eager dispatch pulls its inputs
         # to the host and `rms_norm` faults moving the norm weight across.
@@ -387,7 +393,7 @@ class RBLNDFlashProposer(DFlashProposer):
         # a pure region, so no metadata and no cache write.
         for bucket in self._proj_buckets:
             self._project_context_kv(
-                self._proj_states[:bucket], self._proj_positions[:, :bucket]
+                self._proj_states[bucket], self._proj_positions[bucket]
             )
 
         # 2) The query pass, at the only shape it ever runs: one draft block
@@ -689,13 +695,13 @@ class RBLNDFlashProposer(DFlashProposer):
         )
         states = target_hidden_states[self._ctx_gather]
         bucket = next(size for size in self._proj_buckets if size >= num_context)
-        self._proj_states[:num_context].copy_(states)
-        self._proj_positions[0, :num_context].copy_(
+        proj_states = self._proj_states[bucket]
+        proj_positions = self._proj_positions[bucket]
+        proj_states[:num_context].copy_(states)
+        proj_positions[0, :num_context].copy_(
             self._context_positions_buffer[:num_context]
         )
-        keys, values = self._project_context_kv(
-            self._proj_states[:bucket], self._proj_positions[:, :bucket]
-        )
+        keys, values = self._project_context_kv(proj_states, proj_positions)
         keys = keys[:, :, :num_context]
         values = values[:, :, :num_context]
 

@@ -524,7 +524,8 @@ def test_minimax_main_and_indexer_share_kernel_geometry(block, prefix):
     assert next(iter(widths)) == 32768 // next(iter(target_sizes))
 
 
-def test_context_projection_is_written_to_each_layers_own_group():
+@pytest.mark.parametrize("num_context", [2, 4])
+def test_context_projection_is_written_to_each_layers_own_group(num_context):
     from vllm_rbln.config import RBLNConfig
 
     proposer = RBLNDSparkProposer.__new__(RBLNDSparkProposer)
@@ -544,26 +545,38 @@ def test_context_projection_is_written_to_each_layers_own_group():
     proposer.vllm_config = SimpleNamespace(additional_config=RBLNConfig())
     proposer.draft_block_sizes = {2: 4, 5: 8}
     proposer.layer_kv_cache_group_ids = {"draft.0": 2, "draft.1": 5}
-    proposer._ctx_positions_cpu = torch.tensor([6, 7, 8, 9])
-    proposer._ctx_gather = torch.arange(4)
+    proposer._ctx_positions_cpu = torch.arange(6, 6 + num_context)
+    proposer._ctx_gather = torch.arange(num_context)
     proposer._context_positions_buffer = proposer._ctx_positions_cpu.clone()
     proposer.max_num_tokens = 8
-    proposer._proj_buckets = (8,)
-    proposer._proj_states = torch.zeros(8, 3)
-    proposer._proj_positions = torch.zeros(1, 8, dtype=torch.int64)
+    proposer._proj_buckets = (2, 8)
+    proposer._proj_states = {
+        bucket: torch.zeros(bucket, 3) for bucket in proposer._proj_buckets
+    }
+    proposer._proj_positions = {
+        bucket: torch.zeros(1, bucket, dtype=torch.int64)
+        for bucket in proposer._proj_buckets
+    }
     keys = torch.arange(2 * 2 * 8 * 3).view(2, 2, 8, 3).float()
+    hidden_states = torch.arange(num_context * 3).view(num_context, 3).float()
     calls = []
 
     def project(states, positions):
-        calls.append(positions[0, :4].tolist())
+        bucket = 2 if num_context == 2 else 8
+        assert states is proposer._proj_states[bucket]
+        assert positions is proposer._proj_positions[bucket]
+        torch.testing.assert_close(states[:num_context], hidden_states)
+        calls.append(positions[0, :num_context].tolist())
         return keys, keys + 1000
 
     proposer._project_context_kv = project
     tables = {2: torch.tensor([[1, 3, 5]]), 5: torch.tensor([[4, 2]])}
-    proposer._write_context_kv(torch.zeros(4, 3), tables, 1, 4, torch.tensor([4]))
-    assert calls == [[6, 7, 8, 9]]
+    proposer._write_context_kv(
+        hidden_states, tables, 1, num_context, torch.tensor([num_context])
+    )
+    assert calls == [list(range(6, 6 + num_context))]
     for layer, (gid, size) in enumerate(proposer.draft_block_sizes.items()):
-        for token, position in enumerate([6, 7, 8, 9]):
+        for token, position in enumerate(range(6, 6 + num_context)):
             page = tables[gid][0, position // size]
             torch.testing.assert_close(
                 caches[layer][page, 0, :, 0, position % size], keys[layer, :, token]

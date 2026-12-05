@@ -52,12 +52,8 @@ QUERY_LEN = 1 + NUM_SPEC
 MAX_SEQ = 8192
 
 
-@pytest.mark.parametrize(
-    "has_value_scale,value_scale", [(False, None), (True, None), (True, 2.0)]
-)
-def test_context_projection_applies_attention_value_scale(
-    monkeypatch, has_value_scale, value_scale
-):
+@pytest.fixture
+def context_proposer(monkeypatch):
     attn = torch.nn.Module()
     attn.qkv_proj = torch.nn.Linear(2, 6, bias=False)
     attn.qkv_proj.weight.data.copy_(
@@ -66,8 +62,6 @@ def test_context_projection_applies_attention_value_scale(
     attn.q_size = attn.kv_size = attn.head_dim = 2
     attn.k_norm = torch.nn.Identity()
     attn.rotary_emb = lambda positions, query, key: (query, key)
-    if has_value_scale:
-        attn.v_scale = value_scale
     layer = torch.nn.Module()
     layer.self_attn = attn
     model = torch.nn.Module()
@@ -81,13 +75,26 @@ def test_context_projection_applies_attention_value_scale(
     proposer.hidden_size = 2
     proposer.device = torch.device("cpu")
     proposer.vllm_config = SimpleNamespace(additional_config=RBLNConfig())
-    proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
+    proposer.runner = SimpleNamespace(dp_status=None)
+    proposer.num_query_per_req = 2
     monkeypatch.setattr(DFlashProposer, "load_model", lambda *args: None)
     monkeypatch.setattr(proposer, "_check_rope_style", lambda target: None)
     monkeypatch.setattr(dflash_module, "compile", lambda fn, **kwargs: fn)
     monkeypatch.setattr(dflash_module, "build_process_group_dict", lambda: {})
 
     proposer.load_model(None)
+    return proposer
+
+
+@pytest.mark.parametrize(
+    "has_value_scale,value_scale", [(False, None), (True, None), (True, 2.0)]
+)
+def test_context_projection_applies_attention_value_scale(
+    context_proposer, has_value_scale, value_scale
+):
+    proposer = context_proposer
+    if has_value_scale:
+        proposer.model.model.layers[0].self_attn.v_scale = value_scale
     states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     keys, values = proposer._project_context_kv(states, torch.tensor([[0, 1]]))
 
@@ -96,6 +103,27 @@ def test_context_projection_applies_attention_value_scale(
     if value_scale is not None:
         expected *= value_scale
     torch.testing.assert_close(values, expected[None, None])
+
+
+def test_projection_buckets_keep_separate_input_storage(context_proposer):
+    proposer = context_proposer
+    project = proposer._project_context_kv
+    inputs = []
+
+    def record(states, positions):
+        inputs.append((states, positions))
+        return project(states, positions)
+
+    proposer._project_context_kv = record
+    # The query pass exceeds the buffer; warmup still executes both projections.
+    for _ in range(2):
+        proposer.dummy_run(num_reqs=3, num_tokens_per_req=2)
+
+    assert [states.shape[0] for states, _ in inputs] == [2, 4, 2, 4]
+    for small, large, repeated_small, repeated_large in zip(*inputs, strict=True):
+        assert small.untyped_storage().data_ptr() != large.untyped_storage().data_ptr()
+        assert small.data_ptr() == repeated_small.data_ptr()
+        assert large.data_ptr() == repeated_large.data_ptr()
 
 
 def _mask_self(sliding_window=WINDOW):
@@ -648,8 +676,13 @@ class TestStrictProducer:
         proposer.device = torch.device("cpu")
         proposer.dp_rank = 0
         proposer._proj_buckets = (1 + self.NUM_SPEC, self.MAX_TOKENS)
-        proposer._proj_states = torch.zeros(self.MAX_TOKENS, 4)
-        proposer._proj_positions = torch.zeros(1, self.MAX_TOKENS, dtype=torch.int64)
+        proposer._proj_states = {
+            bucket: torch.zeros(bucket, 4) for bucket in proposer._proj_buckets
+        }
+        proposer._proj_positions = {
+            bucket: torch.zeros(1, bucket, dtype=torch.int64)
+            for bucket in proposer._proj_buckets
+        }
         return proposer
 
     def test_warm_up_binds_the_draft_kv_on_a_producer(self):
