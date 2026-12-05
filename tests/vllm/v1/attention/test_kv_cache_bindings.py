@@ -263,10 +263,10 @@ class TestBuildKvCacheBaseBindings:
         }
         return raw, names, bases, infos
 
-    def test_per_view_binds_each_shape_as_its_own_input(self):
+    def test_each_shape_of_a_storage_is_its_own_input(self):
         raw, names, bases, infos = self._hybrid()
         base_tensors, view_infos = build_kv_cache_base_bindings(
-            bases, infos, {names[1]}, layer_names=names, per_view=True
+            bases, infos, {names[1]}, layer_names=names
         )
         assert [tuple(b.shape) for b in base_tensors] == [(4, 2, 8, 4), (2, 2, 2, 32)]
         assert [vi.base_index for vi in view_infos] == [0, 1, 0]
@@ -277,20 +277,23 @@ class TestBuildKvCacheBaseBindings:
             assert got.shape == bases[name].shape
             assert torch.equal(got, bases[name])
 
-    def test_without_per_view_the_canonical_shape_is_the_only_input(self):
-        _, names, bases, infos = self._hybrid()
+    def test_a_storage_read_in_two_dtypes_stays_one_input(self):
+        raw = torch.zeros(4, 16, dtype=torch.uint8)
+        names = [_layer(0), _layer(1)]
+        bases = {names[0]: raw, names[1]: raw.view(torch.bfloat16).view(4, 8)}
+        infos = {name: KVCacheViewInfo() for name in names}
         base_tensors, view_infos = build_kv_cache_base_bindings(
-            bases, infos, {names[1]}, layer_names=names
+            bases, infos, {names[0]}, layer_names=names
         )
-        assert [tuple(b.shape) for b in base_tensors] == [(2, 2, 2, 32)]
-        assert [vi.base_index for vi in view_infos] == [0, 0, 0]
+        assert len(base_tensors) == 1 and base_tensors[0] is raw
+        assert [vi.base_index for vi in view_infos] == [0, 0]
 
-    def test_per_view_keeps_distinct_windows_apart(self):
+    def test_views_of_distinct_windows_stay_apart(self):
         pool = torch.zeros(2, 4, 8)
         bases = {_layer(0): pool[0], _layer(1): pool[1]}
         infos = {name: KVCacheViewInfo() for name in bases}
         base_tensors, view_infos = build_kv_cache_base_bindings(
-            bases, infos, (), layer_names=list(infos), per_view=True
+            bases, infos, (), layer_names=list(infos)
         )
         assert len(base_tensors) == 2
         assert [vi.base_index for vi in view_infos] == [0, 1]
@@ -343,8 +346,8 @@ class TestMaterializeKvCacheView:
         assert materialize_kv_cache_view([base], coarser).shape == (2, 1, 8, 1, 64, 4)
 
     def test_bindings_record_the_view_to_base_scale(self):
-        # gpt-oss: layer 0 is windowed (64 kernel blocks per block), and the base
-        # is the full layer's; the windowed view is 64 times it, the full 1:1.
+        # gpt-oss: layer 0 is windowed (64 kernel blocks per block), layer 1 full.
+        # Each view of the one buffer is its own base, so each is 1:1 to it.
         raw = torch.zeros(2 * 4 * 8 * 1 * 8192 * 4, dtype=torch.float16)
         windowed = raw.view(2, 256, 8, 1, 128, 4)
         full = raw.view(2, 4, 8, 1, 8192, 4)
@@ -360,8 +363,11 @@ class TestMaterializeKvCacheView:
         base_tensors, view_infos = build_kv_cache_base_bindings(
             bases, infos, {_layer(1)}, layer_names=list(infos)
         )
-        assert base_tensors[0].shape[1] == 4
-        assert [vi.dynamic_scale for vi in view_infos] == [(64, 1), (1, 1)]
+        assert [tuple(base.shape) for base in base_tensors] == [
+            windowed.shape,
+            full.shape,
+        ]
+        assert [vi.dynamic_scale for vi in view_infos] == [(1, 1), (1, 1)]
         for vi in view_infos:
             view = materialize_kv_cache_view(base_tensors, vi)
             assert view.shape == vi.view_shape

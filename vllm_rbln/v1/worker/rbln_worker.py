@@ -97,9 +97,9 @@ if TYPE_CHECKING:
 
 
 @contextlib.contextmanager
-def kv_view_capture():
-    """Programs warm-up builds, when each KV view is its own graph input."""
-    if not envs.VLLM_RBLN_KV_INPUT_PER_VIEW:
+def kv_view_capture(enabled: bool):
+    """Programs warm-up builds, when some KV storage is several graph inputs."""
+    if not enabled:
         yield None
         return
     with torch.rbln.capture_programs() as programs:
@@ -494,10 +494,10 @@ class RBLNWorker(WorkerBase):
             self.dynamic_kv.shrink_for_compile(kv_cache_config)
         )
         if not self.dynamic_kv.defers_kv_registration:
-            if envs.VLLM_RBLN_KV_INPUT_PER_VIEW and has_kv_transfer_group():
+            if self.model_runner.kv_multi_view_allocations and has_kv_transfer_group():
                 raise NotImplementedError(
-                    "VLLM_RBLN_KV_INPUT_PER_VIEW with a KV connector that registers "
-                    "before warm-up: its views would carry no layout."
+                    "A KV connector that registers before warm-up with a KV cache "
+                    "read in several views: its views would carry no layout."
                 )
             self.model_runner.register_kv_caches_with_connector()
 
@@ -560,16 +560,18 @@ class RBLNWorker(WorkerBase):
 
         try:
             if (skip := compile_and_warmup_skip_reason()) is not None:
-                if envs.VLLM_RBLN_KV_INPUT_PER_VIEW:
+                if self.model_runner.kv_multi_view_allocations:
                     raise RuntimeError(
-                        "VLLM_RBLN_KV_INPUT_PER_VIEW reads each KV view's layout "
-                        f"off warm-up, which is skipped ({skip})."
+                        "Each view of a shared KV cache takes its layout from "
+                        f"warm-up, which is skipped ({skip})."
                     )
                 logger.info("Skipping compile_or_warm_up_model (%s).", skip)
             else:
                 with (
                     self.dynamic_kv.capture_programs() as programs,
-                    kv_view_capture() as view_programs,
+                    kv_view_capture(
+                        bool(self.model_runner.kv_multi_view_allocations)
+                    ) as view_programs,
                 ):
                     self.model_runner.warmup_model()
                 if programs is not None:

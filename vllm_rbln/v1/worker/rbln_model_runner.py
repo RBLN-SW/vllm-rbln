@@ -3699,16 +3699,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             )
         self.kv_caches = [kv_caches[name] for name in self.kv_cache_names]
         self.kv_multi_view_allocations = set()
-        if envs.VLLM_RBLN_KV_INPUT_PER_VIEW:
-            # Each view is its own graph input, so the layer tensors are the inputs.
-            # The compiled programs bind a storage's views as one buffer; tagging a
-            # view with its layout marks the storage multi-view for host copies.
-            shapes_by_storage: dict[Any, set[tuple[int, ...]]] = defaultdict(set)
-            for kv in self.kv_caches:
-                shapes_by_storage[kv_cache_tensor_key(kv)].add(tuple(kv.shape))
-            self.kv_multi_view_allocations = {
-                key for key, shapes in shapes_by_storage.items() if len(shapes) > 1
-            }
+        # A storage read in several shapes is several graph inputs, one per view.
+        # The compiled programs bind them as one buffer; tagging a view with its
+        # layout marks the storage multi-view for host copies.
+        shapes_by_storage: dict[Any, set[tuple[int, ...]]] = defaultdict(set)
+        for kv in self.kv_caches:
+            shapes_by_storage[kv_cache_tensor_key(kv)].add(tuple(kv.shape))
+        self.kv_multi_view_allocations = {
+            key for key, shapes in shapes_by_storage.items() if len(shapes) > 1
+        }
         # Fresh caches carry no layout tags; warm-up or the resize tags them.
         self.kv_cache_tagged_layers = set()
         # The runner owns the cache storage until sizing finishes. Rebuild keys
@@ -4149,7 +4148,6 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_view_infos_by_layer,
             canonical_layers,
             layer_names=self.kv_cache_names,
-            per_view=envs.VLLM_RBLN_KV_INPUT_PER_VIEW,
         )
         # If no deduplication occurred (each layer has its own unique base),
         # the new system adds overhead without benefit — disable it.

@@ -58,7 +58,6 @@ if TYPE_CHECKING:
     VLLM_RBLN_ENFORCE_MODEL_FP32: bool = False
     # --- DYNAMIC KV CACHE ---
     VLLM_RBLN_USE_DYNAMIC_KV_CACHE: bool = True
-    VLLM_RBLN_KV_INPUT_PER_VIEW: bool = False
     # --- ATTENTION ---
     VLLM_RBLN_USE_CUSTOM_KERNEL: bool = False
     # --- MODEL INPUT / SCHEDULING ---
@@ -286,14 +285,6 @@ environment_variables = {
             in ("true", "1")
         )
     ),
-    # Bind each view of a shared KV buffer as its own graph input instead of
-    # one base the layers reshape inside the graph.
-    "VLLM_RBLN_KV_INPUT_PER_VIEW": (
-        lambda: (
-            os.environ.get("VLLM_RBLN_KV_INPUT_PER_VIEW", "False").lower()
-            in ("true", "1")
-        )
-    ),
     # --- ATTENTION ---
     "VLLM_RBLN_USE_CUSTOM_KERNEL": (
         lambda: (
@@ -374,7 +365,6 @@ RBLN_COMPILE_ENV = frozenset(
         "VLLM_RBLN_USE_VLLM_MODEL",
         "VLLM_RBLN_NUM_HIDDEN_LAYERS",
         "VLLM_RBLN_USE_NESTED_COMPILE_REGION",
-        "VLLM_RBLN_KV_INPUT_PER_VIEW",
     }
 )
 
