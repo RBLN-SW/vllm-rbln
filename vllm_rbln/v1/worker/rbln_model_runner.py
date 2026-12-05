@@ -1504,15 +1504,49 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # The EC connector's loads feed the gather, so they run on the same
         # prefill steps instead of on every step.
         if self.supports_mm_inputs and is_prefill and get_pp_group().is_first_rank:
+            cache_rows = getattr(
+                getattr(self, "model", None), "mm_encoder_output_rows", 0
+            )
+            cache_ranges: list[tuple[torch.Tensor, int, int] | None] = []
             with self.maybe_get_ec_connector_output(
                 scheduler_output, encoder_cache=self.encoder_cache
             ) as ec_connector_output:
                 self._execute_mm_encoder(scheduler_output)
                 mm_rows, mm_mask = self._gather_mm_embeddings(
-                    scheduler_output, num_input_tokens
+                    scheduler_output,
+                    num_input_tokens,
+                    cache_ranges=cache_ranges if cache_rows else None,
                 )
-            model_kwargs["mm_embeds"] = mm_rows
-            model_kwargs["mm_mask"] = mm_mask.view(num_reqs, -1, 1)
+            if len(cache_ranges) == 1 and (entry := cache_ranges[0]) is not None:
+                cache, start, end = entry
+                if (
+                    cache.device.type == self.device.type == "rbln"
+                    and cache.device.index
+                    == (
+                        self.device.index
+                        if self.device.index is not None
+                        else torch.rbln.current_device()
+                    )
+                    and cache.dtype == self.dtype
+                    and cache.is_contiguous()
+                    and cache.storage_offset() == 0
+                    and end <= cache_rows
+                    and cache.untyped_storage().nbytes()
+                    == cache_rows * cache.size(-1) * cache.element_size()
+                ):
+                    # The cached view exposes valid rows of the padded encoder output.
+                    model_kwargs["mm_embeds"] = cache.as_strided(
+                        (cache_rows, cache.size(-1)), cache.stride()
+                    )
+                    rows = torch.full(layout.shape, -1, dtype=torch.int32)
+                    rows[:num_reqs, : layout.query_len].masked_scatter_(
+                        mm_mask.view(num_reqs, layout.query_len).bool(),
+                        torch.arange(start, end, dtype=torch.int32),
+                    )
+                    model_kwargs["mm_cache_rows"] = rows.to(self.device)
+            if "mm_cache_rows" not in model_kwargs:
+                model_kwargs["mm_embeds"] = mm_rows
+                model_kwargs["mm_mask"] = mm_mask.view(num_reqs, -1, 1)
 
         return (
             model_inputs,
@@ -1651,6 +1685,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         scheduler_output: RBLNSchedulerOutput,
         num_tokens: int,
         shift_computed_tokens: int = 0,
+        *,
+        cache_ranges: list[tuple[torch.Tensor, int, int] | None] | None = None,
     ) -> tuple[list[tuple[int, int, torch.Tensor]], torch.Tensor]:
         mm_rows: list[tuple[int, int, torch.Tensor]] = []
         is_mm = torch.zeros(num_tokens, dtype=torch.bool)
@@ -1687,6 +1723,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 assert encoder_output is not None, (
                     f"Encoder cache miss for {mm_feature.identifier}."
                 )
+                if cache_ranges is not None:
+                    cache_ranges.append(
+                        (encoder_output, embeds_start, embeds_end)
+                        if mm_feature.modality == "image"
+                        else None
+                    )
 
                 first_token = start_pos - num_computed_tokens + start_idx
                 dst_start = req_start_idx + first_token
@@ -2190,11 +2232,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             staged_model_inputs = self.input_stager.stage(
                 **model_inputs.as_kwargs(), layout=input_layout
             )
-            if (
-                self.supports_mm_inputs
-                and self.is_prefill
-                and get_pp_group().is_first_rank
-            ):
+            if "mm_mask" in model_kwargs:
                 model_kwargs["mm_embeds"], model_kwargs["mm_mask"] = (
                     self.input_stager.stage_mm_embeds(
                         model_kwargs["mm_embeds"],
@@ -2928,6 +2966,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         *,
         num_tokens_padded_override: int | None = None,
         warmup: bool = True,
+        mm_encoder_output_rows: int = 0,
     ) -> None:
         """Run a dummy forward pass, in one of two modes.
 
@@ -3076,9 +3115,21 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             num_padded_tokens=batch_desc.num_tokens_padded,
             **self.kv_cache_forward_context_kwargs(),
         ):
-            _ = self.model_executable(
-                **staged_model_input.as_kwargs(), **self._dummy_mm_kwargs(layout)
+            mm_kwargs = (
+                {
+                    "mm_embeds": torch.zeros(
+                        (mm_encoder_output_rows, self.model_config.get_hidden_size()),
+                        dtype=self.dtype,
+                        device=self.device,
+                    ),
+                    "mm_cache_rows": torch.full(
+                        layout.shape, -1, dtype=torch.int32, device=self.device
+                    ),
+                }
+                if mm_encoder_output_rows
+                else self._dummy_mm_kwargs(layout)
             )
+            _ = self.model_executable(**staged_model_input.as_kwargs(), **mm_kwargs)
             # The submission a step with no forward of its own was waiting for.
             if not warmup and has_kv_transfer_group():
                 flush_deferred_loads(get_kv_transfer_group())
@@ -4296,8 +4347,11 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     def run_model_graphs(self) -> None:
         """Every model graph once, at the shapes serving will ask for."""
+        cache_rows = getattr(getattr(self, "model", None), "mm_encoder_output_rows", 0)
         for chunk in sorted(self.prefill_chunk_sizes, reverse=True):
             self._dummy_run(1, chunk, True)
+            if cache_rows:
+                self._dummy_run(1, chunk, True, mm_encoder_output_rows=cache_rows)
         decode_shapes = sorted(
             self.decode_graph_shapes(),
             key=lambda shape: (shape[2] or shape[0] * shape[1], shape[0]),
@@ -4321,6 +4375,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             buckets = cast(SupportsRBLNMultiModal, self.model).mm_encoder_patch_buckets
             if buckets:
                 extra_hash_factors["mm_encoder_patch_buckets"] = buckets
+            if cache_rows := getattr(self.model, "mm_encoder_output_rows", 0):
+                extra_hash_factors["mm_encoder_output_rows"] = cache_rows
         sig = mega_cache.config_signature(
             self.vllm_config, extra_hash_factors=extra_hash_factors
         )

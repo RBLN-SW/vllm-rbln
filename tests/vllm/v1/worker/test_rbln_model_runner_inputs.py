@@ -528,6 +528,59 @@ class TestGatherMultimodalEmbeddings:
         )
         torch.testing.assert_close(mask[:, 0], (expected != 0).to(runner.dtype))
 
+    @pytest.mark.parametrize("padded_storage", [True, False])
+    def test_prefill_routes_cache_and_chunk_indices(
+        self, make_model_runner, monkeypatch, padded_storage
+    ):
+        monkeypatch.setattr(
+            mr,
+            "get_pp_group",
+            lambda: SimpleNamespace(is_last_rank=True, is_first_rank=True),
+        )
+        runner = make_model_runner()
+        runner.model = SimpleNamespace(mm_encoder_output_rows=8)
+        step = schedule_new(
+            "image",
+            prompt_token_ids=[[1] * 8],
+            num_computed_tokens=[3],
+            num_scheduled_tokens=[3],
+        )
+        step.scheduled_new_reqs[0].mm_features = [
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="image-hash",
+                mm_position=PlaceholderRange(
+                    offset=2, length=4, is_embed=torch.tensor([True, False, True, True])
+                ),
+            )
+        ]
+        runner._update_states(step)
+        hidden = runner.model_config.get_hidden_size()
+        cache = torch.zeros(
+            (8 if padded_storage else 3, hidden),
+            dtype=runner.dtype,
+            device=runner.device,
+        )
+        runner.encoder_cache["image-hash"] = cache[:3]
+        runner.is_prefill = True
+        runner.supports_mm_inputs = True
+        _, kwargs, layout, _ = runner._preprocess(
+            step, 1, 1, 3, torch.tensor([2], dtype=torch.int32)
+        )
+
+        if not padded_storage:
+            assert "mm_cache_rows" not in kwargs
+            assert kwargs["mm_mask"].flatten().tolist() == [0, 1, 1]
+            return
+        assert "mm_mask" not in kwargs
+        assert kwargs["mm_embeds"].shape == cache.shape
+        assert kwargs["mm_embeds"].data_ptr() == cache.data_ptr()
+        assert kwargs["mm_cache_rows"].shape == layout.shape
+        assert kwargs["mm_cache_rows"].cpu().tolist() == [
+            [-1, 1, 2] + [-1] * (layout.query_len_padded - 3)
+        ]
+
     @pytest.mark.parametrize("offset", [2, 3])
     def test_shifted_gather_requires_cached_embeddings_for_its_whole_window(
         self, make_model_runner, monkeypatch, offset

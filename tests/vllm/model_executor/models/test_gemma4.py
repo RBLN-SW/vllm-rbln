@@ -51,6 +51,8 @@ def _bare_model(**attrs) -> RBLNGemma4ForConditionalGeneration:
     nn.Module.__init__(model)
     model.mm_prefix_attn_layers = []
     model._mm_encoder = None
+    model._mm_image_encoder = None
+    model.mm_encoder_output_rows = 0
     for key, value in attrs.items():
         setattr(model, key, value)
     return model
@@ -324,6 +326,7 @@ def test_local_encoding_keeps_independent_device_outputs(monkeypatch, modality):
         model_dtype=torch.bfloat16,
         mm_encoder_patch_buckets=[18],
         multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda m: m == modality),
+        mm_encoder_output_rows=4 if modality == "image" else 0,
     )
     model.vision_tower.config = SimpleNamespace(patch_size=2, pooling_kernel_size=POOL)
     model.compile_mm_encoder(
@@ -343,6 +346,10 @@ def test_local_encoding_keeps_independent_device_outputs(monkeypatch, modality):
             {"pixel_values": frames, "pixel_position_ids": positions}
         )
         assert outputs[0].data_ptr() != outputs[1].data_ptr()
+        assert all(
+            output.untyped_storage().nbytes() == 4 * 12 * output.element_size()
+            for output in outputs
+        )
     else:
         outputs = model._process_video_input(
             {
@@ -368,8 +375,9 @@ def _vllm_config(
     limits = {"image": 1, "video": 1} if limits is None else limits
     mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: limits.get(m, 0))
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(data_parallel_size=1),
+        parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1),
         speculative_config=None,
+        ec_transfer_config=None,
         model_config=SimpleNamespace(
             max_model_len=32768,
             get_multimodal_config=lambda: mm_config,
@@ -633,7 +641,10 @@ def test_the_encoder_compiles_only_where_the_tower_lives(
         assert model._mm_encoder is None
 
 
-def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch):
+@pytest.mark.parametrize("use_cache_rows", [False, True])
+def test_image_embeddings_replace_their_tokens_in_the_graph(
+    monkeypatch, use_cache_rows
+):
     monkeypatch.setattr(
         gemma4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
     )
@@ -653,7 +664,12 @@ def test_image_embeddings_replace_their_tokens_in_the_graph(monkeypatch):
     mm_embeds = torch.full((1, 3, 2), 9.0)
     mm_mask = torch.tensor([[[0.0], [1.0], [0.0]]])
 
-    out = model(input_ids, None, mm_embeds=mm_embeds, mm_mask=mm_mask)
+    if use_cache_rows:
+        cache = torch.tensor([[7.0, 7.0], [9.0, 9.0]])
+        rows = torch.tensor([[-1, 1, -1]], dtype=torch.int32)
+        out = model(input_ids, None, mm_embeds=cache, mm_cache_rows=rows)
+    else:
+        out = model(input_ids, None, mm_embeds=mm_embeds, mm_mask=mm_mask)
 
     assert out == "HIDDEN"
     assert seen["input_ids"] is None
