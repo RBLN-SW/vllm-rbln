@@ -16,25 +16,10 @@ from collections.abc import Callable, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
-from rebel.core.custom_converter import pytorch as rbln_converter
 from torch import nn
 from vllm.config import VllmConfig
 
 from vllm_rbln.utils import BufferedVisionEncoder, EncoderInput
-
-
-@torch.library.custom_op("rbln_custom_ops::merge_mm_cache", mutates_args=())
-def _merge_mm_cache(
-    cache: torch.Tensor, text: torch.Tensor, rows: torch.Tensor
-) -> torch.Tensor:
-    indices = rows.clamp_min(0).to(torch.long).unsqueeze(-1)
-    image = torch.gather(cache, 0, indices.expand_as(text))
-    return torch.where(rows.unsqueeze(-1) >= 0, image, text)
-
-
-@_merge_mm_cache.register_fake
-def _merge_mm_cache_fake(cache, text, rows):
-    return torch.empty_like(text)
 
 
 class _PaddedVisionEncoder(nn.Module):
@@ -54,7 +39,7 @@ class _PaddedVisionEncoder(nn.Module):
 def direct_image_cache_rows(vllm_config: VllmConfig, output_rows: int) -> int:
     """Return the fixed cache extent for local image prefill."""
     if vllm_config.device_config.device.type != "rbln" or not hasattr(
-        rbln_converter, "extend_merge_mm_cache"
+        torch.ops.rbln_custom_ops, "merge_mm_embeddings"
     ):
         return 0
     parallel = vllm_config.parallel_config
@@ -106,6 +91,6 @@ def merge_mm_embeddings(
     if mm_cache_rows is None:
         assert mm_mask is not None
         return torch.where(mm_mask > 0.5, mm_embeds, text)
-    return _merge_mm_cache(
+    return torch.ops.rbln_custom_ops.merge_mm_embeddings(
         mm_embeds, text.flatten(0, 1), mm_cache_rows.flatten()
     ).view_as(text)
