@@ -672,6 +672,7 @@ class TestEcConsumer:
         )
         runner = _make_runner_stub(
             supports_mm_inputs=True,
+            model=SimpleNamespace(mm_encoder_output_rows=0),
             _is_prefill_step=True,
             is_pooling_model=False,
             max_num_tokens=4,
@@ -848,7 +849,9 @@ def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, b
     runner = _make_runner_stub(
         vllm_config=vllm_config,
         model_config=SimpleNamespace(model="m3"),
-        model=SimpleNamespace(mm_encoder_patch_buckets=buckets),
+        model=SimpleNamespace(
+            mm_encoder_patch_buckets=buckets, mm_encoder_output_rows=0
+        ),
         supports_mm_inputs=True,
         run_model_graphs=Mock(),
         offload_context=nullcontext,
@@ -888,6 +891,7 @@ def test_warmup_compiles_direct_image_prefill_only_on_the_first_pp_rank(
     )
     runner = _make_runner_stub(
         model=SimpleNamespace(mm_encoder_output_rows=140),
+        supports_mm_inputs=True,
         prefill_chunk_sizes=[256],
         decode_graph_shapes=lambda: [],
         _dummy_run=Mock(),
@@ -3023,6 +3027,7 @@ class TestDecodeGraphShapes:
         if num_spec is not None:
             spec = SimpleNamespace(num_speculative_tokens=num_spec)
         return SimpleNamespace(
+            supports_mm_inputs=False,
             speculative_config=spec,
             uses_fixed_decode_window=fixed_window,
             bucketing_manager=SimpleNamespace(decode_batch_buckets=buckets),

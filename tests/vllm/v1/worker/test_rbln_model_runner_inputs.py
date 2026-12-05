@@ -475,6 +475,7 @@ class TestGatherMultimodalEmbeddings:
             lambda: SimpleNamespace(is_last_rank=True, is_first_rank=True),
         )
         runner = make_model_runner()
+        runner.model = SimpleNamespace(mm_encoder_output_rows=0)
         step = schedule_new(
             "text",
             "image",

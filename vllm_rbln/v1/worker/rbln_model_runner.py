@@ -1504,9 +1504,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # The EC connector's loads feed the gather, so they run on the same
         # prefill steps instead of on every step.
         if self.supports_mm_inputs and is_prefill and get_pp_group().is_first_rank:
-            cache_rows = getattr(
-                getattr(self, "model", None), "mm_encoder_output_rows", 0
-            )
+            cache_rows = cast(SupportsRBLNMultiModal, self.model).mm_encoder_output_rows
             cache_ranges: list[tuple[torch.Tensor, int, int] | None] = []
             with self.maybe_get_ec_connector_output(
                 scheduler_output, encoder_cache=self.encoder_cache
@@ -4347,10 +4345,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     def run_model_graphs(self) -> None:
         """Every model graph once, at the shapes serving will ask for."""
-        cache_rows = getattr(getattr(self, "model", None), "mm_encoder_output_rows", 0)
+        cache_rows = (
+            cast(SupportsRBLNMultiModal, self.model).mm_encoder_output_rows
+            if self.supports_mm_inputs and get_pp_group().is_first_rank
+            else 0
+        )
         for chunk in sorted(self.prefill_chunk_sizes, reverse=True):
             self._dummy_run(1, chunk, True)
-            if cache_rows and get_pp_group().is_first_rank:
+            if cache_rows:
                 self._dummy_run(1, chunk, True, mm_encoder_output_rows=cache_rows)
         decode_shapes = sorted(
             self.decode_graph_shapes(),
@@ -4372,10 +4374,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         extra_hash_factors: dict[str, object] = {}
         if self.supports_mm_inputs:
-            buckets = cast(SupportsRBLNMultiModal, self.model).mm_encoder_patch_buckets
-            if buckets:
+            mm_model = cast(SupportsRBLNMultiModal, self.model)
+            if buckets := mm_model.mm_encoder_patch_buckets:
                 extra_hash_factors["mm_encoder_patch_buckets"] = buckets
-            if cache_rows := getattr(self.model, "mm_encoder_output_rows", 0):
+            if cache_rows := mm_model.mm_encoder_output_rows:
                 extra_hash_factors["mm_encoder_output_rows"] = cache_rows
         sig = mega_cache.config_signature(
             self.vllm_config, extra_hash_factors=extra_hash_factors
