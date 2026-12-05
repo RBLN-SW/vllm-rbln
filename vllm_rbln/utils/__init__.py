@@ -38,11 +38,10 @@ def run_mm_encoder(
     num_embeddings: int,
     *,
     dtype: torch.dtype | None = None,
+    keep_on_device: bool = False,
 ) -> torch.Tensor:
     embeds = encoder(*inputs)[:num_embeddings]
-    if dtype is None:
-        return embeds.cpu()
-    return embeds.to(device="cpu", dtype=dtype)
+    return embeds.to(device=embeds.device if keep_on_device else "cpu", dtype=dtype)
 
 
 class EncoderInput(NamedTuple):

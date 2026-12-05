@@ -51,6 +51,7 @@ def _bare_model(**attrs) -> RBLNGemma4ForConditionalGeneration:
     nn.Module.__init__(model)
     model.mm_prefix_attn_layers = []
     model._mm_encoder = None
+    model._cache_images_on_device = False
     for key, value in attrs.items():
         setattr(model, key, value)
     return model
@@ -306,6 +307,49 @@ def test_warm_up_runs_every_bucket_once_full():
     assert calls == [(90, 90), (45, 45), (18, 18)]
 
 
+@pytest.mark.use_device
+def test_images_in_one_encoder_bucket_keep_independent_outputs(monkeypatch):
+    class Encode(nn.Module):
+        def forward(self, pixels, *_):
+            pixels = pixels[:, :: POOL**2].to(torch.bfloat16)
+            return pixels + 1
+
+    monkeypatch.setattr(
+        gemma4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
+    )
+    monkeypatch.setattr(gemma4, "_RBLNGemma4VisionEncoder", lambda *_: Encode())
+    model = _bare_model(
+        vision_tower=nn.Linear(12, 12, device="rbln", dtype=torch.bfloat16),
+        embed_vision=nn.Identity(),
+        model_dtype=torch.bfloat16,
+        mm_encoder_patch_buckets=[18],
+        multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda m: m == "image"),
+        _cache_images_on_device=True,
+    )
+    model.vision_tower.config = SimpleNamespace(patch_size=2, pooling_kernel_size=POOL)
+    model.compile_mm_encoder(
+        lambda encoder, *, use_static_output=True: compile(
+            encoder,
+            fullgraph=True,
+            mode="strict",
+            use_cache=False,
+            use_static_output=use_static_output,
+        )
+    )
+    pixels, positions = _image(3, 3, num_patches=18)
+    first, second = model._process_image_input(
+        {
+            "pixel_values": [torch.zeros_like(pixels), torch.ones_like(pixels)],
+            "pixel_position_ids": [positions, positions],
+        }
+    )
+
+    assert first.device.type == second.device.type == "rbln"
+    assert first.data_ptr() != second.data_ptr()
+    torch.testing.assert_close(first.cpu(), torch.ones((1, 12), dtype=first.dtype))
+    torch.testing.assert_close(second.cpu(), torch.full((1, 12), 2, dtype=second.dtype))
+
+
 def _vllm_config(
     *,
     budgets,
@@ -318,6 +362,7 @@ def _vllm_config(
     return SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
         speculative_config=None,
+        ec_transfer_config=None,
         model_config=SimpleNamespace(
             max_model_len=32768,
             get_multimodal_config=lambda: mm_config,
@@ -573,7 +618,7 @@ def test_the_encoder_compiles_only_where_the_tower_lives(
     model.compile_mm_encoder(compile_fn)
 
     if has_encoder:
-        compile_fn.assert_called_once_with(built)
+        compile_fn.assert_called_once_with(built, use_static_output=True)
         assert model._mm_encoder.encoder is runtime
     else:
         model.warmup_mm_encoder()

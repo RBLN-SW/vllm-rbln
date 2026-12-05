@@ -324,6 +324,10 @@ class RBLNGemma4ForConditionalGeneration(
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self.mm_encoder_patch_buckets: list[int] = []
         mm_config = vllm_config.model_config.get_multimodal_config()
+        self._cache_images_on_device = (
+            vllm_config.ec_transfer_config is None
+            and mm_config.get_limit_per_prompt("image") > 0
+        )
         # Upstream builds no vision tower when images and video are off.
         if not any(mm_config.get_limit_per_prompt(m) > 0 for m in ("image", "video")):
             return
@@ -390,7 +394,10 @@ class RBLNGemma4ForConditionalGeneration(
             return
         encoder = _RBLNGemma4VisionEncoder(self.vision_tower, self.embed_vision)
         self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(encoder.eval()),
+            compile_fn(
+                encoder.eval(),
+                use_static_output=not self._cache_images_on_device,
+            ),
             specs_by_bucket={
                 size: self._mm_input_specs(size)
                 for size in self.mm_encoder_patch_buckets
@@ -420,7 +427,11 @@ class RBLNGemma4ForConditionalGeneration(
                 self._encode_vision(pixels, positions)
 
     def _encode_vision(
-        self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor
+        self,
+        pixel_values: torch.Tensor,
+        pixel_position_ids: torch.Tensor,
+        *,
+        keep_on_device: bool = False,
     ) -> torch.Tensor:
         """Encode one frame with (-1, -1) marking padded patch positions.
 
@@ -458,6 +469,7 @@ class RBLNGemma4ForConditionalGeneration(
             lambda *inputs: buffered_encoder.encoder(*inputs)[0],
             inputs,
             num_soft_tokens,
+            keep_on_device=keep_on_device,
         )
 
     def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
@@ -504,7 +516,11 @@ class RBLNGemma4ForConditionalGeneration(
         pixel_position_ids = image_input["pixel_position_ids"]
         with torch.inference_mode():
             return [
-                self._encode_vision(pixel_values[i], pixel_position_ids[i])
+                self._encode_vision(
+                    pixel_values[i],
+                    pixel_position_ids[i],
+                    keep_on_device=self._cache_images_on_device,
+                )
                 for i in range(len(pixel_values))
             ]
 

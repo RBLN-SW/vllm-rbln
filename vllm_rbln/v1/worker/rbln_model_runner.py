@@ -1614,7 +1614,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         return True
 
     def _execute_mm_encoder(self, scheduler_output: RBLNSchedulerOutput) -> None:
-        """Encode this step's scheduled multimodal items on the host into
+        """Encode this step's scheduled multimodal items into
         ``self.encoder_cache``."""
         mm_hashes: list[str] = []
         mm_kwargs: list[tuple[str, MultiModalKwargsItem]] = []
@@ -2752,7 +2752,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         )
         if self.supports_mm_inputs and not self.is_ec_consumer_only:
             cast(SupportsRBLNMultiModal, self.model).compile_mm_encoder(
-                lambda encoder: compile(
+                lambda encoder, *, use_static_output=True: compile(
                     encoder,
                     dynamic=False,
                     fullgraph=True,
@@ -2761,7 +2761,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     process_group_dict=process_group_dict,
                     guard_filter_fn=torch.compiler.keep_tensor_guards_unsafe,
                     mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
-                    use_static_output=True,
+                    use_static_output=use_static_output,
                 )
             )
 
