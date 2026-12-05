@@ -54,12 +54,22 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         ):
             return
         engine_id = meta.remote.engine_id
-        # Upstream's `start_load_kv` hands a read here only for an engine that
-        # still holds its agent, and re-handshakes one released since then.
-        assert engine_id in self._remote_agents, (
-            f"RBLN NIXL pull: request {req_id} reached the read path for engine "
-            f"{engine_id}, which holds no agent"
-        )
+        # As upstream's read path opens, which the per-shard read below replaces:
+        # an invalid peer fails the read, a peer that registered again is
+        # dropped, and one holding no agent handshakes first.
+        if engine_id in self._invalid_remote_engines:
+            self._handle_failed_transfer(
+                req_id, None, self._recv_failures, record_failed_transfer=False
+            )
+            return
+        generation = meta.remote.registration_generation
+        if self._remote_registration_generations.get(engine_id, 0) < generation:
+            if engine_id in self._remote_agents:
+                self._cleanup_remote_engine(engine_id, log_eviction=False)
+            self._remote_registration_generations[engine_id] = generation
+        if engine_id not in self._remote_agents:
+            self._background_nixl_handshake(req_id, engine_id, meta)
+            return
         # Keep the engine off the staleness sweep: upstream does this on the
         # read path this one replaces, and a swept producer loses the state
         # mid-transfer.

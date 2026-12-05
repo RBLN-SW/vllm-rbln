@@ -381,6 +381,13 @@ def _grid_descs(
     return np.stack([addrs.ravel(), lens.ravel(), devs.ravel()], axis=1)
 
 
+def _as_strided(descs: np.ndarray) -> np.ndarray:
+    """(address, length, device) rows as upstream's strided ones, a block each."""
+    return np.concatenate(
+        [descs, descs[:, 1:2], np.ones((len(descs), 1), dtype=np.uint64)], axis=1
+    )
+
+
 class RblnNixlWorkerState(NixlBaseConnectorWorker):
     """What more than one class here declares, assigns or reads -- plus the
     private helper of one such member, since a mixin cannot see a helper parked

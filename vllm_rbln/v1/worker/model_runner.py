@@ -29,12 +29,13 @@ graphs the attention metadata tells apart, and `compute_logits`.
 
 from contextlib import nullcontext
 from importlib.metadata import entry_points
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -42,11 +43,7 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, SlidingWindowSpec
-from vllm.v1.outputs import (
-    EMPTY_MODEL_RUNNER_OUTPUT,
-    DraftTokenIds,
-    ModelRunnerOutput,
-)
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.watermarking.factory import create_watermarker
 from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec, init_attn_backend
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -68,6 +65,10 @@ from vllm_rbln.compilation.compiler import (
     mark_decoder_regions,
 )
 from vllm_rbln.config import RBLNConfig
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
+    SupportsBlockAuxKVCaches,
+    iter_kv_connectors,
+)
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
@@ -96,6 +97,7 @@ from vllm_rbln.v1.worker.dp_utils import (
 )
 from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.input_stager import InputLayout, InputStager
+from vllm_rbln.v1.worker.kv_connector import NoOpKVConnector, get_kv_connector
 from vllm_rbln.v1.worker.model_states import init_model_state
 from vllm_rbln.v1.worker.pool.pooling_runner import RBLNPoolingRunner
 from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
@@ -113,6 +115,7 @@ from vllm_rbln.v1.worker.spec_decode.speculator import BaseSpeculator
 from vllm_rbln.v1.worker.spec_decode.suffix.speculator import SuffixSpeculator
 from vllm_rbln.v1.worker.states import RequestState
 from vllm_rbln.v1.worker.structured_outputs import StructuredOutputsWorker
+from vllm_rbln.v1.worker.utils import copy_host_device_kv_blocks
 
 logger = init_logger(__name__)
 
@@ -153,7 +156,6 @@ def refuse_unported(vllm_config: VllmConfig) -> None:
         "medusa speculative decoding": spec is not None and spec.method == "medusa",
         f"{spec and spec.rejection_sample_method} draft verification": spec is not None
         and spec.rejection_sample_method != "standard",
-        "a KV connector": vllm_config.kv_transfer_config is not None,
         "an EC connector": vllm_config.ec_transfer_config is not None,
         # TODO(vllm-rbln): run them in the sampler, as upstream's Sampler does.
         # Upstream loads the installed plugins as well as the configured ones.
@@ -347,6 +349,7 @@ class RBLNModelRunner:
 
         # Set in initialize_kv_cache, as is kv_cache_config.
         self.kv_caches: KVCaches | None = None
+        self.kv_connector = NoOpKVConnector()
         # Indexed by KV cache group id.
         self.attn_groups: list[list[AttentionGroup]] = []
         self.kernel_block_sizes: list[int] = []
@@ -515,6 +518,8 @@ class RBLNModelRunner:
             self.device,
         )
         self.model_state.initialize_kv_cache(kv_cache_config)
+        self.kv_connector = get_kv_connector(self.vllm_config)
+        self._register_block_aux_kv_caches()
         if self.model_state.fixed_decode_window:
             self.decode_query_lens = [self.num_speculative_steps + 1]
         specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
@@ -545,6 +550,76 @@ class RBLNModelRunner:
             len(self.kv_caches.caches),
             len(self.kv_caches.bases) or len(self.kv_caches.caches),
             kv_cache_config.num_blocks,
+        )
+
+    def _register_block_aux_kv_caches(self) -> None:
+        """Name the block-aux caches a KV connector moves with their owners'
+        blocks; they are outside the KV cache config it was built from."""
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        aux_specs = {
+            name: module.get_aux_cache_spec(self.vllm_config)
+            for name, module in forward_context.items()
+            if hasattr(module, "get_aux_cache_spec")
+        }
+        transferred_aux_specs = {
+            name: spec for name, spec in aux_specs.items() if not spec.verify_only
+        }
+        if not transferred_aux_specs or not has_kv_transfer_group():
+            return
+        connectors = list(iter_kv_connectors(get_kv_transfer_group()))
+        unsupported = [
+            type(connector).__name__
+            for connector in connectors
+            if not isinstance(connector, SupportsBlockAuxKVCaches)
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "Block-aux KV cache transfer is not supported by: "
+                f"{', '.join(unsupported)}. Auxiliary caches must be "
+                "transferred with their owners' blocks."
+            )
+        for connector in connectors:
+            connector.register_block_aux_kv_caches(transferred_aux_specs)
+
+    def register_kv_caches_with_connector(self) -> None:
+        """Hand the KV caches to the KV connector. The worker calls it once the
+        caches are the ones a transfer reads: a dynamic-KV resize replaces
+        every tensor after warm-up. A connector may be given a view, so it
+        must not re-point one with `set_()`."""
+        if not has_kv_transfer_group():
+            return
+        assert self.kv_caches is not None
+        kv_transfer_group = get_kv_transfer_group()
+        # Every layer, in layer-index order. The flat DSA indexer scale cache
+        # goes as [num_blocks, block_size, 1], like the other RBLN MLA caches.
+        kv_transfer_group.register_kv_caches(
+            {
+                name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
+                for name, cache in zip(
+                    self.kv_caches.names, self.kv_caches.caches, strict=True
+                )
+            }
+        )
+        kv_transfer_group.set_host_xfer_buffer_ops(self._copy_host_device_kv_blocks)
+
+    def _copy_host_device_kv_blocks(
+        self,
+        src_kv_caches: dict[str, torch.Tensor],
+        dst_kv_caches: dict[str, torch.Tensor],
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+        direction: Literal["h2d", "d2h"],
+    ) -> None:
+        """The connector's `CopyBlocksOp`. The block axes are read at call time:
+        a dynamic-KV reallocation replaces the caches a bound one would keep."""
+        assert self.kv_caches is not None
+        copy_host_device_kv_blocks(
+            src_kv_caches,
+            dst_kv_caches,
+            src_block_ids,
+            dst_block_ids,
+            direction,
+            block_axes=self.kv_caches.block_axes,
         )
 
     def _dummy_run(
@@ -1226,6 +1301,7 @@ class RBLNModelRunner:
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         assert self.execute_model_state is None, "sample_tokens() was not called"
         if not dummy_run:
+            self.kv_connector.begin_step(scheduler_output)
             self.finish_requests(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
@@ -1233,7 +1309,7 @@ class RBLNModelRunner:
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
                     self.encoder_cache.update_encoder_inputs(req_id, updates)
             if scheduler_output.total_num_scheduled_tokens == 0:
-                return EMPTY_MODEL_RUNNER_OUTPUT
+                return self.kv_connector.no_forward(scheduler_output)
             batch_req_state = self.gather_batch_req_state(scheduler_output)
             batch_desc, num_tokens_across_dp = (
                 self._determine_batch_execution_and_padding(
@@ -1288,6 +1364,7 @@ class RBLNModelRunner:
             # Only now, after every host step the tokens do not feed, wait for
             # the previous step's tokens.
             self.apply_sampled(input_batch)
+            self.kv_connector.pre_forward(scheduler_output, input_batch)
         hidden_states = self._model_forward(
             input_batch,
             attn_metadata,
@@ -1295,11 +1372,17 @@ class RBLNModelRunner:
             intermediate_tensors,
             num_tokens_across_dp=num_tokens_across_dp,
         )
+        if not dummy_run:
+            self.kv_connector.finish_forward()
         aux_hidden_states = None
         if isinstance(hidden_states, tuple):
             hidden_states, aux_hidden_states = hidden_states
         self.execute_model_state = ExecuteModelState(
-            input_batch, attn_metadata, hidden_states, aux_hidden_states
+            input_batch,
+            attn_metadata,
+            hidden_states,
+            aux_hidden_states,
+            scheduler_output.finished_req_ids,
         )
         if get_pp_group().is_last_rank:
             return None
@@ -1445,21 +1528,36 @@ class RBLNModelRunner:
         self, grammar_output: GrammarOutput | None
     ) -> AsyncOutput | ModelRunnerOutput:
         assert self.execute_model_state is not None
-        input_batch, attn_metadata, hidden_states, aux_hidden_states = (
-            self.execute_model_state
-        )
+        (
+            input_batch,
+            attn_metadata,
+            hidden_states,
+            aux_hidden_states,
+            finished_req_ids,
+        ) = self.execute_model_state
         self.execute_model_state = None
         if not get_pp_group().is_last_rank:
             # The last stage samples; this one learns the tokens from the
             # scheduler's next output.
-            return EMPTY_MODEL_RUNNER_OUTPUT
+            return ModelRunnerOutput.with_kv_conn_output_only(
+                self.kv_connector.post_forward(finished_req_ids)
+            )
 
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
         parallel_config = self.vllm_config.parallel_config
+        # As upstream: the transfer results now, the saves once the drafter,
+        # which writes its own KV, has run.
+        defer_kv_finalize = self.speculator is not None
         async_output = AsyncOutput(
-            ModelRunnerOutput(req_ids=input_batch.req_ids, sampled_token_ids=[]),
+            ModelRunnerOutput(
+                req_ids=input_batch.req_ids,
+                sampled_token_ids=[],
+                kv_connector_output=self.kv_connector.post_forward(
+                    finished_req_ids, defer_finalize=defer_kv_finalize
+                ),
+            ),
             sampler_output,
             num_sampled.numpy(),
             fail_fast=self.fail_fast,
@@ -1478,6 +1576,8 @@ class RBLNModelRunner:
                 num_sampled.numpy(),
             )
             self.draft_token_ids = DraftTokenIds(input_batch.req_ids, drafts.tolist())
+        if defer_kv_finalize:
+            self.kv_connector.finalize_step()
         return async_output
 
     @torch.inference_mode()
@@ -1485,10 +1585,11 @@ class RBLNModelRunner:
         """Upstream's pooling step in place of sampling: each finished request's
         pooler output, on the host. A stage before the last returns none."""
         assert self.execute_model_state is not None
-        input_batch, _, hidden_states, _ = self.execute_model_state
+        input_batch, _, hidden_states, _, finished_req_ids = self.execute_model_state
         self.execute_model_state = None
+        kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         if self.pooling_runner is None:
-            return EMPTY_MODEL_RUNNER_OUTPUT
+            return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
         pooler_output, finished_mask = self.pooling_runner.pool(
             hidden_states, input_batch, self.req_states
         )
@@ -1496,6 +1597,7 @@ class RBLNModelRunner:
             pooler_output = list(pooler_output.unbind())
         return ModelRunnerOutput(
             req_ids=input_batch.req_ids,
+            kv_connector_output=kv_connector_output,
             pooler_output=[
                 out.cpu() if done and out is not None else None
                 for out, done in zip(pooler_output, finished_mask, strict=True)
@@ -1521,6 +1623,7 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor
     # EAGLE3's: the target's aux hidden states, combined by the draft's fc.
     aux_hidden_states: torch.Tensor | None
+    finished_req_ids: set[str]
 
 
 class PendingSampled(NamedTuple):

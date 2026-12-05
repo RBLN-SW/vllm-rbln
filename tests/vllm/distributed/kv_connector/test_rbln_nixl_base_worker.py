@@ -716,7 +716,6 @@ class TestASlidingWindowOnThePeerSide(TestTheWindowRangeTilesABlock):
         w.dst_region_num_blocks = {}
         w.dst_region_group_ids = {}
         w.dst_region_mem_types = {}
-        w.dst_uses_region_group_mapping = {}
         w.region_group_ids = []
         w.nixl_memory_type = "VRAM"
         w.dst_xfer_side_handles = defaultdict(dict)

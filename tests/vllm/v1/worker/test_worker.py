@@ -217,6 +217,7 @@ class TestWorkerFailFast:
             "determine_available_memory",
             "initialize_from_config",
             "compile_or_warm_up_model",
+            "notify_kv_cache_ready",
         ],
     )
     def test_startup_failure_records_exception_before_exit(
@@ -243,6 +244,17 @@ class TestWorkerFailFast:
                     cache_hit_alignment_tokens=16,
                 ),
             )
+        elif phase == "notify_kv_cache_ready":
+            monkeypatch.setattr(worker, "synchronize_device", Mock())
+            kv_cache_config = SimpleNamespace(num_blocks=1, kv_cache_tensors=[])
+            worker.connector_kv_cache_config = kv_cache_config
+            worker.model_runner.kv_cache_config = kv_cache_config
+            monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+            monkeypatch.setattr(
+                wm,
+                "get_kv_transfer_group",
+                lambda: SimpleNamespace(on_kv_cache_ready=operation),
+            )
         else:
             assert phase == "compile_or_warm_up_model"
             monkeypatch.setattr(
@@ -264,7 +276,7 @@ class TestWorkerFailFast:
 
         def exit_after_span(code):
             # Only the instrumented phases open a span to record the error on.
-            if phase != "determine_available_memory":
+            if phase not in ("determine_available_memory", "notify_kv_cache_ready"):
                 (span,) = exporter.get_finished_spans()
                 assert span.attributes["code.filepath"] == wm.__file__
                 assert span.events[0].attributes["exception.message"] == str(error)
@@ -694,9 +706,11 @@ class TestInitializeFromConfig:
         worker.vllm_config.additional_config.use_dynamic_kv_cache = (
             None if dynamic else False
         )
+        monkeypatch.setattr(wm, "ensure_kv_transfer_initialized", lambda *a: None)
         init_calls = []
         worker.model_runner = SimpleNamespace(
             initialize_kv_cache=lambda cfg: init_calls.append(cfg),
+            register_kv_caches_with_connector=lambda: None,
         )
         _attach_sizer(worker)
         worker.initialize_from_config(kv_cfg)
@@ -755,6 +769,7 @@ class TestCompileOrWarmUpModel:
         vcfg.model_config.seed = 0
         worker = make_worker(vllm_config=vcfg)
         monkeypatch.setattr(wm.envs, "VLLM_RBLN_ENABLE_WARM_UP", warm_up)
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: False)
         monkeypatch.setattr(wm, "set_random_seed", lambda s: None)
         monkeypatch.setattr(
             RBLNWorker, "_ensure_rbln_host_threads_before_compile", lambda self: None
@@ -780,6 +795,46 @@ class TestCompileOrWarmUpModel:
         )
         _attach_sizer(worker)
         return worker, calls
+
+    def test_deferred_kv_registration_runs_with_the_vllm_config_set(
+        self, make_worker, monkeypatch
+    ):
+        # Without a scope of its own the connector raises "Current vLLM config
+        # is not set" and kills the rank: warm-up runs after the executor's has
+        # closed, and registration reads the config to find the block axis.
+        worker, _ = self._worker(make_worker, monkeypatch)
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: "group")
+        # The default flag puts this worker in the mode that defers; pin the
+        # start-up order so this case reads the warm-up site.
+        monkeypatch.setattr(dks.DynamicKvSizer, "defers_kv_registration", False)
+        seen: list = []
+        monkeypatch.setattr(
+            wm,
+            "finalize_kv_cache_registrations",
+            lambda g: seen.append(get_current_vllm_config()),
+        )
+
+        worker.compile_or_warm_up_model()
+
+        # Identity, not just "something was set": an outer scope holding a
+        # different config would satisfy a bare call.
+        assert seen == [worker.vllm_config]
+
+    def test_a_pending_resize_holds_the_finalize(self, make_worker, monkeypatch):
+        # The dynamic-KV resize frees this cache and allocates again right
+        # after warm-up returns; `apply_dynamic_kv_num_blocks` registers what
+        # it allocated instead.
+        worker, _ = self._worker(make_worker, monkeypatch)
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: "group")
+        monkeypatch.setattr(dks.DynamicKvSizer, "defers_kv_registration", True)
+        seen: list = []
+        monkeypatch.setattr(wm, "finalize_kv_cache_registrations", seen.append)
+
+        worker.compile_or_warm_up_model()
+
+        assert seen == []
 
     def test_skips_when_warmup_disabled(self, make_worker, monkeypatch):
         worker, calls = self._worker(make_worker, monkeypatch, warm_up=False)
@@ -973,6 +1028,7 @@ class TestDynamicKvBlockCountRpcs:
             dynamic_kv=SimpleNamespace(
                 compute_num_blocks=lambda: seen.append(get_current_vllm_config()),
                 apply_num_blocks=lambda n: seen.append(get_current_vllm_config()),
+                defers_kv_registration=False,
             ),
         )
 
@@ -982,6 +1038,193 @@ class TestDynamicKvBlockCountRpcs:
         # Identity, not just "something was set": an outer scope holding a
         # different config would satisfy a bare call.
         assert seen == [vllm_config, vllm_config]
+
+    def test_the_registration_it_drives_is_inside_that_scope(self, monkeypatch):
+        # Registration probes the attention backend for the KV block axis,
+        # which resolves the RBLN config through `get_current_vllm_config()`
+        # the same way. Running it after the scope closes kills the rank.
+        vllm_config = _make_vllm_config()
+        seen: list = []
+        worker = SimpleNamespace(
+            vllm_config=vllm_config,
+            model_runner=SimpleNamespace(
+                register_kv_caches_with_connector=(
+                    lambda: seen.append(get_current_vllm_config())
+                )
+            ),
+            dynamic_kv=SimpleNamespace(
+                apply_num_blocks=lambda n: n,
+                defers_kv_registration=True,
+            ),
+        )
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: "group")
+        monkeypatch.setattr(
+            wm,
+            "finalize_kv_cache_registrations",
+            lambda g: seen.append(get_current_vllm_config()),
+        )
+
+        RBLNWorker.apply_dynamic_kv_num_blocks(worker, 4)
+
+        assert seen == [vllm_config, vllm_config]
+
+
+class TestKvRegistrationOrder:
+    """When the KV caches reach the connector.
+
+    A connector holds the addresses it was handed. The dynamic-KV resize frees
+    them after warm-up and allocates again, so that mode registers once the
+    resize is done; every other mode keeps the startup order.
+    """
+
+    @staticmethod
+    def _worker(calls, *, defers):
+        return SimpleNamespace(
+            fail_fast=False,
+            cache_config=SimpleNamespace(num_gpu_blocks=None, num_cpu_blocks=None),
+            vllm_config=_make_vllm_config(),
+            model_runner=SimpleNamespace(
+                initialize_kv_cache=lambda cfg: calls.append("initialize_kv_cache"),
+                register_kv_caches_with_connector=lambda: calls.append("register"),
+            ),
+            dynamic_kv=SimpleNamespace(
+                shrink_for_compile=lambda cfg: cfg,
+                apply_num_blocks=lambda n: calls.append("resize"),
+                defers_kv_registration=defers,
+            ),
+        )
+
+    @pytest.fixture
+    def _connector(self, monkeypatch):
+        monkeypatch.setattr(wm, "ensure_kv_transfer_initialized", lambda *a: None)
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: "group")
+        monkeypatch.setattr(wm, "finalize_kv_cache_registrations", lambda g: None)
+
+    def test_the_resize_registers_what_it_allocated(self, _connector):
+        calls: list[str] = []
+        worker = self._worker(calls, defers=True)
+
+        RBLNWorker.initialize_from_config(
+            worker,
+            SimpleNamespace(
+                num_blocks=123,
+                kv_cache_layout=None,
+                hash_block_size=16,
+                cache_hit_alignment_tokens=16,
+            ),
+        )
+        RBLNWorker.apply_dynamic_kv_num_blocks(worker, 64)
+
+        # Startup allocates a placeholder the resize throws away, so the
+        # connector must not see it -- and the resize must come first.
+        assert calls == ["initialize_kv_cache", "resize", "register"]
+
+    def test_a_cache_nothing_replaces_registers_at_startup(self, _connector):
+        calls: list[str] = []
+        worker = self._worker(calls, defers=False)
+
+        RBLNWorker.initialize_from_config(
+            worker,
+            SimpleNamespace(
+                num_blocks=123,
+                kv_cache_layout=None,
+                hash_block_size=16,
+                cache_hit_alignment_tokens=16,
+            ),
+        )
+        RBLNWorker.apply_dynamic_kv_num_blocks(worker, 64)
+
+        assert calls == ["initialize_kv_cache", "register", "resize"]
+
+
+class TestNotifyKvCacheReady:
+    def test_the_connector_hears_after_the_device_drains(self, monkeypatch):
+        # A connector that defers registration here (LMCache's multiprocess
+        # connector) must see the config `register_kv_caches` used to run under.
+        vllm_config = _make_vllm_config()
+        calls: list = []
+        kv_cache_config = SimpleNamespace(num_blocks=8, kv_cache_tensors=[])
+        worker = SimpleNamespace(
+            fail_fast=False,
+            vllm_config=vllm_config,
+            synchronize_device=lambda: calls.append("synchronize"),
+            connector_kv_cache_config=kv_cache_config,
+            model_runner=SimpleNamespace(kv_cache_config=kv_cache_config),
+        )
+        connector = SimpleNamespace(
+            on_kv_cache_ready=lambda: calls.append(get_current_vllm_config())
+        )
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: connector)
+
+        RBLNWorker.notify_kv_cache_ready(worker)
+
+        assert calls == ["synchronize", vllm_config]
+
+    def test_the_connector_sees_the_resized_block_count(self, monkeypatch):
+        # The connector keeps the estimate `initialize_from_config` handed it,
+        # while the dynamic-KV resize reallocates from a copy.
+        page = 4096
+        held: list = []
+        seen: list = []
+        estimate = SimpleNamespace(
+            num_blocks=26,
+            kv_cache_layout=None,
+            hash_block_size=16,
+            cache_hit_alignment_tokens=16,
+            kv_cache_tensors=[
+                SimpleNamespace(size=26 * page, layer_stride=26 * page, offset=0)
+            ],
+        )
+        final = SimpleNamespace(num_blocks=12)
+        model_runner = SimpleNamespace(
+            initialize_kv_cache=lambda cfg: None,
+            register_kv_caches_with_connector=lambda: None,
+        )
+        worker = SimpleNamespace(
+            fail_fast=False,
+            cache_config=SimpleNamespace(num_gpu_blocks=None, num_cpu_blocks=None),
+            vllm_config=_make_vllm_config(),
+            synchronize_device=lambda: None,
+            model_runner=model_runner,
+            dynamic_kv=SimpleNamespace(
+                shrink_for_compile=lambda cfg: cfg,
+                apply_num_blocks=lambda n: setattr(
+                    model_runner, "kv_cache_config", final
+                ),
+                defers_kv_registration=True,
+            ),
+        )
+        connector = SimpleNamespace(
+            on_kv_cache_ready=lambda: seen.append(
+                (held[0].num_blocks, held[0].kv_cache_tensors[0].size)
+            )
+        )
+        monkeypatch.setattr(
+            wm, "ensure_kv_transfer_initialized", lambda vc, cfg: held.append(cfg)
+        )
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: connector)
+        monkeypatch.setattr(wm, "finalize_kv_cache_registrations", lambda g: None)
+
+        RBLNWorker.initialize_from_config(worker, estimate)
+        RBLNWorker.apply_dynamic_kv_num_blocks(worker, 12)
+        RBLNWorker.notify_kv_cache_ready(worker)
+
+        assert seen == [(12, 12 * page)]
+
+    def test_a_worker_without_a_connector_does_nothing(self, monkeypatch):
+        calls: list = []
+        worker = SimpleNamespace(
+            fail_fast=False, synchronize_device=lambda: calls.append("sync")
+        )
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: False)
+
+        RBLNWorker.notify_kv_cache_ready(worker)
+
+        assert calls == []
 
 
 class TestProfile:

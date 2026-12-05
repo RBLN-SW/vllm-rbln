@@ -50,6 +50,7 @@ from tests.vllm.distributed.kv_connector.utils import (
     area_slices,
     build_worker,
     fill_region_geometry,
+    flat_descs,
     mock_vllm_config,
     patch_in_package,
     patched_in_package,
@@ -789,7 +790,6 @@ class TestRegisterKvCachesImpl:
             worker._register_kv_caches_impl(kv_caches)
 
         assert worker.region_group_ids == [0, 0, 0, 0]
-        assert worker._uses_region_group_mapping is False
 
     def test_registers_with_vram_segment_and_captures_xfer_tables(self, monkeypatch):
         worker = _prep_impl_worker(monkeypatch)
@@ -1196,8 +1196,12 @@ class TestRegisterKvCachesImpl:
         # What the equal-TP branch asks of a peer before it registers one.
         worker._check_d2d_region_pairing(peer, 1)
         worker._check_split_axis_constraints(peer, 1)
-        remote = worker._build_fa_remote(
-            MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0), peer, 1
+        remote = flat_descs(
+            worker._build_fa_remote(
+                MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0),
+                peer,
+                1,
+            )
         )
 
         bases = [

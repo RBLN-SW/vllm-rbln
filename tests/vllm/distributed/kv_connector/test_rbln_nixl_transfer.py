@@ -44,14 +44,15 @@ class TestComputeDescIds:
         worker = build_worker(monkeypatch)  # window_ratio is None
         captured = []
 
-        # 0.30.0 added three per-region keywords; the delegation has to carry
-        # them through rather than drop them on the way to upstream.
-        def super_impl(self, block_ids, dst, ratio, phys, **region_kwargs):
-            captured.append((block_ids, dst, ratio, phys, region_kwargs))
+        # The region pairs and the per-region keywords are upstream's; the
+        # delegation has to carry them through rather than drop them.
+        def super_impl(self, block_ids, dst, ratio, phys, pairs, **region_kwargs):
+            captured.append((block_ids, dst, ratio, phys, pairs, region_kwargs))
             return "super"
 
         monkeypatch.setattr(NixlBaseConnectorWorker, "_compute_desc_ids", super_impl)
-        out = worker._compute_desc_ids([[0]], 4, None, 1, region_num_blocks=[4])
+        pairs = ([0], [0])
+        out = worker._compute_desc_ids([[0]], 4, None, 1, pairs, region_num_blocks=[4])
         assert out == "super"
         assert captured == [
             (
@@ -59,11 +60,8 @@ class TestComputeDescIds:
                 4,
                 None,
                 1,
-                {
-                    "region_num_blocks": [4],
-                    "region_group_ids": None,
-                    "uses_region_group_mapping": None,
-                },
+                pairs,
+                {"region_num_blocks": [4], "ssm_regions": None},
             )
         ]
 

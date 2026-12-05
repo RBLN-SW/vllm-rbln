@@ -41,6 +41,31 @@ def _no_host_links(monkeypatch, tmp_path_factory):
     )
 
 
+@pytest.fixture(autouse=True)
+def _upstream_worker_state(monkeypatch):
+    """A worker built with `object.__new__` starts with the per-engine state
+    upstream's `__init__` creates, fresh for each test."""
+    from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl import (
+        base_worker,
+    )
+
+    RblnNixlWorkerBase = base_worker.RblnNixlWorkerBase
+
+    one_group = SimpleNamespace(transfer_groups=[None])
+    monkeypatch.setattr(RblnNixlWorkerBase, "kv_cache_config", one_group, raising=False)
+    for name, empty in (
+        ("_failed_remote_engines", set),
+        ("_invalid_remote_engines", set),
+        ("_remote_registration_generations", dict),
+        ("_packed_member_layouts", dict),
+        ("_head_sharded_draft_regions", set),
+        ("local_seen_layer_names", list),
+        ("_dst_pairs", dict),
+        ("draft_tp_mappings", dict),
+    ):
+        monkeypatch.setattr(RblnNixlWorkerBase, name, empty(), raising=False)
+
+
 @pytest.fixture
 def make_worker(monkeypatch, tmp_path_factory):
     """Build a real RblnNixl*ConnectorWorker; call it from the test body."""

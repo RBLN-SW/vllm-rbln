@@ -113,7 +113,6 @@ class RblnNixlSchedulerBase(NixlBaseConnectorScheduler):
             not clip_ssm
             or not clipped
             or not self._is_hma_required
-            or self._ssm_state_slots_are_positional
             or not self.sends_state_boundary
         ):
             return clipped
@@ -222,18 +221,18 @@ class RblnNixlSchedulerBase(NixlBaseConnectorScheduler):
         self,
         req_id: ReqId,
         new_block_id_groups: tuple[list[int], ...] | None,
-        resumed: bool,
+        is_full_table: bool,
     ) -> bool:
         """Fold a step's new blocks into what the request still has to save.
 
         Returns whether the stored list was reseeded rather than extended. A
-        resumed request re-sends its whole list instead of a delta, so
+        new or resumed request carries its whole block table, not a delta, so
         appending would double-count it -- and anything a caller counted off
         the old list is stale.
         """
         if new_block_id_groups is None:
             return False
-        if resumed or req_id not in self._block_ids_need_save:
+        if is_full_table or req_id not in self._block_ids_need_save:
             self._block_ids_need_save[req_id] = tuple(
                 list(group) for group in new_block_id_groups
             )
@@ -255,7 +254,9 @@ class RblnNixlSchedulerBase(NixlBaseConnectorScheduler):
         RBLN host copy moves whole blocks and transfers once, so blocks are
         accumulated here and handed over when the prefill completes.
         """
-        for req_id, new_block_id_groups, resumed in yield_req_data(scheduler_output):
+        for req_id, new_block_id_groups, is_full_table in yield_req_data(
+            scheduler_output
+        ):
             req = self._reqs_need_save.get(req_id)
             if req is None:
                 continue
@@ -270,13 +271,13 @@ class RblnNixlSchedulerBase(NixlBaseConnectorScheduler):
             # Neither side holding any would stage a prefill without its KV.
             assert has_block_ids_to_save or has_new_block_ids, (
                 "RBLN host-bounce save path reached with no blocks: "
-                f"req_id={req_id} resumed={resumed} "
+                f"req_id={req_id} is_full_table={is_full_table} "
                 f"num_computed={req.num_computed_tokens} "
                 f"num_prompt={req.num_prompt_tokens} "
                 f"num_scheduled={num_scheduled_tokens}"
             )
 
-            self._accumulate_blocks_to_save(req_id, new_block_id_groups, resumed)
+            self._accumulate_blocks_to_save(req_id, new_block_id_groups, is_full_table)
 
             is_partial = (
                 req.num_computed_tokens + num_scheduled_tokens
