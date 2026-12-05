@@ -21,9 +21,6 @@ import msgspec
 import rebel
 import torch
 from rebel.kv_cache import aligned_tensor
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    CopyBlocksOp,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlAgentMetadata,
 )
@@ -219,6 +216,8 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             base_hash,
             writes_into_peer=self._writes_into_peer,
             cross_layers_blocks=self.topo.cross_layers_blocks,
+            push_boundary_state=self._shape.push_boundary_state,
+            exchanges_block_state=bool(self._block_state_layers),
             speculative_config=self.vllm_config.speculative_config,
         )
         self.xfer_handshake_metadata = NixlHandshakePayload(
@@ -252,8 +251,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         sample_kv_cache = next(iter(kv_caches.values()))
         device_id = sample_kv_cache.get_device()
         assert device_id >= 0, (
-            "RBLN NIXL (D2D): KV cache is not an 'rbln' "
-            "device tensor (is VLLM_RBLN_USE_DEVICE_TENSOR=1 set?)."
+            "RBLN NIXL (D2D): KV cache is not an 'rbln' device tensor."
         )
 
         # Direct path never stages through a host buffer.
@@ -1042,15 +1040,3 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 runs,
             )
         self._block_aux_specs = dict(specs)
-
-    def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
-        """Assign copy (d2h, h2d) operations when host buffer is used.
-
-        Overrides upstream only to drop its `device_type == "cpu"` early
-        return: RblnPlatform reports `device_type == "cpu"` yet still needs
-        the host-buffer copies wired up on the host-bounce path.
-        """
-        if self.kv_buffer_device != "cpu":
-            return
-        assert self.use_host_buffer
-        self.copy_blocks = copy_operation

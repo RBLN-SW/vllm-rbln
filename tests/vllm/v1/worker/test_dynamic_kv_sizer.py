@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.config import AttentionConfig
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_groups,
@@ -31,7 +32,6 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 
 import vllm_rbln.v1.worker.dynamic_kv_sizer as dks
@@ -106,100 +106,6 @@ def _bind_sizing(sizer) -> None:
         setattr(sizer, name, lambda *a, _m=method, **kw: _m(sizer, *a, **kw))
 
 
-def _full_spec(block_size=16384):
-    return FullAttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
-    )
-
-
-def _sliding_spec(block_size=16384, sliding_window=128):
-    return SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-        sliding_window=sliding_window,
-    )
-
-
-def _group(spec):
-    return SimpleNamespace(kv_cache_spec=spec)
-
-
-class TestInt16BlockIdCap:
-    def test_full_attention_alone_caps_at_the_int16_max(self):
-        cfg = SimpleNamespace(kv_cache_groups=[_group(_full_spec())])
-        assert dks.max_num_blocks_for_int16_block_ids(cfg, [16384]) == (32767, 0, 1)
-
-    def test_the_group_with_the_most_kernel_blocks_per_block_decides(self):
-        cfg = SimpleNamespace(
-            kv_cache_groups=[_group(_full_spec()), _group(_sliding_spec())]
-        )
-        assert dks.max_num_blocks_for_int16_block_ids(cfg, [16384, 128]) == (
-            255,
-            1,
-            128,
-        )
-
-    def test_a_sliding_window_kept_at_the_manager_block_is_not_split(self):
-        cfg = SimpleNamespace(
-            kv_cache_groups=[_group(_full_spec()), _group(_sliding_spec())]
-        )
-        assert dks.max_num_blocks_for_int16_block_ids(cfg, [16384, 16384]) == (
-            32767,
-            0,
-            1,
-        )
-
-    def test_no_attention_group_means_no_cap(self):
-        cfg = SimpleNamespace(kv_cache_groups=[])
-        assert dks.max_num_blocks_for_int16_block_ids(cfg, []) is None
-
-
-class TestCheckBlockIdsFitInt16:
-    @staticmethod
-    def _sizer(num_blocks, *, mode, shrunk=False, override=None):
-        return SimpleNamespace(
-            mode=mode,
-            cache_config=SimpleNamespace(num_gpu_blocks_override=override),
-            compiled_with_shrunk_cache=shrunk,
-            model_runner=SimpleNamespace(
-                kv_cache_config=SimpleNamespace(
-                    num_blocks=num_blocks,
-                    kv_cache_groups=[_group(_sliding_spec()), _group(_full_spec())],
-                ),
-                _kernel_block_sizes=[128, 16384],
-            ),
-        )
-
-    @pytest.mark.parametrize(
-        "mode",
-        [dks.DynamicKvMode.PINNED, dks.DynamicKvMode.DISABLED, dks.DynamicKvMode.INERT],
-    )
-    def test_an_override_past_the_cap_is_refused_with_the_limit(self, mode):
-        sizer = self._sizer(1670, mode=mode, override=1670)
-        with pytest.raises(ValueError) as exc:
-            DynamicKvSizer.check_block_ids_fit_int16(sizer)
-        assert (
-            "holds 1670 blocks (from --num-gpu-blocks-override=1670), but the "
-            "compiled attention ops can address at most 255" in str(exc.value)
-        )
-        assert sizer.model_runner.kv_cache_config.num_blocks == 1670
-
-    def test_the_estimate_past_the_cap_is_named_as_such(self):
-        sizer = self._sizer(428, mode=dks.DynamicKvMode.DISABLED)
-        with pytest.raises(ValueError, match=r"\(from vllm's estimate\)"):
-            DynamicKvSizer.check_block_ids_fit_int16(sizer)
-
-    def test_a_count_within_the_cap_passes(self):
-        sizer = self._sizer(255, mode=dks.DynamicKvMode.PINNED, override=255)
-        DynamicKvSizer.check_block_ids_fit_int16(sizer)
-
-    def test_the_shrunk_compile_is_left_to_the_resize(self):
-        sizer = self._sizer(1670, mode=dks.DynamicKvMode.ACTIVE, shrunk=True)
-        DynamicKvSizer.check_block_ids_fit_int16(sizer)
-
-
 class TestComputeDynamicKvNumBlocks:
     """`compute_num_blocks` = placement slope x memory snapshot.
 
@@ -229,8 +135,6 @@ class TestComputeDynamicKvNumBlocks:
         num_caches=None,
         tp_size=1,
         gmu=1.0,
-        kv_cache_groups=(),
-        kernel_block_sizes=(),
     ):
         if num_caches is None:
             # Every program binds the same caches unless a test says otherwise.
@@ -264,9 +168,7 @@ class TestComputeDynamicKvNumBlocks:
                 kv_cache_config=SimpleNamespace(
                     num_blocks=self.HINT,
                     kv_cache_tensors=_kv_cache_tensors(num_caches),
-                    kv_cache_groups=list(kv_cache_groups),
                 ),
-                _kernel_block_sizes=list(kernel_block_sizes),
                 kv_cache_allocations=allocations,
                 kv_caches=list(caches.values()),
             ),
@@ -331,40 +233,6 @@ class TestComputeDynamicKvNumBlocks:
         )
         assert full == 35 * 1024
         assert half == full // 2
-
-    def test_the_sliding_window_kernel_block_ids_cap_the_count(self, caplog):
-        programs = [_program([HEAD_SPLIT])]
-        groups = [_group(_full_spec()), _group(_sliding_spec())]
-        sizer = self._sizer(
-            programs=programs,
-            snapshot=self._snapshot([0] * 4),
-            kv_cache_groups=groups,
-            kernel_block_sizes=[16384, 128],
-        )
-        with caplog.at_level("WARNING", logger=dks.logger.name):
-            n = DynamicKvSizer.compute_num_blocks(sizer)
-        # 35 * 1024 blocks fit the memory; 255 * 128 is the last id in int16.
-        assert n == 255
-        assert (
-            "capping 35840 blocks to 255: KV cache group 1 maps each block to 128 "
-            "kernel block ids" in caplog.text
-        )
-
-    def test_a_count_under_the_int16_cap_is_left_alone(self):
-        programs = [_program([HEAD_SPLIT])]
-        snapshot = self._snapshot([0] * 4)
-        uncapped = DynamicKvSizer.compute_num_blocks(
-            self._sizer(programs=programs, snapshot=snapshot, gmu=0.005)
-        )
-        sizer = self._sizer(
-            programs=programs,
-            snapshot=snapshot,
-            gmu=0.005,
-            kv_cache_groups=[_group(_full_spec()), _group(_sliding_spec())],
-            kernel_block_sizes=[16384, 128],
-        )
-        assert uncapped < 255
-        assert DynamicKvSizer.compute_num_blocks(sizer) == uncapped
 
     def test_the_snapshot_is_taken_on_the_program_s_device(self):
         seen = []
@@ -557,7 +425,6 @@ class TestModeResolution:
     the sizer branches on the mode instead of re-reading them."""
 
     def test_explicit_off_is_silent_in_the_worker(self, monkeypatch, caplog):
-        monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "1")
         config = SimpleNamespace(
             cache_config=SimpleNamespace(
                 num_gpu_blocks_override=None,
@@ -566,7 +433,7 @@ class TestModeResolution:
             scheduler_config=SimpleNamespace(),
             device_config=SimpleNamespace(device=torch.device("cpu")),
             parallel_config=SimpleNamespace(rank=0),
-            model_config=SimpleNamespace(enforce_eager=False, max_model_len=32),
+            model_config=SimpleNamespace(max_model_len=32),
             additional_config=SimpleNamespace(
                 compile_model=True,
                 use_custom_kernel=False,
@@ -610,15 +477,15 @@ class TestModeResolution:
     def test_unsupported_wins_over_a_skipped_compile_and_the_override(self):
         assert self._mode(
             unsupported_reason="the optimum path",
-            compile_skip_reason="enforce_eager is set",
+            compile_skip_reason="VLLM_RBLN_ENABLE_WARM_UP is off",
             num_gpu_blocks_override=64,
         ) == (dks.DynamicKvMode.DISABLED, "the optimum path")
 
     def test_a_skipped_compile_wins_over_the_override(self):
         assert self._mode(
-            compile_skip_reason="enforce_eager is set",
+            compile_skip_reason="VLLM_RBLN_ENABLE_WARM_UP is off",
             num_gpu_blocks_override=64,
-        ) == (dks.DynamicKvMode.INERT, "enforce_eager is set")
+        ) == (dks.DynamicKvMode.INERT, "VLLM_RBLN_ENABLE_WARM_UP is off")
 
     def test_an_override_pins_the_count(self):
         assert self._mode(num_gpu_blocks_override=64) == (
@@ -762,7 +629,9 @@ class TestMaybeShrinkKvCacheForCompile:
             use_dynamic_kv=dynamic,
             unsupported_reason=None,
             num_gpu_blocks_override=override,
-            compile_skip_reason="enforce_eager is set" if warmup_skipped else None,
+            compile_skip_reason="VLLM_RBLN_ENABLE_WARM_UP is off"
+            if warmup_skipped
+            else None,
         )
         sizer = SimpleNamespace(
             mode=mode,
@@ -942,7 +811,9 @@ class TestDynamicKvFailuresRaise:
             use_dynamic_kv=True,
             unsupported_reason=None,
             num_gpu_blocks_override=override,
-            compile_skip_reason=None if shrunk or override else "enforce_eager is set",
+            compile_skip_reason=None
+            if shrunk or override
+            else "VLLM_RBLN_ENABLE_WARM_UP is off",
         )
         sizer = SimpleNamespace(
             rank=0,
@@ -1075,6 +946,7 @@ class TestKvCopyStreamReserve:
                     kv_cache_config=kv_config,
                     model_config=model_config,
                     cache_dtype=cache_dtype,
+                    attention_config=AttentionConfig(),
                     sub_block_size=sub_block_size,
                 )
                 assert result == 512
@@ -1108,6 +980,7 @@ class TestKvCopyStreamReserve:
             ),
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(),
+                attention_config=AttentionConfig(),
                 additional_config=SimpleNamespace(
                     enable_sub_block_cache=sub_block_cache,
                     sub_block_size=sub_block_size,

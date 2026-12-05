@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.vllm.v1.core.utils import full_attention_spec, make_kv_cache_config
@@ -260,6 +261,7 @@ class TestSubBlockSizeInUse:
             kv_cache_config=object(),
             model_config=SimpleNamespace(),
             cache_dtype="auto",
+            attention_config=AttentionConfig(),
         )
         args.update(kw)
         return sub_block_size_in_use(**args)
@@ -305,10 +307,21 @@ class TestSubBlockSizeInUse:
         with pytest.raises(ValueError, match=named):
             self._call(sub_block_size=128, **off)
 
-    def test_a_chunk_outside_the_block_bounds_is_rejected(self, eligible):
+    @pytest.mark.parametrize(("block_size", "chunk"), [(256, 512), (1024, 256)])
+    def test_a_size_above_the_block_or_the_chunk_is_rejected(
+        self, eligible, block_size, chunk
+    ):
         eligible(True)
-        with pytest.raises(ValueError, match="block_size >="):
-            self._call(block_size=256, prefill_chunk_sizes=[512], sub_block_size=256)
+        with pytest.raises(ValueError, match="at most block_size"):
+            self._call(
+                block_size=block_size, prefill_chunk_sizes=[chunk], sub_block_size=512
+            )
+
+    def test_a_chunk_longer_than_the_block_keeps_its_sub_blocks(self, cr13):
+        # An image of 1120 tokens runs in one chunk over 1024-token blocks.
+        kv = make_kv_cache_config([full_attention_spec(1024)])
+        sizes = [256, 1120]
+        assert self._call(prefill_chunk_sizes=sizes, kv_cache_config=kv) == 256
 
     def test_a_size_the_kv_cache_cannot_hold_is_rejected(self, eligible):
         # A size that is not a divisor of block_size, or a spec with no token
@@ -435,6 +448,34 @@ class TestSubBlockSizeInUse:
             )
             is None
         )
+
+    @pytest.mark.parametrize(
+        "cache_dtype, indexer_kv_dtype, rejected",
+        [
+            ("auto", "fp8", True),
+            ("fp8", "bf16", False),
+            ("fp8", "auto", True),
+            ("auto", "auto", False),
+        ],
+    )
+    def test_fp8_scale_limit_follows_the_indexer_kv_dtype(
+        self, cache_dtype, indexer_kv_dtype, rejected, cr13
+    ):
+        args = dict(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="axk3", index_topk=2048),
+                hf_config=SimpleNamespace(),
+            ),
+            cache_dtype=cache_dtype,
+            attention_config=AttentionConfig(indexer_kv_dtype=indexer_kv_dtype),
+            kv_cache_config=make_kv_cache_config([full_attention_spec(1024)]),
+            sub_block_size=256,
+        )
+        if rejected:
+            with pytest.raises(ValueError, match="FP8 DSA indexer scale cache"):
+                self._call(**args)
+        else:
+            assert self._call(**args) == 256
 
     def test_fp8_dsa_indexer_on_outer_config(self, cr13):
         with pytest.raises(ValueError, match="FP8 DSA indexer scale cache"):

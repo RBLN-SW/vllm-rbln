@@ -383,6 +383,35 @@ class TestCompiledDtype:
         cfg = apply_config(compiled, precompiled=True)
         assert cfg.model_config.dtype == (torch.bfloat16 if dtype else torch.float32)
 
+    @pytest.mark.parametrize(
+        ("arch", "submodule"),
+        [
+            pytest.param(
+                "Gemma4ForConditionalGeneration", "language_model", id="gemma4"
+            ),
+            pytest.param(
+                "Idefics3ForConditionalGeneration", "text_model", id="idefics3"
+            ),
+        ],
+    )
+    def test_multimodal_runner_uses_compiled_decoder_dtype(
+        self, apply_config, arch, submodule
+    ):
+        compiled = {
+            "num_devices": 1,
+            "dtype": "float16",
+            submodule: {
+                "dtype": "bfloat16",
+                "batch_size": 1,
+                "max_seq_len": 4096,
+                "prefill_chunk_size": 128,
+                "kvcache_block_size": 4096,
+                "kvcache_num_blocks": 2,
+            },
+        }
+        cfg = apply_config(compiled, precompiled=True, arch=arch)
+        assert cfg.model_config.dtype == torch.bfloat16
+
 
 def _engine_config() -> VllmConfig:
     # Force the cache-miss branch so building the config does not look for a
@@ -529,7 +558,7 @@ def test_prepared_settings_are_owned_and_applied_without_reading_metadata(
     assert cfg.scheduler_config.max_num_batched_tokens == 4096
     assert cfg.additional_config.prefill_chunk_size == [256]
     assert cfg.additional_config.num_devices_per_local_rank == 2
-    assert cfg.cache_config.gpu_memory_utilization == 0.9
+    assert cfg.cache_config.gpu_memory_utilization == 1.0
     assert cfg.model_config.dtype == (torch.bfloat16 if precompiled else torch.float32)
 
 

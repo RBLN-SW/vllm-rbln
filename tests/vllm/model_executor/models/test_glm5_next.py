@@ -19,11 +19,130 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_rbln.utils import BufferedVisionEncoder
+
 
 def _bare(cls):
     module = cls.__new__(cls)
     torch.nn.Module.__init__(module)
     return module
+
+
+@pytest.fixture
+def vision_tower(tmp_path):
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        ensure_model_parallel_initialized,
+        init_distributed_environment,
+    )
+
+    from tests.vllm.vllm_config import make_vllm_config
+    from vllm_rbln.model_executor.models.glm5_next import Glm5NextVisionTransformer
+
+    with set_current_vllm_config(make_vllm_config()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"file://{tmp_path}/dist",
+            local_rank=0,
+            backend="gloo",
+        )
+        ensure_model_parallel_initialized(1, 1)
+        try:
+            config = SimpleNamespace(
+                depth=3,
+                hidden_size=128,
+                intermediate_size=256,
+                num_heads=2,
+                patch_size=2,
+                temporal_patch_size=2,
+                in_channels=3,
+                spatial_merge_size=2,
+                out_hidden_size=64,
+                projection_intermediate_size=128,
+                swiglu_limit=7.0,
+                rms_norm_eps=1e-6,
+            )
+            torch.manual_seed(0)
+            tower = Glm5NextVisionTransformer(config, config).float().eval()
+            for param in tower.parameters():
+                param.data.normal_(0, 0.05)
+            yield tower
+        finally:
+            torch._dynamo.reset()
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+def test_vision_blocks_trace_as_regions_with_shared_weights(vision_tower):
+    from vllm_rbln.compilation.compiler import compile
+    from vllm_rbln.model_executor.models.glm5_next import _RBLNGlm5NextVisionEncoder
+
+    tower = vision_tower
+    original_keys = list(tower.state_dict())
+    encoder = _RBLNGlm5NextVisionEncoder(tower, torch.bfloat16).eval()
+    graphs = []
+
+    def capture(graph, inputs, **kwargs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = compile(encoder, backend=capture, fullgraph=True, use_cache=False)
+    with torch.inference_mode():
+        for tokens in (8, 12):
+            angles = torch.randn(tokens, 64)
+            bias = torch.zeros(1, 1, tokens)
+            bias[..., -4:] = -30000.0
+            inputs = (torch.randn(tokens, 24), angles.cos(), angles.sin(), bias)
+            torch.testing.assert_close(
+                compiled(*inputs), encoder(*inputs), rtol=0, atol=0
+            )
+    assert len(graphs) == 2
+    for graph in graphs:
+        calls = [
+            node
+            for node in graph.graph.nodes
+            if node.target is torch.ops.higher_order.invoke_subgraph
+        ]
+        assert len(calls) == len(tower.blocks)
+    assert list(tower.state_dict()) == original_keys
+    assert {id(p) for p in encoder.parameters()} == {id(p) for p in tower.parameters()}
+
+
+def test_a_smaller_image_matches_fresh_padding_when_reusing_vision_buffers(
+    vision_tower,
+):
+    from vllm_rbln.model_executor.models.glm5_next import (
+        RBLNGlm5NextForConditionalGeneration,
+    )
+
+    model = _bare(RBLNGlm5NextForConditionalGeneration)
+    model.visual = vision_tower
+    model.mm_embeds_dtype = torch.float32
+    model.mm_encoder_patch_buckets = [16]
+    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
+    encoder = model._mm_encoder.encoder
+    large_pixels = torch.randn(16, 24)
+    small_image = {
+        "pixel_values": torch.randn(8, 24),
+        "image_grid_thw": torch.tensor([[1, 2, 4]]),
+    }
+
+    model.embed_multimodal(
+        pixel_values=large_pixels, image_grid_thw=torch.tensor([[1, 4, 4]])
+    )
+    (actual,) = model.embed_multimodal(**small_image)
+    model.compile_mm_encoder(lambda _: encoder)
+    (expected,) = model.embed_multimodal(**small_image)
+
+    large, small, fresh = (call.args for call in encoder.call_args_list)
+    assert [x.data_ptr() for x in small] == [x.data_ptr() for x in large]
+    torch.testing.assert_close(small[0][8:], large_pixels[8:])
+    assert not fresh[0][8:].any()
+    assert actual.shape == (2, 64)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_load_time_transforms_run_once_after_every_weight(monkeypatch):
@@ -73,22 +192,22 @@ def test_load_time_transforms_run_once_after_every_weight(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("compiled", [False, True])
-def test_image_encoding_reuses_eager_or_compiled_encoder(monkeypatch, compiled):
+def test_image_encoding_reuses_the_compiled_encoder(monkeypatch):
     import vllm_rbln.model_executor.models.glm5_next as glm
 
     cls = glm.RBLNGlm5NextForConditionalGeneration
     model = _bare(cls)
     model.visual = torch.nn.Linear(2, 2, bias=False)
     model.visual.spatial_merge_size = 1
+    model.visual.device, model.visual.dtype = torch.device("cpu"), torch.float32
+    model.visual.rotary_pos_emb = SimpleNamespace(rotary_dim=2, base=100.0)
     model.mm_embeds_dtype = torch.float32
+    model.mm_encoder_patch_buckets = []
     encoder = torch.nn.Sequential(model.visual)
     build_encoder = Mock(return_value=encoder)
     monkeypatch.setattr(glm, "_RBLNGlm5NextVisionEncoder", build_encoder)
-    object.__setattr__(model, "_mm_encoder", None)
-    if compiled:
-        model.compile_mm_encoder(lambda module: module)
-    model._encoder_inputs = Mock(side_effect=lambda pixels, grid: [pixels])
+    model.compile_mm_encoder(lambda module: module)
+    model._encoder_inputs = Mock(side_effect=lambda encoder, pixels, grid: [pixels])
     pixels = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
     grids = torch.tensor([[1, 1, 1], [1, 1, 2]])
 
@@ -100,7 +219,8 @@ def test_image_encoding_reuses_eager_or_compiled_encoder(monkeypatch, compiled):
 
     build_encoder.assert_called_once_with(model.visual, torch.float32)
     assert not encoder.training
-    assert model._mm_encoder is encoder
+    assert model._mm_encoder is not None
+    assert model._mm_encoder.encoder is encoder
     assert "_mm_encoder" not in model._modules
 
 
@@ -126,6 +246,7 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
         spatial_merge_size=2,
         patch_embed=SimpleNamespace(proj=SimpleNamespace(weight=torch.zeros(3, 5))),
         blocks=[SimpleNamespace(attn=SimpleNamespace(head_dim=4))],
+        rotary_pos_emb=SimpleNamespace(rotary_dim=4, base=100.0),
     )
     monkeypatch.setattr(glm, "Glm5NextVisionTransformer", lambda *args, **kw: visual)
     monkeypatch.setattr(
@@ -153,7 +274,6 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
 
 
 @pytest.mark.parametrize("is_first_rank", [False, True])
-@pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize(
     "limits,budgets,buckets",
     [
@@ -165,7 +285,7 @@ def _build_with_token_budgets(monkeypatch, budgets, limits, is_first_rank=True):
     ],
 )
 def test_encoder_buckets_are_initialized_and_warmed(
-    monkeypatch, is_first_rank, compiled, limits, budgets, buckets
+    monkeypatch, is_first_rank, limits, budgets, buckets
 ):
     import vllm_rbln.model_executor.models.glm5_next as glm
 
@@ -175,8 +295,7 @@ def test_encoder_buckets_are_initialized_and_warmed(
     build_encoder = Mock(return_value=encoder)
     monkeypatch.setattr(glm, "_RBLNGlm5NextVisionEncoder", build_encoder)
     compile_fn = Mock(side_effect=lambda module: module)
-    if compiled:
-        model.compile_mm_encoder(compile_fn)
+    model.compile_mm_encoder(compile_fn)
 
     model.warmup_mm_encoder()
 
@@ -188,10 +307,9 @@ def test_encoder_buckets_are_initialized_and_warmed(
         return
     assert model.mm_encoder_patch_buckets == buckets
     build_encoder.assert_called_once_with(model.visual, torch.bfloat16)
-    if compiled:
-        compile_fn.assert_called_once_with(encoder)
+    compile_fn.assert_called_once_with(encoder)
     assert encoder.call_count == len(buckets)
-    for call, bucket in zip(encoder.call_args_list, buckets, strict=True):
+    for call, bucket in zip(encoder.call_args_list, reversed(buckets), strict=True):
         for actual, expected in zip(
             call.args,
             (
@@ -221,14 +339,24 @@ def test_vision_encoder_builds_its_inputs_from_upstream_rope(monkeypatch):
         spatial_merge_size=2,
         patch_embed=SimpleNamespace(proj=SimpleNamespace(weight=torch.zeros(3, 5))),
         rotary_pos_emb=SimpleNamespace(rotary_dim=4, base=100.0),
+        blocks=[SimpleNamespace(attn=SimpleNamespace(head_dim=8))],
     )
     pixels = torch.arange(40, dtype=torch.float32).view(8, 5)
 
-    encoder_inputs = glm.RBLNGlm5NextForConditionalGeneration._encoder_inputs
-    padded, cos, sin, key_bias = encoder_inputs(
-        SimpleNamespace(visual=visual, mm_encoder_patch_buckets=[16]),
-        pixels,
-        [1, 2, 4],
+    model = _bare(glm.RBLNGlm5NextForConditionalGeneration)
+    model.visual = visual
+    model._rotary_table = glm._rotary_table(visual)
+    model.mm_encoder_patch_buckets = [16]
+    buffered_encoder = BufferedVisionEncoder(
+        Mock(),
+        specs_by_bucket={
+            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
+        },
+        device=visual.device,
+        dtype=visual.dtype,
+    )
+    padded, cos, sin, key_bias = model._encoder_inputs(
+        buffered_encoder, pixels, [1, 2, 4]
     )
 
     torch.testing.assert_close(padded[:8], pixels)
@@ -249,7 +377,8 @@ def test_vision_encoder_builds_its_inputs_from_upstream_rope(monkeypatch):
     assert not key_bias[..., :8].any() and (key_bias[..., 8:] < -1e4).all()
 
 
-def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
+def _glm5_layers(monkeypatch):
+    """A KDA layer and a DSA indexer built on a small config; returns it."""
     import vllm.distributed.parallel_state as parallel_state
     from vllm.config import set_current_vllm_config
 
@@ -277,7 +406,26 @@ def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
     with set_current_vllm_config(config):
         glm.RBLNGlm5NextKDA(text, "model.layers.0.self_attn")
         glm.RBLNGlm5NextIndexer(text, "model.layers.1.self_attn.indexer")
+    return config
 
+
+def test_kda_states_carry_their_boundary_over_a_transfer(monkeypatch):
+    from vllm_rbln.v1.kv_cache import RBLNMambaSpec
+
+    config = _glm5_layers(monkeypatch)
+    config.cache_config.mamba_block_size = config.cache_config.block_size
+    context = config.compilation_config.static_forward_context
+    specs = [
+        context[f"model.layers.0.self_attn.attn.{j}"].get_kv_cache_spec(config)
+        for j in (0, 1)
+    ]
+    assert all(type(spec) is RBLNMambaSpec for spec in specs)
+
+
+def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
+    from vllm_rbln.forward_context import set_forward_context
+
+    config = _glm5_layers(monkeypatch)
     context = config.compilation_config.static_forward_context
     flags = {
         name: (spec.prefix_cacheable, spec.verify_only)
@@ -294,10 +442,12 @@ def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
         "model.layers.1.self_attn.attn.2": (True, False),
         "model.layers.1.self_attn.attn.3": (False, False),
     }
-    # A strict producer leaves the drafts unallocated, with no layer index.
     draft = context["model.layers.0.self_attn.attn.3"]
-    draft.layer_index = None
-    with pytest.raises(AssertionError, match="was not allocated"):
+    metadata = SimpleNamespace(kv_cache_positions={draft.owner: 0})
+    with (
+        set_forward_context({draft.owner: metadata}, config),
+        pytest.raises(KeyError, match=draft.prefix),
+    ):
         draft.inputs()
 
 
@@ -312,6 +462,7 @@ def test_video_frames_reuse_image_buckets_without_cross_frame_attention(video_fi
         spatial_merge_size=1,
         patch_embed=SimpleNamespace(proj=SimpleNamespace(weight=torch.zeros(4, 4))),
         rotary_pos_emb=SimpleNamespace(rotary_dim=2, base=100.0),
+        blocks=[SimpleNamespace(attn=SimpleNamespace(head_dim=4))],
     )
     model.mm_encoder_patch_buckets = [4, 8]
     model.mm_embeds_dtype = torch.bfloat16
@@ -322,7 +473,15 @@ def test_video_frames_reuse_image_buckets_without_cross_frame_attention(video_fi
         weights = (pixels @ pixels.T + bias).softmax(-1)
         return (weights @ pixels).squeeze(0)
 
-    object.__setattr__(model, "_mm_encoder", encoder)
+    model._mm_encoder = BufferedVisionEncoder(
+        encoder,
+        specs_by_bucket={
+            size: model._mm_input_specs(size) for size in model.mm_encoder_patch_buckets
+        },
+        device=model.visual.device,
+        dtype=model.visual.dtype,
+    )
+    model._rotary_table = glm._rotary_table(model.visual)
     image = torch.arange(8, dtype=torch.float32).reshape(2, 4) / 10
     video = torch.arange(40, dtype=torch.float32).reshape(10, 4) / 10
     image_inputs = dict(pixel_values=image, image_grid_thw=torch.tensor([[1, 1, 2]]))
@@ -651,6 +810,40 @@ def test_the_model_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
     out = model(None, torch.arange(8), None, torch.randn(1, 8, 64).to(torch.bfloat16))
 
     assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+@pytest.mark.parametrize("first_rank", [True, False])
+def test_every_layer_gets_fp32_streams(monkeypatch, prefill, first_rank):
+    from vllm.sequence import IntermediateTensors
+
+    import vllm_rbln.model_executor.models.glm5_next as glm
+
+    _mhc_kernels(monkeypatch)
+    monkeypatch.setattr(glm, "is_prefill_step", lambda: prefill)
+    monkeypatch.setattr(
+        glm,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=first_rank, is_last_rank=False),
+    )
+    model = _bare(glm.RBLNGlm5NextModel)
+    model.n = 4
+    model.layers = torch.nn.ModuleList([_mhc_layer(), _mhc_layer()])
+    model.start_layer, model.end_layer = 0, 2
+    seen = []
+    for layer in model.layers:
+        layer.register_forward_pre_hook(lambda m, a: seen.append(a[0].dtype))
+    tokens = 8 if prefill else 1
+    embeds = torch.randn(1, tokens, 64).to(torch.bfloat16)
+    intermediate = IntermediateTensors(
+        {"streams": torch.randn(1, tokens, 4 * 64).to(torch.bfloat16)}
+    )
+
+    out = model(None, torch.arange(tokens), intermediate, embeds)
+
+    assert seen == [torch.float32, torch.float32]
+    assert out["streams"].dtype == torch.bfloat16
+    assert out["streams"].shape == (1, tokens, 4 * 64)
 
 
 @pytest.mark.parametrize("prefill", [False, True])

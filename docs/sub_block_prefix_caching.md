@@ -16,6 +16,7 @@ Sub-block prefix caching is automatically enabled when
 `enable_prefix_caching=True` and `--rbln-enable-sub-block-cache` (default)
 and all KV cache groups have an *eligible spec type* with
 `block_size > sub_block_size` and `block_size % sub_block_size == 0`.
+An explicit `sub_block_size` for an unsupported configuration is refused at startup.
 
 A KV cache spec is *eligible* if it stores per-token KV data, i.e.,
 if the KV cache tensor has a token dimension that can be sliced for partial copying.
@@ -26,6 +27,16 @@ if the KV cache tensor has a token dimension that can be sliced for partial copy
       This is not per-token data.
     * `CrossAttentionSpec`: Prefix caching is entirely disabled for this.
 
+A model with a `MambaSpec` group (GLM-5.3's KDA layers, Qwen3.5's GatedDeltaNet layers)
+therefore never runs this manager. It can hit below the block through upstream's
+fine-grained prefix hits instead, set with `--prefix-match-unit`, independent of
+`--rbln-enable-sub-block-cache`. On RBLN the unit has to be a multiple of the prefill
+chunk, since a step stores a recurrent state only where it ends.
+Every group then registers one partial entry at the prompt's last unit boundary,
+and a hit copies that block into a new one before the request writes past it.
+A recurrent state is kept at that one boundary per prompt, not at every sub-block.
+A sibling prompt that diverges before that boundary resumes at the latest state kept
+before the divergence, which is a block boundary.
 
 ## Configuration
 
@@ -171,6 +182,8 @@ so upstream's LRU preserves it for potential reuse.
 `do_pending_indexing` processes each remaining running request:
 1. Indexes newly cached full blocks' sub-block hashes into the per-group `SubBlockIndex`.
    Each hash at depth *k* maps to the set of physical blocks whose first *k* sub-blocks match.
+   A block is full once the request has computed all of it: with groups of different
+   block sizes, upstream can key a larger block at the prompt's last hash boundary inside it.
 2. Indexes complete sub-blocks within the request's current partial block,
    making them visible for matching by new requests.
 
@@ -179,19 +192,25 @@ so upstream's LRU preserves it for potential reuse.
 `get_computed_blocks_sub_block(request, num_computed_tokens)`
 1.  Compute sub-block hashes for the request
 2.  For each group:
-    1. Starting after the last full-block boundary,
-       query the group's index with up to `sub_blocks_per_block − 1` hashes
+    1. Starting after the last full-block boundary, query the group's index
+       one block at a time, moving on while every sub-block of a block matches
     2. Record the match length
 3.  Extension = min match length across all groups
 4.  If match found → return a `SubBlockMatch` handle
-    (with per-group `_GroupPartialMatch`),
+    (with one `_GroupPartialMatch` per block to copy),
     bump `src_block`s' ref counts to prevent eviction
 5.  Return the sub-block extension in tokens (0 if no match),
     capped at `request.num_tokens − 1` to preserve the upstream
     "must recompute last token" invariant.
 
-The query is limited to `sub_blocks_per_block - 1` because a match of all
-sub-blocks would be a full-block match, which upstream handles already. The
+When every group has the same block size, the extension is limited to
+`sub_blocks_per_block - 1` sub-blocks because a match of all
+sub-blocks would be a full-block match, which upstream handles already.
+Groups of different block sizes (Gemma4's full attention next to its sliding
+window, once the page size is unified) have no such limit: upstream aligns their
+hit to the scheduler block, their least common multiple, which can leave the
+group with the smaller blocks several whole blocks short of what is cached.
+While upstream's EAGLE block drop is on, the extension keeps the limit. The
 cap at `num_tokens - 1` ensures the scheduler always schedules at least one
 token for computation (upstream requires the last token to be recomputed to
 produce logits).
@@ -199,9 +218,10 @@ produce logits).
 ### Step 4: Copy op scheduling
 
 After `allocate_slots` succeeds, the scheduler calls
-`apply_sub_block_match(match)` which, for each group:
-1.  Looks up the destination block (newly allocated at the match boundary)
-2.  Appends `KVCacheCopyOp(group_id, src_block_id, dst_block_id, num_tokens)`
+`apply_sub_block_match(match)` which, for each block of the match:
+1.  Looks up the destination block (newly allocated past the full-block hit)
+2.  Appends `KVCacheCopyOp(group_id, src_block_id, dst_block_id, num_tokens)`,
+    where `num_tokens` is the whole block for a block the match passes over
 
 ### Step 5: Copy execution (model runner)
 
@@ -215,6 +235,10 @@ Before the forward pass, the model runner copies sub-block KV data:
 kv_cache.select(block_axis, dst_block_id)[..., :num_tokens, :] = \
     kv_cache.select(block_axis, src_block_id)[..., :num_tokens, :]
 ```
+
+A sliding-window layer whose kernel stays on the window views its buffer in
+kernel blocks, several to a manager block, so its copy takes all of the manager
+block's kernel blocks.
 
 ### Block lifecycle
 
@@ -396,11 +420,3 @@ a local memcpy of `block_size - sub_block_size` tokens + a remote transfer of 1 
 In the future, we can allow-list KV connectors
 that are verified to be compatible with sub-block caching,
 or patch existing connectors as needed.
-
-## Limitations
-
-- KV cache copy implementation (`_copy_kv_cache`) limitations
-    - **Per-tensor copy not yet implemented.**
-      Currently it copies for all layers, so it is not applicable to multi-group setups.
-    - **Synchronous.**
-      Currently it is blocking.

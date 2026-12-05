@@ -69,7 +69,7 @@ def test_other_argmax_invariant_processors_keep_the_eager_path():
 
 def test_keep_all_buffers_live_with_the_sampler(monkeypatch):
     monkeypatch.setattr(
-        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn, ctx: fn
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn: fn
     )
     sampler = RBLNSampler()
     other = RBLNSampler()
@@ -92,7 +92,7 @@ def test_keep_all_buffers_live_with_the_sampler(monkeypatch):
 
 def test_unaligned_vocab_keeps_the_eager_min_p(monkeypatch):
     monkeypatch.setattr(
-        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn, ctx: fn
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn: fn
     )
     sampler = RBLNSampler()
     sampler._compiled_min_p_sample = MagicMock()

@@ -147,6 +147,7 @@ def mock_vllm_config(**options) -> Any:
     # same way.
     config.scheduler_config.max_num_batched_tokens = 128
     config.num_prefill_lookahead_tokens = 0
+    config.speculative_config = None
     set_mock_connector_options(config, **options)
     return config
 
@@ -840,6 +841,7 @@ def shape(**over) -> TransferShape:
         groups=1,
         use_host_buffer=False,
         writes_into_peer=False,
+        push_boundary_state=False,
     )
     _couple(fields, over)
     return TransferShape(**fields)
@@ -991,6 +993,7 @@ def build_worker(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
         NixlBaseConnectorWorker,
     )
+    from vllm.platforms import current_platform
     from vllm.v1.kv_cache_interface import KVCacheTensor
 
     from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.pull_worker import (  # noqa: E501
@@ -1004,6 +1007,7 @@ def build_worker(
         self.vllm_config = vllm_config
         self.engine_id = engine_id
         self.kv_cache_config = kv_cache_config
+        self.device_type = current_platform.device_type
         self.kv_buffer_device = kv_buffer_device
         self.use_mla = use_mla
         self._block_size = {}

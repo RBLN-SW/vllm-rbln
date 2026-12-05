@@ -14,10 +14,10 @@
 
 """GatedDeltaNet (Qwen3.5 `linear_attention`) state on RBLN.
 
-A layer's state is a `MambaSpec` block declared as a full-attention KV page, so
-the layers sharing a buffer are one graph input with one chiplet cut. The
-kernels read a state prefix of each local page and preserve the trailing
-padding. A padding row uses null block 0.
+A layer's state is a `MambaSpec` block declared as a full-attention KV page
+viewed by key head, so the layers sharing a buffer are one graph input. The
+kernels read a state prefix of each page and preserve the trailing padding. A
+padding row uses null block 0.
 
 The builder addresses the block a row loads (its last computed token's) and
 the block it stores to (its last scheduled token's) by the group's block table.
@@ -30,7 +30,7 @@ block ids, the ring's channels in the delta-rule kernels' key-head order
 (`grouped_qkv_rows`).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
@@ -90,9 +90,10 @@ class RBLNGDNAttentionMetadata(GDNAttentionMetadata):
     # [batch] int32 on the device under MTP: how many drafts of each row's
     # previous step were accepted, which the verify kernel replays.
     num_accepted: torch.Tensor | None = None
-    # Attached by the runner (attach_kv_cache_bindings), as on the flash metadata.
+    # Attached by the runner, as on the flash metadata.
     kv_caches: list[torch.Tensor] | None = None
     kv_cache_view_infos: list[KVCacheViewInfo] | None = None
+    kv_cache_positions: dict[str, int] = field(default_factory=dict, kw_only=True)
 
     @property
     def is_prefill(self) -> bool:

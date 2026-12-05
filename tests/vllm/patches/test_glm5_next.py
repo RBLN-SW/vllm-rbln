@@ -24,6 +24,68 @@ from vllm_rbln import envs
 from vllm_rbln.v1.worker.utils import kv_cache_extents
 
 
+def test_nvfp4_dispatch_preserves_checkpoint_exclusions(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization import get_quantization_config
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+
+    from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+        RBLNModelOptNvFp4FusedMoE,
+        RBLNModelOptNvFp4LinearMethod,
+    )
+    from vllm_rbln.model_executor.models.glm5_next import (
+        RBLNGlm5NextForConditionalGeneration,
+    )
+    from vllm_rbln.patches import apply_registrations, modelopt_mixed_config
+
+    apply_registrations()
+
+    config = get_quantization_config("modelopt_fp4").from_config(
+        {
+            "quant_algo": "NVFP4",
+            "ignore": [
+                "model.language_model.layers.3.mlp.gate",
+                "model.language_model.layers.3.mlp.shared_experts*",
+                "model.language_model.layers.3.self_attn*",
+            ],
+        }
+    )
+    configure_quant_config(config, RBLNGlm5NextForConditionalGeneration)
+    monkeypatch.setattr(
+        modelopt_mixed_config,
+        "current_platform",
+        SimpleNamespace(is_cr13=lambda: True),
+    )
+    layer = ReplicatedLinear.__new__(ReplicatedLinear)
+    assert isinstance(
+        config.get_quant_method(layer, "model.layers.0.mlp.down_proj"),
+        RBLNModelOptNvFp4LinearMethod,
+    )
+    experts = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    experts.moe_config = SimpleNamespace()
+    assert isinstance(
+        config.get_quant_method(experts, "model.layers.3.mlp.experts"),
+        RBLNModelOptNvFp4FusedMoE,
+    )
+    for name in ("mlp.gate", "mlp.shared_experts.gate_up_proj", "self_attn.q_b_proj"):
+        assert isinstance(
+            config.get_quant_method(layer, f"model.layers.3.{name}"),
+            UnquantizedLinearMethod,
+        )
+    monkeypatch.setattr(
+        modelopt_mixed_config,
+        "current_platform",
+        SimpleNamespace(is_cr13=lambda: False),
+    )
+    with pytest.raises(ValueError, match="RBLN-CR13"):
+        config.get_quant_method(layer, "model.layers.0.mlp.down_proj")
+
+
 @pytest.mark.parametrize(
     "pp, pool_start, same_phase_layers", [(4, 11, (12, 16)), (8, 10, (10, 14))]
 )

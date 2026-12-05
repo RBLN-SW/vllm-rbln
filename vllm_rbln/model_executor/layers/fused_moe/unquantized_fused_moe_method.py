@@ -14,8 +14,12 @@
 
 import torch
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+from vllm_rbln.model_executor.layers.fused_moe.utils import (
+    custom_moe_act,
+    split_gate_up,
+)
 
 
 class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -25,15 +29,6 @@ class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     is provided. Registering this OOT implementation preserves that selection
     path while routing execution through the RBLN MoE custom op.
     """
-
-    def __init__(self, moe: FusedMoEConfig):
-        if moe.swiglu_limit is not None:
-            raise NotImplementedError(
-                "RBLN unquantized MoE does not support "
-                f"swiglu_limit={moe.swiglu_limit}: custom_moe has no SwiGLU clamp "
-                "on 16-bit weights"
-            )
-        super().__init__(moe)
 
     def apply(
         self,
@@ -46,10 +41,12 @@ class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # instead of upstream MoERunner's topk_weights/topk_ids interface.
         assert isinstance(w13 := layer.w13_weight, torch.Tensor)
         assert isinstance(w2 := layer.w2_weight, torch.Tensor)
-        intermediate_size = w2.shape[-1]
 
-        gate_proj_weight = w13[:, :intermediate_size, :]
-        up_proj_weight = w13[:, intermediate_size:, :]
+        if self.moe.has_bias:
+            # custom_moe's W16A16 kernel takes no expert biases (gpt-oss has them).
+            raise NotImplementedError("RBLN unquantized MoE takes no expert biases")
+
+        gate_proj_weight, up_proj_weight = split_gate_up(w13, layer.activation)
         down_proj_weight = w2
 
         orig_shape = x.shape
@@ -63,7 +60,11 @@ class RBLNUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             up_proj_weight,
             down_proj_weight,
             masked_routing_weights,
-            layer.activation.value,
+            custom_moe_act(layer.activation),
             expert_map=layer.expert_map,
+            swiglu_alpha=layer.swiglu_alpha,
+            # 0 is upstream's "no clamp"; custom_moe clamps whenever a limit is given.
+            swiglu_limit=layer.swiglu_limit or None,
+            swiglu_beta=layer.swiglu_beta,
         )
         return final_hidden_states.reshape(orig_shape)

@@ -27,12 +27,12 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_rbln.patches.attention import _resolve_kv_cache
 from vllm_rbln.v1.attention.backends.gdn_attn import (
     RBLNGDNAttentionBackend,
     RBLNGDNAttentionMetadata,
 )
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, register_kv_cache
 
 
 class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
@@ -57,12 +57,8 @@ class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
         self.prefix_cacheable = prefix_cacheable
         self.verify_only = verify_only
         self.kv_cache = torch.tensor([])
-        # Index among the graph's KV cache inputs, assigned by the runner.
-        self.layer_index: int | None = None
         context = get_current_vllm_config().compilation_config.static_forward_context
-        if prefix in context:
-            raise ValueError(f"Duplicate layer name: {prefix}")
-        context[prefix] = self
+        register_kv_cache(context, prefix, self)
 
     def forward(self) -> None: ...
 
@@ -83,8 +79,7 @@ class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
 
     def inputs(self) -> torch.Tensor:
         metadata = get_forward_context().attn_metadata[self.owner]
-        assert self.layer_index is not None, self.prefix
-        return _resolve_kv_cache(metadata, self.layer_index)
+        return resolve_kv_cache(metadata, self.prefix)
 
 
 class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
@@ -98,10 +93,13 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # Registered out of tree, so other models that build upstream's layer land
         # here too; only the RBLN Qwen3.5 class regroups the weights for it.
         architecture = vllm_config.model_config.architecture
-        if architecture != "Qwen3_5ForConditionalGeneration":
+        if architecture not in (
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForConditionalGeneration",
+        ):
             raise NotImplementedError(
-                "The RBLN GatedDeltaNet layer covers the dense Qwen3.5 models "
-                f"only; got {architecture}."
+                "The RBLN GatedDeltaNet layer covers the Qwen3.5 models only; "
+                f"got {architecture}."
             )
         super().__init__(config, vllm_config, prefix, **kwargs)
         if self.head_k_dim != self.head_v_dim or self.head_k_dim % STATE_LANES:
@@ -110,8 +108,6 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 f"values, a multiple of {STATE_LANES}, got {self.head_k_dim} / "
                 f"{self.head_v_dim}"
             )
-        # Index among the graph's KV cache inputs, assigned by the runner.
-        self.layer_index: int | None = None
         model_config = vllm_config.model_config
         self.num_kv_heads = model_config.get_num_kv_heads(vllm_config.parallel_config)
         self.kv_head_size = model_config.get_head_size()
@@ -147,12 +143,15 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
 
     def get_state_shape(self) -> tuple[tuple[int, ...]]:
-        # A full-attention KV block, the flash backend's without the custom
-        # kernel (which the platform refuses for a GDN model).
-        # TODO(RBLN): use the linear value heads instead of self.num_kv_heads.
-        return (
-            (2, self.num_kv_heads, 1, self.cache_config.block_size, self.kv_head_size),
+        # A full-attention KV block (the flash backend's without the custom
+        # kernel) viewed by key head. TODO(RBLN): upstream's (Hv, Dv, Dk)
+        # once the compiler takes the state in its own shape.
+        num_k_heads = self.num_k_heads // self.tp_size
+        rows, rest = divmod(
+            self.num_kv_heads * self.cache_config.block_size, num_k_heads
         )
+        assert rest == 0, "a key head's state fills whole rows of the block"
+        return ((2, num_k_heads, 1, rows, self.kv_head_size),)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         # The verify kernel replays accepted drafts from the draft buffer, so
@@ -181,8 +180,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             f"the step's batch {batch}"
         )
         seq_len = num_tokens // batch
-        assert self.layer_index is not None, self.prefix
-        state = _resolve_kv_cache(metadata, self.layer_index)
+        state = resolve_kv_cache(metadata, self.prefix)
         ring = self.conv_ring.inputs()
         tp_size = self.tp_size
         num_k_heads = self.num_k_heads // tp_size

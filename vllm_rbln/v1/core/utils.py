@@ -29,8 +29,10 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
+from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
+
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import AttentionConfig, ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -252,6 +254,12 @@ class DecodeBatchBudget:
         return self._count
 
 
+def has_dsa_indexer(model_config) -> bool:
+    return hasattr(model_config.hf_text_config, "index_topk") or hasattr(
+        model_config.hf_config, "index_topk"
+    )
+
+
 def sub_block_size_in_use(
     *,
     enable_prefix_caching: bool,
@@ -261,6 +269,7 @@ def sub_block_size_in_use(
     kv_cache_config: KVCacheConfig,
     model_config: ModelConfig,
     cache_dtype: str,
+    attention_config: AttentionConfig,
     sub_block_size: int | None = None,
 ) -> int | None:
     """The sub-block size prefix caching runs at (None takes the longest prefill
@@ -301,21 +310,25 @@ def sub_block_size_in_use(
     eligible = RBLNKVCacheManager.can_use_sub_block_caching(
         kv_cache_config, sub_block_size
     )
-    fits = block_size >= prefill_chunk_size >= sub_block_size
+    # A chunk may run past a block; the unit a hit is counted in may not.
+    fits = min(block_size, prefill_chunk_size) >= sub_block_size
     if not wanted:
         if not (eligible and fits):
             return None
     elif not fits:
         raise ValueError(
-            "sub-block prefix caching needs block_size >= prefill_chunk_size >= "
-            f"sub_block_size, got {block_size} >= {prefill_chunk_size} >= "
-            f"{sub_block_size}."
+            "sub-block prefix caching needs sub_block_size at most block_size "
+            f"and prefill_chunk_size, got {sub_block_size} with block_size="
+            f"{block_size}, prefill_chunk_size={prefill_chunk_size}."
         )
     elif not eligible:
         raise ValueError(
             f"sub_block_size={sub_block_size} is not one this KV cache can hold: "
-            "every group needs a spec that stores per-token KV, and a block_size "
-            f"larger than {sub_block_size} and a multiple of it."
+            "every group needs a spec that stores per-token KV in place (not the "
+            "shift-kernel sliding window), and a block_size "
+            f"larger than {sub_block_size} and a multiple of it; without device "
+            "tensors, no sliding-window group may hold a window smaller than "
+            "its block that divides it."
         )
     # Left until last: the equal case never asks, so a compile-only worker with
     # no NPU to name still starts on the default setting.
@@ -331,11 +344,8 @@ def sub_block_size_in_use(
     # DSA constructors select the indexer by index_topk. Its FP8 scale store
     # cannot span blocks; apply this limit only after sub-blocks are in use.
     if (
-        cache_dtype.startswith("fp8")
-        and (
-            hasattr(model_config.hf_text_config, "index_topk")
-            or hasattr(model_config.hf_config, "index_topk")
-        )
+        is_fp8_rbln_indexer(cache_dtype, attention_config)
+        and has_dsa_indexer(model_config)
         and sub_block_size < prefill_chunk_size
     ):
         raise ValueError(

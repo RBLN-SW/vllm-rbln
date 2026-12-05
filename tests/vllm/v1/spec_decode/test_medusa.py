@@ -21,7 +21,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import vllm_rbln.platform as platform
 import vllm_rbln.v1.spec_decode.medusa as medusa_module
 from tests.vllm.v1.spec_decode.utils import make_medusa_proposer
 
@@ -36,28 +35,6 @@ class TestInit:
             proposer.hidden_size,
         )
 
-    def test_no_compile_context_when_device_tensors_on(self, monkeypatch):
-        # With device tensors the model runs on-device, so no compile context.
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", True)
-        proposer = make_medusa_proposer(compile_context=object())
-        assert proposer.compile_context is None
-
-    def test_uses_injected_compile_context_when_device_tensors_off(self, monkeypatch):
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
-        sentinel = object()
-        proposer = make_medusa_proposer(compile_context=sentinel)
-        assert proposer.compile_context is sentinel
-
-    def test_creates_compile_context_when_absent(self, monkeypatch):
-        # Without device tensors and no injected context, one is created.
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", False)
-        marker = object()
-        monkeypatch.setattr(
-            medusa_module, "create_compile_context", lambda **kwargs: marker
-        )
-        proposer = make_medusa_proposer(compile_context=None)
-        assert proposer.compile_context is marker
-
 
 class TestLoadModel:
     @staticmethod
@@ -70,16 +47,7 @@ class TestLoadModel:
             lambda self, target_model: setattr(self, "model", SimpleNamespace()),
         )
 
-    def test_eager_wrapper_when_enforce_eager(self, monkeypatch):
-        self._stub_super_load_model(monkeypatch)
-        proposer = make_medusa_proposer()
-        monkeypatch.setattr(
-            proposer.vllm_config.speculative_config, "enforce_eager", True
-        )
-        proposer.load_model(target_model=object())
-        assert proposer.model_executable.__name__ == "model_wrapper"
-
-    def test_compiles_wrapper_when_not_eager(self, monkeypatch):
+    def test_compiles_wrapper(self, monkeypatch):
         self._stub_super_load_model(monkeypatch)
         sentinel = object()
         captured: dict = {}
@@ -88,16 +56,13 @@ class TestLoadModel:
         )
         monkeypatch.setattr(medusa_module, "build_process_group_dict", lambda: {})
         proposer = make_medusa_proposer()
-        monkeypatch.setattr(
-            proposer.vllm_config.speculative_config, "enforce_eager", False
-        )
         proposer.load_model(target_model=object())
         assert proposer.model_executable is sentinel
         assert captured["fullgraph"] is True
-        assert "compile_context" in captured
+        assert captured["model_trace_method"] == "export"
 
-    def test_eager_wrapper_composes_forward(self, monkeypatch):
-        # The eager wrapper runs the draft model then returns its compute_logits.
+    def test_wrapper_composes_forward(self, monkeypatch):
+        # The wrapper runs the draft model then returns its compute_logits.
         from vllm.v1.spec_decode.medusa import MedusaProposer
 
         class _FakeModel:
@@ -113,9 +78,8 @@ class TestLoadModel:
             lambda self, target_model: setattr(self, "model", _FakeModel()),
         )
         proposer = make_medusa_proposer()
-        monkeypatch.setattr(
-            proposer.vllm_config.speculative_config, "enforce_eager", True
-        )
+        monkeypatch.setattr(medusa_module, "compile", lambda fn, **kwargs: fn)
+        monkeypatch.setattr(medusa_module, "build_process_group_dict", lambda: {})
         proposer.load_model(target_model=object())
 
         out = proposer.model_executable(torch.tensor([[1.0, 2.0]]))

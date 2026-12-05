@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
     CommonAttentionMetadata,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, SlidingWindowSpec
@@ -156,6 +157,7 @@ class RBLNFlashAttentionMetadata:
     mm_prefix_row_ends: torch.Tensor | None = None
     kv_caches: list[torch.Tensor] | None = None
     kv_cache_view_infos: list[KVCacheViewInfo] | None = None
+    kv_cache_positions: dict[str, int] = field(default_factory=dict, kw_only=True)
 
     swa_appends: bool = False
     cache_seq_lens: torch.Tensor | None = None
@@ -215,7 +217,6 @@ class RBLNFlashAttentionMetadataBuilder(
 
         self.block_size = kv_cache_spec.block_size
         self.chunked_prefill_size = rbln_config.max_prefill_chunk_size
-        self.enforce_eager = get_current_vllm_config().model_config.enforce_eager
         # Causality is per model, not per process: each model builds its
         # attention under its own config, and upstream sets `use_non_causal` on
         # the draft config only, so a non-causal drafter and a causal target
@@ -346,7 +347,7 @@ class RBLNFlashAttentionMetadataBuilder(
                     1,
                     prefill_chunk_size,
                     max_seq_len,
-                    dtype=torch.float16 if self.enforce_eager else torch.float32,
+                    dtype=torch.float32,
                 )
                 causal_mask = 1 - torch.triu(
                     torch.ones(1, 1, prefill_chunk_size, prefill_chunk_size),
@@ -369,7 +370,7 @@ class RBLNFlashAttentionMetadataBuilder(
                     1,
                     1,
                     max_seq_len,
-                    dtype=torch.float16 if self.enforce_eager else torch.float32,
+                    dtype=torch.float32,
                 )
                 for batch_index, batch_step in enumerate(seq_lens_cpu):
                     decode_attention_mask[batch_index, :, :, :, : batch_step + 1] = 1
@@ -450,13 +451,10 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
         vllm_config = get_current_vllm_config()
         rbln_config: RBLNConfig = vllm_config.additional_config
         self.use_custom_kernel = rbln_config.use_custom_kernel
-        self.enforce_eager = vllm_config.model_config.enforce_eager
         self.device = vllm_config.device_config.device
         self.block_size = vllm_config.cache_config.block_size
         self.max_model_len = vllm_config.model_config.max_model_len
 
-        if kv_sharing_target_layer_name is not None:
-            raise NotImplementedError("KV sharing is not supported in RBLN.")
         if logits_soft_cap is not None:
             logger.warning_once(
                 "RBLN Attention Backend does not support logits soft cap. "
@@ -539,6 +537,12 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     f"sliding_window={self.sliding_window}, "
                     f"is_causal={self.is_causal}, is_normal={self.is_normal}."
                 )
+            # A KV-shared layer reads with no K/V, and so without the writing
+            # layer's dequant scales.
+            if kv_sharing_target_layer_name is not None:
+                raise NotImplementedError(
+                    "fp8 KV cache is not supported on a KV-shared layer."
+                )
 
     def forward(
         self,
@@ -586,6 +590,9 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
 
         # 1. query reshape for custom operation
         num_tokens = query.shape[0]
+        # A KV-shared layer has no K/V: the ops take None for them and read
+        # its target's cache without writing it.
+        reads_shared_kv = key is None
         b_size = attn_metadata.seq_lens.shape[0]
         q_len = num_tokens // b_size
         query = query.view(b_size, q_len, self.num_heads, self.head_size).transpose(
@@ -594,12 +601,15 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
         query = query.view(
             b_size, self.num_kv_heads, self.num_queries_per_kv, q_len, self.head_size
         )
-        key = key.view(b_size, q_len, self.num_kv_heads, self.head_size).transpose(1, 2)
-        key = key.view(b_size, self.num_kv_heads, 1, q_len, self.head_size)
-        value = value.view(b_size, q_len, self.num_kv_heads, self.head_size).transpose(
-            1, 2
-        )
-        value = value.view(b_size, self.num_kv_heads, 1, q_len, self.head_size)
+        if not reads_shared_kv:
+            key = key.view(b_size, q_len, self.num_kv_heads, self.head_size)
+            key = key.transpose(1, 2).view(
+                b_size, self.num_kv_heads, 1, q_len, self.head_size
+            )
+            value = value.view(b_size, q_len, self.num_kv_heads, self.head_size)
+            value = value.transpose(1, 2).view(
+                b_size, self.num_kv_heads, 1, q_len, self.head_size
+            )
 
         # NOTE - for cache update,
         # slot mapping will be necessary from sequence index
@@ -627,7 +637,24 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
         # ex) tensor[block0 : 0, block1 : 100,
         #  block2: 10, block3: 5, ...]
         # attn_output = [batch,H,4,L,D]
-        if self.sliding_window is not None:
+        # TODO(post-GA): the torch custom ops narrow to mla, gqa, swa_v1 and
+        # swa_v0. The full-layer path then calls gqa too and this branch folds
+        # into it; until then only gqa takes None k / v for a full layer.
+        if reads_shared_kv and self.sliding_window is None:
+            assert not attn_metadata.is_prefill
+            attn_output = torch.ops.rbln_custom_ops.gqa(
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata.seq_lens,
+                self.scale,
+                attn_metadata.block_tables,
+                sinks=self.sinks,
+                is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                null_block_id=NULL_BLOCK_ID,
+            )
+        elif self.sliding_window is not None:
             if attn_metadata.swa_appends:
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
@@ -814,19 +841,9 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
 
         # 2. attention output reshape for attention backend return
         # attn_output = [batch,H*4,L,D] -> [batch,L,H*4,D] -> [batch*L,H*4,D]
-        if self.enforce_eager:
-            attn_output = attn_output.reshape(
-                b_size, self.num_heads, q_len, self.head_size
-            ).transpose(1, 2)
-            attn_output = attn_output.reshape(
-                b_size * q_len, self.num_heads, self.head_size
-            )
-        else:
-            attn_output = attn_output.view(
-                b_size, self.num_heads, q_len, self.head_size
-            ).transpose(1, 2)
-            attn_output = attn_output.view(
-                b_size * q_len, self.num_heads, self.head_size
-            )
+        attn_output = attn_output.view(
+            b_size, self.num_heads, q_len, self.head_size
+        ).transpose(1, 2)
+        attn_output = attn_output.view(b_size * q_len, self.num_heads, self.head_size)
 
         output.copy_(attn_output)

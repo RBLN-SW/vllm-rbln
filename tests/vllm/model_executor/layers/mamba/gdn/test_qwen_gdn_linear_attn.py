@@ -28,7 +28,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import CompilationConfig, set_current_vllm_config
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -49,6 +49,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     attach_kv_cache_bindings,
     build_kv_cache_forward_context_kwargs,
 )
+from vllm_rbln.v1.worker.utils import get_kv_cache_names
 
 HIDDEN, HEADS_K, HEADS_V, HEAD_DIM, KERNEL = 64, 4, 4, 128, 4
 KEY_DIM, VALUE_DIM = HEADS_K * HEAD_DIM, HEADS_V * HEAD_DIM
@@ -69,7 +70,6 @@ def _layer():
     torch.manual_seed(0)
     layer = SimpleNamespace(
         prefix=PREFIX,
-        layer_index=0,
         tp_size=1,
         num_k_heads=HEADS_K,
         num_v_heads=HEADS_V,
@@ -186,7 +186,9 @@ def _run(
         if shared_binding
         else []
     )
-    attach_kv_cache_bindings(metadata, [state], bases, infos)
+    attach_kv_cache_bindings(
+        metadata, [state], bases, infos, kv_cache_positions={PREFIX: 0}
+    )
     with set_forward_context(
         {PREFIX: metadata}, vllm_config, **build_kv_cache_forward_context_kwargs(bases)
     ):
@@ -462,9 +464,11 @@ class TestStateSpec:
     """State specs describe the physical KV page used by the runner."""
 
     @staticmethod
-    def _layer():
+    def _layer(num_kv_heads: int = 4):
         layer = object.__new__(RBLNQwenGatedDeltaNetAttention)
-        layer.num_kv_heads = 4
+        layer.num_k_heads = 16
+        layer.tp_size = 1
+        layer.num_kv_heads = num_kv_heads
         layer.kv_head_size = 256
         layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
         layer.cache_config = SimpleNamespace(
@@ -476,15 +480,19 @@ class TestStateSpec:
         )
         return layer
 
-    def test_spec_uses_full_attention_page(self):
-        layer = self._layer()
+    @pytest.mark.parametrize("num_kv_heads, rows", [(4, 256), (2, 128)])
+    def test_spec_uses_full_attention_page(self, num_kv_heads, rows):
+        # The page's bytes, [2, num_kv_heads, 1, 1024, 256], viewed by the 16 key
+        # heads: the same page for 4 KV heads (Qwen3.5-4B and up) and 2 (0.8B, 2B).
+        layer = self._layer(num_kv_heads)
         config = SimpleNamespace(
             cache_config=layer.cache_config,
             num_speculative_tokens=0,
             additional_config=RBLNConfig(),
         )
         spec = layer.get_kv_cache_spec(config)
-        assert spec.shapes == ((2, 4, 1, 1024, 256),)
+        assert spec.shapes == ((2, 16, 1, rows, 256),)
+        assert spec.page_size_bytes == 2 * num_kv_heads * 1024 * 256 * 2
         assert spec.real_page_size_bytes == spec.page_size_bytes
 
     def test_the_state_takes_no_block_a_draft(self):
@@ -526,6 +534,41 @@ class TestStateSpec:
         )
 
 
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"],
+)
+def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
+    def init_upstream(layer, _text_config, config, prefix):
+        torch.nn.Module.__init__(layer)
+        layer.head_k_dim = layer.head_v_dim = HEAD_DIM
+        layer.num_k_heads, layer.num_v_heads = HEADS_K, HEADS_V
+        layer.conv_dim, layer.conv_kernel_size = CONV_DIM, KERNEL
+        layer.tp_size, layer.num_spec = 1, 2
+        config.compilation_config.static_forward_context[prefix] = layer
+
+    monkeypatch.setattr(QwenGatedDeltaNetAttention, "__init__", init_upstream)
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            dtype=torch.bfloat16,
+            get_num_kv_heads=lambda _: HEADS_K,
+            get_head_size=lambda: HEAD_DIM,
+        ),
+        parallel_config=None,
+    )
+    context = config.compilation_config.static_forward_context
+    with set_current_vllm_config(config):
+        RBLNQwenGatedDeltaNetAttention(None, config, PREFIX)
+
+    assert get_kv_cache_names(context) == [
+        PREFIX,
+        f"{PREFIX}.conv_ring",
+        f"{PREFIX}.drafts",
+    ]
+
+
 def test_upstreams_layer_builds_the_rbln_one():
     layer = QwenGatedDeltaNetAttention.__new__(QwenGatedDeltaNetAttention)
     assert isinstance(layer, RBLNQwenGatedDeltaNetAttention)
@@ -535,7 +578,6 @@ def test_upstreams_layer_builds_the_rbln_one():
     "architecture",
     [
         "Qwen3NextForCausalLM",
-        "Qwen3_5MoeForConditionalGeneration",
         # Upstream's own classes: no RBLN class regroups their weights.
         "Qwen3_5ForCausalLM",
         "InternS2MobiusForConditionalGeneration",
@@ -545,5 +587,5 @@ def test_another_architectures_layer_is_refused(architecture):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(architecture=architecture)
     )
-    with pytest.raises(NotImplementedError, match="dense Qwen3.5"):
+    with pytest.raises(NotImplementedError, match="Qwen3.5 models only"):
         RBLNQwenGatedDeltaNetAttention(None, vllm_config)

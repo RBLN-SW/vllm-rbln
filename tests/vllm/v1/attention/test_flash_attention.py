@@ -336,25 +336,9 @@ class TestBuildPrefillNonCausal:
         expected[..., CHUNK : 2 * CHUNK] = _lower_triangular(CHUNK)
         assert torch.equal(mask.float(), expected)
 
-    @pytest.mark.parametrize(
-        "eager, expected_dtype",
-        [(False, torch.float32), (True, torch.float16)],
-    )
-    def test_mask_dtype_follows_enforce_eager(
-        self, cfg_noncausal, eager, expected_dtype
-    ):
-        config = (
-            make_vllm_config(
-                max_model_len=MAX_LEN,
-                max_num_batched_tokens=CHUNK,
-                enforce_eager=True,
-                attention_config={"use_non_causal": True},
-            )
-            if eager
-            else cfg_noncausal
-        )
-        mask = self._mask(config, positions=torch.arange(4))
-        assert mask.dtype == expected_dtype
+    def test_noncausal_mask_dtype(self, cfg_noncausal):
+        mask = self._mask(cfg_noncausal, positions=torch.arange(4))
+        assert mask.dtype == torch.float32
 
 
 class TestBuildDecodeCausal:
@@ -921,10 +905,6 @@ class TestStage:
 class TestFlashImplInit:
     # __init__ validation guards and derived attributes. Each guard test sets the
     # other args valid so the intended check fires (the guards are ordered).
-    def test_kv_sharing_not_supported(self, cfg):
-        with pytest.raises(NotImplementedError, match="KV sharing"):
-            make_impl(cfg, kv_sharing_target_layer_name="model.layers.0.self_attn")
-
     def test_num_heads_must_divide_num_kv_heads(self, cfg):
         with pytest.raises(AssertionError):
             make_impl(cfg, num_heads=8, num_kv_heads=3)
@@ -968,6 +948,11 @@ class TestFlashImplInit:
         # dequant scales and would read the uint8 container as raw bytes.
         with pytest.raises(NotImplementedError, match="flash causal"):
             make_impl(cfg, kv_cache_dtype="fp8", sliding_window=16)
+
+    def test_fp8_kv_shared_layer_raises(self, cfg):
+        # The KV-shared read passes no K/V and so no dequant scales.
+        with pytest.raises(NotImplementedError, match="KV-shared"):
+            make_impl(cfg, kv_cache_dtype="fp8", kv_sharing_target_layer_name="t")
 
     def test_fp8_normal_attention_raises(self, cfg_square):
         # cfg_square makes is_normal True, routing to the scale-less
@@ -1185,3 +1170,93 @@ class TestForwardSlidingWindow:
             assert mask is md.swa_attn_masks
         else:
             assert mask is None
+
+
+@pytest.mark.use_device
+class TestForwardSharedKV:
+    """A KV-shared layer passes no K/V: it reads its target's cache at the
+    query's own position with k / v None, unmasked, and writes nothing."""
+
+    HEADS, DIM = 8, 128
+
+    def test_sliding_reads_leave_the_cache_untouched(self, cfg):
+        torch.manual_seed(0)
+        impl = make_impl(cfg, sliding_window=8, scale=self.DIM**-0.5)
+        impl.scale = impl.scale.cpu()
+        cache = torch.randn(7, 2, self.HEADS, 1, 4, self.DIM)
+        original = cache.clone()
+        tables = torch.tensor([[1, 2, 3, 5], [1, 2, 4, 6]])
+        query = torch.randn(2, self.HEADS, self.DIM)
+        md = RBLNFlashAttentionMetadata(
+            seq_lens=torch.tensor([[10], [11]]),
+            block_tables=tables,
+            is_prefill=False,
+            swa_appends=True,
+        )
+        output = torch.empty_like(query)
+        impl.forward(None, query, None, None, cache, md, output)
+        for row, end in enumerate((11, 12)):
+            start = end - 8
+            keys, values = [
+                torch.cat([original[b, kv, :, 0] for b in tables[row]], dim=1)
+                for kv in (0, 1)
+            ]
+            logits = (query[row, :, None] * keys[:, start:end]).sum(-1) * impl.scale
+            expected = (logits.softmax(-1)[..., None] * values[:, start:end]).sum(1)
+            torch.testing.assert_close(output[row], expected)
+        torch.testing.assert_close(cache, original, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "sliding_window, target",
+        [(None, "gqa"), (4, "sliding_window_attention_v1")],
+    )
+    @pytest.mark.parametrize("num_blocks", [1, 3])
+    def test_reads_with_no_k_v(
+        self, cfg, monkeypatch, sliding_window, target, num_blocks
+    ):
+        impl = make_impl(cfg, sliding_window=sliding_window)
+        recorded = []
+
+        def record(*args, **kwargs):
+            recorded.append((args, kwargs))
+            return torch.zeros(2, self.HEADS, 1, 1, self.DIM)
+
+        for name in (
+            "flash_attention_naive_decode",
+            "sliding_window_attention_v1",
+            "sliding_window_attention_naive_decode",
+            "flash_causal_attention_naive_decode",
+        ):
+            monkeypatch.setattr(
+                flash_attention, name, record if name == target else _unexpected(name)
+            )
+        monkeypatch.setattr(
+            torch.ops.rbln_custom_ops,
+            "gqa",
+            record if target == "gqa" else _unexpected("gqa"),
+            raising=False,
+        )
+        md = RBLNFlashAttentionMetadata(
+            seq_lens=torch.tensor([[6], [0]]),
+            block_tables=torch.tensor([[7, 8, 9], [0, 0, 0]])[:, :num_blocks],
+            is_prefill=False,
+            swa_appends=sliding_window is not None,
+        )
+        impl.forward(
+            None,
+            torch.ones(2, self.HEADS, self.DIM),
+            None,
+            None,
+            torch.zeros(1, 1, 1, 1, 4, 1),
+            md,
+            torch.zeros(2, self.HEADS, self.DIM),
+        )
+        args, kwargs = recorded[0]
+        assert args[1] is None and args[2] is None
+        assert args[4] is md.seq_lens
+        if sliding_window is None:
+            assert len(args) == 7  # no mask, causal: the op's defaults
+            assert set(kwargs) == {"sinks", "is_prompt_sorted", "null_block_id"}
+        else:
+            assert kwargs["attn_mask"] is None
+            assert args[7] == sliding_window

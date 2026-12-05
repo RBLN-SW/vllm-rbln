@@ -42,6 +42,7 @@ from vllm_rbln.utils.optimum.configuration.rbln_config import has_packed_kv_cach
 from vllm_rbln.utils.optimum.registry import get_rbln_model_info
 
 from .base import ModelInputForRBLN
+from .ec_disaggregation import is_ec_producer_only, load_ec_model
 
 logger = init_logger(__name__)
 
@@ -120,24 +121,6 @@ class KVCacheBlockAdapter:
         return new_estimated
 
 
-class _ProducerOptimumModelProxy:
-    """Lightweight proxy replacing the full optimum model for EC producers.
-
-    Only the visual encoder submodule is loaded; LLM compiled models
-    (.rbln files for prefill/decode) are never touched.
-    """
-
-    def __init__(self, visual: Any, rbln_config: Any) -> None:
-        self.visual = visual
-        self.rbln_config = rbln_config
-
-    def get_kvcache_num_blocks(self) -> int:
-        return getattr(self.rbln_config, "kvcache_num_blocks", 1)
-
-    def get_attn_impl(self) -> None:
-        return None
-
-
 class RBLNOptimumModelBase(nn.Module):
     model: Any
     rbln_model_config: Any
@@ -186,36 +169,27 @@ class RBLNOptimumModelBase(nn.Module):
         artifact_path = additional_config.artifact_path
         optimum_overrides = additional_config.optimum_overrides
 
+        producer_only = self._is_ec_producer_only()
+        if producer_only and not additional_config.precompiled:
+            raise ValueError("Encoder disaggregation requires a pre-compiled model.")
+
         if additional_config.precompiled:
+            assert artifact_path is not None
             _, model_cls_name = get_rbln_model_info(self.model_config.hf_config)
             model_cls = getattr(optimum.rbln, model_cls_name)
-            ec_enabled_model = model_cls_name == "RBLNQwen3VLForConditionalGeneration"
-            assert model_cls is not None
-            # FIXME decouple producer logic from model_base.py
-            if self._is_ec_producer_only():
-                if not ec_enabled_model:
-                    raise ValueError("Disaggregation is not supported for this model.")
-                visual = model_cls.load_visual_encoder(artifact_path)
-                model = _ProducerOptimumModelProxy(visual, visual.rbln_config)
+            if producer_only or self._is_ec_consumer_only():
+                model = load_ec_model(
+                    model_cls,
+                    artifact_path,
+                    optimum_overrides,
+                    producer_only=producer_only,
+                )
             else:
-                # NOTE:
-                # ``sync_vllm_and_optimum`` already narrowed user overrides
-                # down to device-only keys; we forward only those here.
-                optimum_overrides = dict(optimum_overrides)
-                if self._is_ec_consumer_only():
-                    if not ec_enabled_model:
-                        raise ValueError(
-                            "Disaggregation is not supported for this model."
-                        )
-                    optimum_overrides["_load_visual_runtime"] = False
                 model = model_cls.from_pretrained(
                     artifact_path,
                     rbln_config=optimum_overrides,
                 )
         else:
-            assert not self._is_ec_producer_only(), (
-                "Disaggregated Encoder is only supported for pre-compiled model."
-            )
             # cache miss: compile the model and save it to the cache for reuse.
             compile_config = additional_config.compile_config
             assert compile_config is not None, (
@@ -234,23 +208,31 @@ class RBLNOptimumModelBase(nn.Module):
             # classes may be incompatible with optimum-rbln, so pass layer kwargs.
             # FIXME(optimum-rbln): RBLNGptOssForCausalLM.get_pytorch_model
             # currently discards these config kwargs.
+            load_kwargs: dict[str, Any]
             if type(hf_config).__module__.startswith("transformers."):
-                config_override = {"config": hf_config}
+                load_kwargs = {"config": hf_config}
             else:
                 text_config = hf_config.get_text_config()
                 layer_override = {"num_hidden_layers": text_config.num_hidden_layers}
                 if hasattr(text_config, "layer_types"):
                     layer_override["layer_types"] = text_config.layer_types
-                config_override = (
+                load_kwargs = (
                     layer_override
                     if text_config is hf_config
                     else {"text_config": layer_override}
                 )
+            weights_identity = compile_config.weights_identity
+            if weights_identity is not None and weights_identity.source == "hub":
+                commit = weights_identity.value
+                load_kwargs.update(revision=commit, token=self.model_config.hf_token)
+                if "config" in load_kwargs:
+                    # Transformers can resolve weights using the config's commit.
+                    hf_config._commit_hash = commit
             model = model_cls.from_pretrained(
                 compile_config.model,
                 rbln_config=deepcopy(compile_config.rbln_config),
                 dtype=compile_config.dtype,
-                **config_override,
+                **load_kwargs,
             )
             model.save_pretrained(artifact_path)  # type: ignore[attr-defined]
 
@@ -266,13 +248,8 @@ class RBLNOptimumModelBase(nn.Module):
             else None
         )
 
-    # ------------------------------------------------------------------
-    # EC disaggregation helpers
-    # ------------------------------------------------------------------
-
     def _is_ec_producer_only(self) -> bool:
-        ec = getattr(self.vllm_config, "ec_transfer_config", None)
-        return ec is not None and ec.is_ec_producer and not ec.is_ec_consumer
+        return is_ec_producer_only(self.vllm_config)
 
     def _is_ec_consumer_only(self) -> bool:
         ec = getattr(self.vllm_config, "ec_transfer_config", None)
@@ -284,45 +261,9 @@ class RBLNOptimumModelBase(nn.Module):
         return self.model.rbln_config.dtype
 
 
-class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
-    attn_impl: str | None
-    packed_kv_cache: bool
-
-    def setup_decoder_mixin(
-        self,
-        attn_impl: str | None,
-        vocab_size: int,
-        use_multiple_decoder: bool,
-        default_batch_size: int,
-        decoder_batch_sizes: list[int],
-    ):
-        self.attn_impl = attn_impl
-        self.packed_kv_cache = has_packed_kv_cache(self.model.rbln_config)
-        self.use_multiple_decoder = use_multiple_decoder
-        # FIXME: self.batch_size != self.decoder_batch_size ?
-        self.decoder_batch_size = default_batch_size
-        if self.use_multiple_decoder:
-            self.decoder_batch_sizes = tuple(reversed(decoder_batch_sizes))
-
-        self.logits_processor = LogitsProcessor(vocab_size, logits_as_input=True)
-
-    def decode_layout(
-        self, cache_slot_ids: torch.Tensor, block_tables: torch.Tensor
-    ) -> tuple[int, slice | torch.Tensor]:
-        """Padded decode batch size and the row of each running request in it.
-
-        By default the requests sit in running order at rows [0, num_reqs) of
-        the smallest decoder bucket that fits. A model whose graph keeps
-        per-row on-device state overrides this to pin each request to its row
-        of the decoder's full batch.
-        """
-        num_reqs = cache_slot_ids.shape[0]
-        padded_batch_size = (
-            select_bucket_size(num_reqs, self.decoder_batch_sizes)
-            if self.use_multiple_decoder
-            else self.decoder_batch_size
-        )
-        return padded_batch_size, slice(0, num_reqs)
+class RBLNOptimumPrefixCacheMixin:
+    model: Any
+    kv_block_adapter: KVCacheBlockAdapter | None
 
     def get_prefill_decoder(self) -> runtime_utils.RBLNRuntimeModel:
         return self.model.prefill_decoder
@@ -361,6 +302,7 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
             )
 
         runtime = self.get_prefill_decoder().runtime
+        packed_kv_cache = has_packed_kv_cache(self.model.rbln_config)
         # Convert to list once for efficiency
         dst_blocks = block_tables.tolist()
 
@@ -371,9 +313,7 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
                 # A split cache leaves packing out, so that a rebel-compiler
                 # from before the packed KV cache still copies it.
                 packing = (
-                    {"packing": rebel.KVCachePacking.PACKED}
-                    if self.packed_kv_cache
-                    else {}
+                    {"packing": rebel.KVCachePacking.PACKED} if packed_kv_cache else {}
                 )
                 runtime._copy_kv_cache(
                     src_block, dst_block, cached_lengths[block_idx], **packing
@@ -388,6 +328,45 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
                     f"Failed to copy KV cache from block {src_block} to block "
                     f"{dst_block} at index {block_idx}: {e}"
                 ) from e
+
+
+class RBLNOptimumDecoderMixin(RBLNOptimumPrefixCacheMixin, VllmModelForTextGeneration):
+    attn_impl: str | None
+
+    def setup_decoder_mixin(
+        self,
+        attn_impl: str | None,
+        vocab_size: int,
+        use_multiple_decoder: bool,
+        default_batch_size: int,
+        decoder_batch_sizes: list[int],
+    ):
+        self.attn_impl = attn_impl
+        self.use_multiple_decoder = use_multiple_decoder
+        # FIXME: self.batch_size != self.decoder_batch_size ?
+        self.decoder_batch_size = default_batch_size
+        if self.use_multiple_decoder:
+            self.decoder_batch_sizes = tuple(reversed(decoder_batch_sizes))
+
+        self.logits_processor = LogitsProcessor(vocab_size, logits_as_input=True)
+
+    def decode_layout(
+        self, cache_slot_ids: torch.Tensor, block_tables: torch.Tensor
+    ) -> tuple[int, slice | torch.Tensor]:
+        """Padded decode batch size and the row of each running request in it.
+
+        By default the requests sit in running order at rows [0, num_reqs) of
+        the smallest decoder bucket that fits. A model whose graph keeps
+        per-row on-device state overrides this to pin each request to its row
+        of the decoder's full batch.
+        """
+        num_reqs = cache_slot_ids.shape[0]
+        padded_batch_size = (
+            select_bucket_size(num_reqs, self.decoder_batch_sizes)
+            if self.use_multiple_decoder
+            else self.decoder_batch_size
+        )
+        return padded_batch_size, slice(0, num_reqs)
 
     # It is required for decoder models in openai api server
     def compute_logits(

@@ -11,18 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen3.5 (Qwen3_5ForConditionalGeneration) with images on the vllm model path.
+"""Qwen3.5 (Qwen3_5ForConditionalGeneration, and its MoE member
+Qwen3_5MoeForConditionalGeneration) with images and video on the vllm model path.
 
 The vision tower runs as its own compiled graph at fixed patch buckets
 (`encoder_token_budgets`): an image is padded to the smallest bucket that holds
 it, its rotary and learned position embeddings are built on the host, and a key
-mask hides the padding. The image embeddings reach the language model through
-the runner's staged `mm_embeds` / `mm_mask` (SupportsRBLNMultiModal), merged
-inside the compiled graph.
+mask hides the padding. A video runs one temporal patch at a time, each as an
+image of its grid. The embeddings reach the language model through the runner's
+staged `mm_embeds` / `mm_mask` (SupportsRBLNMultiModal), merged inside the
+compiled graph.
 """
 
 import math
 from collections.abc import Callable, Iterable, Mapping
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -31,9 +34,11 @@ from transformers import BatchFeature
 from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
+    Qwen3_5MoeForConditionalGeneration,
+    Qwen3_5MoeProcessingInfo,
     Qwen3_5ProcessingInfo,
 )
-from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MTP
+from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MoeMTP, Qwen3_5MTP
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
@@ -43,9 +48,13 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.sequence import IntermediateTensors
 
+import vllm_rbln.utils as rbln_utils
+from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
 from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
+
+logger = init_logger(__name__)
 
 
 class _RBLNQwen3VisionBlock(nn.Module):
@@ -82,9 +91,7 @@ class _RBLNQwen3VisionBlock(nn.Module):
 
 
 class _RBLNQwen3VisionEncoder(nn.Module):
-    """Qwen3-VL's vision transformer on one padded image, without the cu_seqlens
-    attention: full attention over the bucket with padded keys masked. Each block
-    is a nested compile region, so the compiler can roll the blocks into a loop."""
+    """Run Qwen3-VL's vision transformer on one frame with padded keys masked."""
 
     def __init__(self, visual: nn.Module):
         super().__init__()
@@ -123,8 +130,9 @@ class _RBLNQwen3VisionEncoder(nn.Module):
 
 
 class RBLNQwen3_5MultiModalProcessor(Qwen3VLMultiModalProcessor):
-    """Upstream's processor, refusing per request an image above the engine's
-    start-up limit, which the vision encoder buckets are sized to hold."""
+    """Upstream's processor, refusing per request an image or a video frame
+    above the engine's start-up limit, which the vision encoder buckets are
+    sized to hold."""
 
     def _apply_hf_processor_main(
         self,
@@ -132,18 +140,32 @@ class RBLNQwen3_5MultiModalProcessor(Qwen3VLMultiModalProcessor):
         hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
         outputs = super()._apply_hf_processor_main(mm_items, hf_kwargs)
-        # An image sent as image_embeds has a grid too, but skips the encoder.
-        if "pixel_values" in outputs:
-            merge = self.info.get_hf_config().vision_config.spatial_merge_size
-            limit = self.info.get_max_image_tokens() * merge**2
-            for grid in outputs["image_grid_thw"].tolist():
-                if math.prod(grid) > limit:
+        merge = self.info.get_hf_config().vision_config.spatial_merge_size
+        for modality, pixels in (
+            ("image", "pixel_values"),
+            ("video", "pixel_values_videos"),
+        ):
+            # An input sent as embeddings has a grid too, but skips the encoder.
+            if pixels not in outputs:
+                continue
+            # NOTE: upstream's video bound is the token count of one 3:4 frame,
+            # so with a start-up max_pixels other than the default a frame of
+            # another shape can exceed it and is refused here.
+            limit = (
+                self.info.get_mm_max_tokens_per_item(
+                    seq_len=self.info.ctx.model_config.max_model_len,
+                    mm_counts={modality: 1},
+                )[modality]
+                * merge**2
+            )
+            for grid in outputs[f"{modality}_grid_thw"].tolist():
+                if grid[1] * grid[2] > limit:
                     raise ValueError(
-                        f"The image grid {grid} has {math.prod(grid)} patches, more "
-                        f"than the {limit} the RBLN vision encoder is compiled for. "
-                        "Lower the request's max_pixels, or raise it at start-up in "
-                        "--mm-processor-kwargs (and add a budget that reaches it if "
-                        "encoder_token_budgets is set)."
+                        f"The {modality} grid {grid} has {grid[1] * grid[2]} patches "
+                        f"per frame, more than the {limit} the RBLN vision encoder "
+                        "is compiled for. Lower the request's max_pixels, or raise "
+                        "it at start-up in --mm-processor-kwargs (and add a budget "
+                        "that reaches it if encoder_token_budgets is set)."
                     )
         return outputs
 
@@ -157,25 +179,31 @@ class RBLNQwen3_5ForConditionalGeneration(
     Qwen3_5ForConditionalGeneration, SupportsRBLNMultiModal
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
-        # A video that reached the encoder would fail there and take the engine
-        # down with it, so the engine starts only with video off.
+        # Pruning changes the embeddings' width and a video's token count and
+        # positions after the encoder, none of which the RBLN runner follows.
         mm_config = vllm_config.model_config.get_multimodal_config()
-        if mm_config.get_limit_per_prompt("video") > 0:
+        if mm_config.is_multimodal_pruning_enabled():
             raise NotImplementedError(
-                "Qwen3.5 video inputs are not supported on RBLN. Disable video "
-                "with --limit-mm-per-prompt '{\"video\": 0}' to serve images or "
-                "text."
+                "Qwen3.5 video pruning is not supported on RBLN. Leave "
+                "--video-pruning-rate unset."
             )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        object.__setattr__(self, "_mm_encoder", None)
-        # Upstream builds no vision tower when images are off (a placeholder
-        # stands in for it).
-        self.has_vision = mm_config.get_limit_per_prompt("image") > 0
+        self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
+        # Upstream builds no vision tower when images and video are off (a
+        # placeholder stands in for it).
+        modalities = [
+            m for m in ("image", "video") if mm_config.get_limit_per_prompt(m) > 0
+        ]
+        self.has_vision = bool(modalities)
         self.mm_encoder_patch_buckets: list[int] = []
         if self.has_vision:
             info = MULTIMODAL_REGISTRY.get_processing_info(vllm_config.model_config)
             merge = self.visual.spatial_merge_size
-            max_tokens = info.get_max_image_tokens()
+            max_tokens_per_item = info.get_mm_max_tokens_per_item(
+                seq_len=vllm_config.model_config.max_model_len,
+                mm_counts=dict.fromkeys(modalities, 1),
+            )
+            max_tokens = max(max_tokens_per_item[m] for m in modalities)
             rbln_config = vllm_config.additional_config
             # One compiled encoder shape per budget; an image is padded to the
             # smallest that holds its patches.
@@ -190,15 +218,20 @@ class RBLNQwen3_5ForConditionalGeneration(
                 while budgets[-1] * 2 < top:
                     budgets.append(budgets[-1] * 2)
                 budgets.append(top)
-                # No budget above the largest image, which is the last one.
+                # No budget above the largest frame, which is the last one.
                 budgets = [b for b in budgets if b < max_tokens] + [max_tokens]
             if budgets[-1] < max_tokens:
                 raise ValueError(
                     f"encoder_token_budgets {budgets} must reach {max_tokens} output "
-                    "tokens, the processor's upper bound for an image. Add a budget "
-                    "that large, or lower max_pixels in --mm-processor-kwargs."
+                    "tokens, the processor's upper bound for an image or a video "
+                    "frame. Add a budget that large, or lower max_pixels in "
+                    "--mm-processor-kwargs."
                 )
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+            logger.info(
+                "Vision encoder buckets: patches=%s",
+                self.mm_encoder_patch_buckets,
+            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = super().load_weights(weights)
@@ -215,6 +248,13 @@ class RBLNQwen3_5ForConditionalGeneration(
             )
             for weight in (attn.in_proj_qkvz.weight, attn.conv1d.weight):
                 weight.data[: rows.numel()] = weight.data[rows]
+            # Block-quantized: a head is whole rows of scales, which move along.
+            scale = getattr(attn.in_proj_qkvz, "weight_scale_inv", None)
+            if scale is not None:
+                block_rows = attn.in_proj_qkvz.weight_block_size[0]
+                assert attn.head_k_dim % block_rows == 0, (attn.head_k_dim, block_rows)
+                scale_rows = rows[::block_rows] // block_rows
+                scale.data[: scale_rows.numel()] = scale.data[scale_rows]
         return loaded
 
     @classmethod
@@ -242,87 +282,134 @@ class RBLNQwen3_5ForConditionalGeneration(
         if not self.has_vision:
             return
         encoder = _RBLNQwen3VisionEncoder(self.visual).eval()
-        object.__setattr__(self, "_mm_encoder", compile_fn(encoder))
+        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
+            compile_fn(encoder),
+            specs_by_bucket={
+                size: self._mm_input_specs(size)
+                for size in self.mm_encoder_patch_buckets
+            },
+            device=self.visual.device,
+            dtype=self.visual.dtype,
+        )
 
     def warmup_mm_encoder(self) -> None:
         if not self.has_vision:
             return
-        encoder = self._mm_encoder
-        if encoder is None:
-            # enforce_eager: the runner never calls compile_mm_encoder.
-            self.compile_mm_encoder(lambda encoder: encoder)
-            encoder = self._mm_encoder
-        assert encoder is not None
-        visual = self.visual
-        patch_dim = visual.patch_embed.proj.weight[0].numel()
-        rotary_dim = visual.blocks[0].attn.hidden_size_per_attention_head // 2
-        kwargs = {"dtype": visual.dtype, "device": visual.device}
+        buffered_encoder = self._mm_encoder
+        assert buffered_encoder is not None
         with torch.inference_mode():
-            for bucket in self.mm_encoder_patch_buckets:
-                encoder(
-                    torch.zeros(bucket, patch_dim, **kwargs),
-                    torch.zeros(bucket, visual.hidden_size, **kwargs),
-                    torch.ones(bucket, rotary_dim, **kwargs),
-                    torch.zeros(bucket, rotary_dim, **kwargs),
-                    torch.zeros(1, 1, bucket, **kwargs),
+            for bucket_size in sorted(self.mm_encoder_patch_buckets, reverse=True):
+                # Every entry valid: the warm-up never masks a key.
+                inputs = buffered_encoder.input_buffers.warmup_inputs(
+                    bucket_size, fill_overrides={"key_bias": 0.0}
                 )
+                buffered_encoder.encoder(*inputs)
+
+    def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
+        visual = self.visual
+        patch_dim = math.prod(visual.patch_embed.proj.weight.shape[1:])
+        rotary_dim = visual.blocks[0].attn.hidden_size_per_attention_head // 2
+        return [
+            rbln_utils.EncoderInput(
+                "patches",
+                (bucket_size, patch_dim),
+                axis=0,
+                pad=0.0,
+                use_registered_host_buffer=True,
+            ),
+            rbln_utils.EncoderInput(
+                "pos_embeds",
+                (bucket_size, visual.hidden_size),
+                axis=0,
+                pad=0.0,
+            ),
+            rbln_utils.EncoderInput("cos", (bucket_size, rotary_dim), axis=0, pad=1.0),
+            rbln_utils.EncoderInput("sin", (bucket_size, rotary_dim), axis=0, pad=0.0),
+            rbln_utils.EncoderInput(
+                "key_bias",
+                (1, 1, bucket_size),
+                axis=2,
+                pad=-30000.0,
+                allow_prefix_copy=False,
+            ),
+        ]
 
     def _encoder_inputs(
-        self, pixel_values: torch.Tensor, grid_thw: list[int]
+        self,
+        buffered_encoder: rbln_utils.BufferedVisionEncoder,
+        pixel_values: torch.Tensor,
+        grid_thw: list[int],
     ) -> list[torch.Tensor]:
-        """Pad one image to its bucket and build its position embeddings and key
-        mask on the host; upstream builds them on the tower's device."""
+        """Stage one frame's patches and host-built position and mask tensors.
+
+        See EncoderInputBuffers for the lifetime of the returned tensors.
+        """
         visual = self.visual
         num_patches = math.prod(grid_thw)
         fits = [b for b in self.mm_encoder_patch_buckets if b >= num_patches]
         assert fits, (
-            f"an image of {num_patches} patches (grid {grid_thw}) exceeds the "
+            f"a frame of {num_patches} patches (grid {grid_thw}) exceeds the "
             f"vision encoder's {self.mm_encoder_patch_buckets[-1]}-patch bucket"
         )
-        bucket = fits[0]
-        dtype = visual.dtype
+        bucket_size = fits[0]
         t, h, w = grid_thw
-        patches = torch.zeros(bucket, pixel_values.shape[-1], dtype=dtype)
-        patches[:num_patches] = pixel_values.to(dtype)
-        pos_embeds = torch.zeros(bucket, visual.hidden_size, dtype=dtype)
-        pos_embeds[:num_patches] = pos_embed_interpolate_native(
+        pos_embeds = pos_embed_interpolate_native(
             visual.pos_embed.weight.cpu(),
             t,
             h,
             w,
             visual.num_grid_per_side,
             visual.spatial_merge_size,
-            dtype,
+            visual.dtype,
         )
         pos_ids = visual.rot_pos_ids(h, w, visual.spatial_merge_size).repeat(t, 1)
         cos_table, sin_table = visual.rotary_pos_emb.get_cos_sin(max(h, w))
-        image_cos = cos_table.cpu()[pos_ids].flatten(1)
-        cos = torch.ones(bucket, image_cos.shape[-1], dtype=dtype)
-        sin = torch.zeros(bucket, image_cos.shape[-1], dtype=dtype)
-        cos[:num_patches] = image_cos
-        sin[:num_patches] = sin_table.cpu()[pos_ids].flatten(1)
-        key_bias = torch.zeros(1, 1, bucket, dtype=dtype)
+        cos = cos_table.cpu()[pos_ids].flatten(1)
+        sin = sin_table.cpu()[pos_ids].flatten(1)
+        key_bias = torch.zeros(1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
-        return [x.to(visual.device) for x in (patches, pos_embeds, cos, sin, key_bias)]
+        return buffered_encoder.input_buffers.stage(
+            bucket_size,
+            [pixel_values, pos_embeds, cos, sin, key_bias],
+            num_patches,
+        )
+
+    def _encode(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        """Encode each temporal patch independently to preserve attention boundaries."""
+        buffered_encoder = self._mm_encoder
+        assert buffered_encoder is not None
+        grids = grid_thw.tolist()
+        sizes = [math.prod(g) for g in grids]
+        tokens = [h * w // self.visual.spatial_merge_size**2 for _, h, w in grids]
+        embeds = []
+        with torch.inference_mode():
+            # TODO: a video's temporal patches share h and w, so their position
+            # embeddings and key mask could be built once per video.
+            for pixels, (_, h, w), n in zip(pixel_values.split(sizes), grids, tokens):
+                frames = [
+                    rbln_utils.run_mm_encoder(
+                        buffered_encoder.encoder,
+                        self._encoder_inputs(buffered_encoder, frame, [1, h, w]),
+                        n,
+                    )
+                    for frame in pixels.split(h * w)
+                ]
+                embeds.append(torch.cat(frames))
+        return tuple(embeds)
 
     def _process_image_input(self, image_input) -> tuple[torch.Tensor, ...]:
         if image_input["type"] == "image_embeds":
             return super()._process_image_input(image_input)
-        encoder = self._mm_encoder
-        if encoder is None:
-            # enforce_eager: the runner never calls compile_mm_encoder.
-            self.compile_mm_encoder(lambda encoder: encoder)
-            encoder = self._mm_encoder
-        assert encoder is not None
-        grid_thw = image_input["image_grid_thw"].tolist()
-        sizes = [math.prod(g) for g in grid_thw]
-        merge = self.visual.spatial_merge_size
-        embeds = []
-        with torch.inference_mode():
-            for pixels, grid in zip(image_input["pixel_values"].split(sizes), grid_thw):
-                out = encoder(*self._encoder_inputs(pixels, grid))
-                embeds.append(out[: math.prod(grid) // (merge * merge)].cpu())
-        return tuple(embeds)
+        return self._encode(image_input["pixel_values"], image_input["image_grid_thw"])
+
+    def _process_video_input(self, video_input) -> tuple[torch.Tensor, ...]:
+        if video_input["type"] == "video_embeds":
+            return super()._process_video_input(video_input)
+        return self._encode(
+            video_input["pixel_values_videos"], video_input["video_grid_thw"]
+        )
 
     def forward(
         self,
@@ -348,6 +435,8 @@ class RBLNQwen3_5MTP(Qwen3_5MTP):
     """Upstream's drafter with its layers numbered past the target's: the runner
     orders the KV caches by the number in a layer's name, one layer a number."""
 
+    supports_rbln_multimodal_embeddings: ClassVar[bool] = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         layers = vllm_config.compilation_config.static_forward_context
@@ -359,3 +448,20 @@ class RBLNQwen3_5MTP(Qwen3_5MTP):
                 f".layers.{idx}.", f".layers.{start + idx}."
             )
             layers[attn.layer_name] = attn
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    RBLNQwen3_5MultiModalProcessor,
+    info=Qwen3_5MoeProcessingInfo,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
+)
+class RBLNQwen3_5MoeForConditionalGeneration(
+    RBLNQwen3_5ForConditionalGeneration, Qwen3_5MoeForConditionalGeneration
+):
+    """The MoE member (Qwen3.5-35B-A3B, Qwen3.6-35B-A3B): upstream's MoE model
+    with the RBLN additions of the dense one. The MRO runs the RBLN __init__
+    and weight regrouping over upstream's MoE constructor and loader."""
+
+
+class RBLNQwen3_5MoeMTP(RBLNQwen3_5MTP, Qwen3_5MoeMTP):
+    """Upstream's MoE drafter, numbered past the target's layers as the dense one."""

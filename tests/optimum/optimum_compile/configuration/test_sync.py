@@ -21,6 +21,7 @@ import torch
 from transformers import (
     LlamaConfig,
     PaliGemmaConfig,
+    PretrainedConfig,
     Qwen3Config,
     Qwen3VLConfig,
     WhisperConfig,
@@ -41,6 +42,142 @@ pytestmark = pytest.mark.usefixtures("compile_environment")
 
 
 class TestSync:
+    def test_platform_rejects_target_eager(self):
+        from vllm_rbln.platform import RblnPlatform
+
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            speculative_config=None,
+            ec_transfer_config=None,
+            is_mm_encoder_only=False,
+        )
+        with pytest.raises(
+            ValueError, match="--enforce-eager is not supported on RBLN"
+        ):
+            RblnPlatform.check_and_update_config(cfg)
+
+    def test_platform_rejects_speculative_decoding_with_draft_eager(self):
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            speculative_config=SimpleNamespace(enforce_eager=True),
+        )
+        with pytest.raises(
+            AssertionError, match="Speculative decoding is not supported"
+        ):
+            check_and_update(cfg)
+
+    @pytest.mark.parametrize("block_source", ["vllm", "optimum"])
+    @pytest.mark.parametrize(
+        "architecture", ["LlamaForCausalLM", "Gemma3ForConditionalGeneration"]
+    )
+    def test_explicit_block_count_changes_cache_lookup(
+        self, monkeypatch, vllm_config_factory, block_source, architecture
+    ):
+        hf_config = PretrainedConfig(architectures=[architecture])
+        original = vllm_config_factory(hf_config=hf_config, num_gpu_blocks_override=16)
+        cache_path = Path(original.additional_config.artifact_path)
+        cache_path.mkdir(parents=True)
+        metadata = original.additional_config.compile_config.rbln_config
+        (cache_path / "rbln_config.json").write_text(json.dumps(metadata))
+        monkeypatch.setattr(
+            sync, "load_compiled_rbln_config", load_compiled_rbln_config
+        )
+
+        matching = vllm_config_factory(hf_config=hf_config, num_gpu_blocks_override=16)
+        assert matching.additional_config.precompiled
+
+        requested = vllm_config_factory(
+            hf_config=hf_config,
+            num_gpu_blocks_override=32 if block_source == "vllm" else None,
+            optimum_overrides=(
+                {"kvcache_num_blocks": 32} if block_source == "optimum" else {}
+            ),
+        )
+        assert not requested.additional_config.precompiled
+        assert requested.additional_config.artifact_path != str(cache_path)
+
+    @pytest.mark.parametrize(
+        "num_blocks, override_blocks",
+        [(None, 16), (16, None), (16, 16), (None, 0), (None, None)],
+    )
+    @pytest.mark.parametrize("utilization", [0.5, 0.9, 1.0])
+    @pytest.mark.parametrize(
+        "architecture, key",
+        [
+            ("LlamaForCausalLM", None),
+            ("Gemma3ForConditionalGeneration", "language_model"),
+            ("Idefics3ForConditionalGeneration", "text_model"),
+        ],
+    )
+    def test_explicit_blocks_apply_prepared_utilization_after_cache_lookup(
+        self,
+        monkeypatch,
+        vllm_config_factory,
+        num_blocks,
+        override_blocks,
+        utilization,
+        architecture,
+        key,
+    ):
+        observed = []
+        prepare = sync.prepare_compile_config
+
+        def record(cfg, **kwargs):
+            observed.append(cfg.cache_config.gpu_memory_utilization)
+            return prepare(cfg, **kwargs)
+
+        monkeypatch.setattr(sync, "prepare_compile_config", record)
+        overrides = (
+            {} if override_blocks is None else {"kvcache_num_blocks": override_blocks}
+        )
+        cfg = vllm_config_factory(
+            optimum_overrides={key: overrides} if key else overrides,
+            hf_config=PretrainedConfig(architectures=[architecture]),
+            num_gpu_blocks_override=num_blocks,
+            gpu_memory_utilization=utilization,
+        )
+        explicit_blocks = num_blocks is not None or override_blocks == 16
+        expected_utilization = 1.0 if explicit_blocks else utilization
+        assert cfg.cache_config.gpu_memory_utilization == expected_utilization
+        assert observed == [utilization]
+        assert cfg.cache_config.num_gpu_blocks_override == num_blocks
+
+    @pytest.mark.parametrize("key", [None, "language_model", "text_model"])
+    @pytest.mark.parametrize(
+        "overrides, error",
+        [
+            (
+                {"kvcache_num_blocks": 32},
+                "num_gpu_blocks_override=16.*kvcache_num_blocks=32",
+            ),
+            (
+                {"kvcache_num_blocks": 16, "memory_budget": 0.8},
+                "memory_budget.*explicit.*block count",
+            ),
+        ],
+    )
+    def test_conflicting_blocks_fail_before_cache_lookup(
+        self, monkeypatch, vllm_config_factory, key, overrides, error
+    ):
+        from unittest.mock import Mock
+
+        cache_path = Mock(wraps=sync.get_compile_cache_path)
+        monkeypatch.setattr(sync, "get_compile_cache_path", cache_path)
+        architecture = {
+            None: "LlamaForCausalLM",
+            "language_model": "Gemma3ForConditionalGeneration",
+            "text_model": "Idefics3ForConditionalGeneration",
+        }[key]
+        with pytest.raises(ValueError, match=error):
+            vllm_config_factory(
+                optimum_overrides={key: overrides} if key else overrides,
+                num_gpu_blocks_override=16,
+                hf_config=PretrainedConfig(architectures=[architecture]),
+            )
+        cache_path.assert_not_called()
+
     @pytest.mark.parametrize("prefix_caching", [False, True])
     def test_paligemma_uses_final_chunk_before_cache_lookup(
         self, monkeypatch, prefix_caching, vllm_config_factory
@@ -198,8 +335,11 @@ class TestSync:
         cfg = SimpleNamespace(
             model_config=SimpleNamespace(
                 model="Qwen/Qwen3-0.6B",
+                enforce_eager=False,
                 architectures=hf_config.architectures,
                 runner_type=runner,
+                pooler_config=SimpleNamespace(seq_pooling_type="LAST"),
+                is_hybrid=False,
                 hf_config=hf_config,
                 hf_text_config=hf_config,
                 multimodal_config=None,
@@ -219,13 +359,14 @@ class TestSync:
                 block_size=1024,
                 gpu_memory_utilization=0.9,
                 user_specified_block_size=True,
-                enable_prefix_caching=False,
+                enable_prefix_caching=runner == "pooling",
                 num_gpu_blocks_override=None,
                 user_specified_mamba_block_size=False,
                 mamba_block_size=None,
             ),
             additional_config={"prefill_chunk_size": prefill_chunk_size},
             speculative_config=None,
+            ec_transfer_config=None,
         )
         observed = []
 
@@ -246,6 +387,12 @@ class TestSync:
             ([expected_arch], expected_cls, expected_chunk_size, expected_phases)
         ]
         assert cfg.additional_config.single_prefill_chunk_size == expected_chunk_size
+        assert cfg.cache_config.enable_prefix_caching is (
+            runner == "pooling" and not reranker
+        )
+        if cfg.cache_config.enable_prefix_caching:
+            assert cfg.cache_config.block_size == expected_chunk_size
+            assert cfg.additional_config.attn_block_size == 1024
 
     @pytest.mark.parametrize(
         ("reranker", "expected_arch", "expected_cls", "expected_phases"),
@@ -277,8 +424,11 @@ class TestSync:
         cfg = SimpleNamespace(
             model_config=SimpleNamespace(
                 model="Qwen/Qwen3-VL-2B",
+                enforce_eager=False,
                 architectures=hf_config.architectures,
                 runner_type="pooling",
+                pooler_config=SimpleNamespace(seq_pooling_type="LAST"),
+                is_hybrid=False,
                 hf_config=hf_config,
                 hf_text_config=hf_config.text_config,
                 multimodal_config=None,
@@ -298,13 +448,14 @@ class TestSync:
                 block_size=1024,
                 gpu_memory_utilization=0.9,
                 user_specified_block_size=True,
-                enable_prefix_caching=False,
+                enable_prefix_caching=True,
                 num_gpu_blocks_override=None,
                 user_specified_mamba_block_size=False,
                 mamba_block_size=None,
             ),
             additional_config={},
             speculative_config=None,
+            ec_transfer_config=None,
         )
         observed = []
 
@@ -321,6 +472,7 @@ class TestSync:
         monkeypatch.setattr(sync, "compile_cache_name", generate_name)
         check_and_update(cfg)
         assert observed == [([expected_arch], expected_cls, expected_phases)]
+        assert cfg.cache_config.enable_prefix_caching is not reranker
 
     def test_repeated_sync_preserves_the_compile_config(self, vllm_config_factory):
         cfg = vllm_config_factory()
@@ -497,16 +649,20 @@ class TestSync:
         assert cfg.additional_config.precompiled
 
 
+@pytest.mark.parametrize("num_blocks", [None, 2])
 def test_initial_cache_hit_applies_vllm_config_updates_once(
-    monkeypatch, vllm_config_factory
+    monkeypatch, vllm_config_factory, caplog, num_blocks
 ):
     from vllm_rbln.utils.optimum.configuration import runtime_config as runtime_module
 
-    calls = []
+    calls: list = []
     selected_configs = []
     apply = sync.apply_runtime_config
 
     def record_apply(cfg, data, **kwargs):
+        assert cfg.cache_config.gpu_memory_utilization == (
+            0.9 if not calls or num_blocks is None else 1.0
+        )
         selected_configs.append(data)
         return apply(cfg, data, **kwargs)
 
@@ -528,9 +684,11 @@ def test_initial_cache_hit_applies_vllm_config_updates_once(
         "num_devices": 2,
     }
     monkeypatch.setattr(sync, "load_compiled_rbln_config", lambda path: metadata)
+    monkeypatch.setattr(sync, "resolve_compiled_model_path", lambda *args: "compiled")
     cfg = vllm_config_factory(
         mamba_block_size=8192,
         optimum_overrides={"device": [0], "create_runtimes": False},
+        num_gpu_blocks_override=num_blocks,
     )
     assert len(selected_configs) == 1
     assert selected_configs[0].max_num_seqs == metadata["batch_size"]
@@ -547,6 +705,12 @@ def test_initial_cache_hit_applies_vllm_config_updates_once(
     assert cfg.additional_config.precompiled
     assert cfg.cache_config.mamba_block_size == 4096
     assert cfg.cache_config.num_gpu_blocks == 3
+    assert cfg.additional_config.compile_config is None
+    assert cfg.cache_config.gpu_memory_utilization == (
+        0.9 if num_blocks is None else 1.0
+    )
+    if num_blocks is not None:
+        assert "explicit KV cache block count=2" in caplog.text
     sync.sync_vllm_and_optimum(cfg)
     assert cfg.cache_config.num_gpu_blocks == 3
 
@@ -695,6 +859,83 @@ def test_image_buckets_do_not_mutate_the_compile_config(vllm_config_factory):
         "image_prefill_chunk_size"
     ] == [512, 256]
     assert compile_cache_name(cfg.additional_config.compile_config) == original_key
+
+
+@pytest.mark.parametrize(
+    ("runner", "head_dtype", "compiled_dtype", "rejects"),
+    [
+        pytest.param("generate", "float32", None, True, id="separate-head"),
+        pytest.param("generate", None, None, False, id="default-head"),
+        pytest.param("generate", "model", None, False, id="model-head"),
+        pytest.param("generate", "bfloat16", None, False, id="matching-head"),
+        pytest.param("generate", "float32", "float32", False, id="matching-artifact"),
+        pytest.param("generate", "bfloat16", "float32", True, id="mismatched-artifact"),
+        pytest.param("pooling", "float32", None, False, id="pooling"),
+    ],
+)
+def test_optimum_head_dtype(
+    tmp_path, monkeypatch, runner, head_dtype, compiled_dtype, rejects
+):
+    from vllm.engine.arg_utils import EngineArgs
+
+    model_dir = tmp_path / "model"
+    Qwen3Config(
+        architectures=["Qwen3ForCausalLM"], max_position_embeddings=1024
+    ).save_pretrained(model_dir)
+    additional_config: dict[str, object] = {"prefill_chunk_size": [128]}
+    if compiled_dtype is not None:
+        artifact = tmp_path / "artifact"
+        artifact.mkdir()
+        (artifact / "rbln_config.json").write_text(
+            json.dumps(
+                {
+                    "batch_size": 1,
+                    "max_seq_len": 1024,
+                    "kvcache_block_size": 1024,
+                    "kvcache_num_blocks": 2,
+                    "prefill_chunk_size": 128,
+                    "dtype": compiled_dtype,
+                    "num_devices": 1,
+                }
+            )
+        )
+        monkeypatch.setattr(
+            sync, "load_compiled_rbln_config", load_compiled_rbln_config
+        )
+        monkeypatch.setattr(
+            sync, "resolve_compiled_model_path", resolve_compiled_model_path
+        )
+        additional_config["artifact_path"] = str(artifact)
+    engine_args = EngineArgs(
+        model=str(model_dir),
+        model_impl="optimum",
+        runner=runner,
+        max_model_len=1024,
+        max_num_seqs=1,
+        block_size=1024,
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        hf_overrides={"head_dtype": head_dtype} if head_dtype is not None else {},
+        additional_config=additional_config,
+    )
+
+    if rejects:
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"A separate head_dtype is unsupported for generation with "
+                r"--model-impl optimum.*--model-impl vllm"
+            ),
+        ):
+            engine_args.create_engine_config()
+        return
+
+    config = engine_args.create_engine_config()
+    assert config.model_config.dtype == getattr(torch, compiled_dtype or "bfloat16")
+    if runner == "pooling":
+        assert config.model_config.head_dtype == torch.float32
+    else:
+        assert config.model_config.head_dtype == config.model_config.dtype
 
 
 @pytest.mark.parametrize("model_impl", ["optimum", "transformers"])

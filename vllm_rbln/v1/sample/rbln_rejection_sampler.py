@@ -22,31 +22,29 @@ from vllm.v1.sample.ops import topk_topp_sampler
 from vllm.v1.sample.rejection_sampler import RejectionSampler, generate_uniform_probs
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
+from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from vllm_rbln import envs
-from vllm_rbln.compilation import compile, create_compile_context
 from vllm_rbln.logger import init_logger
-from vllm_rbln.platform import use_device_tensor
-from vllm_rbln.v1.sample.ops.fused_penalty import active_argmax_invariant
+from vllm_rbln.v1.sample.ops.fused_penalty import (
+    FusedPenaltyPlan,
+    active_argmax_invariant,
+    apply_fused_penalty,
+    without_penalties_and_logit_bias,
+)
 from vllm_rbln.v1.sample.ops.top_k_top_p import (
     GREEDY_TEMPERATURE,
     GREEDY_TOP_K,
     build_op_top_k_top_p,
 )
+from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler, compile_sampler
 
 if TYPE_CHECKING:
-    from rebel import CompileContext
     from vllm.config import SpeculativeConfig
 
 
 logger = init_logger(__name__)
 
 PLACEHOLDER_TOKEN_ID = -1
-
-
-# TODO(RBLN): Enable RBLNSampler for
-# - apply_bad_words_with_drafts
-# - apply_all_penalties
 
 
 class RBLNRejectionSampler(RejectionSampler):
@@ -57,7 +55,6 @@ class RBLNRejectionSampler(RejectionSampler):
     def __init__(
         self,
         sampler: Sampler,
-        compile_context: "CompileContext | None" = None,
         spec_config: "SpeculativeConfig | None" = None,
         device: torch.device | None = None,
         *,
@@ -79,9 +76,14 @@ class RBLNRejectionSampler(RejectionSampler):
             assert self.synthetic_conditional_rates.shape[0] == num_spec_tokens
             self.synthetic_conditional_rates = self.synthetic_conditional_rates.cpu()
         self.impl = (
-            RBLNRejectionSamplerImpl(compile_context, num_spec_tokens)
+            RBLNRejectionSamplerImpl(num_spec_tokens)
             if use_rbln_sampler
             else TorchRejectionSamplerImpl()
+        )
+        self.penalty_state = (
+            sampler._penalty_state
+            if use_rbln_sampler and isinstance(sampler, RBLNSampler)
+            else None
         )
 
     def forward(
@@ -92,6 +94,7 @@ class RBLNRejectionSampler(RejectionSampler):
         # [num_tokens + batch_size, vocab_size]
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
+        input_batch: InputBatch | None = None,
     ) -> SamplerOutput:
         """
         Args:
@@ -109,6 +112,8 @@ class RBLNRejectionSampler(RejectionSampler):
             sampling_metadata (vllm.v1.sample.metadata.SamplingMetadata):
                 Additional metadata needed for sampling, such as temperature,
                 top-k/top-p parameters, or other relevant information.
+            input_batch:
+                The step's batch, for penalties in the graph.
 
         Returns:
             SamplerOutput:
@@ -138,6 +143,24 @@ class RBLNRejectionSampler(RejectionSampler):
                 or not active_argmax_invariant(sampling_metadata)
             )
         )
+        penalty = None
+        if (
+            self.penalty_state is not None
+            and input_batch is not None
+            and bonus_in_graph
+        ):
+            assert isinstance(self.impl, RBLNRejectionSamplerImpl)
+            penalty = self.penalty_state.plan_with_drafts(
+                sampling_metadata,
+                input_batch,
+                metadata.num_draft_tokens,
+                self.impl.num_spec_tokens,
+                logits.shape[-1],
+                logits.device,
+            )
+        if penalty is not None:
+            # The graph applies them, on top of the eager processors' masks.
+            sampling_metadata = without_penalties_and_logit_bias(sampling_metadata)
         if bonus_in_graph:
             bonus_logits = self.sampler.apply_logits_processors(
                 bonus_logits, sampling_metadata, predict_bonus_token=True
@@ -177,6 +200,7 @@ class RBLNRejectionSampler(RejectionSampler):
             synthetic_mode=self.synthetic_mode,
             synthetic_conditional_rates=self.synthetic_conditional_rates,
             bonus_logits=bonus_logits,
+            penalty=penalty,
         )
 
         logprobs_tensors = None
@@ -214,6 +238,7 @@ class RejectionSamplerImpl:
         synthetic_mode: bool = False,
         synthetic_conditional_rates: torch.Tensor | None = None,
         bonus_logits: torch.Tensor | None = None,
+        penalty: FusedPenaltyPlan | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -242,8 +267,9 @@ class TorchRejectionSamplerImpl(RejectionSamplerImpl):
         synthetic_mode: bool = False,
         synthetic_conditional_rates: torch.Tensor | None = None,
         bonus_logits: torch.Tensor | None = None,
+        penalty: FusedPenaltyPlan | None = None,
     ) -> torch.Tensor:
-        assert bonus_token_ids is not None
+        assert bonus_token_ids is not None and penalty is None
         draft_token_ids = draft_token_ids.to(target_logits.device)
         target_logits = self.apply_sampling_constraints(
             target_logits,
@@ -330,32 +356,12 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
 
     def __init__(
         self,
-        compile_context: "CompileContext | None" = None,
         num_spec_tokens: int = 0,
     ):
         super().__init__()
         self.num_spec_tokens = num_spec_tokens or self.max_spec_len
 
-        compile_context = (
-            compile_context or create_compile_context(use_global_ctx=True)
-            if not use_device_tensor()
-            else None
-        )
-
-        self._compiled_rejection_sample = compile(
-            rbln_rejection_sample,
-            dynamic=False,
-            fullgraph=True,
-            compile_context=compile_context,
-            num_devices=1 if use_device_tensor() else None,
-            model_trace_method="export" if use_device_tensor() else "",
-            mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
-            use_global_ctx=True if not use_device_tensor() else None,
-            global_device_id=0 if not use_device_tensor() else None,
-            # Built only under --rbln-use-custom-sampler, so a bundle saved
-            # with the sampler off misses this op and forces a partial compile.
-            use_cache=False,
-        )
+        self._compiled_rejection_sample = compile_sampler(rbln_rejection_sample)
         # The graph's small inputs, one set per shape. The same tensors every
         # step keep the runtime's bindings; a fresh address is re-bound.
         self._graph_input_buffers: dict[tuple, dict[str, torch.Tensor]] = {}
@@ -373,6 +379,7 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
         synthetic_mode: bool = False,
         synthetic_conditional_rates: torch.Tensor | None = None,
         bonus_logits: torch.Tensor | None = None,
+        penalty: FusedPenaltyPlan | None = None,
     ) -> torch.Tensor:
         target_logits = self.apply_sampling_constraints(
             target_logits,
@@ -487,6 +494,10 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
                 top_k = bufs["top_k"].copy_(top_k)
             if top_p is not None:
                 top_p = bufs["top_p"].copy_(top_p)
+            if penalty is not None:
+                # Keep-everything: one graph for every filter combination.
+                top_k = bufs["top_k"].fill_(vocab_size) if top_k is None else top_k
+                top_p = bufs["top_p"].fill_(1.0) if top_p is None else top_p
 
         # NOTE(RBLN): Per-row temperature for the divide inside the graph. Padding
         # and greedy rows must carry 1.0 -- a 0 would divide by zero.
@@ -546,6 +557,7 @@ class RBLNRejectionSamplerImpl(RejectionSamplerImpl):
             bonus_logits,
             bonus_temperature,
             synthetic_num_accepted,
+            *((penalty.cidx, penalty.lanes) if penalty is not None else ()),
         )
 
     def apply_sampling_constraints(
@@ -577,6 +589,8 @@ def rbln_rejection_sample(
     bonus_logits: torch.Tensor | None = None,
     bonus_temperature: torch.Tensor | None = None,
     synthetic_num_accepted: torch.Tensor | None = None,
+    cidx: torch.Tensor | None = None,
+    lanes: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample, then build the output token ids.
 
@@ -600,14 +614,24 @@ def rbln_rejection_sample(
             token under the same `top_k`/`top_p`. Shape is [B].
         synthetic_num_accepted: Simulates an acceptance rate:
             `rbln::rejection_sample` runs unchanged -- that is the cost being
-            measured -- and only its count is replaced. The boundary token stays
-            the one it drew, so it is real but drawn for its own position.
-            Shape is [B], int32.
+            measured -- and only its count is replaced. The row then ends on
+            the draft at that count. Shape is [B], int32.
+        cidx, lanes: A `FusedPenaltyPlan` over target then bonus rows.
 
     Returns:
         The sampled token ids, `PLACEHOLDER_TOKEN_ID` in unfilled slots. Shape
         is [B, K+1], int32.
     """
+    if cidx is not None:
+        assert lanes is not None and bonus_logits is not None
+        # Joined, so a single request still has more than one row.
+        logits = torch.cat([target_logits, bonus_logits])
+        rows, vocab_size = logits.shape
+        logits = apply_fused_penalty(
+            logits, cidx, lanes, rows, vocab_size, cidx.shape[1]
+        )
+        num_targets = target_logits.shape[0]
+        target_logits, bonus_logits = logits[:num_targets], logits[num_targets:]
     target_logits = target_logits / temperature.unsqueeze(-1)
     target_probs = target_logits.softmax(dim=-1)
 
@@ -653,20 +677,22 @@ def rbln_rejection_sample(
         drawn_token = recovered_token_ids.gather(
             1, num_accepted.clamp(max=max_spec_len - 1).to(torch.int64).unsqueeze(1)
         )
-        recovered_token_ids = torch.where(
-            (num_accepted == num_draft_tokens).unsqueeze(1),  # nothing recovered
-            bonus.to(dtype=recovered_token_ids.dtype),
-            drawn_token,
-        )
-        # Stop `num_accepted` at the first id outside [0, vocab).
         valid = (draft_per_batch >= 0) & (draft_per_batch < target_logits.shape[-1])
+        # The token of `rbln::rejection_sample` is only valid where it stopped.
+        # Reading it keeps `rbln::rejection_sample` in the graph.
+        recovered_token_ids = torch.where(valid, draft_per_batch, drawn_token)
         still_valid = torch.ones_like(valid[:, 0])
         leading_valid = torch.zeros_like(synthetic_num_accepted.reshape(batch_size))
         for position in range(max_spec_len):
             still_valid = still_valid & valid[:, position]
             leading_valid = leading_valid + still_valid.to(leading_valid.dtype)
         num_accepted = torch.minimum(
-            synthetic_num_accepted.reshape(batch_size), leading_valid
+            synthetic_num_accepted.reshape(batch_size),
+            torch.where(
+                leading_valid < num_draft_tokens,
+                (leading_valid - 1).clamp(min=0),
+                leading_valid,
+            ),
         )
     # `all_accepted` is True for inactive rows too (0 == 0), which is what the
     # bonus placement wants; recovery needs `num_draft_tokens > 0` to exclude them.
