@@ -21,6 +21,7 @@ on the wrapper alone is silently skipped.
 from collections.abc import Iterator
 from typing import Protocol, runtime_checkable
 
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
@@ -105,3 +106,44 @@ def flush_deferred_loads(connector: KVConnectorBase_V1) -> None:
     for child in iter_kv_connectors(connector):
         if isinstance(child, SupportsDeferredLoad):
             child.flush_deferred_load()
+
+
+def warm_up_kv_transfers(
+    connector: KVConnectorBase_V1, kv_caches: dict[str, torch.Tensor]
+) -> None:
+    """Build the device transfer programs of the connectors that need them.
+
+    LMCache's multiprocess connector moves RBLN KV with compiled device
+    programs, which torch-rbln builds the first time each one runs. LMCache
+    stores on its own commit worker threads, so without this the build happens
+    there while the model thread runs the forward. Building flips torch's
+    process-wide export and compile state, which a `torch._dynamo.disable`
+    frame on the model thread then trips over, and it holds the GIL long
+    enough to stall the forward.
+
+    Call it on the thread that drives the model, after the model warm-up and
+    before the KV cache is sized, so the transfer staging is counted. Other
+    connectors build nothing, and neither does an LMCache without the RBLN
+    warm-up: its first transfer builds the programs, as before.
+
+    Args:
+        connector: The KV transfer group; `MultiConnector` children are
+            searched.
+        kv_caches: The per-layer KV caches, as handed to `register_kv_caches`.
+    """
+    # Only a configured LMCache: an installed but unused one must not take its
+    # staging.
+    if not any(
+        type(child).__name__ == "LMCacheMPConnector"
+        for child in iter_kv_connectors(connector)
+    ):
+        return
+    try:
+        from lmcache.v1.platform.devices.rbln import warm_up_kv_transfer
+    except ImportError:
+        logger.info(
+            "The installed LMCache has no RBLN transfer warm-up; its first "
+            "transfer builds the transfer programs."
+        )
+        return
+    warm_up_kv_transfer(kv_caches)
