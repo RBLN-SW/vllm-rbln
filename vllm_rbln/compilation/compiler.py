@@ -139,6 +139,7 @@ def compile(
     set_option("mode", mode)
     set_option("use_static_output", use_static_output)
     set_option("dtype", dtype)
+    set_option("declare_held_pv", envs.VLLM_RBLN_DECLARE_HELD_PV)
     if use_cache and not envs.VLLM_DISABLE_COMPILE_CACHE:
         set_option("cache_dir", cache_dir or os.path.join(envs.VLLM_CACHE_ROOT, "rbln"))
         set_option("mega_cache_only", True)
