@@ -124,12 +124,12 @@ def load_model(self, *args, **kwargs):
 
 
 @functools.wraps(_run_mm_encoder)
-def run_mm_encoder(encoder, inputs, num_embeddings, **kwargs):
+def run_mm_encoder(encoder, inputs, num_embeddings, *, dtype=None):
     ctx = _ACTIVE_CTX
     if ctx is None or not ctx.in_pass:
-        return _run_mm_encoder(encoder, inputs, num_embeddings, **kwargs)
+        return _run_mm_encoder(encoder, inputs, num_embeddings, dtype=dtype)
     start = time.perf_counter()
-    output = _run_mm_encoder(encoder, inputs, num_embeddings, **kwargs)
+    output = _run_mm_encoder(encoder, inputs, num_embeddings, dtype=dtype)
     if output.device.type == "rbln":
         # Device outputs do not wait for the graph via a CPU copy.
         torch.rbln.synchronize(output.device)

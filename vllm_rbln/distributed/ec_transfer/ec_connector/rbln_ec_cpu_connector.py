@@ -94,7 +94,7 @@ class RblnECCPUWorker(ECCPUWorker):
         block_ids = connector_metadata.saves.get(mm_hash)
         if block_ids is None:
             return
-        src = encoder_cache[mm_hash]
+        src = encoder_cache[mm_hash].cpu()
         # One byte row per region block; a load views them back in the model dtype.
         rows = src.view(torch.int8)
         assert (

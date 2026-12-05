@@ -396,7 +396,7 @@ class RBLNQwen3_5ForConditionalGeneration(
                     )
                     for frame in pixels.split(h * w)
                 ]
-                embeds.append(torch.cat(frames))
+                embeds.append(frames[0] if len(frames) == 1 else torch.cat(frames))
         return tuple(embeds)
 
     def _process_image_input(self, image_input) -> tuple[torch.Tensor, ...]:

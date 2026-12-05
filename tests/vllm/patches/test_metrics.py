@@ -719,7 +719,7 @@ class TestMmEncoder:
         }
 
     @pytest.mark.parametrize("model_name", ["glm", "minimax"])
-    def test_model_handoff_records_each_image_through_its_existing_cpu_copy(
+    def test_model_handoff_waits_for_each_device_output(
         self, ctx, clock, monkeypatch, model_name
     ):
         import vllm_rbln.utils as utils
@@ -748,6 +748,8 @@ class TestMmEncoder:
         events = []
 
         class PendingOutput:
+            device = torch.device("rbln")
+
             def __init__(self, pixels):
                 self.pixels = pixels
 
@@ -755,17 +757,14 @@ class TestMmEncoder:
                 events.append("slice")
                 return PendingOutput(self.pixels[index])
 
-            def cpu(self):
-                events.append("cpu")
-                # Completion and transfer occur at the model's existing CPU copy.
-                clock.advance(30 * MS)
-                return self.pixels.clone()
-
-            def to(self, *, device, dtype):
-                assert device == "cpu"
+            def to(self, *, dtype):
                 events.append("to")
-                clock.advance(35 * MS)
-                return self.pixels.to(dtype=dtype)
+                return PendingOutput(self.pixels.to(dtype=dtype))
+
+        def synchronize(device):
+            assert device == torch.device("rbln")
+            events.append("sync")
+            clock.advance(30 * MS)
 
         def encoder(pixels):
             events.append("encoder")
@@ -779,6 +778,7 @@ class TestMmEncoder:
             dtype=torch.bfloat16,
         )
         monkeypatch.setattr(utils, "run_mm_encoder", pm.run_mm_encoder)
+        monkeypatch.setattr(torch.rbln, "synchronize", synchronize)
         monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
         pixels = torch.arange(9).view(3, 3)
         ctx.start_pass()
@@ -787,12 +787,12 @@ class TestMmEncoder:
         )
         ctx.end_pass()
 
-        assert events == ["encoder", "slice", "to"] * 2
-        torch.testing.assert_close(outputs[0], pixels[:1].to(torch.bfloat16))
-        torch.testing.assert_close(outputs[1], pixels[1:].to(torch.bfloat16))
+        assert events == ["encoder", "slice", "to", "sync"] * 2
+        torch.testing.assert_close(outputs[0].pixels, pixels[:1].to(torch.bfloat16))
+        torch.testing.assert_close(outputs[1].pixels, pixels[1:].to(torch.bfloat16))
         assert {shape: m.latencies for shape, m in ctx._encoder.items()} == {
-            "1x3": [pytest.approx(36 * MS)],
-            "2x3": [pytest.approx(36 * MS)],
+            "1x3": [pytest.approx(31 * MS)],
+            "2x3": [pytest.approx(31 * MS)],
         }
 
     def test_encoder_time_is_in_e2e_and_separate_from_model_time(

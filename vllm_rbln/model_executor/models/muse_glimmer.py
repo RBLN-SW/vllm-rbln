@@ -306,7 +306,7 @@ class RBLNMuseGlimmerForConditionalGeneration(
                         buffered_encoder.encoder, inputs, num_tokens
                     )
                 )
-        features = torch.cat(embeds)
+        features = embeds[0] if len(embeds) == 1 else torch.cat(embeds)
         assert features.shape[0] == sum(feature_sizes)
         return features.split(list(feature_sizes))
 

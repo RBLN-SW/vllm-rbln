@@ -786,13 +786,17 @@ class TestEcConsumer:
     def test_the_encoder_is_compiled_only_where_it_runs(
         self, monkeypatch, ec_role, compiled
     ):
-        compile_calls = []
+        static_outputs = []
+
+        def record_compile(module, *, use_static_output, **kwargs):
+            static_outputs.append(use_static_output)
+            return module
 
         class _Model(torch.nn.Module):
             logits_processor = None
 
             def compile_mm_encoder(self, compile_fn):
-                compile_calls.append(compile_fn)
+                compile_fn(torch.nn.Identity())
 
         model = _Model()
         monkeypatch.setattr(
@@ -801,7 +805,7 @@ class TestEcConsumer:
             lambda load_config: SimpleNamespace(load_model=lambda **kw: model),
         )
         monkeypatch.setattr(mr, "build_process_group_dict", lambda: {})
-        monkeypatch.setattr(mr, "compile", lambda fn, **kw: fn)
+        monkeypatch.setattr(mr, "compile", record_compile)
         ec_config = (
             None
             if ec_role is None
@@ -821,7 +825,7 @@ class TestEcConsumer:
 
         runner.load_model()
 
-        assert bool(compile_calls) is compiled
+        assert static_outputs == ([True, False] if compiled else [True])
 
 
 @pytest.mark.parametrize(
