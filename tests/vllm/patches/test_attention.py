@@ -79,8 +79,13 @@ class TestSlidingWindowSpec:
             FullAttentionSpec
         )
 
-    def test_mla_with_a_window_is_rejected(self, cr13):
+    def test_cr13_allows_a_regular_swa_draft_beside_an_mla_target(self, cr13):
         cr13(True)
+        spec = patched_get_kv_cache_spec(_layer(16), _config(use_mla=True))
+        assert type(spec) is SlidingWindowSpec
+
+    def test_other_devices_reject_swa_beside_an_mla_target(self, cr13):
+        cr13(False)
         with pytest.raises(NotImplementedError, match="MLA"):
             patched_get_kv_cache_spec(_layer(16), _config(use_mla=True))
 

@@ -52,10 +52,85 @@ QUERY_LEN = 1 + NUM_SPEC
 MAX_SEQ = 8192
 
 
+@pytest.fixture
+def context_proposer(monkeypatch):
+    attn = torch.nn.Module()
+    attn.qkv_proj = torch.nn.Linear(2, 6, bias=False)
+    attn.qkv_proj.weight.data.copy_(
+        torch.tensor([[1, 0], [0, 1], [1, 0], [0, 1], [1, 1], [2, -1]])
+    )
+    attn.q_size = attn.kv_size = attn.head_dim = 2
+    attn.k_norm = torch.nn.Identity()
+    attn.rotary_emb = lambda positions, query, key: (query, key)
+    layer = torch.nn.Module()
+    layer.self_attn = attn
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([layer])
+    model.model.hidden_norm = torch.nn.Identity()
+    proposer = RBLNDFlashProposer.__new__(RBLNDFlashProposer)
+    proposer.model = model
+    proposer.num_speculative_tokens = 1
+    proposer.max_num_tokens = 4
+    proposer.hidden_size = 2
+    proposer.device = torch.device("cpu")
+    proposer.vllm_config = SimpleNamespace(additional_config=RBLNConfig())
+    proposer.runner = SimpleNamespace(dp_status=None)
+    proposer.num_query_per_req = 2
+    monkeypatch.setattr(DFlashProposer, "load_model", lambda *args: None)
+    monkeypatch.setattr(proposer, "_check_rope_style", lambda target: None)
+    monkeypatch.setattr(dflash_module, "compile", lambda fn, **kwargs: fn)
+    monkeypatch.setattr(dflash_module, "build_process_group_dict", lambda: {})
+
+    proposer.load_model(None)
+    return proposer
+
+
+@pytest.mark.parametrize(
+    "has_value_scale,value_scale", [(False, None), (True, None), (True, 2.0)]
+)
+def test_context_projection_applies_attention_value_scale(
+    context_proposer, has_value_scale, value_scale
+):
+    proposer = context_proposer
+    if has_value_scale:
+        proposer.model.model.layers[0].self_attn.v_scale = value_scale
+    states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    keys, values = proposer._project_context_kv(states, torch.tensor([[0, 1]]))
+
+    torch.testing.assert_close(keys, states[None, None])
+    expected = torch.tensor([[3.0, 0.0], [7.0, 2.0]])
+    if value_scale is not None:
+        expected *= value_scale
+    torch.testing.assert_close(values, expected[None, None])
+
+
+def test_projection_buckets_keep_separate_input_storage(context_proposer):
+    proposer = context_proposer
+    project = proposer._project_context_kv
+    inputs = []
+
+    def record(states, positions):
+        inputs.append((states, positions))
+        return project(states, positions)
+
+    proposer._project_context_kv = record
+    # The query pass exceeds the buffer; warmup still executes both projections.
+    for _ in range(2):
+        proposer.dummy_run(num_reqs=3, num_tokens_per_req=2)
+
+    assert [states.shape[0] for states, _ in inputs] == [2, 4, 2, 4]
+    for small, large, repeated_small, repeated_large in zip(*inputs, strict=True):
+        assert small.untyped_storage().data_ptr() != large.untyped_storage().data_ptr()
+        assert small.data_ptr() == repeated_small.data_ptr()
+        assert large.data_ptr() == repeated_large.data_ptr()
+
+
 def _mask_self(sliding_window=WINDOW):
     """The attributes `_draft_block_mask` reads, and nothing else."""
     return SimpleNamespace(
         num_speculative_tokens=NUM_SPEC,
+        num_query_per_req=QUERY_LEN,
         sliding_window=sliding_window,
         block_size=BLOCK_SIZE,
     )
@@ -183,6 +258,7 @@ class TestSchedulerCapacity:
         def initialize_base(proposer, **_kwargs):
             proposer.arange = torch.arange(NUM_SPEC + 1)
             proposer.dflash_causal = False
+            proposer.num_speculative_tokens = NUM_SPEC
 
         monkeypatch.setattr(DFlashProposer, "__init__", initialize_base)
         vllm_config = SimpleNamespace(
@@ -213,7 +289,7 @@ class _ReachedDraftPass(Exception):
 class TestSpanningBlockAllocation:
     SPANS = BLOCK_SIZE - 1  # a block starting here leaves its page; 0 does not
 
-    def _run(self, table, ctx_lens):
+    def _run(self, table, ctx_lens, blocks_per_manager=1):
         """Drive the real `_run_query_pass` and report whether it got past the
         allocation check, alongside the drafts it kept."""
         n = len(ctx_lens)
@@ -223,6 +299,8 @@ class TestSpanningBlockAllocation:
 
         proposer = SimpleNamespace(
             arange_cpu=torch.arange(n + 1, dtype=torch.int32),
+            draft_block_sizes={0: BLOCK_SIZE},
+            draft_blocks_per_kv_block={0: blocks_per_manager},
             dflash_causal=False,
             block_size=BLOCK_SIZE,
             positions=torch.zeros(n * QUERY_LEN, dtype=torch.int64),
@@ -258,6 +336,7 @@ class TestSpanningBlockAllocation:
                 n * QUERY_LEN,
                 torch.tensor(ctx_lens, dtype=torch.int32),
                 torch.zeros(n, dtype=torch.int32),
+                block_tables={0: cad.block_table_tensor},
             )
             proposer.reached = False
         except _ReachedDraftPass:
@@ -290,6 +369,11 @@ class TestSpanningBlockAllocation:
     )
     def test_a_step_gives_up_when_it_is_not(self, table, ctx_lens):
         proposer = self._run(table, ctx_lens)
+        assert not proposer.reached
+        assert bool(proposer._dropped_rows.all())
+
+    def test_every_kernel_block_of_the_null_manager_page_is_unallocated(self):
+        proposer = self._run([[5, 1]], [self.SPANS], blocks_per_manager=2)
         assert not proposer.reached
         assert bool(proposer._dropped_rows.all())
 
@@ -358,6 +442,9 @@ class TestQueryPassBatch:
         proposer.dp_rank = dp_rank
         proposer.draft_has_moe = False
         proposer.num_speculative_tokens = NUM_SPEC
+        proposer.num_query_per_req = QUERY_LEN
+        proposer.draft_block_sizes = {0: BLOCK_SIZE}
+        proposer.draft_blocks_per_kv_block = {0: 1}
         proposer.block_size = BLOCK_SIZE
         proposer.dflash_causal = False
         proposer.max_num_tokens = max_tokens
@@ -369,7 +456,7 @@ class TestQueryPassBatch:
 
         calls = SimpleNamespace(metadata=None, model=None, context=None)
 
-        def build_metadata(cad, positions, num_reqs, num_reqs_padded):
+        def build_metadata(cad, positions, num_reqs, num_reqs_padded, **kwargs):
             calls.metadata = (num_reqs, num_reqs_padded, cad.num_reqs)
             return {}
 
@@ -407,6 +494,7 @@ class TestQueryPassBatch:
             num_reqs * QUERY_LEN,
             torch.zeros(num_reqs, dtype=torch.int32),
             torch.full((num_reqs,), self.CONTEXT, dtype=torch.int32),
+            block_tables={0: self._cad(num_reqs).block_table_tensor},
         )
 
     def test_a_live_count_between_buckets_runs_at_the_next_bucket(self, monkeypatch):
@@ -458,6 +546,7 @@ class TestQueryPassBatch:
             next_token_ids=torch.zeros(3, dtype=torch.int32),
             token_indices_to_sample=None,
             common_attn_metadata=self._cad(3),
+            block_tables={0: self._cad(3).block_table_tensor},
         )
 
         assert calls.model[0] == (4, QUERY_LEN), "the graph ran at the bucket"
@@ -502,6 +591,15 @@ class TestQueryPassBatch:
             ((32, 24), (1, 3), (True, False), (False, False), 0, True, 1),
             ((8, 24), (1, 3), (False, False), (False, False), 0, False, 1),
             ((8, 1), (1, 1), (False, False), (False, True), 0, True, 1),
+            (
+                (8, 24, 1, 1, 1, 1, 1, 1),
+                (1, 3, 1, 1, 1, 1, 1, 1),
+                (False,) * 8,
+                (False, False, True, True, True, True, True, True),
+                0,
+                True,
+                4,
+            ),
         ],
         ids=[
             "busier-peer",
@@ -511,6 +609,7 @@ class TestQueryPassBatch:
             "local-prefill",
             "unspecialized",
             "idle-peer",
+            "dp8-with-idle-peers",
         ],
     )
     def test_dp_query_batch_matches_target(
@@ -571,12 +670,19 @@ class TestStrictProducer:
         proposer = RBLNDFlashProposer.__new__(RBLNDFlashProposer)
         proposer.runner = SimpleNamespace(is_strict_kv_producer=strict_kv_producer)
         proposer.num_speculative_tokens = self.NUM_SPEC
+        proposer.num_query_per_req = 1 + self.NUM_SPEC
+        proposer.draft_block_sizes = {0: BLOCK_SIZE}
         proposer.max_num_tokens = self.MAX_TOKENS
         proposer.device = torch.device("cpu")
         proposer.dp_rank = 0
         proposer._proj_buckets = (1 + self.NUM_SPEC, self.MAX_TOKENS)
-        proposer._proj_states = torch.zeros(self.MAX_TOKENS, 4)
-        proposer._proj_positions = torch.zeros(1, self.MAX_TOKENS, dtype=torch.int64)
+        proposer._proj_states = {
+            bucket: torch.zeros(bucket, 4) for bucket in proposer._proj_buckets
+        }
+        proposer._proj_positions = {
+            bucket: torch.zeros(1, bucket, dtype=torch.int64)
+            for bucket in proposer._proj_buckets
+        }
         return proposer
 
     def test_warm_up_binds_the_draft_kv_on_a_producer(self):
@@ -586,6 +692,9 @@ class TestStrictProducer:
         proposer.runner.dp_status = None
         proposer._project_context_kv = lambda *a, **k: None
         proposer._build_dummy_attn_metadata = lambda *a, **k: "CAD"
+        proposer.runner.input_batch = SimpleNamespace(
+            block_table=[SimpleNamespace(get_cpu_tensor=lambda: torch.ones(2, 1))]
+        )
         decode_shaped: list[str] = []
         proposer._run_query_pass = lambda *a, **k: decode_shaped.append("query")
 
@@ -617,6 +726,7 @@ class TestStrictProducer:
             next_token_ids=None,
             token_indices_to_sample=None,
             common_attn_metadata=None,
+            block_tables={0: torch.ones(2, 1, dtype=torch.int32)},
         )
 
         assert wrote == [True]

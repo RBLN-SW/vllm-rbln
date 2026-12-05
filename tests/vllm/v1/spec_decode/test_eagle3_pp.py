@@ -104,10 +104,11 @@ def test_a_draft_that_wants_no_aux_states_is_not_gated(method):
     _validate_aux_hidden_states_pp_config(_config(UNSUPPORTED, 4, method=method))
 
 
-def test_an_unsupported_target_is_rejected_for_dflash_too():
-    # DFlash consumes the same aux states, so the split breaks it the same way.
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
+def test_an_unsupported_target_is_rejected_for_parallel_drafters(method):
+    # These drafts consume the same aux states, including across a PP split.
     with pytest.raises(ValueError, match="auxiliary hidden states"):
-        _validate_aux_hidden_states_pp_config(_config(UNSUPPORTED, 2, method="dflash"))
+        _validate_aux_hidden_states_pp_config(_config(UNSUPPORTED, 2, method=method))
 
 
 @pytest.mark.parametrize(
@@ -129,12 +130,13 @@ def test_the_aux_flag_reader_matches_the_draft_config(eagle_config, expected):
 
 
 @pytest.mark.parametrize("eagle_config", [None, {"use_aux_hidden_state": False}])
-def test_dflash_wants_aux_states_whatever_the_draft_config_says(eagle_config):
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
+def test_parallel_drafters_always_want_aux_states(eagle_config, method):
     # The flag is EAGLE3's; DFlash always reduces the target's aux states through
     # its own projection. Every stage has to answer this, while the drafter that
     # asked exists on the last rank alone.
     spec = _config(
-        SUPPORTED, 4, method="dflash", eagle_config=eagle_config
+        SUPPORTED, 4, method=method, eagle_config=eagle_config
     ).speculative_config
 
     assert aux_hidden_states_enabled(spec) is True

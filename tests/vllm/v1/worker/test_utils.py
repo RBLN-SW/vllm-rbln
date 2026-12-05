@@ -1732,9 +1732,10 @@ class TestDynamicKvUnsupportedReason:
         ("config_overrides", "expected"),
         [
             ({"block_size": 32}, "block_size == max_model_len"),
-            ({"speculative_method": "dflash"}, "DFlash drafter is non-causal"),
+            ({"speculative_method": "dflash"}, "context KV writes"),
+            ({"speculative_method": "dspark"}, "context KV writes"),
         ],
-        ids=["normal-attention", "dflash-drafter"],
+        ids=["normal-attention", "dflash-drafter", "dspark-drafter"],
     )
     def test_non_paged_attention_is_unsupported(self, config_overrides, expected):
         reason = dynamic_kv_unsupported_reason(self._cfg(**config_overrides))

@@ -110,6 +110,7 @@ def _make_runner_stub(**attrs):
     runner = object.__new__(RBLNModelRunner)
     runner.dp_status = None
     runner.is_strict_kv_producer = False
+    runner.aux_kv_cache_specs = {}
     runner.supports_mm_inputs = False
     runner.model_config = SimpleNamespace(is_mm_prefix_lm=False)
     runner.mrope_positions = None
@@ -1713,12 +1714,44 @@ def _copy_groups(*groups):
 
 
 class TestProcessKvCacheCopyOps:
+    @pytest.mark.parametrize("whole_page", [False, True])
+    @pytest.mark.parametrize(
+        "block_axis, shape",
+        [(0, (8, 2, 1, 1, 4, 2)), (1, (2, 8, 1, 1, 4, 2)), (0, (8, 4, 2)), (0, (8, 4))],
+        ids=["blocks_first", "kv_first", "mla", "indexer_scale"],
+    )
+    def test_manager_pages_copy_all_their_kernel_blocks(
+        self, whole_page, block_axis, shape
+    ):
+        cache = torch.zeros(shape)
+        cache.select(block_axis, 2).fill_(5)
+        cache.select(block_axis, 3).fill_(7)
+        runner = _make_runner_stub(
+            kv_caches=[cache],
+            kv_cache_names=["draft"],
+            kv_cache_block_axes={"draft": block_axis},
+            kv_cache_config=_copy_groups(["draft"]),
+            _kernel_block_sizes=[4],
+            model_config=SimpleNamespace(use_mla=True),
+        )
+        if whole_page:
+            runner._copy_kv_cache_blocks([KVCacheBlockCopy(1, 2)])
+        else:
+            runner._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 6)])
+        assert (cache.select(block_axis, 4) == 5).all()
+        second = cache.select(block_axis, 5)
+        token_axis = -1 if cache.ndim == 2 else -2
+        assert (second.narrow(token_axis, 0, 2) == 7).all()
+        assert (second.narrow(token_axis, 2, 2) == 7).all()
+        assert not cache.select(block_axis, 6).any()
+
     @pytest.mark.parametrize(
         "block_axis, shape",
         [(0, (4, 2, 1, 1, 8, 2)), (1, (2, 4, 1, 1, 8, 2))],
         ids=["blocks_first", "kv_first"],
     )
-    def test_device_tensor_copy_non_mla(self, block_axis, shape):
+    @pytest.mark.parametrize("use_mla", [False, True])
+    def test_device_tensor_copy_uses_cache_layout(self, block_axis, shape, use_mla):
         # The rbln_custom_ops and rbln_triton_ops layouts, in that order.
         kv = torch.zeros(shape)
         kv.select(block_axis, 1).fill_(5.0)  # source = block 1
@@ -1728,7 +1761,7 @@ class TestProcessKvCacheCopyOps:
             kv_cache_block_axes={"l0": block_axis},
             kv_cache_config=_copy_groups(["l0"]),
             _kernel_block_sizes=[8],
-            model_config=SimpleNamespace(use_mla=False),
+            model_config=SimpleNamespace(use_mla=use_mla),
         )
         r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
         # First 3 token slots of dst block 2 now match src; the rest stay 0.
@@ -1837,6 +1870,9 @@ class TestProcessKvCacheCopyOps:
             kv_caches=[latent, state],
             kv_cache_names=["latent", "state"],
             kv_cache_block_axes={"latent": 0, "state": 1},
+            kv_cache_config=_copy_groups(["latent"]),
+            _kernel_block_sizes=[8],
+            aux_kv_cache_specs={"state": SimpleNamespace(owner="latent")},
             model_config=SimpleNamespace(use_mla=True),
         )
         r._copy_kv_cache_blocks([KVCacheBlockCopy(src_block_id=1, dst_block_id=2)])
@@ -3097,6 +3133,34 @@ class TestDecodeGraphShapes:
         assert mr.RBLNModelRunner.decode_graph_shapes(runner) == []
         calls = self._dummies(runner)
         assert [args for args, _ in calls] == [(1, 256, True), (1, 128, True)]
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ({"target_layer_ids": [1, 5, 9]}, (2, 6, 10)),
+        ({"dspark_target_layer_ids": [1, 5, 9]}, (2, 6, 10)),
+        (
+            {"model_type": "deepseek_v41", "dspark_target_layer_ids": [1, 5, 9]},
+            (1, 5, 9),
+        ),
+        ({"dflash_config": {"layer_ids": [1, 5, 9]}}, (1, 5, 9)),
+        (
+            {
+                "dflash_config": {"target_layer_ids": [1, 5, 9]},
+                "eagle_config": {"use_aux_hidden_state": True},
+            },
+            (2, 6, 10),
+        ),
+    ],
+)
+def test_dspark_aux_layer_config_formats(config, expected):
+    runner = _make_runner_stub(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(**config))
+        )
+    )
+    assert runner._get_eagle3_aux_layers_from_config() == expected
 
 
 @pytest.mark.parametrize(

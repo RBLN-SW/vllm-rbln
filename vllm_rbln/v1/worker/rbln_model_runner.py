@@ -101,6 +101,9 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    get_eagle3_aux_layers_from_config,
+)
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.kv_connector_model_runner_mixin import (
     KVConnectorModelRunnerMixin,
@@ -170,6 +173,7 @@ from vllm_rbln.v1.sample.rbln_rejection_sampler import RBLNRejectionSampler
 from vllm_rbln.v1.sample.rbln_sampler import WARM_UP_CONFIGS, RBLNSampler
 from vllm_rbln.v1.spec_decode import DRAFT_MODEL_PROPOSERS
 from vllm_rbln.v1.spec_decode.dflash import RBLNDFlashProposer
+from vllm_rbln.v1.spec_decode.dspark import RBLNDSparkProposer
 from vllm_rbln.v1.spec_decode.eagle import RBLNEagleProposer
 from vllm_rbln.v1.spec_decode.eagle3_pp import (
     aux_hidden_states_enabled,
@@ -384,8 +388,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 self.drafter = SuffixDecodingProposer(self.vllm_config)
             elif self.speculative_config.method == "medusa":
                 self.drafter = RBLNMedusaProposer(self.vllm_config, self.device)
-            elif self.speculative_config.method == "dflash":
-                self.drafter = RBLNDFlashProposer(self.vllm_config, self.device, self)
+            elif self.speculative_config.method in ("dflash", "dspark"):
+                proposer = (
+                    RBLNDSparkProposer
+                    if self.speculative_config.method == "dspark"
+                    else RBLNDFlashProposer
+                )
+                self.drafter = proposer(self.vllm_config, self.device, self)
             elif self.speculative_config.use_gemma4_mtp():
                 self.drafter = RBLNGemma4Proposer(self.vllm_config, self.device, self)
             elif self.speculative_config.use_eagle():
@@ -2587,8 +2596,15 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 target_token_ids = self.input_ids[:total_num_tokens]
                 target_positions = self.positions[:total_num_tokens]
 
+            drafter: RBLNEagleProposer | RBLNDFlashProposer = self.drafter
+            draft_kwargs: dict[str, Any] = {}
+            if isinstance(drafter, RBLNDFlashProposer):
+                draft_kwargs["block_tables"] = {
+                    gid: self.input_batch.block_table[gid].get_cpu_tensor()[:num_reqs]
+                    for gid in drafter.draft_block_sizes
+                }
             mm_kwargs: dict[str, Any] = {}
-            if self.supports_mm_inputs and self.drafter.supports_mm_inputs:
+            if self.supports_mm_inputs and drafter.supports_mm_inputs:
                 if self.is_prefill:
                     mm_kwargs["mm_embed_inputs"] = self._gather_mm_embeddings(
                         scheduler_output,
@@ -2597,13 +2613,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                             self.vllm_config.num_prefill_lookahead_tokens
                         ),
                     )
-                if self.drafter.uses_mrope:
+                if drafter.uses_mrope:
                     assert self.mrope_positions is not None
                     mm_kwargs["target_mrope_positions"] = self.mrope_positions[
                         :, : target_token_ids.shape[0]
                     ]
 
-            draft_token_ids = self.drafter.propose(
+            draft_token_ids = drafter.propose(
                 target_token_ids=target_token_ids,
                 target_positions=target_positions,
                 target_hidden_states=target_hidden_states,
@@ -2611,6 +2627,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 token_indices_to_sample=token_indices_to_sample,
                 common_attn_metadata=common_attn_metadata,
                 num_rejected_tokens=num_rejected_tokens,
+                **draft_kwargs,
                 **mm_kwargs,
             )
 
@@ -2766,38 +2783,19 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             )
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
-        """Extract Eagle3 auxiliary layer indices from speculative config.
-
-        These indices specify which hidden states from the base model should
-        be used as auxiliary inputs for the Eagle3 drafter model during
-        speculative decoding.
-
-        Returns:
-            Tuple of layer indices if found in draft model config,
-            None otherwise.
-        """
+        """Resolve target capture indices using upstream's DSpark/EAGLE formats."""
         if not (self.speculative_config and self.speculative_config.draft_model_config):
             return None
-
+        layer_ids = get_eagle3_aux_layers_from_config(self.speculative_config)
+        if layer_ids is not None:
+            return layer_ids
+        # Older EAGLE checkpoints store capture indices under this key.
         hf_config = self.speculative_config.draft_model_config.hf_config
-
-        layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
-        if not layer_ids:
-            dflash_config = getattr(hf_config, "dflash_config", None)
-            eagle_config = getattr(hf_config, "eagle_config", None)
-
-            if dflash_config and isinstance(dflash_config, dict):
-                # Add 1 to convert DFlash's aux layer id semantics
-                layer_ids = [
-                    i + 1 for i in (dflash_config.get("target_layer_ids") or [])
-                ]
-
-            if eagle_config and isinstance(eagle_config, dict):
-                layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
-
-        if layer_ids and isinstance(layer_ids, (list, tuple)):
-            return tuple(layer_ids)
-
+        eagle_config = getattr(hf_config, "eagle_config", None)
+        if isinstance(eagle_config, dict):
+            layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
+            if layer_ids and isinstance(layer_ids, (list, tuple)):
+                return tuple(layer_ids)
         return None
 
     def _get_prompt_logprobs_dict(
@@ -4387,6 +4385,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         dsts: list[torch.Tensor] = []
         srcs: list[torch.Tensor] = []
         seen: set[int] = set()
+        blocks_per_manager = {
+            name: group.kv_cache_spec.block_size // self._kernel_block_sizes[gid]
+            for gid, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for name in group.layer_names
+        }
+        # Auxiliary state keeps one entry per manager page, without splitting.
+        blocks_per_manager.update(dict.fromkeys(self.aux_kv_cache_specs, 1))
         for layer_name, kv_cache in zip(
             self.kv_cache_names, self.kv_caches, strict=True
         ):
@@ -4394,9 +4399,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 continue
             seen.add(kv_cache.data_ptr())
             axis = self.kv_cache_block_axes[layer_name]
+            ratio = blocks_per_manager[layer_name]
             for block_copy in copies:
-                dsts.append(kv_cache.select(axis, block_copy.dst_block_id))
-                srcs.append(kv_cache.select(axis, block_copy.src_block_id))
+                for offset in range(ratio):
+                    dst = block_copy.dst_block_id * ratio + offset
+                    src = block_copy.src_block_id * ratio + offset
+                    dsts.append(kv_cache.select(axis, dst))
+                    srcs.append(kv_cache.select(axis, src))
         torch._foreach_copy_(dsts, srcs)
 
     def _process_kv_cache_copy_ops(
@@ -4429,20 +4438,16 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     dsts.append(kv_cache.narrow(axis, dst * per_block, per_block))
                     srcs.append(kv_cache.narrow(axis, src * per_block, per_block))
                     continue
-                # An MLA-family cache is blocks-first whatever the kernel, and
-                # the indexer scale one has no axis after its tokens.
-                if self.model_config.use_mla:
-                    dsts.append(kv_cache[dst, :nt])
-                    srcs.append(kv_cache[src, :nt])
-                else:
-                    axis = self.kv_cache_block_axes[layer_name]
-                    rows = (
-                        slice(None)
-                        if layer_name in self.kv_cache_whole_block_copy
-                        else slice(nt)
-                    )
-                    dsts.append(kv_cache.select(axis, dst)[..., rows, :])
-                    srcs.append(kv_cache.select(axis, src)[..., rows, :])
+                axis = self.kv_cache_block_axes[layer_name]
+                dst_view = kv_cache.select(axis, dst)
+                src_view = kv_cache.select(axis, src)
+                if layer_name not in self.kv_cache_whole_block_copy:
+                    # An MLA target can have a GQA drafter; use each cache's layout.
+                    token_axis = -1 if kv_cache.ndim == 2 else -2
+                    dst_view = dst_view.narrow(token_axis, 0, nt)
+                    src_view = src_view.narrow(token_axis, 0, nt)
+                dsts.append(dst_view)
+                srcs.append(src_view)
         torch._foreach_copy_(dsts, srcs)
 
 

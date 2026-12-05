@@ -330,12 +330,13 @@ class TestResolveMmPrefixSupport:
 
 
 class TestGatherMultimodalEmbeddings:
-    @pytest.mark.parametrize("draft_type", ["mtp", "dflash"])
+    @pytest.mark.parametrize("draft_type", ["mtp", "dflash", "dspark"])
     def test_proposer_receives_shifted_embeddings_and_both_position_views(
         self, make_model_runner, monkeypatch, draft_type
     ):
         from tests.vllm.v1.spec_decode.utils import make_cad
         from vllm_rbln.v1.spec_decode.dflash import RBLNDFlashProposer
+        from vllm_rbln.v1.spec_decode.dspark import RBLNDSparkProposer
         from vllm_rbln.v1.spec_decode.eagle import RBLNEagleProposer
 
         monkeypatch.setattr(
@@ -343,9 +344,12 @@ class TestGatherMultimodalEmbeddings:
             "get_pp_group",
             lambda: SimpleNamespace(is_last_rank=True, is_first_rank=True),
         )
-        runner = make_model_runner()
+        runner = make_model_runner(layers=("layer.0", "layer.1"))
         step = schedule_new(
-            "image", prompt_token_ids=[[1] * 8], num_scheduled_tokens=[3]
+            "image",
+            prompt_token_ids=[[1] * 8],
+            num_scheduled_tokens=[3],
+            block_ids=[([1], [2])],
         )
         step.scheduled_new_reqs[0].mm_features = [
             MultiModalFeatureSpec(
@@ -373,14 +377,17 @@ class TestGatherMultimodalEmbeddings:
         runner.positions[:3] = torch.arange(3)
         runner.decode_back_pad[:1] = 0
         runner.mrope_positions = torch.tensor([[0, 0, 0], [0, 1, 2], [0, 0, 1]])
-        draft_cls = RBLNEagleProposer if draft_type == "mtp" else RBLNDFlashProposer
+        draft_cls = {
+            "mtp": RBLNEagleProposer,
+            "dflash": RBLNDFlashProposer,
+            "dspark": RBLNDSparkProposer,
+        }[draft_type]
         drafter = Mock(spec=draft_cls)
         drafter.supports_mm_inputs = draft_type == "mtp"
         drafter.uses_mrope = True
-        if draft_type == "dflash":
-            drafter.propose = create_autospec(
-                RBLNDFlashProposer.propose.__get__(drafter)
-            )
+        if draft_type != "mtp":
+            drafter.draft_block_sizes = {1: runner._kernel_block_sizes[1]}
+            drafter.propose = create_autospec(draft_cls.propose.__get__(drafter))
         drafter.prepare_next_token_ids_padded.return_value = (
             torch.tensor([13]),
             torch.tensor([1]),
@@ -400,8 +407,11 @@ class TestGatherMultimodalEmbeddings:
 
         inputs = drafter.propose.call_args.kwargs
         torch.testing.assert_close(inputs["target_positions"], torch.arange(3))
-        if draft_type == "dflash":
+        if draft_type != "mtp":
             assert "target_mrope_positions" not in inputs
+            assert set(inputs["block_tables"]) == {1}
+            assert inputs["block_tables"][1].shape[0] == 1
+            assert inputs["block_tables"][1][0, 0].item() == 2
             return
         torch.testing.assert_close(
             inputs["target_mrope_positions"], runner.mrope_positions

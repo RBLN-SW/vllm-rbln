@@ -53,7 +53,7 @@ def aux_hidden_states_enabled(
 ) -> bool:
     """Whether the draft consumes the target's auxiliary hidden states.
 
-    A DFlash draft always does. An EAGLE3 draft can turn them off in its
+    DFlash and DSpark drafts always do. An EAGLE3 draft can turn them off in its
     `eagle_config`, and then nothing is captured anywhere: `aux_hidden_state_layers`
     stays empty, so upstream's unpatched forward is harmless under a split.
 
@@ -64,7 +64,7 @@ def aux_hidden_states_enabled(
     """
     if speculative_config is None:
         return False
-    if speculative_config.method == "dflash":
+    if speculative_config.method in ("dflash", "dspark"):
         return True
     if speculative_config.method != "eagle3":
         return False

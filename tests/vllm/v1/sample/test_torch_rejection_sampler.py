@@ -42,6 +42,23 @@ from .utils import create_allowed_token_ids
 DEVICE = "cpu"
 
 
+def test_greedy_verification_uses_logits_before_softmax(rejection_sampler):
+    logits = torch.zeros(2, 8)
+    logits[:, 5] = 1e-8
+    assert logits.softmax(-1).argmax(-1).tolist() == [0, 0]
+    output = rejection_sampler.impl.rejection_sample(
+        draft_token_ids=torch.tensor([0, 5], dtype=torch.int32),
+        num_draft_tokens=[2],
+        max_spec_len=2,
+        cu_num_draft_tokens=torch.tensor([2], dtype=torch.int32),
+        draft_probs=None,
+        target_logits=logits,
+        bonus_token_ids=torch.tensor([[2]], dtype=torch.int32),
+        sampling_metadata=create_sampling_metadata(all_greedy=True),
+    )
+    assert output.tolist() == [[5, -1, -1]]
+
+
 @pytest.fixture
 def rejection_sampler():
     mock_sampler = Mock(spec=Sampler)

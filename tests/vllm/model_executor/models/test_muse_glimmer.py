@@ -30,11 +30,16 @@ from vllm.distributed import (
 )
 from vllm.model_executor.models.muse_glimmer import (
     MuseGlimmerForCausalLM,
+    MuseGlimmerModel,
     MuseGlimmerRMSNorm,
     MuseGlimmerVisionAdapter,
     MuseGlimmerVisionEncoder,
 )
-from vllm.transformers_utils.configs.muse_glimmer import MuseGlimmerVisionConfig
+from vllm.transformers_utils.configs.muse_glimmer import (
+    MuseGlimmerConfig,
+    MuseGlimmerTextConfig,
+    MuseGlimmerVisionConfig,
+)
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
@@ -131,12 +136,15 @@ def test_warmup_runs_the_encoder_once_over_each_bucket(model):
     ]
 
 
-def _build_with_token_budgets(monkeypatch, budgets, *, max_tokens=256):
+def _build_with_token_budgets(
+    monkeypatch, budgets, *, max_tokens=256, enable_vision=True, config=None
+):
     """The model with upstream's construction stubbed out, the processor's
     largest image at `max_tokens` output tokens."""
 
     def init(self, *, vllm_config, prefix=""):
         torch.nn.Module.__init__(self)
+        self.config = MuseGlimmerConfig() if config is None else config
         self.vision_encoder = SimpleNamespace(merge_kernel_size=MERGE)
 
     monkeypatch.setattr(muse_glimmer.MuseGlimmerForCausalLM, "__init__", init)
@@ -149,7 +157,9 @@ def _build_with_token_budgets(monkeypatch, budgets, *, max_tokens=256):
         "get_processing_info",
         lambda config: SimpleNamespace(get_hf_processor=lambda: processor),
     )
-    mm_config = SimpleNamespace(get_limit_per_prompt=lambda modality: 1)
+    mm_config = SimpleNamespace(
+        get_limit_per_prompt=lambda modality: int(enable_vision)
+    )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config),
         additional_config=RBLNConfig(
@@ -157,6 +167,35 @@ def _build_with_token_budgets(monkeypatch, budgets, *, max_tokens=256):
         ),
     )
     return RBLNMuseGlimmerForConditionalGeneration(vllm_config=vllm_config)
+
+
+@pytest.mark.parametrize("enable_vision", [False, True])
+@pytest.mark.parametrize(
+    "config, image_token",
+    [
+        (MuseGlimmerConfig(image_token_id=17), 17),
+        (MuseGlimmerTextConfig(patch_token_id=23), 23),
+        (MuseGlimmerTextConfig(), 200092),
+    ],
+)
+def test_speculative_image_token_alias(monkeypatch, enable_vision, config, image_token):
+    model = _build_with_token_budgets(
+        monkeypatch, [], enable_vision=enable_vision, config=config
+    )
+    assert model.config.image_token_index == image_token
+
+
+@pytest.mark.parametrize("enable_vision", [False, True])
+def test_speculative_language_model_includes_lm_head(monkeypatch, enable_vision):
+    model = _build_with_token_budgets(monkeypatch, [], enable_vision=enable_vision)
+    model.model = MuseGlimmerModel.__new__(MuseGlimmerModel)
+    torch.nn.Module.__init__(model.model)
+    model.model.embed_tokens = torch.nn.Embedding(4, 2)
+    model.lm_head = torch.nn.Linear(2, 4)
+
+    language_model = model.get_language_model()
+    assert language_model.model.embed_tokens is model.model.embed_tokens
+    assert language_model.lm_head is model.lm_head
 
 
 @pytest.mark.parametrize(

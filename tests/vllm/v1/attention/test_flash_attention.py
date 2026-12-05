@@ -132,6 +132,7 @@ class TestFlashAttentionBackendStatic:
             64,
             80,
             96,
+            112,
             128,
             160,
             192,
