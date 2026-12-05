@@ -40,6 +40,7 @@ from . import (
     gpt_oss,
     gpt_oss_mxfp4_config,
     harmony,
+    inkling,
     kv_cache,
     kv_cache_ready,
     kv_connector_factory,

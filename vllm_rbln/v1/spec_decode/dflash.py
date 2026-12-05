@@ -391,7 +391,7 @@ class RBLNDFlashProposer(DFlashProposer):
 
         # 1) The projection. Both buckets, straight from the staging buffers --
         # a pure region, so no metadata and no cache write.
-        for bucket in self._proj_buckets:
+        for bucket in sorted(self._proj_buckets, reverse=True):
             self._project_context_kv(
                 self._proj_states[bucket], self._proj_positions[bucket]
             )

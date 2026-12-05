@@ -406,7 +406,7 @@ class RBLNGemma4ForConditionalGeneration(
         pool = vision_config.pooling_kernel_size
         patch_pixels = 3 * vision_config.patch_size**2
         with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
+            for bucket_size in sorted(self.mm_encoder_patch_buckets, reverse=True):
                 # A full grid whose sides are multiples of the pooling kernel.
                 cells = bucket_size // pool**2
                 rows = max(d for d in range(1, math.isqrt(cells) + 1) if cells % d == 0)
