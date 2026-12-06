@@ -12,15 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Placeholder: KV sharing is unsupported on RBLN (both attention impls raise on
-# kv_sharing_target_layer_name), so there is nothing to exercise yet.
+from vllm import ModelRegistry
 
-import pytest
-
-pytestmark = pytest.mark.skip(reason="placeholder -- not yet implemented")
+from vllm_rbln.models import SUPPORTED_MODELS
+from vllm_rbln.patches.models import register_rbln_models
 
 
-@pytest.mark.model_compile
-def test_fast_prefill_matches_baseline(vllm_runner) -> None:
-    # ON vs OFF on a KV-sharing model must give identical greedy token ids.
-    ...
+def test_each_supported_architecture_resolves_to_its_rbln_class():
+    # Upstream registers most of these names itself, so a missed registration
+    # serves upstream's CUDA-shaped model rather than failing.
+    register_rbln_models()
+    for architecture, model_cls in SUPPORTED_MODELS.items():
+        registered = ModelRegistry.models[architecture]
+        assert f"{registered.module_name}:{registered.class_name}" == model_cls

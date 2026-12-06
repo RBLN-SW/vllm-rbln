@@ -25,13 +25,14 @@ import torch
 from vllm.sampling_params import SamplingParams
 
 from tests.vllm.v1.worker.sample import utils
-from tests.vllm.v1.worker.sample.test_sampler import _batch
 from tests.vllm.v1.worker.sample.utils import (
     assert_samples_match,
     decode_batch,
     evenly_spaced_token_ids,
     expected_probs,
     logits_from_weights,
+    make_input_batch,
+    make_reasoning_config,
     make_sampler,
 )
 from tests.vllm.v1.worker.utils import ForceTarget
@@ -61,7 +62,7 @@ def _sampler(*params: SamplingParams, **kwargs) -> RBLNSampler:
 
 
 def _sample(sampler: RBLNSampler, logits: torch.Tensor, num_reqs: int) -> list[int]:
-    batch = _batch([3] * num_reqs, [1] * num_reqs, [3] * num_reqs)
+    batch = make_input_batch([3] * num_reqs, [1] * num_reqs, [3] * num_reqs)
     return sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu().tolist()
 
 
@@ -167,15 +168,23 @@ def _fused_sampler(
 
 
 def test_fused_greedy_samples_as_the_eager_processing():
+    # Row r's history token 10 * r + 1 penalized once is 3.5, over its
+    # runner-up 3.0; twice, 1.25 under it. A bias of -1 takes token 9 from 5.0
+    # to 4.0, over 3.5; twice, to 3.0 under it. So each applies exactly once.
+    host = torch.full((NUM_REQS, FUSED_VOCAB), -4.0)
+    for r in range(NUM_REQS):
+        host[r, 10 * r + 1], host[r, 10 * r + 2] = 8.0, 3.0
+    host[1::2, 9] = 5.0
+    logits = host.to(torch.bfloat16).to("rbln")
     penalized = SamplingParams(temperature=0.0, **PENALTIES)
-    biased = SamplingParams(temperature=0.0, logit_bias={9: 2.0}, **PENALTIES)
+    biased = SamplingParams(temperature=0.0, logit_bias={9: -1.0}, **PENALTIES)
     params = [penalized, biased, penalized, biased]
     fused = _graphs_only(_fused_sampler(*params))
-    want = [2, 9, 22, 9]
-    assert _sample(fused, _fused_logits(), NUM_REQS) == want
+    want = [1, 9, 21, 9]
+    assert _sample(fused, logits, NUM_REQS) == want
     assert [key[0] for key in fused._fused_graphs] == ["greedy"]
     eager = _fused_sampler(*params, fused=False)
-    assert _sample(eager, _fused_logits(), NUM_REQS) == want
+    assert _sample(eager, logits, NUM_REQS) == want
 
 
 def test_a_custom_processor_keeps_its_batch_off_the_fused_graphs():
@@ -203,6 +212,100 @@ def test_fused_min_p_reads_the_penalized_logits():
     assert [key[0] for key in fused._fused_graphs] == ["penalize"]
 
 
+def test_fused_random_rows_sample_on_the_penalizing_graph():
+    # top_k 1 keeps the random rows deterministic: the picks of the greedy test.
+    penalized = SamplingParams(temperature=1.0, top_k=1, **PENALTIES)
+    biased = SamplingParams(temperature=1.0, top_k=1, logit_bias={9: 2.0}, **PENALTIES)
+    fused = _graphs_only(_fused_sampler(penalized, biased, penalized, biased))
+    assert _sample(fused, _fused_logits(), NUM_REQS) == [2, 9, 22, 9]
+    assert [key[0] for key in fused._fused_graphs] == ["top_k_top_p"]
+
+
+def test_a_mixed_batch_reuses_the_fused_graph_a_random_batch_compiled(monkeypatch):
+    # A mixed batch builds its filters as greedy rows of top_k 1; they must
+    # reach the graph as the all-random batch's did, or the graph recompiles.
+    import vllm_rbln.compilation.backends as backends
+
+    compiled = []
+    backend = backends.rbln_torch_compile_backend
+
+    def record(graph, example_inputs, **kwargs):
+        compiled.append(graph)
+        return backend(graph, example_inputs, **kwargs)
+
+    monkeypatch.setattr(backends, "rbln_torch_compile_backend", record)
+    rand = SamplingParams(temperature=1.0, top_k=1, top_p=0.9, **PENALTIES)
+    fused = _graphs_only(_fused_sampler(*[rand] * NUM_REQS))
+    assert _sample(fused, _fused_logits(), NUM_REQS) == [2, 12, 22, 32]
+    num_compiled = len(compiled)
+
+    greedy = SamplingParams(temperature=0.0, **PENALTIES)
+    for slot in (1, 3):
+        fused.add_request(slot, greedy)
+    assert _sample(fused, _fused_logits(), NUM_REQS) == [2, 12, 22, 32]
+
+    assert 0 < num_compiled == len(compiled)
+    assert [key[0] for key in fused._fused_graphs] == ["top_k_top_p"]
+
+
+def test_a_new_request_in_a_slot_drops_the_fused_lanes_of_the_last():
+    params = [SamplingParams(temperature=0.0, **PENALTIES)] * NUM_REQS
+    sampler = _graphs_only(_fused_sampler(*params))
+    assert _sample(sampler, _fused_logits(), NUM_REQS) == [2, 12, 22, 32]
+    # Slot 0's next request has seen only token 5, so its best token stands.
+    sampler.req_states.all_token_ids.np[0, :4] = 5
+    sampler.add_request(0, params[0])
+    assert _sample(sampler, _fused_logits(), NUM_REQS)[0] == 1
+
+
+def test_a_row_without_min_p_keeps_its_draw_beside_a_min_p_row():
+    # min_p 0.95 keeps each row's top token only; the top-2 rows beside it
+    # must still draw both of their near-tied tokens.
+    host = torch.full((NUM_REQS, FUSED_VOCAB), -4.0)
+    host[:, 1], host[:, 2] = 8.0, 7.9
+    min_p = SamplingParams(temperature=1.0, min_p=0.95)
+    top_2 = SamplingParams(temperature=1.0, top_k=2)
+    sampler = _graphs_only(_fused_sampler(min_p, top_2, min_p, top_2))
+    sampler._min_p = MagicMock(wraps=sampler._min_p)
+    drawn = [
+        _sample(sampler, host.to(torch.bfloat16).to("rbln"), NUM_REQS)
+        for _ in range(16)
+    ]
+    assert {d[0] for d in drawn} == {d[2] for d in drawn} == {1}
+    assert {d[1] for d in drawn} == {d[3] for d in drawn} == {1, 2}
+    assert sampler._min_p.call_count == 16
+
+
+def test_an_unaligned_vocab_keeps_min_p_and_warm_up_off_the_fused_graphs(logits):
+    # 64 is not a multiple of the fused graphs' 128.
+    params = SamplingParams(temperature=1.0, min_p=0.5, **PENALTIES)
+    sampler = _graphs_only(_sampler(*[params] * NUM_REQS, fused_sampling=True))
+    sampler._min_p = MagicMock(wraps=sampler._min_p)
+    sampler.warm_up(logits.clone())
+    assert _sample(sampler, logits, NUM_REQS) == [3, 17, 40, 63]
+    sampler._min_p.assert_not_called()
+    assert not sampler._fused_graphs
+
+
+def test_warm_up_compiles_the_fused_graphs_of_every_chunk_bucket():
+    # A row of 32768 tokens has two chunk buckets, so a later step whose
+    # requests fill the larger one must find it compiled.
+    vocab = 32768
+    req_states = RequestState(NUM_REQS, 16, vocab, torch.device("rbln"))
+    sampler = RBLNSampler(NUM_REQS, vocab, "rbln", req_states, fused_sampling=True)
+    logits = torch.zeros(NUM_REQS, vocab, dtype=torch.bfloat16).to("rbln")
+    buckets = sampler._fused.k_buckets(logits.shape)
+    assert len(buckets) > 1
+
+    sampler.warm_up(logits)
+
+    assert set(sampler._fused_graphs) == {
+        (kind, NUM_REQS, vocab, k)
+        for kind in ("greedy", "penalize", "top_k_top_p")
+        for k in buckets
+    }
+
+
 def test_trace_replay_overwrites_the_token_the_graph_sampled(logits):
     params = SamplingParams(temperature=0.0, trace_decode_token_ids=[5, 9])
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS, enable_trace_replay=True))
@@ -214,7 +317,7 @@ def test_trace_replay_overwrites_the_token_the_graph_sampled(logits):
 def test_raw_logprobs_read_the_logits_before_the_graph_divides_them(logits):
     params = SamplingParams(temperature=0.5, logprobs=1)
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS))
-    batch = _batch([3] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
+    batch = make_input_batch([3] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
     expected = logits.float().cpu().log_softmax(dim=-1).amax(dim=-1)
     out = sampler(logits.clone(), batch)
     logprobs = out.logprobs_tensors.logprobs[:, 1].cpu()
@@ -758,3 +861,17 @@ def test_sample_only_the_winner(params, structured, mixed, dtype):
         assert len(winners) == 1, f"group {g} keeps {winners}, not one token"
         group = samples[:, g * per_group : (g + 1) * per_group]
         assert (group == winners[0]).all(), group.unique().tolist()
+
+
+def test_a_spent_thinking_budget_forces_the_reasoning_end_before_the_graph(logits):
+    # Two reasoning tokens after the start marker 6 spend a budget of 2.
+    config = make_reasoning_config(start=[6], end=[7, 5], natural_end=[3])
+    params = SamplingParams(temperature=0.0, thinking_token_budget=2)
+    sampler = _graphs_only(_sampler(*[params] * NUM_REQS, reasoning_config=config))
+    req_states = sampler.req_states
+    req_states.all_token_ids.np[:, :6] = [0, 0, 0, 6, 4, 4]
+    req_states.prompt_len.np[:] = 3
+    req_states.total_len.np[:] = 6
+    batch = make_input_batch([5] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
+    sampled = sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu()
+    assert sampled.tolist() == [7] * NUM_REQS

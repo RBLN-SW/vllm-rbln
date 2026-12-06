@@ -47,13 +47,13 @@ def test_a_grammar_row_keeps_only_the_tokens_its_bitmask_allows():
 
 @pytest.mark.use_device
 def test_a_verifying_row_takes_the_mask_of_its_position_in_the_request():
-    # Two drafts a request at most: three mask rows each. Request "a" verifies
-    # one draft (rows 0-1), "b" two (rows 2-4); only "b" is constrained, and the
-    # scheduler leaves its masks in the order of its positions.
+    # Two drafts a request at most: three mask rows each, in grammar order and
+    # then by position. Request "a" verifies one draft (rows 0-1), "b" two
+    # (rows 2-4); "a" uses two of its three mask rows.
     logits = torch.zeros(5, VOCAB, dtype=torch.bfloat16).to("rbln")
     batch = SimpleNamespace(req_ids=["a", "b"], cu_num_logits_np=np.array([0, 2, 5]))
     StructuredOutputsWorker("rbln", mask_stride=3).apply_grammar_bitmask(
-        logits, batch, ["b"], _bitmask([1], [2], [3])
+        logits, batch, ["b", "a"], _bitmask([1], [2], [3], [4], [5], [6])
     )
     kept = [torch.isfinite(row).nonzero().view(-1).tolist() for row in logits.cpu()]
-    assert kept == [list(range(VOCAB))] * 2 + [[1], [2], [3]]
+    assert kept == [[4], [5], [1], [2], [3]]

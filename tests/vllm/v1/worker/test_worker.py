@@ -663,11 +663,11 @@ def _module(num_bytes: int) -> SimpleNamespace:
 
 def _estimate_kwargs(monkeypatch, speculator, **spec_fields) -> dict:
     """What determine_available_memory hands the KV sizer, with each model's
-    kernel size taken as its weight bytes."""
+    kernel size taken as its weight bytes times its layer count."""
     monkeypatch.setattr(
         wm,
         "estimate_model_kernel_size",
-        lambda **kwargs: kwargs["n_model_bytes"],
+        lambda **kwargs: kwargs["n_model_bytes"] * kwargs["num_layers"],
     )
     worker = object.__new__(RBLNWorker)
     worker.fail_fast = False
@@ -677,7 +677,7 @@ def _estimate_kwargs(monkeypatch, speculator, **spec_fields) -> dict:
     worker.parallel_config = SimpleNamespace()
     worker.cache_config = SimpleNamespace(gpu_memory_utilization=0.9)
     draft_config = SimpleNamespace(
-        get_total_num_hidden_layers=lambda: 1,
+        get_total_num_hidden_layers=lambda: 3,
         quantization=spec_fields.pop("quantization", None),
     )
     worker.vllm_config = SimpleNamespace(
@@ -708,7 +708,8 @@ def test_an_eagle_draft_s_weights_join_the_target_s(monkeypatch):
 
     kwargs = _estimate_kwargs(monkeypatch, speculator)
 
-    assert kwargs["kernel_size"] == 1200
+    # The target's two layers, and the draft's three counted whole.
+    assert kwargs["kernel_size"] == 1000 * 2 + 200 * 3
     assert "n_model_bytes" not in kwargs
     assert kwargs["num_runtimes"] == 7
 
@@ -727,7 +728,7 @@ def test_an_mtp_draft_keeps_the_target_s_quantization(monkeypatch):
 
     kwargs = _estimate_kwargs(monkeypatch, speculator, method="mtp", quantization="fp8")
 
-    assert kwargs["kernel_size"] == 1200
+    assert kwargs["kernel_size"] == 1000 * 2 + 200 * 3
 
 
 class TestInitializeFromConfig:
@@ -747,14 +748,22 @@ class TestInitializeFromConfig:
         return worker, init_calls
 
     def test_sets_num_gpu_blocks(self, make_worker, monkeypatch):
+        # As upstream's worker: the cache config takes what the engine resolved.
+        layouts = []
+        monkeypatch.setattr(
+            wm, "record_kv_cache_layout", lambda cfg, layout: layouts.append(layout)
+        )
         kv_cfg = SimpleNamespace(
             num_blocks=123,
-            kv_cache_layout=None,
-            hash_block_size=16,
-            cache_hit_alignment_tokens=16,
+            kv_cache_layout="HND",
+            hash_block_size=32,
+            cache_hit_alignment_tokens=64,
         )
         worker, init_calls = self._init(make_worker, monkeypatch, kv_cfg, dynamic=False)
         assert worker.cache_config.num_gpu_blocks == 123
+        assert worker.cache_config.hash_block_size == 32
+        assert worker.cache_config.cache_hit_alignment_tokens == 64
+        assert layouts == ["HND"]
         assert init_calls == [kv_cfg]
 
     def test_the_scheduler_keeps_the_estimate_while_the_cache_is_shrunk(
@@ -1201,3 +1210,226 @@ def test_an_unsupported_quantization_is_refused_when_sizing_memory():
 
     with pytest.raises(ValueError, match="awq quantization is not supported"):
         worker.determine_available_memory()
+
+
+class TestKVConnectorScopes:
+    """Registration and the connector's hooks read the KV layout through
+    `get_current_vllm_config()`, and none of these calls runs inside a scope the
+    executor opened."""
+
+    @pytest.fixture
+    def seen(self, monkeypatch):
+        seen: list = []
+        monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: "group")
+        monkeypatch.setattr(
+            wm,
+            "finalize_kv_cache_registrations",
+            lambda g: seen.append(("finalize", get_current_vllm_config())),
+        )
+        return seen
+
+    def test_warm_up_finalizes_inside_the_worker_s_scope(
+        self, make_worker, monkeypatch, seen
+    ):
+        worker, _ = TestCompileOrWarmUpModel._worker(make_worker, monkeypatch)
+        monkeypatch.setattr(dks.DynamicKvSizer, "defers_kv_registration", False)
+
+        worker.compile_or_warm_up_model()
+
+        assert seen == [("finalize", worker.vllm_config)]
+
+    def test_the_resize_registers_inside_the_worker_s_scope(self, seen):
+        vllm_config = _make_vllm_config()
+        worker = SimpleNamespace(
+            vllm_config=vllm_config,
+            model_runner=SimpleNamespace(
+                register_kv_caches_with_connector=lambda: seen.append(
+                    ("register", get_current_vllm_config())
+                )
+            ),
+            dynamic_kv=SimpleNamespace(
+                apply_num_blocks=lambda n: n, defers_kv_registration=True
+            ),
+        )
+
+        RBLNWorker.apply_dynamic_kv_num_blocks(worker, 4)
+
+        assert seen == [("register", vllm_config), ("finalize", vllm_config)]
+
+
+@pytest.mark.parametrize("has_group", [True, False])
+def test_the_connector_hears_of_the_cache_only_after_the_device_drains(
+    make_worker, monkeypatch, has_group
+):
+    calls: list = []
+    group = SimpleNamespace(on_kv_cache_ready=lambda: calls.append("ready"))
+    monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: has_group)
+    monkeypatch.setattr(wm, "get_kv_transfer_group", lambda: group)
+    worker = make_worker()
+    worker.synchronize_device = lambda: calls.append("synchronize")
+    worker.connector_kv_cache_config = SimpleNamespace(
+        num_blocks=8, kv_cache_tensors=[]
+    )
+    worker.model_runner = SimpleNamespace(kv_cache_config=SimpleNamespace(num_blocks=8))
+
+    worker.notify_kv_cache_ready()
+
+    assert calls == (["synchronize", "ready"] if has_group else [])
+
+
+@pytest.mark.parametrize(
+    ("has_group", "metadata"), [(False, "META"), (True, None)], ids=["no-group", "none"]
+)
+def test_no_handshake_without_a_connector_that_exchanges_one(
+    make_worker, monkeypatch, has_group, metadata
+):
+    monkeypatch.setattr(wm, "has_kv_transfer_group", lambda: has_group)
+    monkeypatch.setattr(
+        wm,
+        "get_kv_transfer_group",
+        lambda: SimpleNamespace(get_handshake_metadata=lambda: metadata),
+    )
+    monkeypatch.setattr(wm, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr(wm, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0))
+
+    assert make_worker().get_kv_connector_handshake_metadata() is None
+
+
+def test_the_ec_connector_serves_after_the_model_loads_and_shuts_down_with_it(
+    make_worker, monkeypatch
+):
+    calls: list[str] = []
+    connector = SimpleNamespace(
+        start_worker_services=lambda: calls.append("start_worker_services")
+    )
+    monkeypatch.setattr(wm, "has_ec_transfer", lambda: True)
+    monkeypatch.setattr(wm, "get_ec_transfer", lambda: connector)
+    monkeypatch.setattr(
+        wm, "ensure_ec_transfer_shutdown", lambda: calls.append("ec_shutdown")
+    )
+    monkeypatch.setattr(wm, "ensure_kv_transfer_shutdown", lambda: None)
+    worker = make_worker()
+    worker.model_runner = SimpleNamespace(
+        load_model=lambda: calls.append("load_model"),
+        wait_for_pending_sampled=lambda: None,
+    )
+    worker._release_offload_temp_storage = lambda: None
+
+    worker.load_model()
+    worker.shutdown()
+
+    assert calls == ["load_model", "start_worker_services", "ec_shutdown"]
+
+
+def test_the_distributed_setup_builds_the_ec_connector(monkeypatch):
+    seen: list = []
+    for name in (
+        "init_distributed_environment",
+        "ensure_model_parallel_initialized",
+        "set_custom_all_reduce",
+    ):
+        monkeypatch.setattr(wm, name, lambda *a, **k: None)
+    monkeypatch.setattr(wm, "ensure_ec_transfer_initialized", seen.append)
+    vcfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            world_size=1,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            disable_custom_all_reduce=False,
+        )
+    )
+
+    init_worker_distributed_environment(vcfg, rank=0, local_rank=0)
+
+    assert seen == [vcfg]
+
+
+class TestPipelineSend:
+    @staticmethod
+    def _worker(make_worker, monkeypatch, calls, *, pooling=False):
+        from vllm.sequence import IntermediateTensors
+
+        handle = SimpleNamespace(wait=lambda: calls.append("wait"))
+
+        def forward(scheduler_output, intermediate_tensors):
+            calls.append("forward")
+            return IntermediateTensors({"h": torch.zeros(1)})
+
+        monkeypatch.setattr(
+            wm,
+            "get_pp_group",
+            lambda: SimpleNamespace(
+                is_first_rank=True,
+                isend_tensor_dict=lambda tensors: [None, handle],
+            ),
+        )
+        worker = make_worker()
+        worker.model_runner = SimpleNamespace(
+            is_pooling_model=pooling,
+            execute_model=forward,
+            pool=lambda: "pooled",
+        )
+        return worker
+
+    def test_a_forward_waits_for_the_previous_step_s_sends(
+        self, make_worker, monkeypatch
+    ):
+        calls: list[str] = []
+        worker = self._worker(make_worker, monkeypatch, calls)
+        step = SimpleNamespace(total_num_scheduled_tokens=1)
+
+        assert worker.execute_model(step) is None
+        worker.execute_model(step)
+
+        assert calls == ["forward", "wait", "forward"]
+
+    def test_a_pooling_stage_that_sends_still_pools(self, make_worker, monkeypatch):
+        worker = self._worker(make_worker, monkeypatch, [], pooling=True)
+
+        assert worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=1)) == (
+            "pooled"
+        )
+
+
+def test_the_foreign_dram_is_read_before_the_ccl_backend_comes_up(
+    make_worker, monkeypatch
+):
+    calls: list = []
+    vllm_config = _make_vllm_config()
+    vllm_config.model_config.seed = 0
+    worker = make_worker(vllm_config=vllm_config)
+    monkeypatch.setattr(wm, "dynamic_kv_enabled", lambda config: True)
+
+    def read_dram_used_bytes():
+        calls.append("read")
+        return 7
+
+    monkeypatch.setattr(wm, "read_rbln_card_dram_used_bytes", read_dram_used_bytes)
+    monkeypatch.setattr(
+        wm, "init_worker_distributed_environment", lambda *a: calls.append("ccl")
+    )
+    monkeypatch.setattr(wm, "set_random_seed", lambda seed: None)
+    monkeypatch.setattr(wm, "RBLNModelRunner", lambda *args: "runner")
+    monkeypatch.setattr(wm, "DynamicKvSizer", lambda *args: calls.append(args[2]))
+    monkeypatch.setattr(wm, "report_usage_stats", lambda config: None)
+
+    worker.init_device()
+
+    assert calls == ["read", "ccl", 7]
+
+
+def test_an_oom_against_the_shrunk_cache_does_not_blame_the_block_count(
+    make_worker, monkeypatch
+):
+    exc = BackendCompilerFailed(
+        lambda: 0, RuntimeError("SYS_ENOMEM: Out of memory"), None
+    )
+    worker, _ = TestCompileOrWarmUpModel._worker(
+        make_worker, monkeypatch, warmup_side_effect=exc
+    )
+    worker.dynamic_kv.kv_blocks_before_shrink = 123
+
+    with pytest.raises(RuntimeError, match="10-block compile-time KV cache"):
+        worker.compile_or_warm_up_model()

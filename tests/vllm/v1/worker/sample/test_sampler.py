@@ -20,7 +20,6 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 import torch
 from vllm.config.reasoning import ReasoningConfig
@@ -28,42 +27,14 @@ from vllm.config.watermarking import WatermarkConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.watermarking.factory import create_watermarker
 
+from tests.vllm.v1.worker.sample.utils import make_input_batch, make_reasoning_config
 from tests.vllm.v1.worker.utils import ForceTarget
-from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.sample.logit_bias import LogitBiasState
 from vllm_rbln.v1.worker.sample.sampler import Sampler, unsupported_sampling_params
 from vllm_rbln.v1.worker.sample.watermark import WatermarkSampler
 from vllm_rbln.v1.worker.states import RequestState
 
 VOCAB = 8
-
-
-def _batch(
-    num_computed: list[int], num_scheduled: list[int], prefill_len: list[int]
-) -> InputBatch:
-    n = len(num_computed)
-    return InputBatch(
-        req_ids=[str(i) for i in range(n)],
-        num_reqs=n,
-        num_reqs_after_padding=n,
-        idx_mapping_np=np.arange(n, dtype=np.int32),
-        expanded_idx_mapping_np=None,
-        expanded_local_pos_np=None,
-        num_scheduled_tokens=np.array(num_scheduled, dtype=np.int32),
-        query_len_after_padding=1,
-        num_computed_tokens_np=np.array(num_computed, dtype=np.int32),
-        prefill_len_np=np.array(prefill_len, dtype=np.int32),
-        num_computed_prefill_tokens_np=np.minimum(num_computed, prefill_len),
-        is_prefilling_np=np.array(num_computed) < np.array(prefill_len),
-        has_prefill=bool((np.array(num_computed) < np.array(prefill_len)).any()),
-        decode_graph_eligible=True,
-        input_ids=np.zeros((n, 1), dtype=np.int32),
-        positions=np.zeros((n, 1), dtype=np.int64),
-        window_offsets_np=None,
-        logits_indices=None,
-        cu_num_logits_np=None,
-        draft_sampled_np=None,
-    )
 
 
 def _sampler(
@@ -101,14 +72,14 @@ def _greedy(
     """Sample slot 0 as a decode does: by default at its last known token."""
     if num_computed is None:
         num_computed = int(sampler.req_states.total_len.np[0]) - 1
-    out = sampler(torch.tensor([logits]), _batch([num_computed], [1], [3]))
+    out = sampler(torch.tensor([logits]), make_input_batch([num_computed], [1], [3]))
     return out.sampled_token_ids.item()
 
 
 def test_greedy_takes_the_argmax_of_the_logits_as_given():
     logits = torch.tensor([[0, 3, 1, 0, 0, 0, 0, 0], [5, 0, 0, 0, 0, 0, 0, 9]])
     out = _sampler(SamplingParams(temperature=0.0), SamplingParams(temperature=0.0))(
-        logits.to(torch.bfloat16), _batch([3, 3], [1, 1], [3, 3])
+        logits.to(torch.bfloat16), make_input_batch([3, 3], [1, 1], [3, 3])
     )
     assert out.sampled_token_ids.tolist() == [[1], [7]]
 
@@ -118,7 +89,7 @@ def test_a_step_ending_inside_the_prefill_samples_nothing():
     # Row 0 ends at 4 of a 10-token prefill; row 1 finishes its prefill;
     # row 2 decodes.
     out = _sampler(greedy, greedy, greedy)(
-        torch.zeros(3, VOCAB), _batch([0, 6, 10], [4, 4, 1], [10, 10, 10])
+        torch.zeros(3, VOCAB), make_input_batch([0, 6, 10], [4, 4, 1], [10, 10, 10])
     )
     assert out.num_sampled.tolist() == [0, 1, 1]
 
@@ -129,7 +100,7 @@ def test_a_seed_fixes_the_sample():
         sampler = _sampler(params)
         return [
             sampler(
-                torch.zeros(1, VOCAB), _batch([3], [1], [3])
+                torch.zeros(1, VOCAB), make_input_batch([3], [1], [3])
             ).sampled_token_ids.item()
             for _ in range(16)
         ]
@@ -142,7 +113,7 @@ def test_top_k_keeps_only_the_highest_logit():
     logits = torch.tensor([[0.0, 1.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0]])
     sampler = _sampler(SamplingParams(temperature=1.0, top_k=1))
     sampled = {
-        sampler(logits, _batch([3], [1], [3])).sampled_token_ids.item()
+        sampler(logits, make_input_batch([3], [1], [3])).sampled_token_ids.item()
         for _ in range(16)
     }
     assert sampled == {2}
@@ -159,7 +130,9 @@ def test_top_k_and_top_p_take_no_triton_kernel(
     logits = torch.tensor([[0.0, 1.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0]])
     params = SamplingParams(temperature=1.0, top_k=top_k, top_p=top_p)
     sampler = _sampler(params, sampler_cls=sampler_cls)
-    assert sampler(logits, _batch([3], [1], [3])).sampled_token_ids.item() == 2
+    assert (
+        sampler(logits, make_input_batch([3], [1], [3])).sampled_token_ids.item() == 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -245,7 +218,7 @@ def test_min_p_keeps_only_the_tokens_near_the_top():
 
 def test_logprobs_hold_the_sampled_and_the_top_tokens():
     out = _sampler(SamplingParams(**GREEDY, logprobs=2))(
-        torch.tensor([LOGITS]), _batch([3], [1], [3])
+        torch.tensor([LOGITS]), make_input_batch([3], [1], [3])
     )
     lp = out.logprobs_tensors
     assert lp.logprob_token_ids.tolist() == [[1, 1, 2]]
@@ -266,7 +239,7 @@ def test_the_logprobs_dims_are_read_once_a_batch_until_a_request_is_added():
     sampler.sampling_states.max_num_logprobs = max_num_logprobs
 
     def step():
-        return sampler(torch.tensor([LOGITS]), _batch([3], [1], [3]))
+        return sampler(torch.tensor([LOGITS]), make_input_batch([3], [1], [3]))
 
     assert step().logprobs_tensors is None
     assert step().logprobs_tensors is None
@@ -279,19 +252,10 @@ def test_the_logprobs_dims_are_read_once_a_batch_until_a_request_is_added():
 
 def test_logprob_token_ids_replace_the_top_tokens():
     params = SamplingParams(**GREEDY, logprobs=2, logprob_token_ids=[6])
-    out = _sampler(params)(torch.tensor([LOGITS]), _batch([3], [1], [3]))
+    out = _sampler(params)(torch.tensor([LOGITS]), make_input_batch([3], [1], [3]))
     lp = out.logprobs_tensors
     assert lp.logprob_token_ids[0, :2].tolist() == [1, 6]
     assert lp.logprobs[0, 2] == float("-inf")
-
-
-def _reasoning_config(start: list[int], end: list[int], natural_end: list[int]):
-    # What initialize_token_ids derives from the parser's strings.
-    config = ReasoningConfig()
-    config._reasoning_start_token_ids = start
-    config._reasoning_end_token_ids = end
-    config._natural_reasoning_end_token_ids = natural_end
-    return config
 
 
 @pytest.mark.parametrize(
@@ -309,7 +273,7 @@ def _reasoning_config(start: list[int], end: list[int], natural_end: list[int]):
 )
 def test_a_spent_thinking_budget_forces_the_reasoning_end(output, forced):
     params = SamplingParams(**GREEDY, thinking_token_budget=2)
-    config = _reasoning_config(start=[6], end=[7, 5], natural_end=[3])
+    config = make_reasoning_config(start=[6], end=[7, 5], natural_end=[3])
     sampler = _sampler(params, output=output, reasoning_config=config)
     assert _greedy(sampler, LOGITS) == forced
 
@@ -327,7 +291,7 @@ def test_the_sampling_mask_holds_the_tokens_top_k_keeps():
     sampler = _sampler(
         SamplingParams(temperature=1.0, top_k=2), return_sampling_mask=True
     )
-    out = sampler(torch.tensor([LOGITS]), _batch([3], [1], [3]))
+    out = sampler(torch.tensor([LOGITS]), make_input_batch([3], [1], [3]))
     masks = out.sampling_mask_tensors.tolists(out.num_sampled.numpy())
     assert masks.token_ids.tolist() == [1, 2]
 
@@ -352,7 +316,7 @@ def test_a_custom_processor_changes_only_the_requests_it_took():
     sampler = _sampler(forced, greedy, output=(5,), custom_logits_processors=[custom])
     logits = torch.zeros(2, VOCAB)
     logits[:, 1] = 3.0
-    out = sampler(logits, _batch([3, 3], [1, 1], [3, 3]))
+    out = sampler(logits, make_input_batch([3, 3], [1, 1], [3, 3]))
     assert out.sampled_token_ids.tolist() == [[6], [1]]
     ctx = custom.ctx
     assert ctx is not None
@@ -361,3 +325,75 @@ def test_a_custom_processor_changes_only_the_requests_it_took():
     assert ctx.pos.tolist() == [3, 3]
     assert ctx.input_ids.tolist() == [5, 5]
     assert ctx.seq_lens_upper_bound_np.tolist() == [4, 4]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("raw_logits", torch.tensor(LOGITS)),
+        ("processed_logits", torch.tensor(LOGITS) / 0.5),
+        ("processed_logprobs", (torch.tensor(LOGITS) / 0.5).log_softmax(-1)),
+    ],
+)
+def test_logprobs_mode_picks_the_scores(mode, expected):
+    params = SamplingParams(temperature=0.5, logprobs=1)
+    out = _sampler(params, logprobs_mode=mode)(
+        torch.tensor([LOGITS]), make_input_batch([3], [1], [3])
+    )
+    lp = out.logprobs_tensors
+    # Column 1 is the top token, 1, whatever was sampled.
+    assert lp.logprob_token_ids[0, 1] == 1
+    torch.testing.assert_close(lp.logprobs[0, 1], expected[1])
+
+
+def test_a_row_that_samples_nothing_keeps_no_token_in_the_sampling_mask():
+    params = SamplingParams(temperature=1.0, top_k=2)
+    sampler = _sampler(params, params, return_sampling_mask=True)
+    # Row 0 ends inside its 10-token prefill; row 1 decodes.
+    out = sampler(
+        torch.tensor([LOGITS, LOGITS]), make_input_batch([0, 3], [4, 1], [10, 3])
+    )
+    assert out.sampling_mask_tensors.counts.tolist() == [0, 2]
+
+
+def test_a_rejected_draft_s_reasoning_end_is_not_remembered():
+    params = SamplingParams(**GREEDY, thinking_token_budget=2)
+    config = make_reasoning_config(start=[6], end=[7, 5], natural_end=[3])
+    sampler = _sampler(params, output=[6, 4], reasoning_config=config)
+    history = sampler.req_states.all_token_ids.np
+    # A draft 3 past the committed history ends the reasoning for this step.
+    history[0, 5] = 3
+    assert _greedy(sampler, LOGITS, num_computed=5) == 1
+    # It was rejected for 4: two reasoning tokens spend the budget.
+    history[0, 5] = 4
+    sampler.req_states.total_len.np[0] = 6
+    assert _greedy(sampler, LOGITS, num_computed=5) == 7
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param([5], id="context_reaches_into_the_prompt"),
+        pytest.param([4, 5, 4, 5], id="context_repeats"),
+    ],
+)
+def test_an_unwatermarkable_context_samples_by_the_seed(output):
+    watermarker = create_watermarker(WatermarkConfig(key=7, context_width=2))
+    sampled = set()
+    for seed in range(8):
+        sampler = _sampler(
+            SamplingParams(temperature=1.0, seed=seed, watermarking=True),
+            output=output,
+            sampler_cls=partial(WatermarkSampler, watermarker),
+        )
+        sampled.add(_greedy(sampler, [0.0] * VOCAB))
+    assert len(sampled) > 1
+
+
+def test_nans_are_counted_per_row_before_sampling(monkeypatch):
+    monkeypatch.setenv("VLLM_COMPUTE_NANS_IN_LOGITS", "1")
+    sampler = _sampler(SamplingParams(**GREEDY), SamplingParams(**GREEDY))
+    logits = torch.tensor([LOGITS, LOGITS])
+    logits[1, [3, 5]] = float("nan")
+    out = sampler(logits, make_input_batch([3, 3], [1, 1], [3, 3]))
+    assert out.num_nans.tolist() == [0, 2]

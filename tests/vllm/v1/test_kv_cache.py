@@ -539,6 +539,25 @@ class TestCoordinatorCallsTheOverrides:
         )
 
 
+@pytest.mark.parametrize(
+    ("num_prompt_tokens", "num_transferred_tokens", "block"),
+    [
+        (40, 39, 1),
+        # The transfer ends on the boundary: its running state is that block.
+        (40, 32, None),
+        # A prompt shorter than a block has no boundary state.
+        (10, 9, None),
+    ],
+)
+def test_prompt_boundary_block(num_prompt_tokens, num_transferred_tokens, block):
+    assert (
+        kv_cache.prompt_boundary_block(
+            num_prompt_tokens, num_transferred_tokens, 16, drop_eagle_block=False
+        )
+        == block
+    )
+
+
 class TestRBLNMambaManager:
     """An align-mode hybrid driven through the coordinator: block 16, a 40-token
     prompt, so the last boundary state sits in block 1 and the running one in 2."""
@@ -626,6 +645,9 @@ class TestRBLNMambaManager:
         blocks = state.req_to_blocks["p"]
         assert blocks[0].is_null and not blocks[2].is_null
         assert blocks[1].is_null is not producer
+        if producer:
+            # Kept as the request's own block, not one the pool may hand out.
+            assert blocks[1].ref_cnt == 1
 
     @pytest.mark.parametrize(
         ("boundary", "cached"), [(32, True), (None, False), (16, False)]

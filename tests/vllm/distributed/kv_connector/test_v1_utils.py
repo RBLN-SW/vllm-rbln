@@ -24,8 +24,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
-    SupportsDeferredLoad,
-    SupportsKVCacheRegistrationFinalize,
     finalize_kv_cache_registrations,
     flush_deferred_loads,
     iter_kv_connectors,
@@ -54,21 +52,6 @@ class _FakeMultiConnector(MultiConnector):
 
     def __init__(self, connectors) -> None:
         self._connectors = list(connectors)
-
-
-class TestSupportsKVCacheRegistrationFinalizeProtocol:
-    def test_hook_bearing_instance_matches(self):
-        assert isinstance(_Finalizable(), SupportsKVCacheRegistrationFinalize)
-
-    def test_hookless_instance_does_not_match(self):
-        assert not isinstance(_Plain(), SupportsKVCacheRegistrationFinalize)
-
-    def test_multiconnector_does_not_match(self):
-        # The wrapper lacks the hook -- exactly why it must be expanded into its
-        # children rather than finalized directly.
-        assert not isinstance(
-            _FakeMultiConnector([]), SupportsKVCacheRegistrationFinalize
-        )
 
 
 class TestIterKvConnectors:
@@ -132,19 +115,6 @@ class _Deferring:
 
     def flush_deferred_load(self) -> None:
         self.calls += 1
-
-
-class TestSupportsDeferredLoadProtocol:
-    def test_hook_bearing_instance_matches(self):
-        assert isinstance(_Deferring(), SupportsDeferredLoad)
-
-    def test_the_other_hook_does_not_match(self):
-        # The two hooks are separate: a connector that only finalizes
-        # registration must not be asked to flush a load it never held.
-        assert not isinstance(_Finalizable(), SupportsDeferredLoad)
-
-    def test_multiconnector_does_not_match(self):
-        assert not isinstance(_FakeMultiConnector([]), SupportsDeferredLoad)
 
 
 class TestFlushDeferredLoads:

@@ -39,8 +39,9 @@ _if_changed: &if_changed
     - "tests/vllm/**"
     - "vllm_rbln/patches/**"
     - "vllm_rbln/compilation/**"
-    - "vllm_rbln/v1/worker/rbln_*.py"
-    - "vllm_rbln/v1/spec_decode/**"
+    - "vllm_rbln/v1/worker/model_runner.py"
+    - "vllm_rbln/v1/worker/worker.py"
+    - "vllm_rbln/v1/worker/spec_decode/**"
 
 _needs_venv: &needs_venv ["venv"]
 

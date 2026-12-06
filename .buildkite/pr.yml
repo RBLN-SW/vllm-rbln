@@ -45,6 +45,7 @@ steps:
           python -m pytest \
             tests/test_packaging_bounds.py \
             tests/test_python_support.py \
+            tests/test_license_header.py \
             -q
 
   - label: ":shield: security-tooling (diff)"
