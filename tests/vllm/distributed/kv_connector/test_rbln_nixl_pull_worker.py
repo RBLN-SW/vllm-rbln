@@ -27,6 +27,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlBaseConnectorWorker,
     NixlPullConnectorWorker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _RegionPairs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import NixlKVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import TPMapping
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
@@ -357,8 +360,6 @@ class TestShardReadPath:
         # offsets by. One shard everywhere here, so no offset applies.
         w.dst_region_num_blocks = {"eng": [8, 8], "local": [8, 8]}
         w._mixed_mem_types = False
-        w._uses_region_group_mapping = False
-        w.dst_uses_region_group_mapping = {"eng": False, "local": False}
         w.dst_region_group_ids = {"eng": [0, 0], "local": [0, 0]}
         w.region_group_ids = [0, 0]
         w.dcp_size = 1
@@ -410,6 +411,25 @@ class TestShardReadPath:
         # What dropping an unreachable engine releases.
         w._borrowed_src_handles = set()
         w._engine_clock_offset = {"eng": 0.0}
+        # Upstream tracks the peers a read failed against, the ones whose
+        # local NIXL metadata went invalid, and the registration each peer's
+        # agent was loaded at; none has failed or registered again yet.
+        w._failed_remote_engines = set()
+        w._invalid_remote_engines = set()
+        w._invalid_engine_backoff = {}
+        w._remote_registration_generations = {"eng": 0}
+        # What the handshake recorded for the peer: its regions pair with ours
+        # one for one.
+        w._dst_pairs = {
+            "eng": _RegionPairs(
+                remote=[0, 1],
+                local=[0, 1],
+                group=[0, 0],
+                remote_regions=[0, 1],
+                partner=[0, 1],
+            )
+        }
+        w.draft_tp_mappings = {}
         w.dst_region_mem_types = {"eng": ["VRAM", "VRAM"], "local": ["VRAM", "VRAM"]}
         w._remote_shard_layer_names = {}
         w.kv_caches_base_addr = {"eng": [0]}
@@ -435,6 +455,7 @@ class TestShardReadPath:
     def _meta(local_ids, remote_ids, num_tokens=None):
         remote = MagicMock()
         remote.engine_id = "eng"
+        remote.registration_generation = 0
         remote.request_id = "r0"
         remote.block_ids = remote_ids
         # Named, not left to the mock: upstream fills it from the producer's
@@ -640,6 +661,8 @@ class TestShardReadPath:
         w._recving_metadata = {}
         w._engine_last_active = {}
         w._remote_agents = {"eng": {}}  # handshaken, so the read goes ahead
+        w._invalid_remote_engines = set()
+        w._remote_registration_generations = {}
         w._remote_pp_size = {}  # unknown engine defaults to a single stage
         w._overlapping_ranks = {}  # nothing narrowed -> upstream's handle covers it
         set_shape(w, chunk_mode=False)
@@ -649,6 +672,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.num_tokens = None
 
         with patch.object(NixlPullConnectorWorker, "_read_blocks_for_req") as base_read:
@@ -668,6 +692,8 @@ class TestShardReadPath:
         w._remote_pp_size = {}
         w._overlapping_ranks = {}
         w._remote_agents = {"eng": {}}  # handshaken, so the read goes ahead
+        w._invalid_remote_engines = set()
+        w._remote_registration_generations = {}
         window_mode(w, 8, chunk_mode=True)
         w._chunk_grid = None
         w._request_tail = None
@@ -675,6 +701,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.block_ids = [[1, 2]]
         meta.remote.num_tokens = 17
 
@@ -703,6 +730,8 @@ class TestShardReadPath:
         w._remote_pp_size = {}
         w._overlapping_ranks = {}
         w._remote_agents = {"eng": {}}  # handshaken, so the read goes ahead
+        w._invalid_remote_engines = set()
+        w._remote_registration_generations = {}
         w._chunk_mode = False
         window_mode(w, 8)
         w._chunk_grid = None
@@ -711,6 +740,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.block_ids = [[1, 2]]
         meta.remote.num_tokens = 17
 
@@ -735,6 +765,8 @@ class TestShardReadPath:
         w._remote_pp_size = {}
         w._overlapping_ranks = {}
         w._remote_agents = {"eng": {}}  # handshaken, so the read goes ahead
+        w._invalid_remote_engines = set()
+        w._remote_registration_generations = {}
         w._chunk_mode = False
         window_mode(w, 8)
         w._chunk_grid = None
@@ -743,6 +775,7 @@ class TestShardReadPath:
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.block_ids = [[1, 2]]
         meta.remote.num_tokens = 0
 
@@ -765,10 +798,13 @@ class TestShardReadPath:
         w._remote_pp_size = {}
         w._overlapping_ranks = {}
         w._remote_agents = {"eng": {}}  # handshaken, so the read goes ahead
+        w._invalid_remote_engines = set()
+        w._remote_registration_generations = {}
         window_mode(w, None, chunk_mode=True)
         w.transfer_topo = MagicMock()
         meta = MagicMock()
         meta.remote.engine_id = "eng"
+        meta.remote.registration_generation = 0
         meta.remote.num_tokens = None
 
         with pytest.raises(AssertionError):
@@ -1087,8 +1123,8 @@ class TestAReadDeferredPastTheTeardown:
     # the descriptors with it.
 
     def test_upstream_re_handshakes_it_before_any_read(self):
-        # Guard: our read path asserts the agent is there, on the strength of
-        # this check in upstream's drain.
+        # Upstream's drain reads it straight away, and our read hands an engine
+        # without an agent to upstream's, which handshakes it first.
         w = TestShardReadPath._read_worker(pp_size=1)
         meta = TestShardReadPath._meta([[1, 2]], [[3, 4]])
         w._recving_metadata["r0"] = meta
@@ -1100,6 +1136,37 @@ class TestAReadDeferredPastTheTeardown:
         NixlPullConnectorWorker.start_load_kv(w, MagicMock(reqs_to_recv={}))
 
         w._background_nixl_handshake.assert_called_once_with("r0", "eng", meta)
+        assert w.nixl_wrapper.make_prepped_xfer.call_count == 0
+
+    def test_a_peer_that_registered_again_is_handshaken_before_any_read(self):
+        # Its agent still describes the KV cache it registered before.
+        w = TestShardReadPath._read_worker(pp_size=1)
+        meta = TestShardReadPath._meta([[1, 2]], [[3, 4]])
+        meta.remote.registration_generation = 1
+        w._recving_metadata["r0"] = meta
+        w._cleanup_remote_engine = MagicMock(
+            side_effect=lambda engine_id, **_: w._remote_agents.pop(engine_id)
+        )
+        w._background_nixl_handshake = MagicMock()
+
+        w._read_blocks_for_req("r0", meta)
+
+        w._background_nixl_handshake.assert_called_once_with("r0", "eng", meta)
+        assert w._remote_registration_generations["eng"] == 1
+        assert w.nixl_wrapper.make_prepped_xfer.call_count == 0
+
+    def test_a_read_from_a_peer_gone_invalid_fails_without_a_dial(self):
+        w = TestShardReadPath._read_worker(pp_size=1)
+        meta = TestShardReadPath._meta([[1, 2]], [[3, 4]])
+        w._recving_metadata["r0"] = meta
+        w._invalid_remote_engines.add("eng")
+        w._handle_failed_transfer = MagicMock()
+        w._background_nixl_handshake = MagicMock()
+
+        w._read_blocks_for_req("r0", meta)
+
+        w._handle_failed_transfer.assert_called_once()
+        w._background_nixl_handshake.assert_not_called()
         assert w.nixl_wrapper.make_prepped_xfer.call_count == 0
 
     def test_a_read_queued_for_a_failed_request_is_never_issued(self):
