@@ -137,3 +137,25 @@ def test_verify_reads_where_the_previous_verify_wrote(
         state_load_pos=torch.tensor([previous_last], dtype=torch.int32),
     )
     assert blocks == ([expected[0]], [expected[1]])
+
+
+def test_a_back_padded_verify_window_counts_only_its_scheduled_tokens(cfg):
+    # A window of 3 rows with 2 scheduled: the last row is padding, so 5 of
+    # the 7 tokens are already cached, not 7 - 3.
+    md = build_metadata(
+        _builder(cfg, 4),
+        make_common_attn_metadata(
+            num_reqs=1,
+            query_start_loc=torch.tensor([0, 3]),
+            seq_lens=torch.tensor([7]),
+            block_table_tensor=torch.tensor([[10, 11, 12, 13]]),
+        ),
+        torch.arange(MAX_LEN),
+        is_prefill=False,
+        batch_pad=1,
+        back_pad=torch.tensor([1], dtype=torch.int32),
+        num_accepted=torch.tensor([0], dtype=torch.int32),
+        state_load_pos=torch.tensor([4], dtype=torch.int32),
+    )
+
+    assert md.cache_seq_lens.view(-1).tolist() == [5]

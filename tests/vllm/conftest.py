@@ -359,6 +359,10 @@ def pytest_runtest_protocol(item, nextitem):
             # session's item so the terminal, cache and junitxml agree.
             report.nodeid = item.nodeid
             report.location = item.location
+            # JSON turns a skip's (path, lineno, reason) into a list; pytest's
+            # skip-reason summary (-v, -rs) asserts a tuple.
+            if isinstance(report.longrepr, list):
+                report.longrepr = tuple(report.longrepr)
             reports.append(report)
 
     _replay_warnings(spawn)

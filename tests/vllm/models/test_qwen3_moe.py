@@ -42,3 +42,43 @@ def test_the_moe_block_keeps_the_layout_and_adds_the_shared_expert(shared):
     assert out.shape == (2, 3, 4)
     assert torch.equal(out, hidden * 10.0 + ((hidden + 1.0) if shared else 0.0))
     assert torch.equal(seen["router_logits"], hidden.sum(-1, keepdim=True))
+
+
+def test_the_attention_and_sparse_blocks_take_the_rbln_classes(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models import qwen3_moe as upstream
+
+    from vllm_rbln.model_executor.layers.attention import RBLNAttention
+    from vllm_rbln.models.qwen3_moe.model import Qwen3MoeForCausalLM
+
+    def module(cls, **attrs):
+        built = object.__new__(cls)
+        nn.Module.__init__(built)
+        for key, value in attrs.items():
+            setattr(built, key, value)
+        return built
+
+    def upstream_init(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        layers = [
+            module(
+                nn.Module,
+                self_attn=SimpleNamespace(attn=module(nn.Module)),
+                mlp=module(upstream.Qwen3MoeSparseMoeBlock),
+            ),
+            # A layer in mlp_only_layers keeps its dense MLP.
+            module(
+                nn.Module,
+                self_attn=SimpleNamespace(attn=module(nn.Module)),
+                mlp=nn.Identity(),
+            ),
+        ]
+        self.model = module(nn.Module, layers=layers, start_layer=0, end_layer=2)
+
+    monkeypatch.setattr(upstream.Qwen3MoeForCausalLM, "__init__", upstream_init)
+    layers = Qwen3MoeForCausalLM(vllm_config=None).model.layers
+
+    assert all(type(layer.self_attn.attn) is RBLNAttention for layer in layers)
+    assert type(layers[0].mlp) is Qwen3MoeSparseMoeBlock
+    assert type(layers[1].mlp) is nn.Identity

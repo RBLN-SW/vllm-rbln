@@ -978,3 +978,85 @@ def test_short_pp_stages_align_kda_groups_and_cache_pools(
                         extents[f"model.layers.{layer}.self_attn.attn.{shard}"]
                         == extent
                     )
+
+
+def test_nvfp4_dispatch_preserves_checkpoint_exclusions(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization import get_quantization_config
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+
+    from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+        RBLNModelOptNvFp4FusedMoE,
+        RBLNModelOptNvFp4LinearMethod,
+    )
+    from vllm_rbln.models.glm5_next.model import Glm5NextForConditionalGeneration
+    from vllm_rbln.patches import apply_registrations, quantization
+
+    apply_registrations()
+
+    config = get_quantization_config("modelopt_fp4").from_config(
+        {
+            "quant_algo": "NVFP4",
+            "ignore": [
+                "model.language_model.layers.3.mlp.gate",
+                "model.language_model.layers.3.mlp.shared_experts*",
+                "model.language_model.layers.3.self_attn*",
+            ],
+        }
+    )
+    configure_quant_config(config, Glm5NextForConditionalGeneration)
+    monkeypatch.setattr(
+        quantization, "current_platform", SimpleNamespace(is_cr13=lambda: True)
+    )
+    layer = ReplicatedLinear.__new__(ReplicatedLinear)
+    assert isinstance(
+        config.get_quant_method(layer, "model.layers.0.mlp.down_proj"),
+        RBLNModelOptNvFp4LinearMethod,
+    )
+    experts = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    experts.moe_config = SimpleNamespace()
+    assert isinstance(
+        config.get_quant_method(experts, "model.layers.3.mlp.experts"),
+        RBLNModelOptNvFp4FusedMoE,
+    )
+    for name in ("mlp.gate", "mlp.shared_experts.gate_up_proj", "self_attn.q_b_proj"):
+        assert isinstance(
+            config.get_quant_method(layer, f"model.layers.3.{name}"),
+            UnquantizedLinearMethod,
+        )
+
+
+@pytest.mark.parametrize("limit", [None, 2.0])
+def test_the_moe_block_scales_the_routed_experts_and_adds_the_clamped_shared(limit):
+    import vllm_rbln.models.glm5_next.model as glm
+
+    routed = []
+    hidden = torch.linspace(-4, 4, 24).view(2, 3, 4)
+
+    def experts(hidden_states, router):
+        routed.append(router(hidden_states))
+        return hidden_states.clone()
+
+    shared = _bare(glm.RBLNGlm5NextMLP)
+    shared.gate_up_proj = lambda x: (torch.cat([x, x], dim=-1), None)
+    shared.down_proj = lambda x: (x, None)
+    shared.swiglu_limit = limit
+    moe = _bare(glm.RBLNGlm5NextMoE)
+    moe.tp_size = 1
+    moe.routed_scaling_factor = 2.5
+    moe.gate = lambda x: (x.dtype, None)
+    moe.experts = experts
+    moe.shared_experts = shared
+
+    out = moe(hidden)
+
+    gate = up = hidden
+    if limit is not None:
+        gate, up = hidden.clamp(max=limit), hidden.clamp(min=-limit, max=limit)
+    assert routed == [torch.float32]
+    torch.testing.assert_close(out, hidden * 2.5 + torch.nn.functional.silu(gate) * up)

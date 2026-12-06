@@ -16,6 +16,7 @@
 # mask, where the context K/V lands in the cache, which rows are the context,
 # and the drafters it refuses.
 
+import contextlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +25,7 @@ import torch
 from torch import nn
 
 import vllm_rbln.v1.worker.spec_decode.dflash.speculator as dflash_module
+from vllm_rbln.v1.worker.input_stager import InputStager
 from vllm_rbln.v1.worker.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_rbln.v1.worker.states import RequestState
 
@@ -302,6 +304,51 @@ def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
     ]
 
 
+def test_a_query_pass_runs_at_the_bucket_and_keeps_the_real_rows(monkeypatch):
+    # Three requests at bucket 4: each block is the sampled token then mask
+    # tokens at consecutive positions, the graph argmaxes the mask rows only,
+    # and the padded request's drafts never come back.
+    monkeypatch.setattr(dflash_module, "build_attn_metadata", lambda *args: {})
+    monkeypatch.setattr(dflash_module, "stage_attn_metadata", lambda *args: None)
+    monkeypatch.setattr(
+        dflash_module, "set_forward_context", lambda *a, **k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dflash_module, "build_kv_cache_forward_context_kwargs", lambda bases: {}
+    )
+    speculator = _speculator(k=2)
+    speculator.vllm_config = None
+    speculator.device = "cpu"
+    speculator.d2t = None
+    speculator.mask_token_id = 5
+    speculator.attn_groups = []
+    speculator.model = SimpleNamespace(sliding_layers={})
+    speculator.block_tables = SimpleNamespace(gather_block_tables=lambda *args: ())
+    speculator.kv_caches = lambda: SimpleNamespace(bases=None)
+    speculator._step_padding = lambda num_reqs, query_len: (4, {})
+    speculator.input_stager = InputStager(torch.device("cpu"))
+    seen: dict[str, list] = {}
+
+    def query_pass(input_ids, positions, token_indices):
+        seen.update(
+            input_ids=input_ids.tolist(),
+            positions=positions.tolist(),
+            rows=token_indices.tolist(),
+        )
+        return torch.arange(len(token_indices))
+
+    speculator.query_pass = query_pass
+
+    drafts = speculator._run_query_pass(
+        np.array([0, 1, 2]), np.array([4, 9, 6]), np.array([7, 8, 9]), dummy=False
+    )
+
+    assert seen["input_ids"][:3] == [[7, 5, 5], [8, 5, 5], [9, 5, 5]]
+    assert seen["positions"][:3] == [[4, 5, 6], [9, 10, 11], [6, 7, 8]]
+    assert seen["rows"] == [1, 2, 4, 5, 7, 8, 10, 11]
+    assert drafts.tolist() == [0, 1, 2, 3, 4, 5]
+
+
 def test_a_drafter_with_fused_moe_is_refused(monkeypatch):
     class FakeMoERunner(nn.Module):
         pass
@@ -320,6 +367,98 @@ def test_a_drafter_with_fused_moe_is_refused(monkeypatch):
 
     with pytest.raises(NotImplementedError, match="fused MoE"):
         speculator.load_draft_model(nn.Module(), set())
+
+
+def _loader(monkeypatch, *, sink=None, neox=(True, True)):
+    """`load_draft_model` over a one-layer draft and a target with one RoPE;
+    `neox` is the target's and the draft's style."""
+
+    class FakeRope(nn.Module):
+        def __init__(self, is_neox_style):
+            super().__init__()
+            self.is_neox_style = is_neox_style
+
+    monkeypatch.setattr(dflash_module, "RotaryEmbedding", FakeRope)
+    layer = nn.Module()
+    layer.self_attn = nn.Module()
+    layer.self_attn.attention_sink_bias = sink
+    layer.self_attn.rotary_emb = FakeRope(neox[1])
+    draft = nn.Module()
+    draft.model = nn.Module()
+    draft.model.layers = nn.ModuleList([layer])
+    monkeypatch.setattr(dflash_module, "load_dflash_model", lambda t, c: draft)
+    speculator = _speculator()
+    speculator.speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_config=_draft_config(dflash_config={}))
+    )
+    speculator.vllm_config = None
+    target = nn.Sequential(FakeRope(neox[0]))
+    return lambda: speculator.load_draft_model(target, set()), draft
+
+
+@pytest.mark.parametrize(
+    ("sink", "neox", "error"),
+    [
+        (torch.zeros(1), (True, True), "attention sinks"),
+        (None, (True, False), "RoPE style"),
+    ],
+)
+def test_a_drafter_the_masked_pass_cannot_read_right_is_refused(
+    monkeypatch, sink, neox, error
+):
+    load, _ = _loader(monkeypatch, sink=sink, neox=neox)
+    with pytest.raises((NotImplementedError, ValueError), match=error):
+        load()
+
+
+def test_a_drafter_matching_its_target_loads(monkeypatch):
+    load, draft = _loader(monkeypatch)
+    assert load() is draft
+
+
+def test_a_producer_warms_the_projection_but_no_query_pass():
+    speculator = _speculator(k=2)
+    speculator.strict_kv_producer = True
+    speculator.proj_buckets = (3, 32)
+    speculator.proj_states = torch.zeros(32, 4)
+    speculator.proj_positions = torch.zeros(1, 32, dtype=torch.int64)
+    projected = []
+    speculator.project_context_kv = lambda states, pos: projected.append(len(states))
+    speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
+    queried = []
+    speculator._run_query_pass = lambda *args, **kwargs: queried.append(args)
+    batch = SimpleNamespace(num_reqs=1, idx_mapping_np=np.zeros(1, np.int32))
+
+    speculator.dummy_run(batch, {}, torch.zeros(1))
+
+    assert projected == [32, 3]
+    assert queried == []
+
+
+def test_the_graph_count_is_what_warm_up_compiles():
+    # The worker reserves a runtime a counted graph. A bucket of 16 requests
+    # has 48 query tokens, past the 32-token budget, so warm-up skips its pass.
+    speculator = _speculator(k=2)
+    speculator.proj_buckets = (3, 32)
+    speculator.proj_states = torch.zeros(32, 4)
+    speculator.proj_positions = torch.zeros(1, 32, dtype=torch.int64)
+    projected = set()
+    speculator.project_context_kv = lambda states, pos: projected.add(len(states))
+    speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
+    queried = []
+    speculator._run_query_pass = lambda mapping, *args, **kw: queried.append(
+        len(mapping)
+    )
+    shapes = [(bucket, 1, None) for bucket in (1, 4, 8, 16)]
+
+    for bucket, _, _ in shapes:
+        batch = SimpleNamespace(
+            num_reqs=bucket, idx_mapping_np=np.zeros(bucket, np.int32)
+        )
+        speculator.dummy_run(batch, {}, torch.zeros(bucket))
+
+    assert queried == [1, 4, 8]
+    assert speculator.num_compiled_graphs([], shapes) == len(projected) + len(queried)
 
 
 def _build_draft(monkeypatch, causal: bool):

@@ -289,15 +289,20 @@ class TestDispatch:
 # speculative tokens.
 # has_kv_transfer_group() is fixed for the process's lifetime, so it cannot
 # collide with itself and is not a case here.
-def _staged(num_reqs, query_len, *, token_indices=0):
+def _staged(num_reqs, query_len, *, token_indices=0, intermediate=False):
     shape = (num_reqs, query_len)
-    return {
+    staged = {
         "input_ids": torch.zeros(shape, dtype=torch.int32),
         "positions": torch.zeros(shape, dtype=torch.int64),
         "token_indices": (
             torch.zeros(token_indices, dtype=torch.int32) if token_indices else None
         ),
     }
+    if intermediate:
+        staged["intermediate_tensors"] = IntermediateTensors(
+            {"hidden_states": torch.zeros(num_reqs, query_len, 8)}
+        )
+    return staged
 
 
 PREFILL = (True, None, False)
@@ -315,13 +320,18 @@ SITUATIONS: dict[str, tuple[dict, tuple]] = {
     # and the graph reads it as dp_metadata.max_pads_across_dp.shape[0].
     "decode-b4-dp8": (_staged(4, 1), (False, 8, False)),
     "decode-b4-dp16": (_staged(4, 1), (False, 16, False)),
+    # A non-first PP rank also takes the previous stage's states
+    # (model_runner._model_forward).
+    "decode-b4-pp": (_staged(4, 1, intermediate=True), DECODE),
 }
 
 
 def key_of(monkeypatch, kwargs, context_key):
     """The one key a fresh Dispatcher registers for a single call."""
 
-    def model_wrapper(input_ids, positions, token_indices=None):
+    def model_wrapper(
+        input_ids, positions, token_indices=None, intermediate_tensors=None
+    ):
         return "eager"
 
     monkeypatch.setattr(dispatch, "_forward_context_key", lambda: context_key)
@@ -370,7 +380,10 @@ class TestKeyDiscrimination:
         # hidden_states feeds only a drafter's graph, whose Dispatcher is its own.
         staged = {field.name for field in fields(StagedModelInputs)} - {"hidden_states"}
         for kwargs, _context_key in SITUATIONS.values():
-            assert set(kwargs) == staged
+            assert set(kwargs) - {"intermediate_tensors"} == staged
+        assert any(
+            "intermediate_tensors" in kwargs for kwargs, _ in SITUATIONS.values()
+        )
 
 
 @pytest.mark.use_device
