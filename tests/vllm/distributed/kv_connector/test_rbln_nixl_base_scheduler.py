@@ -71,7 +71,6 @@ class _NewReq:
 class _CachedReqs:
     req_ids: list = field(default_factory=list)
     new_block_ids: list = field(default_factory=list)
-    resumed_req_ids: set = field(default_factory=set)
 
 
 @dataclass
@@ -108,14 +107,11 @@ def _producer_request(num_prompt_tokens):
     )
 
 
-def _sched_output(
-    req_id, block_ids, num_scheduled_tokens, *, is_new=True, resumed=False
-):
-    """A minimal SchedulerOutput for yield_req_data: a fresh req carries its
-    block_ids on scheduled_new_reqs; a resumed chunk carries them on
-    scheduled_cached_reqs (None once no new blocks are added). `resumed` marks
-    a request coming back from preemption, whose block ids are its whole list
-    again rather than the step's delta."""
+def _sched_output(req_id, block_ids, num_scheduled_tokens, *, is_new=True):
+    """A minimal SchedulerOutput for yield_req_data: a fresh req, or one coming
+    back from preemption, carries its whole block list on scheduled_new_reqs; a
+    running one's next chunk carries the step's new blocks on
+    scheduled_cached_reqs (None once no new blocks are added)."""
     if is_new:
         return _SchedOutput(
             scheduled_new_reqs=[_NewReq(req_id, block_ids)],
@@ -127,7 +123,6 @@ def _sched_output(
         scheduled_cached_reqs=_CachedReqs(
             req_ids=[req_id],
             new_block_ids=[block_ids],
-            resumed_req_ids={req_id} if resumed else set(),
         ),
         num_scheduled_tokens={req_id: num_scheduled_tokens},
     )
@@ -186,6 +181,10 @@ def _scheduler(*, use_host_buffer=False, cls=RblnNixlPullConnectorScheduler):
     sched.decoder_kv_blocks_ttl = 480
     sched.kv_recompute_threshold = 64
     sched._has_mamba = False
+    # vllm 0.34 state: no group replays a bounded prefix, and the handshake
+    # payload has not been republished since registration.
+    sched._bounded_replay = False
+    sched._registration_generation = 0
     sched.vllm_config.scheduler_config.max_num_batched_tokens = 512
     if cls is RblnNixlPushConnectorScheduler:
         sched._released_tokens = {}
@@ -419,7 +418,6 @@ class TestStateBoundaryExchange:
             )
         sched._is_hma_required = True
         sched._has_mamba = True
-        sched._ssm_state_slots_are_positional = False
         sched.blocks_per_sw = [0, 0]
         sched._ssm_spec_blocks = [None, 0]
         sched.kv_cache_config.transfer_groups = (
@@ -588,6 +586,8 @@ class TestStateBoundaryExchange:
             prompt_token_ids=list(range(40)),
             _all_token_ids=list(range(40)),
             max_tokens=16,
+            skip_reading_external_kv=False,
+            truncate_block_hashes=lambda *_: None,
         )
 
         # Called again after a preemption, which must not overwrite it.
@@ -629,7 +629,10 @@ class TestStateBoundaryExchange:
             (40, [0, 7, 8], [8], None),
             (49, [6, 7, 8], [7, 8], 32),
             (33, [7, 8], [7, 8], 16),
-            (32, [7, 8], [8], None),
+            # The drop leaves the recomputed tokens, so a whole block before it
+            # is the boundary even when the prompt ends on a block.
+            (32, [7, 8], [7, 8], 16),
+            (31, [7, 8], [8], None),
         ],
     )
     def test_an_eagle_producer_names_the_boundary_before_the_drop(
@@ -1142,9 +1145,7 @@ class TestEarlyOfferOnTheWritePath:
         assert sched._released_tokens == {"preempted": 48}
 
         req.num_computed_tokens = 32
-        meta = sched.build_connector_meta(
-            _sched_output("preempted", ([7, 8, 9],), 32, is_new=False, resumed=True)
-        )
+        meta = sched.build_connector_meta(_sched_output("preempted", ([7, 8, 9],), 32))
 
         assert meta.reqs_to_save["preempted"].local_block_ids == ([7, 8],)
 
