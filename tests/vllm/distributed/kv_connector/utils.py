@@ -613,6 +613,24 @@ def fake_nixl_rbln(entry_areas: Any = None) -> Any:
 # shares no constant with the code under test.
 
 
+def per_block_rows(rows: Any) -> list[tuple[int, int, int]]:
+    """(addr, len, dev) for each block a descriptor list names, in its order.
+
+    Upstream's lists stride one row over evenly spaced blocks -- (addr, len, dev,
+    stride, count) -- where RBLN's keep a row a block; either reads back here.
+    """
+    import numpy as np
+
+    rows = np.asarray(rows, dtype=np.uint64).tolist()
+    if not rows or len(rows[0]) == 3:
+        return [(addr, length, dev) for addr, length, dev in rows]
+    return [
+        (addr + k * stride, length, dev)
+        for addr, length, dev, stride, count in rows
+        for k in range(count)
+    ]
+
+
 def decode(
     descs: list[tuple[int, int, int]],
     *,
@@ -633,7 +651,7 @@ def decode(
     span of a real tensor, or a synthetic address a builder spaced apart.
     """
     out = []
-    for addr, length, _dev in descs:
+    for addr, length, _dev in per_block_rows(descs):
         hits = [
             r
             for r, base in enumerate(bases)
@@ -1042,9 +1060,16 @@ def build_worker(
         self.dst_region_num_blocks = {}
         self.dst_region_group_ids = {}
         self.dst_region_mem_types = {}
-        self.dst_uses_region_group_mapping = {}
+        self._dst_pairs = {}
         self._recving_transfers = defaultdict(list)
         self._engine_ttl = 0.0
+        # And the rest of upstream's state: registration fills the first two,
+        # a failed read the other three.
+        self.region_group_ids = []
+        self._head_sharded_draft_regions = set()
+        self._failed_remote_engines = set()
+        self._invalid_remote_engines = set()
+        self._invalid_engine_backoff = {}
 
     monkeypatch.setattr(NixlBaseConnectorWorker, "__init__", fake_super_init)
 

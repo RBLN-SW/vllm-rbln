@@ -397,10 +397,6 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     #: moving bytes the other way must not pass the handshake (`rbln_compat_hash`).
     _writes_into_peer: ClassVar[bool] = False
 
-    # While registering one peer, the local region ids that peer's regions
-    # correspond to, in ITS order -- see `_regions_viewed_as`.
-    _viewed_region_ids: list[int] | None = None
-
     _group_specs: list[Any]
     #: What the knobs and the groups settled, before any geometry. Both sides
     #: derive it from the same inputs (`transfer_shape`), so neither can hold
@@ -620,11 +616,6 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
         )
         return self.num_regions // num_layers
 
-    def _viewed_region(self, position: int) -> int:
-        """Our region id for a position in the peer's region list."""
-        ids = self._viewed_region_ids
-        return position if ids is None else ids[position]
-
     def _shard_local_region_ids(
         self,
         registered_layer_names: tuple[str, ...] | list[str],
@@ -665,7 +656,7 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     def get_backend_aware_kv_block_len(
         self, layer_idx: int, first_split: bool = True, mamba_view: bool = False
     ) -> int:
-        """One K/V element's block length, read through the peer's view.
+        """One K/V element's block length.
 
         K and V sit in separate regions here, so an attention block's element
         is the whole block; a Mamba block instead holds a conv and an ssm part
@@ -675,9 +666,6 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
         """
         if self.topo.virtually_split_kv_in_blocks and mamba_view:
             return self._mamba_ssm_size[not first_split]
-        # No translation here: `_regions_viewed_as` reorders the list itself for
-        # the duration of a peer view, so the index is already the peer's
-        # position. Translating again would apply the permutation twice.
         return self.block_len_per_layer[layer_idx]
 
     @staticmethod

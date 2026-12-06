@@ -53,6 +53,7 @@ from tests.vllm.distributed.kv_connector.utils import (
     mock_vllm_config,
     patch_in_package,
     patched_in_package,
+    per_block_rows,
     set_shape,
     sliding_window_spec,
     window_mode,
@@ -789,7 +790,6 @@ class TestRegisterKvCachesImpl:
             worker._register_kv_caches_impl(kv_caches)
 
         assert worker.region_group_ids == [0, 0, 0, 0]
-        assert worker._uses_region_group_mapping is False
 
     def test_registers_with_vram_segment_and_captures_xfer_tables(self, monkeypatch):
         worker = _prep_impl_worker(monkeypatch)
@@ -1167,7 +1167,6 @@ class TestRegisterKvCachesImpl:
         # bypasses both.
         worker.local_seen_layer_names = list(names)
         worker._group_spec_types = [FullAttentionSpec]
-        worker._transfer_layer_region_indices = []
         worker._register_shard_xfer_state(
             "peer",
             0,
@@ -1196,8 +1195,10 @@ class TestRegisterKvCachesImpl:
         # What the equal-TP branch asks of a peer before it registers one.
         worker._check_d2d_region_pairing(peer, 1)
         worker._check_split_axis_constraints(peer, 1)
-        remote = worker._build_fa_remote(
-            MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0), peer, 1
+        remote = per_block_rows(
+            worker._build_fa_remote(
+                MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0), peer, 1
+            )
         )
 
         bases = [
@@ -1786,6 +1787,11 @@ class TestPublishHandshakeMetadata:
             attn_backend_name="RBLN",
             physical_blocks_per_logical_kv_block=1,
             region_names=names,
+            # The fields below, at values other than their defaults.
+            region_members=[[name] for name in names],
+            layer_group_ids=dict.fromkeys(names, 0),
+            ple_block_len=64,
+            packed_member_layouts={names[0]: (0, 4096)},
         )
 
     def _publish(
@@ -2042,6 +2048,10 @@ class TestPublishHandshakeMetadata:
         assert decoded.engine_id == "eng"
         assert decoded.block_lens == [8192, 8192]
         assert decoded.kv_caches_base_addr == [0x1000, 0x2000]
+        assert decoded.region_members == [["l7"], ["l8"]]
+        assert decoded.layer_group_ids == {"l7": 0, "l8": 0}
+        assert decoded.ple_block_len == 64
+        assert decoded.packed_member_layouts == {"l7": (0, 4096)}
         # ... and PP fields populated.
         assert (decoded.pp_rank, decoded.pp_size) == (1, 2)
         assert decoded.registered_layer_names == ["l7", "l8"]
@@ -2181,6 +2191,33 @@ class TestD2dRegistrationReachesTheAdapterAndThePeer:
         )
         assert list(decoded.registered_layer_names) == ["l0", "l1"]
         assert decoded.kv_area_slices == [[0, 1, 2, 3]] * 2
+        # Upstream pairs a peer's regions with ours through the layers each
+        # holds, so an equal-TP peer of the same shape pairs one for one.
+        assert w._pair_regions(decoded).partner == list(range(8))
+        assert decoded.layer_group_ids == {"l0": 0, "l1": 0}
+
+    def test_a_block_aux_cache_pairs_as_part_of_its_owner(self, make_worker):
+        # No cache group names a block-aux cache, so pairing by its own name
+        # finds no group to read its blocks at.
+        from tests.vllm.distributed.kv_connector.utils import _on_device
+        from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+        geometry = KvGeometry(layers=("l0", "l1"))
+        w = make_worker(kv_cache=geometry, register=False)
+        w.register_block_aux_kv_caches(
+            {"l0.aux": RBLNBlockAuxSpec("l0", (64,), torch.bfloat16)}
+        )
+        aux = _on_device((geometry.num_blocks, 64), torch.bfloat16)
+        w.register_kv_caches({**geometry.kv_caches(), "l0.aux": aux})
+        w.finalize_kv_cache_registration()
+        decoded = msgspec.msgpack.Decoder(RblnNixlAgentMetadata).decode(
+            w.xfer_handshake_metadata.agent_metadata_bytes
+        )
+
+        pairs = w._pair_regions(decoded)
+
+        assert pairs.partner == list(range(len(w.region_names)))
+        assert pairs.groups_match
 
 
 class TestTopologyAccess:
