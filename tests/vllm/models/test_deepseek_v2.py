@@ -270,3 +270,44 @@ def test_the_mtp_layer_keeps_the_embedding_at_position_zero():
 
     assert torch.equal(out, embeds)
     assert torch.equal(feedback, embeds)
+
+
+def test_the_indexer_ropes_the_leading_channels_and_scales_the_head_weights(
+    monkeypatch,
+):
+    import vllm_rbln.models.deepseek_v2.model as model_module
+
+    n_head, head_dim, rope_dim = 2, 8, 4
+    seen: dict[str, torch.Tensor] = {}
+
+    def indexer_topk(indexer, q, k, weights):
+        seen.update(q=q, k=k, weights=weights)
+        return "topk"
+
+    monkeypatch.setattr(model_module, "indexer_topk", indexer_topk)
+    indexer = _module(
+        Indexer,
+        n_head=n_head,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        wq_b=lambda qr: (qr, None),
+        wk_weights_proj=lambda h: (h, None),
+        k_norm=lambda k: 2 * k,
+    )
+
+    def rotary_emb(positions, q_pe, k_pe):
+        # Marks the channels the rotary embedding was handed.
+        return q_pe + 100, k_pe + 200
+
+    hidden = torch.randn(2, 3, head_dim + n_head)
+    qr = torch.randn(2, 3, n_head * head_dim)
+
+    assert indexer(hidden, qr, torch.zeros(2, 3), rotary_emb) == "topk"
+
+    q = qr.view(2, 3, n_head, head_dim)
+    torch.testing.assert_close(seen["q"][..., :rope_dim], q[..., :rope_dim] + 100)
+    torch.testing.assert_close(seen["q"][..., rope_dim:], q[..., rope_dim:])
+    k = 2 * hidden[..., :head_dim]
+    torch.testing.assert_close(seen["k"][..., :rope_dim], k[..., :rope_dim] + 200)
+    torch.testing.assert_close(seen["k"][..., rope_dim:], k[..., rope_dim:])
+    torch.testing.assert_close(seen["weights"], hidden[..., head_dim:] * n_head**-0.5)

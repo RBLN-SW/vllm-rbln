@@ -195,3 +195,9 @@ def test_the_snapshot_survives_an_in_place_trim_of_the_output():
         ids.clear()
     assert result.sampled_token_ids == [[], []]
     assert output.sampled_token_ids().tolist() == [[7], [8]]
+
+
+def test_the_output_carries_each_request_s_nan_count():
+    output = _async_output(torch.tensor([[7], [8]]))
+    output.sampler_output.num_nans = torch.tensor([0, 2])
+    assert output.get_output().num_nans_in_logits == {"r0": 0, "r1": 2}

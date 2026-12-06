@@ -15,6 +15,7 @@
 # The drafting loop on the host, the compiled graphs stubbed out: which row each
 # request drafts from, where its steps run and what each step is fed.
 
+import contextlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -24,7 +25,9 @@ import torch
 
 import vllm_rbln.v1.worker.spec_decode.eagle.speculator as eagle_module
 import vllm_rbln.v1.worker.spec_decode.speculator as speculator_module
+import vllm_rbln.v1.worker.spec_decode.target_dependent_ar.speculator as tdar_module
 from vllm_rbln.v1.worker.dp_utils import DPStatus, ShapeConfig
+from vllm_rbln.v1.worker.input_stager import InputStager
 from vllm_rbln.v1.worker.spec_decode.eagle.speculator import EagleSpeculator
 from vllm_rbln.v1.worker.states import RequestState
 
@@ -98,6 +101,14 @@ def test_a_request_drafts_from_the_last_row_it_verified():
     # Rows 0 and 2 + 2 - 1, at positions 5 and 6; the steps run one past.
     assert [d[0] for d in drafts] == [10, 13]
     assert fed[0][0] == [6, 7]
+
+
+def test_a_prefill_chunk_drafts_from_its_last_scheduled_row():
+    # No verification window: rows 0-2 were scheduled, row 2 at position 7.
+    drafts, fed = _propose(_speculator(2), [[5, 6, 7]], [1])
+
+    assert drafts == [[12, 13]]
+    assert fed[0][0] == [8]
 
 
 def test_a_step_never_runs_past_the_last_position():
@@ -294,6 +305,28 @@ def test_in_dp_lockstep_the_dummy_runs_the_steps_a_busy_rank_runs(k, decode, num
     assert steps == [True] * num_steps
 
 
+@pytest.mark.parametrize(("decode", "num_steps"), [(True, 1), (False, 0)])
+def test_the_dummy_warms_the_one_token_step_at_a_decode_shape(decode, num_steps):
+    # Outside lockstep each decode bucket's step graph compiles once; a
+    # prefill shape reaches none.
+    speculator = _speculator(3)
+    steps = []
+    speculator._run_first_pass = lambda *args, **kwargs: (None, "h0")
+
+    def step(*args, dummy):
+        steps.append(dummy)
+        return None, "h"
+
+    speculator._run_step = step
+    batch = SimpleNamespace(
+        num_reqs=1, idx_mapping_np=np.zeros(1, np.int32), decode_graph_eligible=decode
+    )
+
+    speculator.dummy_run(batch, {}, torch.zeros(1))
+
+    assert steps == [True] * num_steps
+
+
 def test_a_producer_in_dp_lockstep_compiles_no_step():
     speculator = _in_dp_lockstep(_speculator(3))
     speculator.strict_kv_producer = True
@@ -393,8 +426,13 @@ def test_a_d2t_draft_traces_without_reading_its_map(monkeypatch):
     assert draft_ids.tolist() == [4, 7]
 
 
-@pytest.mark.parametrize("has_moe", [False, True])
-def test_a_draft_with_fused_moe_runs_in_dp_lockstep(monkeypatch, has_moe):
+@pytest.mark.parametrize(
+    ("dp_size", "has_moe", "lockstep"),
+    [(2, False, False), (2, True, True), (1, True, False)],
+)
+def test_a_draft_with_fused_moe_runs_in_dp_lockstep(
+    monkeypatch, dp_size, has_moe, lockstep
+):
     # An MTP draft shares the target checkpoint, so its layer can be a fused
     # MoE -- then its forward joins the DP all-gather and an idle rank has to
     # run it to stay in step. Nothing in a dense draft reads it.
@@ -406,12 +444,12 @@ def test_a_draft_with_fused_moe_runs_in_dp_lockstep(monkeypatch, has_moe):
     speculator = _speculator(3)
     speculator.vllm_config = None
     monkeypatch.setattr(speculator_module, "get_layers_from_vllm_config", lambda *a: {})
-    speculator.dp_size = 2
+    speculator.dp_size = dp_size
 
     speculator.load_model(object(), lambda fn: fn)
 
     assert speculator.draft_has_moe is has_moe
-    assert speculator.dp_lockstep is has_moe
+    assert speculator.dp_lockstep is lockstep
 
 
 @pytest.mark.parametrize("helper", ["first_pass", "step"])
@@ -562,10 +600,10 @@ def test_the_one_token_steps_build_only_the_draft_s_groups():
     assert speculator.attn_groups == [[shared], []]
 
 
-def _set_attn(speculator, model_state):
+def _set_attn(speculator, model_state, pp_size=1):
     speculator.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
     )
     speculator.set_attn([], None, None, None, None, None, model_state)
 
@@ -609,3 +647,209 @@ def test_the_draft_takes_the_target_s_m_rope_positions():
 
     assert out.shape == (3, 2, 1)
     assert seen == [([1, 0], [[7], [9]])]
+
+
+def test_multimodal_drafting_is_refused_under_pipeline_parallelism():
+    class Draft(torch.nn.Module):
+        supports_multimodal_embeddings = True
+        supports_rbln_multimodal_embeddings = True
+
+    speculator = _speculator(1)
+    speculator.model = Draft()
+    with pytest.raises(NotImplementedError, match="pipeline_parallel_size=1"):
+        _set_attn(speculator, SimpleNamespace(supports_mm_inputs=True), pp_size=2)
+
+
+def test_a_multimodal_first_pass_takes_the_target_s_embeddings_where_masked(
+    monkeypatch,
+):
+    class Draft(_FakeDraft):
+        def embed_input_ids(self, input_ids):
+            return input_ids[..., None].float().expand(-1, -1, 8)
+
+        def __call__(  # type: ignore[override]
+            self, *, input_ids, positions, hidden_states, inputs_embeds
+        ):
+            assert input_ids is None
+            self.seen = inputs_embeds
+            return hidden_states, hidden_states
+
+    draft = Draft()
+    speculator, _ = _loaded(monkeypatch, draft)
+
+    speculator.first_pass(
+        torch.tensor([[1, 2, 3]], dtype=torch.int32),
+        torch.zeros(1, 3, dtype=torch.int64),
+        torch.zeros(1, 3, 8),
+        torch.tensor([2], dtype=torch.int32),
+        mm_embeds=torch.full((1, 3, 8), 99.0),
+        mm_mask=torch.tensor([[[0.0], [1.0], [0.0]]]),
+    )
+
+    assert draft.seen[0, :, 0].tolist() == [1.0, 99.0, 3.0]
+
+
+def _host_passes(monkeypatch, speculator):
+    """The passes' host side on the CPU: no forward context, no KV."""
+    monkeypatch.setattr(
+        tdar_module, "set_forward_context", lambda *a, **k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        tdar_module, "build_kv_cache_forward_context_kwargs", lambda bases: {}
+    )
+    speculator.input_stager = InputStager(torch.device("cpu"))
+    speculator.kv_caches = lambda: SimpleNamespace(bases=None)
+    speculator.model_state = SimpleNamespace(rope_state=None)
+    speculator.takes_mm_embeds = False
+    speculator.vllm_config = None
+
+
+def test_the_first_pass_feeds_each_position_the_token_after_it(monkeypatch):
+    # Request 0's history ends at position 7, request 1's at 4: a position at
+    # the end reads the last token. Query length 2 is padded to 3.
+    speculator = _speculator(3)
+    _host_passes(monkeypatch, speculator)
+    states = speculator.req_states
+    states.total_len.np[:2] = [8, 5]
+    states.all_token_ids.np[0, :8] = np.arange(100, 108)
+    states.all_token_ids.np[1, :5] = np.arange(200, 205)
+    seen: dict[str, list] = {}
+
+    def first_pass(input_ids, positions, hidden_states, token_indices):
+        seen.update(input_ids=input_ids.tolist(), token_indices=token_indices.tolist())
+        return "feedback", torch.tensor([4, 5])
+
+    speculator.first_pass = first_pass
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        idx_mapping_np=np.array([0, 1]),
+        positions=np.array([[5, 6], [3, 4]]),
+        query_len_after_padding=3,
+        decode_graph_eligible=True,
+    )
+
+    ids, feedback = speculator._run_first_pass(
+        batch, {}, torch.zeros(6, 1), np.array([1, 0])
+    )
+
+    assert seen["input_ids"] == [[106, 107, 0], [204, 204, 0]]
+    # Each request's row in the flattened [2, 3] batch.
+    assert seen["token_indices"] == [1, 3]
+    assert ids.tolist() == [4, 5] and feedback == "feedback"
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_a_multimodal_prefill_first_pass_takes_the_embeddings_one_token_ahead(
+    monkeypatch, decode
+):
+    # Position p of the draft reads token p + 1, so its embeddings are asked
+    # one token ahead and staged padded to the layout. A decode step carries
+    # no image token and takes none.
+    speculator = _speculator(1)
+    _host_passes(monkeypatch, speculator)
+    speculator.takes_mm_embeds = True
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(get_hidden_size=lambda: 4)
+    )
+    shifts = []
+
+    def mm_embed_runs(input_batch, shift):
+        shifts.append(shift)
+        mask = torch.zeros(2, 2, 1)
+        mask[1, 0] = 1.0
+        return [(1, 0, torch.full((1, 4), 7.0))], mask
+
+    speculator.model_state.mm_embed_runs = mm_embed_runs
+    seen: dict[str, torch.Tensor] = {}
+
+    def first_pass(input_ids, positions, hidden_states, token_indices, **mm):
+        seen.update(mm)
+        return "feedback", torch.tensor([4, 5])
+
+    speculator.first_pass = first_pass
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        idx_mapping_np=np.array([0, 1]),
+        positions=np.array([[0, 1], [0, 1]]),
+        query_len_after_padding=3,
+        decode_graph_eligible=decode,
+    )
+
+    speculator._run_first_pass(batch, {}, torch.zeros(6, 1), np.array([1, 1]))
+
+    if decode:
+        assert shifts == [] and seen == {}
+        return
+    assert shifts == [1]
+    assert seen["mm_mask"][..., 0].tolist() == [[0, 0, 0], [1, 0, 0]]
+    assert seen["mm_embeds"][1, 0].tolist() == [7.0] * 4
+    assert not seen["mm_embeds"][0].any()
+
+
+def test_a_step_reads_the_cache_up_to_its_own_position_and_maps_its_drafts(
+    monkeypatch,
+):
+    speculator = _speculator(3, d2t=np.array([0, 5, 5, 10]))
+    _host_passes(monkeypatch, speculator)
+    seen: dict[str, list] = {}
+
+    def gather(slots, num_reqs, num_computed):
+        seen["num_computed"] = num_computed[slots].tolist()
+
+    def build(input_batch, block_tables, attn_groups, kv_caches):
+        seen["positions"] = input_batch.positions.tolist()
+        return {}
+
+    monkeypatch.setattr(tdar_module, "build_attn_metadata", build)
+    monkeypatch.setattr(tdar_module, "stage_attn_metadata", lambda *args: None)
+    speculator.block_tables = SimpleNamespace(gather_block_tables=gather)
+    speculator.bucketing_manager = SimpleNamespace(find_decode_batch_bucket=lambda n: 4)
+    speculator.attn_groups = []
+
+    def step(input_ids, positions, hidden_states):
+        seen["input_ids"] = input_ids.view(-1).tolist()
+        return "feedback", torch.tensor([1, 3, 0, 0])
+
+    speculator.step = step
+
+    ids, _ = speculator._run_step(
+        np.array([1, 0]), np.array([9, 7]), np.array([11, 12]), torch.zeros(2, 4)
+    )
+
+    assert seen["num_computed"] == [9, 7]
+    assert seen["positions"] == [[9], [7]]
+    assert seen["input_ids"] == [11, 12, 0, 0]
+    # Mapped before it feeds the next step: 1 + 5, 3 + 10.
+    assert ids.tolist() == [6, 13]
+
+
+def test_gemma4_s_graph_feeds_each_draft_and_hidden_state_to_the_next_step():
+    from vllm_rbln.v1.worker.spec_decode.gemma4.speculator import Gemma4Speculator
+
+    seen = []
+
+    class Assistant:
+        # Samples its input id + 1; the hidden state it feeds back counts steps.
+        def __call__(self, *, input_ids, positions, hidden_states):
+            seen.append(hidden_states.view(-1).tolist())
+            return input_ids.float().view(-1, 1), hidden_states + 1
+
+        def compute_logits(self, hidden_states):
+            ids = hidden_states.view(-1).long() + 1
+            return torch.nn.functional.one_hot(ids, 64).float()
+
+    spec = object.__new__(Gemma4Speculator)
+    spec.num_speculative_steps = 3
+    spec.model = Assistant()
+    spec.compile_graphs(lambda fn: fn)
+
+    draft_ids = spec.draft_steps(
+        torch.tensor([[30], [31]]),
+        torch.zeros(2, 1, dtype=torch.int64),
+        torch.zeros(2, 1, 1),
+    )
+
+    assert draft_ids.tolist() == [[31, 32, 33], [32, 33, 34]]
+    assert seen == [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]

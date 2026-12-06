@@ -378,3 +378,98 @@ def test_axk2_registers_its_mla_convertor(monkeypatch):
     assert convertor_cls is KvLoraRankMLAConvertor
     config = SimpleNamespace(model_type="axk2", kv_lora_rank=512)
     assert convertor_cls(config, config).is_deepseek_mla()
+
+
+def test_the_indexer_ropes_the_leading_channels_and_scales_the_head_weights(
+    monkeypatch,
+):
+    n_head, head_dim, rope_dim = 2, 8, 4
+    seen: dict[str, torch.Tensor] = {}
+
+    def indexer_topk(indexer, q, k, weights):
+        seen.update(q=q, k=k, weights=weights)
+        return "topk"
+
+    def rotary_emb(positions, q_pe, k_pe):
+        # Marks the channels the rotary embedding was handed.
+        return q_pe + 100, k_pe + 200
+
+    monkeypatch.setattr(model_module, "indexer_topk", indexer_topk)
+    indexer = _module(
+        model_module.Indexer,
+        n_head=n_head,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        wq_b=lambda qr: (qr, None),
+        wk=lambda h: (h[..., :head_dim], None),
+        weights_proj=lambda h: (h[..., head_dim:], None),
+        k_norm=lambda k: 2 * k,
+    )
+    hidden = torch.randn(2, 3, head_dim + n_head)
+    qr = torch.randn(2, 3, n_head * head_dim)
+
+    assert indexer(hidden, qr, torch.zeros(2, 3), rotary_emb) == "topk"
+
+    q = qr.view(2, 3, n_head, head_dim)
+    torch.testing.assert_close(seen["q"][..., :rope_dim], q[..., :rope_dim] + 100)
+    torch.testing.assert_close(seen["q"][..., rope_dim:], q[..., rope_dim:])
+    k = 2 * hidden[..., :head_dim]
+    torch.testing.assert_close(seen["k"][..., :rope_dim], k[..., :rope_dim] + 200)
+    torch.testing.assert_close(seen["k"][..., rope_dim:], k[..., rope_dim:])
+    torch.testing.assert_close(seen["weights"], hidden[..., head_dim:] * n_head**-0.5)
+
+
+@pytest.mark.parametrize("fused_gate", [False, True])
+def test_a_fused_attention_gate_scales_the_mla_output(fused_gate):
+    heads, nope, rope, v_dim, q_lora, kv_lora = 2, 3, 2, 4, 5, 6
+    width = nope + rope + (v_dim if fused_gate else 0)
+    q_b = torch.randn(2, 3, heads * width)
+    attn_out = torch.randn(2, 3, heads * v_dim)
+    mla = _module(
+        model_module.AXK2GatedMultiHeadLatentAttentionWrapper,
+        dsv3_pad=False,
+        q_lora_rank=q_lora,
+        kv_lora_rank=kv_lora,
+        qk_rope_head_dim=rope,
+        qk_nope_head_dim=nope,
+        qk_head_dim=nope + rope,
+        v_head_dim=v_dim,
+        num_heads=heads,
+        attn_gate_fused=fused_gate,
+        fused_qkv_a_proj=lambda h: (h, None),
+        q_a_layernorm=lambda x: x,
+        kv_a_layernorm=lambda x: x,
+        q_b_proj=lambda x: (q_b, None),
+        rotary_emb=lambda positions, q_pe, k_pe: (q_pe, k_pe),
+        indexer=None,
+        mla_attn=lambda q, kv_c, k_pe, topk_indices: attn_out,
+        o_proj=lambda x: (x, None),
+    )
+
+    out = mla(torch.zeros(2, 3), torch.randn(2, 3, q_lora + kv_lora + rope))
+
+    expected = attn_out
+    if fused_gate:
+        gate = q_b.view(2, 3, heads, width)[..., nope + rope :].reshape(2, 3, -1)
+        expected = attn_out * torch.sigmoid(gate)
+    torch.testing.assert_close(out, expected)
+
+
+def test_a_receiving_stage_reserves_the_aux_slots_of_its_stage_band(monkeypatch):
+    # Upstream refuses EAGLE3 over PP, and leaves the receiving placeholder
+    # without aux slots, unless the decoder declares it carries them.
+    model = _build_stage(4, PP_SIZE, monkeypatch)
+    model._set_aux_hidden_state_layers(CHECKPOINT_AUX_LAYERS)
+    outer = SimpleNamespace(
+        model=model,
+        make_empty_intermediate_tensors=lambda batch_size, dtype, device: {},
+    )
+
+    eagle3_utils.verify_supports_aux_hidden_states_over_pp(outer, "eagle3")
+    eagle3_utils.reserve_aux_intermediate_tensor_slots(outer)
+
+    placeholder = outer.make_empty_intermediate_tensors(
+        batch_size=BATCH, dtype=torch.float32, device="cpu"
+    )
+    key = model_module.AXK2Model.AUX_HIDDEN_STATE_KEY
+    assert sorted(placeholder) == [f"{key}0", f"{key}1"]

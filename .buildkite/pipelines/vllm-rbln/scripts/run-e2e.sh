@@ -9,6 +9,7 @@ declare -A group_paths=(
   [basic_correctness]=tests/vllm/basic_correctness
   [compile]=tests/vllm/compile
   [dp]=tests/vllm/distributed
+  [entrypoints]=tests/vllm/entrypoints
   [specdec]=tests/vllm/v1/spec_decode
   [core]=tests/vllm/v1/core
   [sample]=tests/vllm/v1/sample
