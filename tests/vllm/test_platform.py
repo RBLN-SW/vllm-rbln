@@ -387,9 +387,10 @@ class TestPlatformIdentity:
 
 def _spec(method: str, *, draft_hf_config=None, **fields) -> SimpleNamespace:
     """A stand-in speculative config with the fields `_validate` reads of any
-    one: an RBLN draft architecture and standard verification."""
+    one: an RBLN draft architecture, standard verification, a fixed K."""
     hf_config = draft_hf_config or SimpleNamespace()
     hf_config.architectures = ["LlamaForCausalLM"]
+    fields.setdefault("num_speculative_tokens_per_batch_size", None)
     return SimpleNamespace(
         method=method,
         rejection_sample_method="standard",
@@ -519,6 +520,39 @@ class TestRejectedConfigs:
     def test_lora(self, reconfigure):
         with pytest.raises(ValueError, match="LoRA"):
             reconfigure(lambda config: setattr(config, "lora_config", object()))
+
+    @pytest.mark.parametrize(
+        ("mutate", "message"),
+        [
+            (
+                lambda c: setattr(c.scheduler_config, "max_num_inflight_kv_loads", 2),
+                "--max-num-inflight-kv-loads",
+            ),
+            (
+                lambda c: setattr(c.scheduler_config, "prefill_schedule_interval", 2),
+                "--prefill-schedule-interval",
+            ),
+            (
+                lambda c: setattr(
+                    c.aux_output_config, "enable_return_routed_experts", True
+                ),
+                "Auxiliary output connectors",
+            ),
+            (
+                lambda c: setattr(
+                    c,
+                    "speculative_config",
+                    _spec("ngram", num_speculative_tokens_per_batch_size={1: 2}),
+                ),
+                "num_speculative_tokens_per_batch_size",
+            ),
+        ],
+        ids=["inflight-kv-loads", "prefill-interval", "aux-output", "dynamic-k"],
+    )
+    def test_scheduler_options_without_an_rbln_path(self, reconfigure, mutate, message):
+        # RBLNScheduler.schedule() does not run the upstream paths these options steer.
+        with pytest.raises(ValueError, match=message):
+            reconfigure(mutate)
 
     def test_kv_sharing_fast_prefill(self, reconfigure):
         with pytest.raises(ValueError, match="--kv-sharing-fast-prefill"):
