@@ -738,9 +738,12 @@ def peer_meta(
 
 def _package_modules() -> list[Any]:
     """Every loaded module of the rbln_nixl package."""
+    import importlib
     import sys
 
     package = "vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl"
+    # A file that never imports the package would otherwise find none loaded.
+    importlib.import_module(package)
     return [m for name, m in sys.modules.items() if name.startswith(package)]
 
 

@@ -14,7 +14,7 @@
 
 # Speculative decoding is a pure optimization: drafts are verified against the
 # target, so greedy output with a method ON must equal spec OFF. Covers ngram,
-# suffix, eagle and eagle3.
+# suffix, eagle, eagle3 and mtp.
 
 import json
 import warnings
@@ -32,6 +32,9 @@ from vllm_rbln import envs
 # Ngram and suffix find drafts by matching repeated text.
 _SENTENCE = "The quick brown fox jumps over the lazy dog. "
 PROMPT = _SENTENCE * 20
+# 251 tokens for Qwen3.5: the generated ones cross from the first 256-token
+# block, where a GatedDeltaNet state lives, into the second.
+_MTP_PROMPT = _SENTENCE * 25
 MAX_TOKENS = 16
 NUM_LOGPROBS = 5
 
@@ -78,6 +81,18 @@ SPEC_MODELS = [
         )
         for method, draft in _DRAFT.items()
     ],
+    # A GatedDeltaNet state fills one full-attention page at this block size.
+    # The runner cannot size a GatedDeltaNet pool, so the engine sizes it.
+    CompileModelSpec(
+        "Qwen/Qwen3.5-4B",
+        {
+            "language_model_only": True,
+            "block_size": 256,
+            "num_gpu_blocks_override": None,
+            "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
+        },
+        id="mtp",
+    ),
 ]
 SAMPLED_NGRAM = CompileModelSpec(
     "Qwen/Qwen3-0.6B",
@@ -86,7 +101,7 @@ SAMPLED_NGRAM = CompileModelSpec(
 )
 
 # Methods whose draft path should land accepted tokens on the repetitive prompt.
-_EXPECT_ACCEPTANCE = {"ngram", "suffix", "eagle", "eagle3"}
+_EXPECT_ACCEPTANCE = {"ngram", "suffix", "eagle", "eagle3", "mtp"}
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +109,16 @@ def _pin_layers(spec: CompileModelSpec, monkeypatch):
     apply_spec_envs(spec, monkeypatch)
     method = spec.engine_kwargs["speculative_config"]["method"]
     num_layers = envs.VLLM_RBLN_NUM_HIDDEN_LAYERS
+    if method == "mtp" and 0 < num_layers < 8:
+        # TODO(rebel-compiler): the compiler's layer rolling
+        # (RblnTensorUnrollLayerLoop) rejects Qwen3.5 truncated to its first
+        # three layers, all GatedDeltaNet, or to one period of four. Two roll.
+        warnings.warn(
+            f"mtp needs two periods of Qwen3.5's layers: raising "
+            f"VLLM_RBLN_NUM_HIDDEN_LAYERS from {num_layers} to 8",
+            stacklevel=2,
+        )
+        monkeypatch.setenv("VLLM_RBLN_NUM_HIDDEN_LAYERS", "8")
     if method != "eagle3" or num_layers == 0:
         return
 
@@ -129,6 +154,7 @@ def test_speculative_decoding_matches_reference(
     method = spec_config["method"]
     if draft := spec_config.get("model"):
         spec_config["model"] = local_weights_path(draft)
+    prompt = _MTP_PROMPT if method == "mtp" else PROMPT
 
     # The reference sampler, on both runs: the RBLN one compiles a graph of its
     # own, and acceptance is being compared, not sampler implementations.
@@ -138,14 +164,14 @@ def test_speculative_decoding_matches_reference(
     }
     reference_key = (
         spec.model,
-        PROMPT,
+        prompt,
         envs.VLLM_RBLN_NUM_HIDDEN_LAYERS,
         json.dumps((engine_kwargs, spec.envs), sort_keys=True),
     )
     if reference_key not in reference_outputs:
         with vllm_runner(spec.model, **engine_kwargs) as ref_model:
             outputs = ref_model.generate_greedy_logprobs(
-                [PROMPT], MAX_TOKENS, NUM_LOGPROBS
+                [prompt], MAX_TOKENS, NUM_LOGPROBS
             )
         reference_outputs[reference_key] = outputs
 
@@ -155,7 +181,7 @@ def test_speculative_decoding_matches_reference(
         speculative_config=spec_config,
     ) as spec_model:
         spec_outputs = spec_model.generate_greedy_logprobs(
-            [PROMPT], MAX_TOKENS, NUM_LOGPROBS
+            [prompt], MAX_TOKENS, NUM_LOGPROBS
         )
         # Read while the engine is alive (__exit__ shuts down the EngineCore).
         accepted = spec_model.spec_decode_accepted_tokens()

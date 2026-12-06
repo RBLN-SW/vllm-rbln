@@ -504,3 +504,71 @@ class TestMoeForward:
         block, forward, _ = self._block(True)
         with pytest.raises(AssertionError):
             forward(block, torch.zeros(6, 4))
+
+
+def _module(cls, **attrs):
+    module = object.__new__(cls)
+    torch.nn.Module.__init__(module)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def _decoder_layer(layer_type: str, moe: bool, name: str = "") -> torch.nn.Module:
+    from vllm.model_executor.models import qwen3_next
+
+    attn = _module(torch.nn.Module, layer_name=name)
+    return _module(
+        torch.nn.Module,
+        layer_type=layer_type,
+        self_attn=_module(qwen3_next.Qwen3NextAttention, attn=attn),
+        mlp=(
+            _module(qwen3_next.Qwen3NextSparseMoeBlock) if moe else torch.nn.Identity()
+        ),
+    )
+
+
+def test_only_full_attention_and_sparse_blocks_take_the_rbln_classes():
+    from vllm.model_executor.models import qwen3_next
+
+    from vllm_rbln.model_executor.layers.attention import RBLNAttention
+
+    full = _decoder_layer("full_attention", moe=True)
+    linear = _decoder_layer("linear_attention", moe=False)
+
+    for layer in (full, linear):
+        qwen3_5.use_rbln_layers(layer)
+
+    assert type(full.self_attn) is Qwen3NextAttention
+    assert type(full.self_attn.attn) is RBLNAttention
+    assert type(full.mlp) is Qwen3NextSparseMoeBlock
+    assert type(linear.self_attn) is qwen3_next.Qwen3NextAttention
+    assert type(linear.mlp) is torch.nn.Identity
+
+
+def test_the_mtp_layers_are_numbered_past_the_target_s(monkeypatch):
+    from vllm.model_executor.models import qwen3_5_mtp
+
+    context = {}
+    names = ["mtp.layers.0.self_attn.attn", "mtp.layers.1.self_attn.attn"]
+
+    def upstream_init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        layers = [_decoder_layer("full_attention", True, name) for name in names]
+        for layer in layers:
+            context[layer.self_attn.attn.layer_name] = layer.self_attn.attn
+        self.model = SimpleNamespace(mtp_start_layer_idx=24, layers=layers)
+
+    monkeypatch.setattr(qwen3_5_mtp.Qwen3_5MTP, "__init__", upstream_init)
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=context)
+    )
+
+    drafter = qwen3_5.Qwen3_5MTP(vllm_config=vllm_config)
+
+    renamed = ["mtp.layers.24.self_attn.attn", "mtp.layers.25.self_attn.attn"]
+    assert list(context) == renamed
+    for layer, name in zip(drafter.model.layers, renamed, strict=True):
+        assert layer.self_attn.attn.layer_name == name
+        assert context[name] is layer.self_attn.attn
+        assert type(layer.mlp) is Qwen3NextSparseMoeBlock

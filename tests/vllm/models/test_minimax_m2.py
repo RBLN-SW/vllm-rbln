@@ -231,12 +231,119 @@ def test_last_stage_returns_a_bare_tensor_when_eagle3_is_off(monkeypatch):
     assert isinstance(out, torch.Tensor)
 
 
-def test_the_received_slot_set_follows_the_stage_band(monkeypatch):
-    # The receiving placeholder is sized from start_layer, so each stage has to
-    # ask for exactly the indices an earlier stage can have captured.
-    expected = {0: 0, 1: 1, 2: 2, 3: 2}
+def test_a_receiving_stage_reserves_the_aux_slots_of_its_stage_band(monkeypatch):
+    # Upstream refuses EAGLE3 over PP, and leaves the receiving placeholder
+    # without aux slots, unless the decoder declares it carries them.
+    expected = {1: 1, 2: 2, 3: 2}
     for rank, want in expected.items():
         model = _build_stage(rank, 4, monkeypatch)
         model._set_aux_hidden_state_layers(CHECKPOINT_AUX_LAYERS)
+        outer = SimpleNamespace(
+            model=model,
+            make_empty_intermediate_tensors=lambda batch_size, dtype, device: {},
+        )
 
-        assert model._aux_slot_base_cached == want
+        eagle3_utils.verify_supports_aux_hidden_states_over_pp(outer, "eagle3")
+        eagle3_utils.reserve_aux_intermediate_tensor_slots(outer)
+
+        placeholder = outer.make_empty_intermediate_tensors(
+            batch_size=BATCH, dtype=torch.float32, device="cpu"
+        )
+        key = MiniMaxM2Model.AUX_HIDDEN_STATE_KEY
+        assert sorted(placeholder) == [f"{key}{i}" for i in range(want)]
+
+
+def _module(cls, **attrs):
+    module = object.__new__(cls)
+    torch.nn.Module.__init__(module)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+@pytest.mark.parametrize("drafter_shares_embed", [False, True])
+def test_construction_swaps_in_the_rbln_layers(monkeypatch, drafter_shares_embed):
+    from vllm.model_executor.models import minimax_m2 as upstream
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    from vllm_rbln.model_executor.layers.attention import RBLNAttention
+
+    def upstream_init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        layers = [
+            _module(
+                torch.nn.Module,
+                self_attn=_module(
+                    upstream.MiniMaxM2Attention, attn=_module(torch.nn.Module)
+                ),
+                block_sparse_moe=_module(upstream.MiniMaxM2MoE),
+            )
+            for _ in range(2)
+        ]
+        # The last stage of a pipeline builds no input embedding.
+        self.model = _module(
+            upstream.MiniMaxM2Model,
+            layers=layers,
+            start_layer=0,
+            end_layer=2,
+            embed_tokens=PPMissingLayer(),
+            config=SimpleNamespace(vocab_size=16, hidden_size=HIDDEN),
+        )
+
+    monkeypatch.setattr(upstream.MiniMaxM2ForCausalLM, "__init__", upstream_init)
+    monkeypatch.setattr(
+        model_module,
+        "spec_decode_needs_target_embed",
+        lambda vllm_config: drafter_shares_embed,
+    )
+    embedding = torch.nn.Identity()
+    monkeypatch.setattr(
+        model_module, "VocabParallelEmbedding", lambda *args, **kwargs: embedding
+    )
+    model = model_module.MiniMaxM2ForCausalLM(
+        vllm_config=SimpleNamespace(quant_config=None)
+    ).model
+
+    assert type(model) is MiniMaxM2Model
+    for layer in model.layers:
+        assert type(layer.self_attn) is model_module.MiniMaxM2Attention
+        assert type(layer.self_attn.attn) is RBLNAttention
+        assert type(layer.block_sparse_moe) is model_module.MiniMaxM2MoE
+    assert (model.embed_tokens is embedding) is drafter_shares_embed
+
+
+def test_the_qk_norm_runs_per_row_over_the_last_dim():
+    torch.manual_seed(0)
+    q, k = torch.randn(2, 3, 8), torch.randn(2, 3, 4)
+    q_norm = SimpleNamespace(tp_world=1, variance_epsilon=1e-6, weight=torch.randn(8))
+    k_norm = SimpleNamespace(tp_world=1, variance_epsilon=1e-6, weight=torch.randn(4))
+
+    got_q, got_k = model_module._forward_qk(q_norm, k_norm, q, k)
+
+    def rms_norm(x, norm):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * norm.weight
+
+    torch.testing.assert_close(got_q, rms_norm(q, q_norm))
+    torch.testing.assert_close(got_k, rms_norm(k, k_norm))
+
+
+def test_the_moe_block_routes_on_fp32_and_returns_the_input_dtype():
+    seen = {}
+
+    def gate(x):
+        seen["gate_dtype"] = x.dtype
+        return x.sum(-1, keepdim=True), None
+
+    def experts(hidden_states, router):
+        seen["router_logits"] = router(hidden_states)
+        return hidden_states.float() * 2
+
+    moe = _module(model_module.MiniMaxM2MoE, tp_size=1, gate=gate, experts=experts)
+    hidden = torch.ones(2, 3, 4, dtype=torch.bfloat16)
+
+    out = moe(hidden)
+
+    assert seen["gate_dtype"] == torch.float32
+    assert seen["router_logits"].shape == (2, 3, 1)
+    assert out.dtype == torch.bfloat16
+    torch.testing.assert_close(out, hidden * 2)

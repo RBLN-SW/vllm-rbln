@@ -22,6 +22,7 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
+from tests.vllm.v1.worker.sample.utils import assert_samples_match
 from tests.vllm.v1.worker.utils import ForceTarget
 from vllm_rbln.v1.worker.sample.sampler import Sampler
 from vllm_rbln.v1.worker.spec_decode.rejection_sampler import RejectionSampler
@@ -121,6 +122,20 @@ def test_a_random_row_accepts_a_certain_draft():
         assert tokens[0][0] == 4 and len(tokens[0]) == 2
 
 
+def test_a_random_row_accepts_by_the_draft_s_probability_and_else_draws_the_rest():
+    # The target puts 3/4 on the draft 2 and 1/4 on 5: about 300 of 400 accept,
+    # and a rejection never emits the draft it rejected.
+    logits = [[float("-inf")] * VOCAB, [0.0] * VOCAB]
+    logits[0][2], logits[0][5] = float(np.log(3.0)), 0.0
+    params = SamplingParams(temperature=1.0)
+    torch.manual_seed(0)
+    np.random.seed(0)
+    results = [_verify([params], [[2]], logits)[0][0] for _ in range(400)]
+    accepted = sum(len(tokens) == 2 for tokens in results)
+    assert 260 <= accepted <= 340
+    assert all(tokens == [5] for tokens in results if len(tokens) == 1)
+
+
 def test_a_row_penalizes_the_drafts_before_it():
     # Row 1 follows draft 2, so 2 is in its output once: 5 - 2 falls under 4.
     # Row 0 is before the draft and keeps 2.
@@ -207,3 +222,18 @@ def test_a_custom_processor_sees_each_verified_row_at_its_position():
     assert ctx.pos.tolist() == [3, 4, 5, 3]
     assert ctx.input_ids.tolist() == [1, 3, 5, 1]
     assert ctx.seq_lens_upper_bound_np.tolist() == [6, 4]
+
+
+def test_a_random_row_emits_tokens_by_the_target_distribution():
+    # Accepted or recovered, the first token a draft row emits follows the
+    # target, here with the draft on its likeliest token.
+    target = torch.tensor([0.0, 1.0, 2.0, 0.5, -1.0, 1.5, 0.0, -0.5])
+    params = SamplingParams(temperature=1.0)
+    num_reqs = 256
+    logits = [target.tolist(), [0.0] * VOCAB] * num_reqs
+    samples = [
+        tokens[0]
+        for _ in range(16)
+        for tokens in _verify([params] * num_reqs, [[2]] * num_reqs, logits)[0]
+    ]
+    assert_samples_match(torch.tensor(samples), target.softmax(dim=-1))

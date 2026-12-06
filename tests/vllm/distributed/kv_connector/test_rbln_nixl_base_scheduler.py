@@ -726,6 +726,15 @@ class TestChunkAlignedFetch:
             self._reverse_req(prompt=4096, remote=500), 0
         ) == (0, False)
 
+    def test_recurrent_state_declines_an_unaligned_partial_hit(self):
+        # Recurrent state cannot be rewound to the chunk below, so the trim
+        # that suits attention would leave a state for the wrong position.
+        sched = _scheduler()
+        sched._has_mamba = True
+        assert sched.get_num_new_matched_tokens(
+            self._reverse_req(prompt=4096, remote=900), 0
+        ) == (0, False)
+
     def test_whole_prompt_fetch_is_untouched(self):
         # Guard: the ordinary prefill-to-decode direction fetches through the
         # prompt's last token, so no chunk follows and nothing is trimmed --

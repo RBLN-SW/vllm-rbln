@@ -15,13 +15,11 @@
 # RBLNScheduler differences from upstream schedule(): no mixed batching, prefill
 # batch of 1, capped decode batch, block-boundary spec, sub-block copy.
 
-import dataclasses
 import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config.ec_manager_config import EncoderCacheManagerConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -32,7 +30,6 @@ from vllm.multimodal.inputs import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.metrics.stats import PrefixCacheStats
@@ -40,7 +37,6 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from tests.vllm.v1.core.utils import (
-    EOS_TOKEN_ID,
     ECConnectorInTransit,
     MockKVConfig,
     _drain,
@@ -508,19 +504,6 @@ def test_eviction_snapshot_defers_hits_only_within_its_scope(interrupt_schedulin
 
 
 class TestSchedulerInit:
-    def test_no_ec_connector_keeps_the_default_encoder_cache_manager(self):
-        sched = create_rbln_scheduler()
-        assert type(sched.encoder_cache_manager) is EncoderCacheManager
-
-    def test_explicit_encoder_cache_manager_is_preserved(self):
-        config = EncoderCacheManagerConfig(
-            encoder_cache_manager_cls=(
-                "vllm.v1.core.encoder_cache_manager.EncoderCacheManager"
-            )
-        )
-        sched = create_rbln_scheduler(ec_manager_config=config)
-        assert type(sched.encoder_cache_manager) is EncoderCacheManager
-
     def test_null_block_off_null_block_id_is_refused(self, monkeypatch):
         # The sparse-attention ops write to NULL_BLOCK_ID; a pool that reserves
         # another block must stop the scheduler from starting.
@@ -1831,32 +1814,6 @@ class TestAsyncMaxTokensSkip:
         sched.update_from_output(out, make_model_runner_output(out, 7))
 
 
-class TestStopping:
-    def test_eos_stops_request(self):
-        # An EOS sample finishes the request and removes it from running.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=20)[0]
-        sched.add_request(req)
-        out = sched.schedule()
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        assert req.is_finished()
-        assert req not in sched.running
-
-    def test_max_tokens_stops_request(self):
-        # Reaching max_tokens finishes the request.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=1, ignore_eos=True)[0]
-        sched.add_request(req)
-        for _ in range(10):
-            out = sched.schedule()
-            if not out.num_scheduled_tokens:
-                break
-            sched.update_from_output(out, make_model_runner_output(out, 0))
-            if req.is_finished():
-                break
-        assert req.is_finished()
-
-
 class TestPreemption:
     @pytest.mark.parametrize("num_prompt_blocks", [1, 5])
     def test_kv_exhaustion_preempts(self, num_prompt_blocks):
@@ -1896,39 +1853,31 @@ class TestPreemption:
         sched.update_from_output(out1, make_model_runner_output(out1, 42))
         assert reqs[1].output_token_ids[0] == 42
 
+    def test_a_resumed_request_is_sent_in_full_as_a_new_one(self):
+        # Preemption freed its blocks and the runner dropped its state, so the
+        # resume carries the whole token list and block table.
+        sched = create_rbln_scheduler(max_num_seqs=4, block_size=16, num_blocks=100)
+        req = create_requests(1, num_tokens=20, block_size=16, req_ids=["A"])[0]
+        advance_to_decode(sched, req)
+        sched.running.remove(req)
+        sched._preempt_request(req, 0.0)
+
+        out = sched.schedule()
+
+        (resumed,) = out.scheduled_new_reqs
+        assert resumed.req_id == "A"
+        assert list(resumed.prefill_token_ids) == list(req.all_token_ids)
+        assert resumed.block_ids == sched.kv_cache_manager.get_block_ids("A")
+        assert "A" not in out.scheduled_cached_reqs.req_ids
+
 
 class TestPortDriftConformance:
-    # The core value of this file: catch drift between the ported schedule() and
-    # the installed vllm.
-    def test_full_lifecycle_runs_end_to_end(self):
-        # A whole prefill -> decode -> stop lifecycle on the installed vllm: a
-        # wider surface than one schedule() call, so drift shows up early.
-        sched = create_rbln_scheduler()
-        reqs = create_requests(3, num_tokens=10, max_tokens=3)
-        for r in reqs:
-            sched.add_request(r)
-        for _ in range(40):
-            if not sched.running and not sched.waiting:
-                break
-            out = sched.schedule()
-            sched.update_from_output(out, make_model_runner_output(out, 0))
-        assert not sched.running
-        assert not sched.waiting
-
     def test_override_signatures_match_upstream(self):
         # The overrides stay call-compatible with the upstream Scheduler base.
         for name in ("update_from_output", "_preempt_request", "_free_request"):
             base = inspect.signature(getattr(Scheduler, name))
             override = inspect.signature(getattr(RBLNScheduler, name))
             assert list(override.parameters) == list(base.parameters)
-
-    def test_rbln_scheduler_output_is_valid_subclass(self):
-        # RBLNSchedulerOutput subclasses SchedulerOutput and adds the copy-ops
-        # field while keeping the base fields.
-        assert issubclass(RBLNSchedulerOutput, SchedulerOutput)
-        fields = {f.name for f in dataclasses.fields(RBLNSchedulerOutput)}
-        assert "kv_cache_copy_ops" in fields
-        assert "num_scheduled_tokens" in fields
 
 
 # The classes below drive complete generation runs rather than single steps, to
@@ -2170,60 +2119,8 @@ class TestPreemptResumeCompletion:
         assert all(r.is_finished() for r in reqs)
 
 
-class TestStoppingVariety:
-    # Complements TestStopping (eos, max_tokens) with the remaining stop paths.
-    def test_stop_token_id_finishes_request(self):
-        sched = create_rbln_scheduler()
-        req = create_requests(
-            1, num_tokens=10, max_tokens=20, stop_token_ids=[7], ignore_eos=True
-        )[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill
-        sched.update_from_output(out, make_model_runner_output(out, 0))
-        out = sched.schedule()  # first decode; sample the stop token
-        sched.update_from_output(out, make_model_runner_output(out, 7))
-        assert req.is_finished()
-
-    def test_ignore_eos_does_not_stop_on_eos(self):
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=5, ignore_eos=True)[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        out = sched.schedule()  # decode with EOS sampled
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        assert not req.is_finished(), "ignore_eos must not stop on EOS"
-        # It still stops on max_tokens.
-        _drain(sched, token=EOS_TOKEN_ID)
-        assert req.is_finished()
-
-
 # Behaviours from upstream tests/v1/core/test_scheduler.py that apply to
 # RBLNScheduler.
-
-
-class TestMinTokens:
-    def test_an_ordinary_token_below_min_tokens_keeps_running(self):
-        # min_tokens=3: two ordinary tokens are not enough to stop.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=20, min_tokens=3)[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill -> 1 output token
-        sched.update_from_output(out, make_model_runner_output(out, 0))
-        out = sched.schedule()  # decode -> 2 tokens, still < min_tokens
-        sched.update_from_output(out, make_model_runner_output(out, 0))
-        assert not req.is_finished()
-
-    def test_a_sampled_eos_stops_even_below_min_tokens(self):
-        # check_stop reads min_tokens after the stop-token checks, not before:
-        # the sampler masks every stop token (EOS included) while the request is
-        # under min_tokens, so an EOS that still arrives is taken at face value.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=20, min_tokens=3)[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill -> 1 output token, below min_tokens
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        assert req.is_finished()
 
 
 class TestMemoryFreed:

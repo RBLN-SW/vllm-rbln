@@ -49,3 +49,17 @@ def test_a_deferred_save_s_events_land_in_its_own_step(monkeypatch, early_store)
     events = output.kv_cache_events
     assert events.get_number_of_workers() == 1
     assert events.aggregate().get_all_events() == [event]
+
+
+def test_a_disabled_step_finalizes_nothing(monkeypatch):
+    # A dummy run disables the connector, so its post_forward defers no output.
+    group = MagicMock()
+    monkeypatch.setattr(upstream, "get_kv_transfer_group", lambda: group)
+    connector = RBLNKVConnector(MagicMock(), {})
+    connector.set_disabled(True)
+    group.reset_mock()
+
+    assert connector.post_forward({"a"}, defer_finalize=True) is None
+    connector.finalize_step()
+
+    assert group.mock_calls == []

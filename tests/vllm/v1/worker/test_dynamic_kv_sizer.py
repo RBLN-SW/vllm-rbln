@@ -802,6 +802,32 @@ class TestOnlyTheShrunkModeReplacesTheEstimate:
         assert seen == []
 
 
+@pytest.mark.parametrize("dummy", [False, True])
+def test_the_estimate_reads_the_device_s_snapshot_unless_it_is_a_dummy(
+    monkeypatch, dummy
+):
+    snapshot = {(0, 0): dks.ChipletMemory(total=100, used=40)}
+    seen: list = []
+
+    def estimate(**kwargs):
+        seen.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(dks, "estimate_available_memory", estimate)
+    sizer = SimpleNamespace(
+        mode=dks.DynamicKvMode.PINNED,
+        device="rbln:0",
+        memory_snapshot=lambda device: (snapshot, "driver"),
+    )
+
+    with patch.object(
+        dks.torch, "rbln", SimpleNamespace(is_dummy_device=lambda: dummy), create=True
+    ):
+        DynamicKvSizer.pre_compile_estimate(sizer, {})
+
+    assert seen[0].get("chiplet_memory") is (None if dummy else snapshot)
+
+
 class TestDynamicKvFailuresRaise:
     """After the shrink, failing to size from the device must not boot: the run
     would serve the pre-compile estimate. The gates before it stay a quiet None."""

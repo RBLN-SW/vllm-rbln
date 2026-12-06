@@ -105,3 +105,20 @@ def test_a_decode_shaped_batch_pools_each_request_s_row_not_the_padding():
     # Each request's row leads its padded row of two.
     assert hidden_states[:, 0].tolist() == [0, 2]
     assert finished_mask == [True, True]
+
+
+def test_a_pooler_that_reads_token_ids_gets_each_request_s_prompt():
+    seen: list = []
+    req_states = RequestState(4, 16, 8, torch.device("cpu"))
+    req_states.prompt_len.np[:] = [0, 3, 2, 0]
+    runner = _runner([1, 2], seen)
+    for slot in (1, 2):
+        runner.pooling_params[slot] = PoolingParams(
+            task="embed", requires_token_ids=True
+        )
+    runner.prompt_token_ids = {1: torch.tensor([5, 6, 7]), 2: torch.tensor([8, 9])}
+
+    runner.pool(_rows(2, 4), _batch(2, 4, [3, 2], [0, 0], [1, 2]), req_states)
+
+    _, metadata = seen[0]
+    assert metadata.prompt_token_ids_cpu.tolist() == [[5, 6, 7], [8, 9, 0]]

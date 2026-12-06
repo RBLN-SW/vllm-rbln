@@ -14,8 +14,12 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from vllm.config import set_current_vllm_config
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
+from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.patches.rotary_embedding import patched_rope_forward_oot
 
 
@@ -36,3 +40,24 @@ def test_a_query_alone_rotates_as_it_does_beside_a_key():
     paired, _ = patched_rope_forward_oot(rope, positions, query.clone(), key)
     assert no_key is None
     torch.testing.assert_close(alone, paired)
+
+
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("rotary_dim", [64, 32])
+def test_the_batched_forward_matches_upstreams_flat_one(is_neox_style, rotary_dim):
+    # The patched __init__ builds the rotate-half caches this forward reads.
+    with set_current_vllm_config(make_vllm_config()):
+        rope = RotaryEmbedding(
+            64, rotary_dim, 16, 10000.0, is_neox_style, torch.float32
+        )
+    positions = torch.tensor([[3, 4, 5, 6], [0, 1, 2, 9]])
+    query = torch.linspace(-2.0, 2.0, 2 * 4 * 2 * 64).view(2, 4, 2 * 64)
+    key = torch.linspace(2.0, -2.0, 2 * 4 * 64).view(2, 4, 64)
+    rotated_query, rotated_key = patched_rope_forward_oot(
+        rope, positions, query.clone(), key.clone()
+    )
+    native_query, native_key = rope.forward_native(
+        positions.flatten(), query.view(8, -1).clone(), key.view(8, -1).clone()
+    )
+    torch.testing.assert_close(rotated_query.view(8, -1), native_query)
+    torch.testing.assert_close(rotated_key.view(8, -1), native_key)
