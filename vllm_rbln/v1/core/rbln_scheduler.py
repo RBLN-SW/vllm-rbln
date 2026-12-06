@@ -119,6 +119,17 @@ class RBLNScheduler(Scheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
+        # schedule() does not implement these upstream paths.
+        if self.prefix_replay_tokens:
+            raise NotImplementedError(
+                "RBLN does not support KV cache groups with prefix replay "
+                f"(prefix_replay_tokens={self.prefix_replay_tokens})."
+            )
+        if self.defer_async_loads:
+            raise NotImplementedError(
+                "RBLN does not support deferred async KV loads (HiSparse)."
+            )
+
         self.num_lookahead_tokens: int = max(
             self.num_lookahead_tokens, self.num_spec_tokens
         )

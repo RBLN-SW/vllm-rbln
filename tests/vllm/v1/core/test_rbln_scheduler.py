@@ -528,6 +528,48 @@ class TestSchedulerInit:
         with pytest.raises(RuntimeError, match="null block"):
             create_rbln_scheduler()
 
+    def test_a_prefix_replay_group_is_refused(self):
+        from vllm.v1.kv_cache_interface import (
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            SlidingWindowMLASpec,
+        )
+
+        spec = SlidingWindowMLASpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=32,
+            bounded_replay=True,
+        )
+        config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["swa"], spec)],
+        )
+        with pytest.raises(NotImplementedError, match="prefix replay"):
+            create_rbln_scheduler(block_size=16, kv_cache_config=config)
+
+    def test_deferred_async_loads_are_refused(self):
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+        # A consumer with several batches in flight defers block frees; a
+        # HiSparse pool then defers its async loads as well.
+        config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["layer"], full_attention_spec(16))],
+            hisparse_host_num_blocks=64,
+        )
+        with pytest.raises(NotImplementedError, match="HiSparse"):
+            create_rbln_scheduler(
+                block_size=16,
+                pipeline_parallel_size=2,
+                use_kv_connector=MockKVConfig(),
+                kv_cache_config=config,
+            )
+
     @pytest.mark.usefixtures("cr13")
     def test_sub_block_caching_enabled_uses_rbln_manager(self):
         # prefix caching + eligible config + sub_block_size -> RBLNKVCacheManager.
