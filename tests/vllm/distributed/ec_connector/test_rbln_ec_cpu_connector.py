@@ -432,3 +432,25 @@ def test_an_output_in_another_dtype_is_refused(connect):
 def test_the_vllm_path_registers_the_connector():
     cls = ECConnectorFactory._registry["RblnECCPUConnector"]()
     assert cls is RblnECCPUConnector
+
+
+def test_a_runner_hit_restarts_the_remote_wait_budget(ec_consumer):
+    # A wait that already ran out before the runner hit must not carry over to
+    # the fetch that follows the hit's eviction.
+    scheduler, transport = ec_consumer
+    request = _remote_request([image_at(0, 3)])
+    key = (request.request_id, request.mm_features[0].identifier)
+    scheduler.ec_connector.connector_scheduler._deferred_since[key] = 0.0
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 0)
+    manager.free(request)
+    assert not scheduler._ec_transfer_pending(request, 0)
+
+    replacement = make_request(
+        "replacement", list(range(24)), 16, mm_features=[image_at(8, 8)]
+    )
+    assert manager.can_allocate(replacement, 0, 16, 0)
+    manager.allocate(replacement, 0)
+
+    assert scheduler._ec_transfer_pending(request, 0)
+    assert transport.connect.call_count == 1

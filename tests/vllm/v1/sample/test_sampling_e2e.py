@@ -44,9 +44,15 @@ def generate(
     return [out.outputs[0] for out in runner.llm.generate(prompts, params)]
 
 
-@pytest.fixture(scope="module")
-def runner(vllm_runner):
-    engine_kwargs = {**SPEC.engine_kwargs, "max_num_seqs": 32, "max_logprobs": -1}
+# The default and the opt-in must sample alike.
+@pytest.fixture(scope="module", params=[False, True], ids=["unfused", "fused"])
+def runner(request, vllm_runner):
+    engine_kwargs = {
+        **SPEC.engine_kwargs,
+        "max_num_seqs": 32,
+        "max_logprobs": -1,
+        "additional_config": {"use_fused_sampling": request.param},
+    }
     with pytest.MonkeyPatch.context() as monkeypatch:
         apply_spec_envs(SPEC, monkeypatch)
         with vllm_runner(SPEC.model, **engine_kwargs) as runner:

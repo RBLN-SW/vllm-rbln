@@ -38,6 +38,7 @@ from vllm.model_executor.models import muse_glimmer as upstream
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
+from vllm_rbln.model_executor.layers.attention import RBLNAttention
 from vllm_rbln.models.muse_glimmer import model as muse_glimmer
 from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
@@ -203,3 +204,30 @@ def test_a_decode_batch_matches_its_requests_run_alone():
     )
     assert batched.shape == hidden_states.shape
     torch.testing.assert_close(batched, alone)
+    # Upstream's forward on the same rows, flattened to [tokens, hidden].
+    flat = upstream.MuseGlimmerAttention.forward(
+        layer, positions.flatten(), hidden_states.flatten(0, 1)
+    )
+    torch.testing.assert_close(batched.flatten(0, 1), flat)
+
+
+def test_construction_swaps_in_the_rbln_attention(monkeypatch):
+    def upstream_init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        layers = []
+        for _ in range(2):
+            layer = torch.nn.Module()
+            layer.self_attn = upstream.MuseGlimmerAttention.__new__(
+                upstream.MuseGlimmerAttention
+            )
+            torch.nn.Module.__init__(layer.self_attn)
+            layer.self_attn.attn = torch.nn.Module()
+            layers.append(layer)
+        self.model = SimpleNamespace(layers=layers, start_layer=0, end_layer=2)
+
+    monkeypatch.setattr(upstream.MuseGlimmerForCausalLM, "__init__", upstream_init)
+    model = muse_glimmer.MuseGlimmerForCausalLM(vllm_config=None)
+
+    for layer in model.model.layers:
+        assert type(layer.self_attn) is muse_glimmer.MuseGlimmerAttention
+        assert type(layer.self_attn.attn) is RBLNAttention

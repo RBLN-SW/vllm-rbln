@@ -361,3 +361,73 @@ def test_a_custom_processor_changes_only_the_requests_it_took():
     assert ctx.pos.tolist() == [3, 3]
     assert ctx.input_ids.tolist() == [5, 5]
     assert ctx.seq_lens_upper_bound_np.tolist() == [4, 4]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("raw_logits", torch.tensor(LOGITS)),
+        ("processed_logits", torch.tensor(LOGITS) / 0.5),
+        ("processed_logprobs", (torch.tensor(LOGITS) / 0.5).log_softmax(-1)),
+    ],
+)
+def test_logprobs_mode_picks_the_scores(mode, expected):
+    params = SamplingParams(temperature=0.5, logprobs=1)
+    out = _sampler(params, logprobs_mode=mode)(
+        torch.tensor([LOGITS]), _batch([3], [1], [3])
+    )
+    lp = out.logprobs_tensors
+    # Column 1 is the top token, 1, whatever was sampled.
+    assert lp.logprob_token_ids[0, 1] == 1
+    torch.testing.assert_close(lp.logprobs[0, 1], expected[1])
+
+
+def test_a_row_that_samples_nothing_keeps_no_token_in_the_sampling_mask():
+    params = SamplingParams(temperature=1.0, top_k=2)
+    sampler = _sampler(params, params, return_sampling_mask=True)
+    # Row 0 ends inside its 10-token prefill; row 1 decodes.
+    out = sampler(torch.tensor([LOGITS, LOGITS]), _batch([0, 3], [4, 1], [10, 3]))
+    assert out.sampling_mask_tensors.counts.tolist() == [0, 2]
+
+
+def test_a_rejected_draft_s_reasoning_end_is_not_remembered():
+    params = SamplingParams(**GREEDY, thinking_token_budget=2)
+    config = _reasoning_config(start=[6], end=[7, 5], natural_end=[3])
+    sampler = _sampler(params, output=[6, 4], reasoning_config=config)
+    history = sampler.req_states.all_token_ids.np
+    # A draft 3 past the committed history ends the reasoning for this step.
+    history[0, 5] = 3
+    assert _greedy(sampler, LOGITS, num_computed=5) == 1
+    # It was rejected for 4: two reasoning tokens spend the budget.
+    history[0, 5] = 4
+    sampler.req_states.total_len.np[0] = 6
+    assert _greedy(sampler, LOGITS, num_computed=5) == 7
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param([5], id="context_reaches_into_the_prompt"),
+        pytest.param([4, 5, 4, 5], id="context_repeats"),
+    ],
+)
+def test_an_unwatermarkable_context_samples_by_the_seed(output):
+    watermarker = create_watermarker(WatermarkConfig(key=7, context_width=2))
+    sampled = set()
+    for seed in range(8):
+        sampler = _sampler(
+            SamplingParams(temperature=1.0, seed=seed, watermarking=True),
+            output=output,
+            sampler_cls=partial(WatermarkSampler, watermarker),
+        )
+        sampled.add(_greedy(sampler, [0.0] * VOCAB))
+    assert len(sampled) > 1
+
+
+def test_nans_are_counted_per_row_before_sampling(monkeypatch):
+    monkeypatch.setenv("VLLM_COMPUTE_NANS_IN_LOGITS", "1")
+    sampler = _sampler(SamplingParams(**GREEDY), SamplingParams(**GREEDY))
+    logits = torch.tensor([LOGITS, LOGITS])
+    logits[1, [3, 5]] = float("nan")
+    out = sampler(logits, _batch([3, 3], [1, 1], [3, 3]))
+    assert out.num_nans.tolist() == [0, 2]

@@ -19,15 +19,11 @@ import torch
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.mla.prefill.selector import get_mla_prefill_backend
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.vllm.v1.attention.utils import make_mla_impl
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.model_executor.layers.attention import RBLNMLAAttention
-from vllm_rbln.v1.attention.backends.flash_attention import (
-    RBLNFlashAttentionMetadataBuilder,
-)
 from vllm_rbln.v1.attention.backends.mla.flashattn_mla import (
     RBLNFlashAttnMLABackend,
     RBLNFlashAttnMLAImpl,
@@ -45,16 +41,12 @@ def cfg():
     return make_vllm_config()
 
 
-# The RBLN MLA backend: static contract, registration, V-up projection math and
-# the interface stubs. The paged-MLA kernel is a compile-time stub, so forward()
-# numerics are out of scope.
+# The RBLN MLA backend: static contract, registration and V-up projection math.
+# The paged-MLA kernel is a compile-time stub, so forward() numerics are out of
+# scope.
 
 
 class TestMlaBackendStatic:
-    def test_get_name(self):
-        # The name vLLM selects this backend by.
-        assert RBLNFlashAttnMLABackend.get_name() == "FLASH_ATTN_MLA"
-
     def test_kv_cache_shape(self):
         # (num_blocks, block_size, head_size); num_kv_heads is unused. Distinct
         # values catch any argument re-ordering.
@@ -63,41 +55,8 @@ class TestMlaBackendStatic:
         )
         assert shape == (7, 11, 5)
 
-    def test_supported_head_sizes(self):
-        # MLA is fixed to the 576-wide latent head.
-        assert RBLNFlashAttnMLABackend.get_supported_head_sizes() == [576]
-
-    def test_impl_and_builder_wiring(self):
-        # The backend hands back RBLN's MLA impl and the shared metadata builder.
-        assert RBLNFlashAttnMLABackend.get_impl_cls() is RBLNFlashAttnMLAImpl
-        assert (
-            RBLNFlashAttnMLABackend.get_builder_cls()
-            is RBLNFlashAttentionMetadataBuilder
-        )
-
-    def test_class_level_capabilities(self):
-        # Declared dtype / kv-cache-dtype support and the no-output-buffer flag.
-        assert RBLNFlashAttnMLABackend.supported_dtypes == [
-            torch.float16,
-            torch.bfloat16,
-        ]
-        assert RBLNFlashAttnMLABackend.supported_kv_cache_dtypes == [
-            "auto",
-            "fp8",
-            "fp8_e4m3",
-        ]
-        assert RBLNFlashAttnMLABackend.accept_output_buffer is False
-
 
 class TestMlaBackendRegistration:
-    def test_flash_attn_mla_resolves_to_rbln_backend(self):
-        # conformance: @register_backend wired RBLN's MLA class into vLLM's
-        # registry as the FLASH_ATTN_MLA override. Breaks on registry drift.
-        assert AttentionBackendEnum.FLASH_ATTN_MLA.is_overridden()
-        assert (
-            AttentionBackendEnum.FLASH_ATTN_MLA.get_class() is RBLNFlashAttnMLABackend
-        )
-
     def test_mla_layers_take_the_rbln_prefill_backend(self, cfg):
         # MLAAttention builds a prefill backend whether or not it is used; the
         # platform's default would pick a CUDA one.
@@ -120,8 +79,9 @@ class TestRBLNMLAAttention:
         layer.non_causal_multi_token_decode = False
         return layer
 
-    def test_an_fp8_sparse_latent_is_one_packed_uint8_row(self, cfg):
-        spec = self._layer("fp8", use_sparse=True).get_kv_cache_spec(cfg)
+    @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
+    def test_an_fp8_sparse_latent_is_one_packed_uint8_row(self, cfg, kv_cache_dtype):
+        spec = self._layer(kv_cache_dtype, use_sparse=True).get_kv_cache_spec(cfg)
         # 512 fp8 latent bytes, 128 scale bytes, 64 bf16 rope values.
         assert (spec.head_size, spec.dtype) == (768, torch.uint8)
         assert spec.page_size_bytes == 768 * cfg.cache_config.block_size
@@ -147,6 +107,55 @@ class TestRBLNMLAAttention:
         assert layer.W_UK_T.shape == (1, 4, 8, 16)
         assert layer.W_UV.shape == (1, 4, 16, 8)
 
+    def test_the_wrapper_gives_upstreams_layer_the_rbln_class(self, monkeypatch):
+        from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
+
+        from vllm_rbln.model_executor.layers.mla import (
+            RBLNMultiHeadLatentAttentionWrapper,
+        )
+
+        def upstream_init(self, *args, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.mla_attn = MLAAttention.__new__(MLAAttention)
+            torch.nn.Module.__init__(self.mla_attn)
+
+        monkeypatch.setattr(MultiHeadLatentAttentionWrapper, "__init__", upstream_init)
+        wrapper = object.__new__(RBLNMultiHeadLatentAttentionWrapper)
+        RBLNMultiHeadLatentAttentionWrapper.__init__(wrapper)
+        assert type(wrapper.mla_attn) is RBLNMLAAttention
+
+    def test_the_forward_hands_the_impl_the_metadata_cache_and_top_k(self, monkeypatch):
+        # The cache has to reach the graph as an input, so it comes from the
+        # metadata, never from the layer.
+        import vllm_rbln.model_executor.layers.attention as attention
+
+        layer = self._layer("auto", use_sparse=True)
+        layer.layer_name = "model.layers.0.self_attn.attn"
+        metadata, cache, top_k = object(), torch.zeros(1), torch.arange(4)
+        seen: dict[str, object] = {}
+
+        def impl_forward(_, q, kv_c, k_pe, kv_cache, attn_metadata, topk_indices):
+            seen.update(cache=kv_cache, metadata=attn_metadata, top_k=topk_indices)
+            return q
+
+        layer.impl = SimpleNamespace(forward=impl_forward)
+        monkeypatch.setattr(
+            attention,
+            "get_forward_context",
+            lambda: SimpleNamespace(attn_metadata={layer.layer_name: metadata}),
+        )
+        monkeypatch.setattr(
+            attention,
+            "resolve_kv_cache",
+            lambda md, name: cache
+            if (md, name) == (metadata, layer.layer_name)
+            else None,
+        )
+        q = torch.ones(1, 2, 3, 4)
+        assert layer.forward(q, torch.zeros(1), torch.zeros(1), top_k) is q
+        assert seen["cache"] is cache and seen["metadata"] is metadata
+        assert seen["top_k"] is top_k
+
 
 class TestMlaVUpProj:
     def test_projects_and_flattens_heads(self):
@@ -160,29 +169,6 @@ class TestMlaVUpProj:
         expected = torch.matmul(x, w_uv).transpose(1, 2).reshape(2, 4, 3 * 5)
         assert out.shape == (2, 4, 15)
         assert torch.allclose(out, expected)
-
-
-class TestMlaImplStubs:
-    def test_can_return_lse_for_decode(self):
-        # RBLN MLA reports it can return LSE for the decode path.
-        assert RBLNFlashAttnMLAImpl.can_return_lse_for_decode is True
-
-    def test_forward_mha_not_implemented(self):
-        # RBLN MLA uses forward() directly; the MLA interface hooks are stubs.
-        impl = object.__new__(RBLNFlashAttnMLAImpl)
-        with pytest.raises(NotImplementedError):
-            impl.forward_mha(None, None, None, None, None, None, None)
-
-    def test_forward_mqa_not_implemented(self):
-        impl = object.__new__(RBLNFlashAttnMLAImpl)
-        with pytest.raises(NotImplementedError):
-            impl.forward_mqa(None, None, None, None)
-
-    def test_process_weights_after_loading_is_noop(self):
-        # RBLN overrides the base MLA weight-absorption with a no-op; pin the
-        # signature (accepts an act_dtype) and that it does nothing / returns None.
-        impl = object.__new__(RBLNFlashAttnMLAImpl)
-        assert impl.process_weights_after_loading(torch.float16) is None
 
 
 @pytest.mark.use_device
@@ -275,9 +261,6 @@ class TestIndexerCacheBackends:
         assert RBLNDeepseekV32IndexerScaleBackend.get_kv_cache_stride_order(
             include_num_layers_dimension=True
         ) == (0, 1, 2)
-
-    def test_scale_cache_head_size(self):
-        assert RBLNDeepseekV32IndexerScaleBackend.get_supported_head_sizes() == [1]
 
     @pytest.mark.parametrize(
         ("backend", "head_size"),

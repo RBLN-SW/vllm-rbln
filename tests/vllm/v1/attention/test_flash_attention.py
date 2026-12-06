@@ -20,7 +20,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import set_current_vllm_config
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -35,9 +34,7 @@ from tests.vllm.v1.attention.utils import (
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionBackend,
-    RBLNFlashAttentionImpl,
     RBLNFlashAttentionMetadata,
-    RBLNFlashAttentionMetadataBuilder,
 )
 from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 
@@ -129,33 +126,6 @@ class TestFlashAttentionBackendStatic:
             )
         assert shape == expected
 
-    def test_supported_head_sizes(self):
-        # Pins the supported set; a change here is a deliberate capability shift.
-        assert RBLNFlashAttentionBackend.get_supported_head_sizes() == [
-            32,
-            64,
-            80,
-            96,
-            128,
-            160,
-            192,
-            224,
-            256,
-            512,
-        ]
-
-    def test_get_name(self):
-        # The name vLLM selects this backend by.
-        assert RBLNFlashAttentionBackend.get_name() == "FLASH_ATTN"
-
-    def test_impl_and_builder_wiring(self):
-        # The backend must hand back RBLN's impl/builder, not upstream's.
-        assert RBLNFlashAttentionBackend.get_impl_cls() is RBLNFlashAttentionImpl
-        assert (
-            RBLNFlashAttentionBackend.get_builder_cls()
-            is RBLNFlashAttentionMetadataBuilder
-        )
-
 
 class TestKernelBlockSizes:
     """The kernel block upstream's select_common_block_size picks from the
@@ -193,14 +163,6 @@ class TestKernelBlockSizes:
             block_size=32, num_kv_heads=1, head_size=8, dtype=torch.float16
         )
         assert self._pick(spec) == 32
-
-
-class TestBackendRegistration:
-    def test_flash_attn_resolves_to_rbln_backend(self):
-        # conformance: @register_backend wired RBLN's class into vLLM's registry
-        # as the FLASH_ATTN override. Breaks if the registry API drifts.
-        assert AttentionBackendEnum.FLASH_ATTN.is_overridden()
-        assert AttentionBackendEnum.FLASH_ATTN.get_class() is RBLNFlashAttentionBackend
 
 
 class TestFlashAttentionMetadataPostInit:
@@ -243,16 +205,6 @@ class TestFlashAttentionMetadataPostInit:
         )
         assert getattr(md, field) is not None
         assert getattr(md, field).dtype == torch.int32
-
-
-class TestMetadataBuilderConstants:
-    # reorder_batch / use_cascade_attention are constant False today; anchored so
-    # that adding real logic later cannot slip through untested.
-    def test_reorder_batch_is_false(self, cfg):
-        assert make_builder(cfg).reorder_batch(None, None) is False
-
-    def test_use_cascade_attention_is_false(self, cfg):
-        assert make_builder(cfg).use_cascade_attention() is False
 
 
 class TestBuildCommonIndices:

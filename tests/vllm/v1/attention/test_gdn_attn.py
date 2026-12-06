@@ -218,7 +218,11 @@ class TestBuilder:
             "has_initial_state",
         ):
             assert getattr(mds[0], name) is getattr(mds[1], name), name
-        assert mds[0].conv_load_blocks is not mds[1].conv_load_blocks
+        for name in ("conv_load_blocks", "conv_store_blocks"):
+            assert getattr(mds[0], name) is not getattr(mds[1], name), name
+        _assert_conv_rows(
+            mds[0], [7, 3, 0, 0], [128, 5, 0, 0], [1, 1, 0, 0], [1, 1, 0, 0]
+        )
         _assert_conv_rows(
             mds[1], [8, 2, 0, 0], [128, 5, 0, 0], [1, 1, 0, 0], [1, 1, 0, 0]
         )

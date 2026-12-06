@@ -140,6 +140,8 @@ def test_an_image_s_run_takes_its_valid_patches_in_order(valid_rows):
     torch.testing.assert_close(patches[0], pixels[valid_rows])
     torch.testing.assert_close(run_positions[0], positions[valid_rows])
     assert padding.shape == (1, 3) and key_bias.shape == (1, 1, 3)
+    # Leading valid patches are staged from the request's own storage.
+    assert (patches.data_ptr() == pixels.data_ptr()) == (valid_rows == [0, 1, 2])
 
 
 def test_the_vision_encoder_matches_hfs():
@@ -770,3 +772,97 @@ def test_an_image_counts_its_own_patches_not_the_batch_s_widest(current_vllm_con
 
     assert [(s.input_size, s.output_tokens) for s in images] == [(12, 3), (8, 2)]
     assert [(s.input_size, s.output_tokens) for s in videos] == [(8, 2), (4, 1)]
+
+
+def test_the_mlp_runs_the_split_gate_and_up_as_the_merged_weight():
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    torch.manual_seed(0)
+    gate_up, down = torch.randn(2 * 6, 4), torch.randn(4, 6)
+    mlp = rbln.Gemma4MLP.__new__(rbln.Gemma4MLP)
+    nn.Module.__init__(mlp)
+    mlp.gate_up_proj = nn.Module()
+    mlp.gate_up_proj.weight = nn.Parameter(gate_up.clone(), requires_grad=False)
+    mlp.gate_up_proj.quant_method = object.__new__(UnquantizedLinearMethod)
+    mlp.down_proj = lambda x: (x @ down.T, None)
+    mlp.act_fn = SimpleNamespace(approximate="tanh")
+    model = nn.Module()
+    model.mlp = mlp
+
+    assert rbln.split_gate_up_weights(model) == {"mlp.gate_weight", "mlp.up_weight"}
+
+    x = torch.randn(2, 3, 4)
+    gate, up = (x @ gate_up.T).chunk(2, dim=-1)
+    expected = (torch.nn.functional.gelu(gate, approximate="tanh") * up) @ down.T
+    torch.testing.assert_close(mlp(x), expected)
+
+
+def test_the_mtp_assistant_splits_its_mlp_weights_after_loading(monkeypatch):
+    from vllm.model_executor.models import gemma4_mtp
+
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    monkeypatch.setattr(gemma4_mtp.Gemma4MTP, "load_weights", lambda self, w: {"a"})
+    monkeypatch.setattr(rbln, "split_gate_up_weights", lambda model: {"split"})
+    assistant = rbln.Gemma4MTP.__new__(rbln.Gemma4MTP)
+
+    assert assistant.load_weights([]) == {"a", "split"}
+
+
+def test_kv_shared_layers_are_refused(monkeypatch, current_vllm_config):
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    _upstream_language_model(monkeypatch, moe=False)
+    current_vllm_config.model_config.hf_text_config.num_kv_shared_layers = 2
+
+    with pytest.raises(NotImplementedError, match="KV-shared"):
+        rbln.Gemma4ForCausalLM(vllm_config=current_vllm_config)
+
+
+def test_a_moe_layer_routes_on_the_residual_and_scales_its_output():
+    from vllm_rbln.models.gemma4 import model as rbln
+
+    seen = {}
+
+    def norm(scale):
+        return lambda x: x * scale
+
+    def router(x):
+        seen["router_input"] = x
+        return x
+
+    def experts(hidden_states, router):
+        seen["experts_input"] = hidden_states
+        return router(None)
+
+    layer = rbln.Gemma4DecoderLayer.__new__(rbln.Gemma4DecoderLayer)
+    nn.Module.__init__(layer)
+    for name, scale in (
+        ("input_layernorm", 2.0),
+        ("post_attention_layernorm", 3.0),
+        ("pre_feedforward_layernorm", 5.0),
+        ("post_feedforward_layernorm_1", 7.0),
+        ("pre_feedforward_layernorm_2", 11.0),
+        ("post_feedforward_layernorm_2", 13.0),
+        ("post_feedforward_layernorm", 17.0),
+    ):
+        setattr(layer, name, norm(scale))
+    layer.enable_moe_block = True
+    layer.self_attn = lambda positions, hidden_states: hidden_states
+    layer.mlp = lambda x: x
+    layer.router = router
+    layer.experts = experts
+    layer.per_layer_input_gate = None
+    layer.layer_scalar = torch.tensor(0.5)
+    x = torch.ones(1, 2, 4)
+
+    out, residual = layer(torch.zeros(1, 2), x, None)
+
+    attn = x + 3.0 * (2.0 * x)  # residual + post_attention_norm(attn(input_norm))
+    moe = 7.0 * (5.0 * attn) + 13.0 * attn  # mlp branch + experts(router logits)
+    assert residual is None
+    torch.testing.assert_close(seen["router_input"], attn)
+    torch.testing.assert_close(seen["experts_input"], 11.0 * attn)
+    torch.testing.assert_close(out, (attn + 17.0 * moe) * 0.5)

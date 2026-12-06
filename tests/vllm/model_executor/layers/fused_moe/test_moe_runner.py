@@ -19,6 +19,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
@@ -170,6 +171,25 @@ class TestApplyGroupedTopkTorch:
             0.0,
             0.0,
         ]
+
+    @pytest.mark.parametrize("bias, expert, weight", [(0.0, 4, 0.6), (0.5, 0, 0.9)])
+    def test_bias_branch_ranks_groups_by_their_top_two_biased_experts(
+        self, bias, expert, weight
+    ):
+        # Group 0 holds the single best expert (0.9), group 1 the better pair
+        # (0.6 + 0.55 > 0.9 + 0.1), until a bias on expert 1 lifts group 0's pair.
+        probs = torch.tensor([[0.9, 0.1, 0.1, 0.1, 0.6, 0.55, 0.1, 0.1]])
+        out = grouped_topk(
+            torch.logit(probs),
+            top_k=1,
+            num_expert_group=2,
+            topk_group=1,
+            scoring_func="sigmoid",
+            renormalize=False,
+            e_score_correction_bias=torch.tensor([0.0, bias] + [0.0] * 6),
+        ).flatten()
+        assert out.nonzero().flatten().tolist() == [expert]
+        torch.testing.assert_close(out[expert], torch.tensor(weight))
 
     def test_bias_branch_renormalizes_selected_weights(self):
         out = grouped_topk(

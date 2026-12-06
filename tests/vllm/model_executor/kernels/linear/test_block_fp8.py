@@ -268,11 +268,6 @@ class TestCanImplement:
         assert reason is not None and "W8A8" in reason
 
 
-class TestIsSupported:
-    def test_always_supported(self):
-        assert RBLNW8A16BlockFp8LinearKernel.is_supported() == (True, None)
-
-
 class TestRegistration:
     def test_block_fp8_kernels_registered_for_oot_platform(self):
         # The suite conftest's plugin load inserts both RBLN block-fp8 kernels

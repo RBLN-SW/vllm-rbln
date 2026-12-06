@@ -176,6 +176,28 @@ def test_fused_penalties_follow_the_drafts(temperature):
     assert len(call.args) == 14  # the plan's chunk ids and lanes
 
 
+def test_a_random_bonus_row_is_drawn_on_the_graph():
+    # Every draft is accepted, and each bonus row splits its mass between 300
+    # and 301: an argmax would only ever pick one of them.
+    drafts = [[30, 40]] * MAX_REQS
+    rows = []
+    for _ in drafts:
+        for best in (30, 40):
+            row = [0.0] * VOCAB
+            row[best] = 20.0
+            rows.append(row)
+        bonus = [0.0] * VOCAB
+        bonus[300] = bonus[301] = 20.0
+        rows.append(bonus)
+    params = [SamplingParams(temperature=1.0)] * MAX_REQS
+    drawn: set[int] = set()
+    for _ in range(4):
+        got, _, _ = _verify(params, drafts, rows, graph=True)
+        assert all(tokens[:2] == [30, 40] for tokens in got)
+        drawn.update(tokens[2] for tokens in got)
+    assert drawn == {300, 301}
+
+
 def _sampled_bonus(verifier):
     """Whether the one graph call took the bonus tokens, not the bonus rows."""
     (call,) = verifier._graph.call_args_list
@@ -218,20 +240,28 @@ def _bonus(logits, drafts, req):
     return max(range(VOCAB), key=logits[row].__getitem__)
 
 
-def test_synthetic_rates_set_the_accepted_count_on_the_graph():
-    # Conditional rates 1, 1, 0: two drafts accepted whatever the target says.
-    # As dev's graph, a request that stops early ends on the draft it stopped at.
+@pytest.mark.parametrize("rates", [[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])
+def test_synthetic_rates_set_the_accepted_count_on_the_graph(rates):
+    # Conditional rates: a run of acceptances whatever the target says, cut at
+    # the first miss. A request that stops early ends on the draft it stopped
+    # at.
     drafts = [[30, 40, 50], [60], []]
     logits = _logits(drafts, random.Random(2), accept=0.0)
-    rates = np.array([1.0, 1.0, 0.0], dtype=np.float32)
     got, verifier, _ = _verify(
-        [GREEDY] * 3, drafts, logits, graph=True, synthetic=rates
+        [GREEDY] * 3,
+        drafts,
+        logits,
+        graph=True,
+        synthetic=np.array(rates, dtype=np.float32),
     )
-    assert got == [
-        [30, 40, 50],
-        [60, _bonus(logits, drafts, 1)],
-        [_bonus(logits, drafts, 2)],
-    ]
+    if rates[0]:
+        assert got == [
+            [30, 40, 50],
+            [60, _bonus(logits, drafts, 1)],
+            [_bonus(logits, drafts, 2)],
+        ]
+    else:
+        assert got == [[30], [60], [_bonus(logits, drafts, 2)]]
     (call,) = verifier._graph.call_args_list
     assert call.args[11] is not None
 

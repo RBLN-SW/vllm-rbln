@@ -63,7 +63,10 @@ from vllm_rbln.v1.worker.model_runner import (
 from vllm_rbln.v1.worker.model_states import init_model_state
 from vllm_rbln.v1.worker.model_states.default import DefaultModelState
 from vllm_rbln.v1.worker.model_states.mamba_hybrid import RBLNMambaHybridModelState
+from vllm_rbln.v1.worker.spec_decode import init_speculator
 from vllm_rbln.v1.worker.spec_decode.eagle.speculator import EagleSpeculator
+from vllm_rbln.v1.worker.spec_decode.ngram.speculator import NgramSpeculator
+from vllm_rbln.v1.worker.spec_decode.suffix.speculator import SuffixSpeculator
 from vllm_rbln.v1.worker.states import RequestState
 
 
@@ -240,6 +243,20 @@ def test_host_drafts_run_with_and_without_pipeline_parallelism():
 
 
 @pytest.mark.parametrize(
+    ("method", "speculator_cls"),
+    [("ngram", NgramSpeculator), ("suffix", SuffixSpeculator)],
+)
+def test_each_host_method_drafts_with_its_own_speculator(method, speculator_cls):
+    # Both draft from the history, so a swap still passes the spec e2e lane.
+    config = make_runner_config(
+        speculative_config={"method": method, "num_speculative_tokens": 2}
+    )
+    req_states = RequestState(2, 64, 8, torch.device("cpu"))
+    speculator = init_speculator(config, torch.device("cpu"), req_states)
+    assert type(speculator) is speculator_cls
+
+
+@pytest.mark.parametrize(
     ("method", "draft"),
     [
         ("eagle", "yuhuili/EAGLE-LLaMA3.1-Instruct-8B"),
@@ -350,7 +367,6 @@ def test_longer_rows_lead_and_ties_keep_the_scheduler_order():
     assert order == ["b", "a", "c", "d"]
 
 
-@pytest.mark.use_device
 def _verifying_step(max_model_len: int, computed: list[int], drafts: list[list[int]]):
     """A K=3 runner's verifying step: slot i at `computed[i]`, its token at
     position p being 100 + p, sends `drafts[i]`."""
@@ -560,7 +576,7 @@ def test_a_kv_shared_layer_is_copied_once_through_its_target(monkeypatch):
     assert (cache[2, :3] == 1).all() and (cache[2, 3:] == 2).all()
 
 
-@pytest.mark.parametrize("bases", [[], [torch.zeros(4, 8)]], ids=["own", "shared"])
+@pytest.mark.parametrize("bases", [[], [torch.ones(4, 8)]], ids=["own", "shared"])
 def test_blocks_to_zero_are_left_as_they_are(bases):
     # Upstream asks for new blocks zeroed for caches of mixed precisions, as
     # the fp8 DSA latent, key and scale caches, and for the GatedDeltaNet
@@ -575,6 +591,7 @@ def test_blocks_to_zero_are_left_as_they_are(bases):
     out = schedule_cached(req_ids=[], num_computed_tokens=[])
     out.new_block_ids_to_zero = [3]
     runner.update_requests(out)
+    assert all(bool((base == 1).all()) for base in bases)
 
 
 def test_a_recurrent_state_views_its_page_and_its_aux_caches_follow_the_owner():
@@ -649,6 +666,42 @@ def test_a_recurrent_state_views_its_page_and_its_aux_caches_follow_the_owner():
     assert caches["gdn.1.conv"] is caches["gdn.2.conv"]
     assert caches["gdn.1.conv"].data_ptr() != caches["full.0"].data_ptr()
     assert len(kv.bases) == 2
+
+
+def test_a_recurrent_state_of_two_tensors_is_refused():
+    # The cache is viewed as one state a block, so a second tensor is refused
+    # by name instead of failing the view on a size mismatch.
+    from vllm.platforms import current_platform
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    from vllm_rbln.v1.attention.backends.gdn_attn import RBLNGDNAttentionBackend
+    from vllm_rbln.v1.worker.attn_utils import init_kv_cache
+
+    config = make_runner_config()
+    dtype = config.model_config.dtype
+    state = MambaSpec(
+        shapes=((2, 8), (4, 8)), dtypes=(dtype, dtype), block_size=BLOCK_SIZE
+    )
+    kv_cache_config = make_kv_cache_config(groups=[("gdn.0",)], specs=[state])
+    groups = [
+        [
+            SimpleNamespace(
+                kv_cache_spec=state,
+                backend=RBLNGDNAttentionBackend,
+                kv_cache_group_id=0,
+                layer_names=["gdn.0"],
+            )
+        ]
+    ]
+
+    with pytest.raises(NotImplementedError, match="one state"):
+        init_kv_cache(
+            config,
+            kv_cache_config,
+            groups,
+            [BLOCK_SIZE],
+            torch.device(current_platform.device_type),
+        )
 
 
 def test_a_copy_touches_only_its_own_group():
@@ -872,6 +925,29 @@ class TestStep:
         runner.warmup_model()
 
         assert calls == ["load sig", "compile", "save sig"]
+
+    def test_a_failed_warm_up_writes_no_bundle(self, runner, monkeypatch):
+        import vllm_rbln.v1.worker.model_runner as module
+
+        calls: list[str] = []
+        monkeypatch.setattr(
+            module,
+            "mega_cache",
+            SimpleNamespace(
+                config_signature=lambda vllm_config, extra_hash_factors: "sig",
+                load=lambda model, sig: calls.append("load"),
+                save=lambda model, sig: calls.append("save"),
+            ),
+        )
+
+        def run_model_graphs():
+            raise RuntimeError("compile failed")
+
+        runner.run_model_graphs = run_model_graphs
+
+        with pytest.raises(RuntimeError, match="compile failed"):
+            runner.warmup_model()
+        assert calls == ["load"]
 
     def test_warm_up_keys_the_bundle_on_the_encoder_graph_budgets(
         self, runner, monkeypatch
@@ -1196,6 +1272,15 @@ class TestKVConnector:
         runner._dummy_run(1, uniform_decode=True)
 
         assert self._calls(group) == ["forward"]
+
+    def test_an_idle_dp_rank_issues_held_loads_after_its_dummy_forward(
+        self, runner, group
+    ):
+        # An idle rank sees no step, so its dummy forward is the only point
+        # a read held from an earlier step goes out.
+        runner._dummy_run(1, uniform_decode=True, dp_idle=True)
+
+        assert self._calls(group) == ["forward", "flush_deferred_loads"]
 
     def test_a_step_with_nothing_scheduled_still_reports_its_transfers(
         self, runner, group
@@ -2413,7 +2498,8 @@ def test_a_verify_window_shifted_back_at_max_model_len_is_refused(monkeypatch):
     state.add_request(0, _new_req(0))
 
     with pytest.raises(
-        NotImplementedError, match="recurrent-state replay.*max_model_len"
+        NotImplementedError,
+        match=r"recurrent-state replay.*max_model_len.*front_pad=\[1\]",
     ):
         state.preprocess_state(_hybrid_step([0], [6], [3], shift=1))
 
@@ -2435,8 +2521,192 @@ def test_without_drafts_a_hybrid_model_builds_as_any_other(monkeypatch):
     assert calls == ["default"]
 
 
-def test_a_window_shifted_at_max_model_len_is_refused_under_replay(monkeypatch):
-    state, _ = _hybrid_state(monkeypatch)
-    state.add_request(0, _new_req(0))
-    with pytest.raises(NotImplementedError, match=r"front_pad=\[1\]"):
-        state.preprocess_state(_hybrid_step([0], [10], [2], shift=1))
+def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):
+    runner = make_model_runner(additional_config={"prefill_chunk_size": [64, 128]})
+    short, _ = _step(runner, schedule_new("a", prompt_token_ids=[list(range(40))]))
+    long, _ = _step(
+        runner,
+        schedule_new("b", prompt_token_ids=[list(range(100))], block_ids=[([2],)]),
+    )
+    assert (short.query_len_after_padding, long.query_len_after_padding) == (64, 128)
+
+
+def test_a_decode_batch_runs_the_longest_history_first(make_model_runner):
+    runner = make_model_runner()
+    _step(runner, schedule_new("short", prompt_token_ids=[[1, 2]]))
+    _step(
+        runner,
+        schedule_new("long", prompt_token_ids=[[1, 2, 3, 4]], block_ids=[([2],)]),
+    )
+    # The scheduler lists the shorter request first.
+    batch, _ = _step(runner, _decode(runner, ["short", "long"], [7, 8]))
+    assert batch.req_ids == ["long", "short"]
+    assert batch.input_ids[:, 0].tolist() == [8, 7]
+
+
+@pytest.mark.parametrize(("backend", "fail_fast"), [("mp", True), ("uni", False)])
+def test_the_output_fails_fast_only_under_the_multiprocess_executor(
+    make_model_runner, backend, fail_fast
+):
+    runner = make_model_runner(distributed_executor_backend=backend)
+    assert runner.fail_fast is fail_fast
+
+
+def test_the_dp_token_dimension_reaches_the_forward_context(
+    make_model_runner, monkeypatch
+):
+    import vllm_rbln.v1.worker.model_runner as module
+
+    one_stage = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(module, "get_pp_group", lambda: one_stage)
+    seen = {}
+
+    def forward_context(*args, **kwargs):
+        seen.update(kwargs)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(module, "set_forward_context", forward_context)
+    runner = make_model_runner()
+    runner.model_forward = lambda token_indices, **inputs: None
+    batch, attn = _step(runner, schedule_new("a", prompt_token_ids=[[5, 6, 7]]))
+    batch.num_tokens_padded = 64
+
+    runner._model_forward(batch, attn, {})
+
+    assert seen["num_padded_tokens"] == 64
+    assert seen["num_tokens"] == 3
+
+
+def test_a_later_stage_s_warm_up_takes_its_input_at_the_padded_batch(
+    make_model_runner, monkeypatch
+):
+    # A peer can pad the decode batch past this rank's requests; the sender's
+    # tensors are at that padded batch, and so must the receiving buffers be.
+    import vllm_rbln.v1.worker.model_runner as module
+
+    monkeypatch.setattr(
+        module,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False),
+    )
+    monkeypatch.setattr(module, "stage_attn_metadata", lambda *args: None)
+    monkeypatch.setattr(
+        module, "set_forward_context", lambda *a, **k: contextlib.nullcontext()
+    )
+    runner = make_model_runner()
+    runner.model = SimpleNamespace(
+        make_empty_intermediate_tensors=lambda batch_size, dtype, device: {
+            "hidden_states": torch.zeros(batch_size, 4)
+        }
+    )
+    seen = {}
+    runner.model_forward = lambda token_indices, **inputs: seen.update(inputs)
+    batch = runner._pad(
+        InputBatch.make_dummy(1, 1, decode=True),
+        BatchDescriptor(num_reqs_padded=4, query_len=1, num_tokens_padded=None),
+    )
+
+    runner._model_forward(batch, {}, {})
+
+    hidden = seen["intermediate_tensors"]["hidden_states"]
+    assert hidden.shape == (4, 1, 4)
+    # One buffer per shape: a graph input keeps its address.
+    assert runner._intermediate_buffers(4, 1)["hidden_states"] is hidden
+
+
+@pytest.mark.parametrize("strict_kv_producer", [False, True])
+def test_only_a_verifying_role_warms_the_rejection_sampler(
+    make_model_runner, monkeypatch, strict_kv_producer
+):
+    import vllm_rbln.v1.worker.model_runner as module
+    from vllm_rbln.v1.worker.spec_decode.rbln_rejection_sampler import (
+        RBLNRejectionSampler,
+    )
+
+    monkeypatch.setattr(
+        module,
+        "mega_cache",
+        SimpleNamespace(
+            config_signature=lambda vllm_config, extra_hash_factors: "sig",
+            load=lambda model, sig: None,
+            save=lambda model, sig: None,
+        ),
+    )
+    runner = make_model_runner()
+    runner.run_model_graphs = lambda: []
+    runner.rejection_sampler = MagicMock(spec=RBLNRejectionSampler)
+    runner.strict_kv_producer = strict_kv_producer
+
+    runner.warmup_model()
+
+    assert runner.rejection_sampler.warm_up.called is not strict_kv_producer
+
+
+def test_a_range_a_prefix_hit_resumed_reads_to_its_end(monkeypatch):
+    image = SimpleNamespace(
+        modality="image",
+        mm_position=SimpleNamespace(extract_embeds_range=lambda: [(5, 14)]),
+    )
+
+    # The hit ended at 9, inside the image's 5..14.
+    row_ends = _mm_prefix_row_ends(monkeypatch, [image], _mm_batch(9, 8, 16))
+
+    assert row_ends[:8].tolist() == [5] * 6 + [6, 7]
+
+
+def test_a_backend_stride_order_permutes_the_allocation_not_the_view(monkeypatch):
+    from vllm.config import set_current_vllm_config
+    from vllm.platforms import current_platform
+
+    from vllm_rbln.v1.attention.backends.flash_attention import (
+        RBLNFlashAttentionBackend,
+    )
+    from vllm_rbln.v1.worker.attn_utils import init_kv_cache
+
+    config = make_runner_config()
+    full = FullAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=config.model_config.get_num_kv_heads(config.parallel_config),
+        head_size=config.model_config.get_head_size(),
+        dtype=config.model_config.dtype,
+    )
+    kv_cache_config = make_kv_cache_config(groups=[("full.0",)], specs=[full])
+    config.compilation_config.static_forward_context["full.0"] = SimpleNamespace(
+        bind_kv_cache=lambda cache: None
+    )
+    groups = [
+        [
+            SimpleNamespace(
+                kv_cache_spec=full,
+                backend=RBLNFlashAttentionBackend,
+                kv_cache_group_id=0,
+                layer_names=["full.0"],
+            )
+        ]
+    ]
+
+    def allocate():
+        with set_current_vllm_config(config):
+            kv = init_kv_cache(
+                config,
+                kv_cache_config,
+                groups,
+                [BLOCK_SIZE],
+                torch.device(current_platform.device_type),
+            )
+        return kv.caches[0], kv.block_axes["full.0"]
+
+    semantic, semantic_axis = allocate()
+    order = (1, 0, *range(2, semantic.dim()))
+    monkeypatch.setattr(
+        RBLNFlashAttentionBackend,
+        "get_kv_cache_stride_order",
+        staticmethod(lambda *args, **kwargs: order),
+        raising=False,
+    )
+
+    cache, block_axis = allocate()
+
+    assert cache.shape == semantic.shape and block_axis == semantic_axis
+    assert not cache.is_contiguous()
+    assert cache.permute(*order).is_contiguous()

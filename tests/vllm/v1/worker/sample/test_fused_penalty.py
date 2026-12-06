@@ -359,3 +359,25 @@ def test_draft_plan_counts_the_drafts_before_each_row():
     assert [r.chunk_to_slot_by_row for r in state._reqs.values()] == [
         r.chunk_to_slot_by_row for r in fresh._reqs.values()
     ]
+
+
+def test_an_async_placeholder_is_counted_once_its_token_lands():
+    def step(state, outputs):
+        return state.update(
+            ["r"],
+            lambda i: np.asarray([1, 2]),
+            [outputs],
+            np.ones(1),
+            np.full(1, 0.5),
+            np.zeros(1),
+            {},
+            16384,
+            2,
+        )
+
+    state = FusedPenaltyState()
+    # Async scheduling writes -1 where the last sampled token is not back yet.
+    step(state, [3, -1])
+    _, _, _, cidx, lanes = step(state, [3, 70])
+    _, _, _, want_cidx, want_lanes = step(FusedPenaltyState(), [3, 70])
+    assert torch.equal(cidx, want_cidx) and torch.equal(lanes, want_lanes)

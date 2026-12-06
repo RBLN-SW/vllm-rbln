@@ -109,11 +109,19 @@ def test_the_history_wins_a_tie_with_the_corpus():
 
 def test_the_corpus_votes_for_the_most_frequent_continuation():
     speculator = _speculator()
-    for i, last in enumerate([50, 60, 50]):
+    for i, last in enumerate([50, 50, 60]):
         _add(speculator, f"done{i}", [0, 0, 0, 0], [1, 2, 3, last, 70])
         _finish(speculator, f"done{i}")
-    # Two responses continue [1, 2, 3] with 50, one with 60.
+    # Two responses continue [1, 2, 3] with 50, the newest with 60.
     assert _propose(speculator, [9, 1, 2, 3])[:2] == [50, 70]
+
+
+def test_a_tied_vote_takes_the_newest_continuation():
+    speculator = _speculator()
+    for i, last in enumerate([50, 60]):
+        _add(speculator, f"done{i}", [0, 0, 0, 0], [1, 2, 3, last, 70])
+        _finish(speculator, f"done{i}")
+    assert _propose(speculator, [9, 1, 2, 3])[0] == 60
 
 
 def test_an_overwritten_document_no_longer_drafts():

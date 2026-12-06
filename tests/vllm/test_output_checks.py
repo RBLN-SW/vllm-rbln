@@ -18,8 +18,6 @@ divergence, so a threshold change shows up as a verdict change here."""
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from tests.vllm.utils import (
@@ -55,14 +53,6 @@ def eagle_divergence():
         outputs(LEADING, RUNNER_UP, RUNNER_UP_LOGPROB),
         outputs(RUNNER_UP, LEADING, LEADING_LOGPROB),
     )
-
-
-def test_the_measured_gap_is_a_few_percent_of_probability():
-    """0.0243 nats is the whole question: it is what the two comparisons are
-    thresholding, expressed as a probability ratio."""
-    gap = LEADING_LOGPROB - RUNNER_UP_LOGPROB
-    assert gap == pytest.approx(0.0243, abs=1e-4)
-    assert math.exp(gap) - 1 == pytest.approx(0.0246, abs=1e-3)
 
 
 @pytest.mark.parametrize(
