@@ -213,6 +213,24 @@ def _validate(vllm_config: "VllmConfig") -> None:
     if vllm_config.lora_config is not None:
         raise ValueError("LoRA is not supported on RBLN.")
 
+    # RBLNScheduler.schedule() keeps a step to one kind and caps decodes by the
+    # compiled batch; these options steer upstream paths it does not run.
+    if scheduler_config.max_num_inflight_kv_loads is not None:
+        raise ValueError("--max-num-inflight-kv-loads is not supported on RBLN.")
+    if scheduler_config.prefill_schedule_interval > 1:
+        raise ValueError("--prefill-schedule-interval > 1 is not supported on RBLN.")
+    if vllm_config.aux_output_config.enabled:
+        raise ValueError("Auxiliary output connectors are not supported on RBLN.")
+    speculative_config = vllm_config.speculative_config
+    if (
+        speculative_config is not None
+        and speculative_config.num_speculative_tokens_per_batch_size
+    ):
+        raise ValueError(
+            "Dynamic speculative decoding (num_speculative_tokens_per_batch_size) "
+            "is not supported on RBLN."
+        )
+
     # Only the KV-sharing models (Gemma3n, Gemma4 E2B/E4B) take the fast
     # prefill path, and RBLN serves none of them.
     if vllm_config.cache_config.kv_sharing_fast_prefill:
