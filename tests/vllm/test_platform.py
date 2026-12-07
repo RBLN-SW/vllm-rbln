@@ -698,6 +698,23 @@ class TestRejectedConfigs:
             with pytest.raises(ValueError, match="single rank"):
                 reconfigure(widened)
 
+    def test_mamba2_models_run_on_a_single_rank(self, reconfigure):
+        def nemotron_h(**parallel):
+            def mutate(config):
+                text_config = config.model_config.hf_text_config
+                text_config.model_type = "nemotron_h"
+                text_config.mamba_num_heads = 8
+                text_config.ssm_state_size = 16
+                text_config.mamba_head_dim = 16
+                _ranks(**parallel)(config)
+
+            return mutate
+
+        reconfigure(nemotron_h())
+        for parallel in (dict(tensor_parallel_size=2), dict(pipeline_parallel_size=2)):
+            with pytest.raises(ValueError, match="single rank"):
+                reconfigure(nemotron_h(**parallel))
+
     @pytest.mark.parametrize("model", ["gdn", "glm5_next"])
     def test_recurrent_state_models_speculate_with_their_mtp_head_only(
         self, reconfigure, request, model

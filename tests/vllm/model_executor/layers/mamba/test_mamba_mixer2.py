@@ -251,3 +251,29 @@ def test_padded_prefill_then_decode_tracks_reference(steps, kv_dtype):
     )
     for ring in (ring_x, ring_bc):
         assert not ring[BLOCK - 1].any() and not ring[BLOCK + 1].any()
+
+
+def test_state_takes_the_manager_that_keeps_an_mtp_resume_state(monkeypatch):
+    # With a prefix_match_unit below the block, an MTP sibling can resume on a
+    # block boundary that only RBLNMambaManager keeps a state at.
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+    from vllm_rbln.platform import RblnPlatform
+    from vllm_rbln.v1.kv_cache import RBLNMambaManager
+
+    upstream = MambaSpec(
+        block_size=64,
+        shapes=((2, 3),),
+        dtypes=(torch.uint8,),
+        mamba_cache_mode="align",
+        num_speculative_blocks=3,
+    )
+    monkeypatch.setattr(MambaBase, "get_kv_cache_spec", lambda self, config: upstream)
+    spec = RBLNMambaMixer2.__new__(RBLNMambaMixer2).get_kv_cache_spec(None)
+
+    register_all_kvcache_specs(None)
+    RblnPlatform.register_custom_kv_cache_specs(None)
+    assert KVCacheSpecRegistry.get_manager_class(spec) is RBLNMambaManager
+    assert vars(spec) == {**vars(upstream), "num_speculative_blocks": 0}

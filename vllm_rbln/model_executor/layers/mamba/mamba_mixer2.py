@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import replace
+from dataclasses import fields
 
 import torch
 import torch.nn.functional as F
@@ -33,6 +33,7 @@ from vllm_rbln.v1.attention.backends.mamba2_attn import (
     RBLNMamba2AttentionMetadata,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
+from vllm_rbln.v1.kv_cache import RBLNMambaSpec
 
 
 def rbln_state_dtype(cache_config) -> str:
@@ -149,7 +150,8 @@ class RBLNMambaMixer2(MambaMixer2):
 
     def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
-        return replace(spec, num_speculative_blocks=0)
+        fields_ = {f.name: getattr(spec, f.name) for f in fields(spec)}
+        return RBLNMambaSpec(**{**fields_, "num_speculative_blocks": 0})
 
     def forward(
         self,

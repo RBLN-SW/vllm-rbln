@@ -245,6 +245,15 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 "read the latent one, and RBLNMoERunner's DP gather routes what it "
                 f"gathers; got data_parallel_size={parallel_config.data_parallel_size}."
             )
+        if (
+            parallel_config.tensor_parallel_size > 1
+            or parallel_config.pipeline_parallel_size > 1
+        ):
+            raise ValueError(
+                "Nemotron-H runs on a single rank on the RBLN vLLM path for now; "
+                f"got tensor_parallel_size={parallel_config.tensor_parallel_size}, "
+                f"pipeline_parallel_size={parallel_config.pipeline_parallel_size}."
+            )
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
         if kv_dtype != model_config.dtype and get_dtype_size(kv_dtype) != 1:
