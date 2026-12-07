@@ -29,8 +29,10 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
+from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
+
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import AttentionConfig, ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -267,6 +269,7 @@ def sub_block_size_in_use(
     kv_cache_config: KVCacheConfig,
     model_config: ModelConfig,
     cache_dtype: str,
+    attention_config: AttentionConfig,
     sub_block_size: int | None = None,
 ) -> int | None:
     """The sub-block size prefix caching runs at (None takes the longest prefill
@@ -341,7 +344,7 @@ def sub_block_size_in_use(
     # DSA constructors select the indexer by index_topk. Its FP8 scale store
     # cannot span blocks; apply this limit only after sub-blocks are in use.
     if (
-        cache_dtype.startswith("fp8")
+        is_fp8_rbln_indexer(cache_dtype, attention_config)
         and has_dsa_indexer(model_config)
         and sub_block_size < prefill_chunk_size
     ):
