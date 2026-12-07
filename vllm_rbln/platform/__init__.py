@@ -418,11 +418,9 @@ class RblnPlatform(Platform):
         from vllm.v1.kv_cache_interface import MambaSpec
         from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
-        from vllm_rbln.v1.attention.backends.deepseek_v4 import (
-            RBLNDeepseekV4WindowSpec,
-        )
         from vllm_rbln.v1.kv_cache import (
             RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
             RBLNMambaManager,
             RBLNMambaSpec,
             RBLNSlidingWindowManager,

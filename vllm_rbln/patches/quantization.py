@@ -31,6 +31,9 @@ from vllm.model_executor.layers.quantization.modelopt import LINEAR_METHOD_BUILD
 from vllm.platforms import current_platform
 
 from vllm_rbln.logger import init_logger
+from vllm_rbln.model_executor.layers.quantization.deepseek_v4 import (
+    RBLNDeepseekV4FP8Config,
+)
 from vllm_rbln.model_executor.layers.quantization.fp8 import (
     RBLNCompressedTensorsW8A8Fp8MoEMethod,
     RBLNFp8Config,
@@ -99,6 +102,18 @@ def register_rbln_modelopt_fp4_config() -> None:
 )
 def register_rbln_gpt_oss_mxfp4_config() -> None:
     register_quantization_config("gpt_oss_mxfp4")(RBLNGptOssMxfp4Config)
+
+
+@add_registration(
+    reason=(
+        "Override the built-in deepseek_v4_fp8 config so the block-FP8 "
+        "linears keep their "
+        "fp8 weights with a folded bf16 scale (W8A16) and the MXFP4 "
+        "experts run through the RBLN op."
+    )
+)
+def register_rbln_deepseek_v4_fp8_config() -> None:
+    register_quantization_config("deepseek_v4_fp8")(RBLNDeepseekV4FP8Config)
 
 
 @add_registration(

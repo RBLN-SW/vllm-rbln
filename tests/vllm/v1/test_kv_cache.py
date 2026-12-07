@@ -41,7 +41,7 @@ class TestDeepseekV4Window:
     of their own."""
 
     def _spec(self, *, slots=9, block_size=4, window=8):
-        from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+        from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
         return RBLNDeepseekV4WindowSpec(
             num_state_slots=slots,
@@ -101,8 +101,10 @@ class TestDeepseekV4Window:
 
     def test_platform_registers_the_window_manager(self):
         from vllm_rbln.platform import RblnPlatform
-        from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
-        from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowManager
+        from vllm_rbln.v1.kv_cache import (
+            RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
+        )
 
         RblnPlatform.register_custom_kv_cache_specs(None)
         assert (

@@ -62,25 +62,28 @@ from vllm.model_executor.models.utils import (
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4.nvidia.model import _make_deepseek_v4_weights_mapper
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_rbln.model_executor.layers.quantization.deepseek_v4 import (
     RBLNDeepseekV4BlockFp8LinearMethod,
     e8m0_to_bf16,
 )
-from vllm_rbln.utils import is_prefill_step
-from vllm_rbln.v1.attention.backends.deepseek_v4 import (
+from vllm_rbln.models.deepseek_v4.attention import (
     DSV4_INDEX_HEAD_DIM,
     DSV4_KV8_ROW_BYTES,
     RBLNDeepseekV4WindowBackend,
-    RBLNDeepseekV4WindowSpec,
     dsv4_paged_backend,
 )
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNDeepseekV4WindowSpec
 
 # Cache names distinguish the six possible buffers in each decoder layer.
 SLOT_SWA, SLOT_CMP, SLOT_IDX_K, SLOT_IDX_SCALE, SLOT_STATE, SLOT_IDX_STATE = range(6)
@@ -88,13 +91,11 @@ DSV4_NUM_CACHE_SLOTS = 6
 
 
 def _compress_ratio(config: PretrainedConfig, layer_id: int) -> int:
-    ratios = config.compress_ratios
+    # Transformers keeps no layer type for the MTP layers, which upstream runs
+    # uncompressed as the checkpoints ship them.
     if layer_id >= config.num_hidden_layers:
-        # Truncating target layers must not move MTP ratios away from the tail.
-        layer_id += (
-            len(ratios) - config.num_nextn_predict_layers - config.num_hidden_layers
-        )
-    return int(ratios[layer_id])
+        return 0
+    return config.compress_rates.get(config.layer_types[layer_id], 0)
 
 
 class _RBLNDeepseekV4Cache(nn.Module, AttentionLayerBase):
@@ -650,7 +651,7 @@ class RBLNDeepseekV4MoE(nn.Module):
             getattr(config, "routed_scaling_factor", 1.0)
         )
         self.top_k = config.num_experts_per_tok
-        self.is_hash = layer_id < config.num_hash_layers
+        self.is_hash = layer_id < config.mlp_layer_types.count("hash_moe")
 
         self.gate = GateLinear(
             config.hidden_size,
@@ -897,13 +898,9 @@ def _hc_head_hidden(
     # [B, n, T, H]
     streams = rows.reshape(batch, tokens, hc_mult, hidden).transpose(1, 2)
     out = torch.ops.rbln_custom_ops.hc_stream_reduce(streams.float(), z_pre, eps=hc_eps)
-    out = out.to(flat.dtype)
-    if not is_prefill_step():
-        out = torch.ops.rbln_custom_ops.residual_read(
-            out, norm.weight, norm.variance_epsilon
-        )
-    else:
-        out = norm(out)
+    # The logits graph takes the streams as its input, so no decode cut by
+    # batch rows reaches lm_head and the plain norm serves every step.
+    out = norm(out.to(flat.dtype))
     return out.reshape(*lead, hidden)
 
 
@@ -1055,6 +1052,30 @@ class RBLNDeepseekV4ForCausalLM(nn.Module, SupportsPP):
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
+
+    @classmethod
+    def get_kv_cache_groups(
+        cls, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+    ) -> list[KVCacheGroupSpec]:
+        """The paged caches group by token block size, since HCA and CSA
+        compress at different rates and so need tables of their own; the
+        windows group by spec, each on its own bounded pool. Upstream groups
+        them for FlashMLA's packed block-outermost layout instead."""
+        paged: dict[int, dict[str, KVCacheSpec]] = {}
+        windows: dict[KVCacheSpec, list[str]] = {}
+        for name, spec in kv_cache_spec.items():
+            if isinstance(spec, RBLNDeepseekV4WindowSpec):
+                windows.setdefault(spec, []).append(name)
+            else:
+                assert type(spec) is MLAAttentionSpec, (name, spec)
+                paged.setdefault(spec.block_size, {})[name] = spec
+        groups = []
+        for _, specs in sorted(paged.items()):
+            uniform = UniformTypeKVCacheSpecs.from_specs(specs)
+            assert uniform is not None, f"DeepSeek-V4 paged caches not uniform: {specs}"
+            groups.append(KVCacheGroupSpec(list(specs), uniform))
+        groups.extend(KVCacheGroupSpec(names, spec) for spec, names in windows.items())
+        return groups
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

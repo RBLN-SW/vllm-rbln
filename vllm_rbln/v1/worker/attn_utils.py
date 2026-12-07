@@ -38,7 +38,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     validate_shared_attention_kv_cache_contiguity,
 )
 from vllm_rbln.v1.core.utils import is_strict_kv_producer
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNFixedKVCacheTensor
 from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.utils import (
     canonical_kv_layers,
@@ -75,6 +75,7 @@ def init_kv_cache(
     attn_groups: list[list[AttentionGroup]],
     kernel_block_sizes: list[int],
     device: torch.device,
+    fixed_buffers: dict[str, torch.Tensor],
 ) -> KVCaches:
     """Allocate the planned KV cache and bind it to the attention layers.
 
@@ -83,12 +84,28 @@ def init_kv_cache(
     share its buffer. A recurrent state (`MambaSpec`) is one state a block. A
     layer's block-aux caches (`get_aux_cache_spec`) sit outside the plan, a row
     a block, on tensors of their own that the owners on one extent share.
+
+    A fixed-capacity cache (`RBLNFixedKVCacheTensor`) does not grow with the
+    block count: it is allocated once into `fixed_buffers`, which the caller
+    keeps across a dynamic-KV resize, and its block axis is not dynamic.
     """
     extent_of = kv_cache_extents(kv_cache_config)
-    buffers = {
-        extent: torch.empty(extent[1], dtype=torch.int8, device=device)
-        for extent in set(extent_of.values())
+    fixed = {
+        name
+        for tensor in kv_cache_config.kv_cache_tensors
+        if isinstance(tensor, RBLNFixedKVCacheTensor)
+        for name in tensor.layers
     }
+    buffers: dict[tuple[int, int], torch.Tensor] = {
+        extent: torch.empty(extent[1], dtype=torch.int8, device=device)
+        for extent in {e for name, e in extent_of.items() if name not in fixed}
+    }
+    for name in fixed:
+        if name not in fixed_buffers:
+            fixed_buffers[name] = torch.empty(
+                extent_of[name][1], dtype=torch.int8, device=device
+            )
+        buffers[extent_of[name]] = fixed_buffers[name]
     cache_dtype = vllm_config.cache_config.cache_dtype
     dynamic = dynamic_kv_enabled(vllm_config)
 
@@ -171,7 +188,8 @@ def init_kv_cache(
                 # A backend-native shape, so export never sees one giant dim.
                 typed_base = raw.view(spec.dtype).view(shape)
                 kv_caches[layer_name] = typed_base.permute(*inv_order)
-                if dynamic:
+                layer_dynamic = dynamic and layer_name not in fixed
+                if layer_dynamic:
                     # The graph input when no base is shared across layers;
                     # a no-op otherwise.
                     torch._dynamo.mark_dynamic(kv_caches[layer_name], view_block_axis)
@@ -180,7 +198,7 @@ def init_kv_cache(
                     view_dtype=spec.dtype,
                     view_shape=shape,
                     permute_order=tuple(inv_order),
-                    dynamic_axis=base_block_axis if dynamic else None,
+                    dynamic_axis=base_block_axis if layer_dynamic else None,
                 )
 
     for layer_name, target in shared.items():
@@ -251,8 +269,8 @@ def init_kv_cache(
             for info in view_infos
             if info.dynamic_axis is not None
         }
-        for index, base in enumerate(bases):
-            torch._dynamo.mark_dynamic(base, base_axes[index])
+        for index, axis in base_axes.items():
+            torch._dynamo.mark_dynamic(bases[index], axis)
     if dynamic:
         logger.info(
             "[Dynamic KV] mark_dynamic applied to %d %s.",
