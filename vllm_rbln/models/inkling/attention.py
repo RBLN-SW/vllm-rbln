@@ -18,8 +18,7 @@ import torch
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
 import vllm_rbln.utils as rbln_utils
-
-from .flash_attention import (
+from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionBackend,
     RBLNFlashAttentionMetadata,
     RBLNFlashAttentionMetadataBuilder,
@@ -46,12 +45,9 @@ class RBLNInklingAttentionBackend(RBLNFlashAttentionBackend):
 
 
 class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
-    def stage(  # type: ignore[override]
-        self,
-        metadata: RBLNInklingAttentionMetadata,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
-        super().stage(metadata, group_shared)
+    def stage(self, metadata: RBLNInklingAttentionMetadata) -> None:  # type: ignore[override]
+        super().stage(metadata)
+        group_shared = self._group_shared
         metadata.conv_load_blocks = self._stage(
             metadata.conv_load_blocks, "conv_load_blocks"
         )
@@ -70,32 +66,33 @@ class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
 
     def build(  # type: ignore[override]
         self,
+        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
+        fast_build: bool = False,
+        *,
         batch_pad: int,
         is_prefill: bool,
         skip_attn_masks: bool = False,
         back_pad: torch.Tensor | None = None,
-        is_prompt_sorted: bool = False,
         num_accepted: torch.Tensor | None = None,
         state_load_pos: torch.Tensor | None = None,
         mm_prefix_row_ends: torch.Tensor | None = None,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
         defer_staging: bool = False,
     ) -> RBLNInklingAttentionMetadata:
         flash = super().build(
+            common_prefix_len,
             common_attn_metadata,
-            positions,
-            batch_pad,
-            is_prefill,
+            fast_build,
+            batch_pad=batch_pad,
+            is_prefill=is_prefill,
             skip_attn_masks=skip_attn_masks,
             back_pad=back_pad,
-            is_prompt_sorted=is_prompt_sorted,
             mm_prefix_row_ends=mm_prefix_row_ends,
-            group_shared=group_shared,
             defer_staging=True,
         )
         m = common_attn_metadata
+        positions = m.positions
+        assert positions is not None
         num_reqs = m.num_reqs
         query_start_loc = m.query_start_loc[: num_reqs + 1]
         query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -128,5 +125,5 @@ class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
             has_initial_state=padded(context_lens > 0),
         )
         if not defer_staging:
-            self.stage(metadata, group_shared)
+            self.stage(metadata)
         return metadata

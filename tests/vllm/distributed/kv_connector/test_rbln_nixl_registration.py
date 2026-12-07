@@ -80,7 +80,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import (
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology import (
     RblnTransferTopology,
 )
-from vllm_rbln.v1.attention.backends.minimax_m3 import RBLNMiniMaxM3SparseBackend
+from vllm_rbln.models.minimax_m3.attention import RBLNMiniMaxM3SparseBackend
 
 
 def _impl_layer_spec(page_size_bytes=4096, num_kv_heads=8):

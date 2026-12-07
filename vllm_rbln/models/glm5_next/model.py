@@ -122,14 +122,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import vllm_rbln.utils as rbln_utils
-from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.models.vision import GridThwEncoderItems
-from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
-from vllm_rbln.utils import EncoderInput, is_prefill_step
-from vllm_rbln.v1.attention.backends.flash_attention import (
-    RBLNFlashAttentionMetadata,
-)
-from vllm_rbln.v1.attention.backends.glm5_next import (
+from vllm_rbln.models.glm5_next.attention import (
     KDA_CONV,
     KDA_DRAFT,
     KDA_STATE,
@@ -137,6 +130,13 @@ from vllm_rbln.v1.attention.backends.glm5_next import (
     RBLNGlm5NextIndexerBackend,
     RBLNGlm5NextStateMetadata,
     kda_cache_name,
+)
+from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
+from vllm_rbln.models.vision import GridThwEncoderItems
+from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
+from vllm_rbln.utils import EncoderInput, is_prefill_step
+from vllm_rbln.v1.attention.backends.flash_attention import (
+    RBLNFlashAttentionMetadata,
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNMambaSpec
