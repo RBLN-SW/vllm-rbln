@@ -188,6 +188,73 @@ class HbmStagedHostPath:
             super().register_kv_caches(kv_caches)
 
 
+class BlockMajorStaging(HbmStagedHostPath):
+    """Host-path staging laid out block-major: per staging block, one bound
+    allocation per group of layers, so a graph reads a whole allocation.
+
+    vLLM still computes descriptors per layer, against tensors that are never
+    bound and so are an address space only. Their addresses are mapped to
+    (block allocation, layer offset) when the local descriptors are prepped.
+    """
+
+    def _allocate_block_major(
+        self,
+        layers: dict[str, torch.Tensor],
+        groups: list[list[str]],
+        dtypes: list[torch.dtype],
+    ) -> list[list[torch.Tensor]]:
+        num_blocks = next(iter(layers.values())).shape[0]
+        self._block_spans: list[tuple[int, int, int, int, int]] = []
+        self._block_devs: list[list[int]] = []
+        self._block_sizes: list[int] = []
+        blocks = []
+        for group, (names, dtype) in enumerate(zip(groups, dtypes, strict=True)):
+            size = 0
+            for n in names:
+                page = layers[n][0].numel() * layers[n].element_size()
+                self._block_spans.append(
+                    (layers[n].data_ptr(), page, num_blocks, group, size)
+                )
+                size += page
+            allocated = [
+                bound((size // dtype.itemsize,), dtype)
+                for _ in range(num_blocks if size else 0)
+            ]
+            blocks.append([tensor for tensor, _ in allocated])
+            self._block_devs.append([dev for _, dev in allocated])
+            self._block_sizes.append(size)
+        return blocks
+
+    def _registered_ranges(self, ranges):
+        device_id = ranges[0][2]
+        return [
+            (dev, size, device_id, "")
+            for devs, size in zip(self._block_devs, self._block_sizes)
+            for dev in devs
+        ]
+
+    def _block_addr(self, addr: int) -> int:
+        for base, page, num_blocks, group, offset in self._block_spans:
+            if base <= addr < base + page * num_blocks:
+                block, inner = divmod(addr - base, page)
+                return self._block_devs[group][block] + offset + inner
+        raise RuntimeError(
+            f"RBLN NIXL: local descriptor {hex(addr)} is outside the staging"
+        )
+
+    def register_local_xfer_handler(self, block_size: int, **kwargs):
+        agent = self.nixl_wrapper
+
+        def get_xfer_descs(rows, mem_type):
+            staged = rows.copy()
+            for row in staged:
+                row[0] = self._block_addr(int(row[0]))
+            return agent.get_xfer_descs(staged, mem_type)
+
+        with intercepted(self, get_xfer_descs=get_xfer_descs):
+            return super().register_local_xfer_handler(block_size, **kwargs)
+
+
 def query_upstream_peer(
     worker, sock, remote_pp_rank: int, remote_tp_rank: int, engine_id: str, backend: str
 ) -> tuple[NixlAgentMetadata, float, float]:
