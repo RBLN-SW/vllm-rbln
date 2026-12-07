@@ -46,6 +46,8 @@ SUPPORTED_MODELS: dict[str, str] = {
     "GptOssForCausalLM": "vllm_rbln.models.gpt_oss.model:GptOssForCausalLM",
     "InklingForCausalLM": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
     "InklingForConditionalGeneration": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
+    "Inkling2ForConditionalGeneration": "vllm_rbln.models.inkling2.model:RBLNInkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration": "vllm_rbln.models.inkling2.model:RBLNInkling2ForConditionalGeneration",
     "LlamaForCausalLM": "vllm_rbln.models.llama.model:LlamaForCausalLM",
     "MiniMaxM2ForCausalLM": "vllm_rbln.models.minimax_m2.model:MiniMaxM2ForCausalLM",
     "MiniMaxM3SparseForCausalLM": "vllm_rbln.models.minimax_m3.model:RBLNMiniMaxM3SparseForCausalLM",

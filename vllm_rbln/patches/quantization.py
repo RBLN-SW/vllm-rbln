@@ -35,6 +35,9 @@ from vllm_rbln.model_executor.layers.quantization.fp8 import (
     RBLNCompressedTensorsW8A8Fp8MoEMethod,
     RBLNFp8Config,
 )
+from vllm_rbln.model_executor.layers.quantization.inkling2 import (
+    RBLNInkling2QuantConfig,
+)
 from vllm_rbln.model_executor.layers.quantization.modelopt_fp8 import (
     RBLNModelOptFp8LinearMethod,
 )
@@ -96,6 +99,17 @@ def register_rbln_modelopt_fp4_config() -> None:
 )
 def register_rbln_gpt_oss_mxfp4_config() -> None:
     register_quantization_config("gpt_oss_mxfp4")(RBLNGptOssMxfp4Config)
+
+
+@add_registration(
+    reason=(
+        "vLLM before 0.35 does not ship Inkling2's quantization method, which "
+        "reads the checkpoint's per-tensor fp8 and NVFP4 split."
+    )
+)
+def register_rbln_inkling2_quant_config() -> None:
+    # TODO(vllm>=0.35): upstream registers "inkling2"; replace it as the others.
+    register_quantization_config("inkling2")(RBLNInkling2QuantConfig)
 
 
 class RBLNCompressedTensorsConfig(CompressedTensorsConfig):

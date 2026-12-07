@@ -2167,6 +2167,7 @@ class _MultimodalStub(torch.nn.Module):
 
 class _EncoderGraphModel(_MultimodalStub):
     supports_rbln_encoder_graph = True
+    rbln_encoder_input_keys = ("pixel_values",)
 
     def __init__(self, budgets):
         super().__init__()
@@ -2343,6 +2344,8 @@ def test_the_compiled_forward_merges_the_image_embeddings(
 class _FrameModel:
     """Items of `rows` patches a run, two rows a token, whose encoder input is
     the item's rows; precomputed embeddings carry no pixels."""
+
+    rbln_encoder_input_keys = ("pixel_values",)
 
     def __init__(self, runs):
         self.runs = runs
