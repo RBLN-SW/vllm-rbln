@@ -25,11 +25,7 @@ from vllm.config import SpeculativeConfig
 from vllm.inputs import TokensPrompt
 
 from tests.vllm.model_specs import CompileModelSpec, apply_spec_envs, spec_params
-from tests.vllm.utils import (
-    ALMOST_EQUAL_MAX_LOGPROB_GAP,
-    TokensTextLogprobs,
-    check_outputs_almost_equal,
-)
+from tests.vllm.utils import TokensTextLogprobs, check_outputs_almost_equal
 from tests.vllm.v1.spec_decode.utils import (
     _DRAFT,
     MEDUSA_DRAFT,
@@ -120,12 +116,6 @@ SAMPLED_NGRAM = CompileModelSpec(
 # medusa is excluded: its only small ungated checkpoint is random-init, so
 # acceptance there would measure model quality, not the code path.
 _EXPECT_ACCEPTANCE = {"ngram", "suffix", "eagle", "eagle3", "mtp"}
-
-# A Qwen3.5 verify step carries the GatedDeltaNet state through its drafts in one
-# pass where the reference stores it a token at a time, so the two part by more
-# than the attention models' rounding: a reference tie came out 0.1875 nats apart
-# on CI. The flip must still stay inside the leading pair.
-MTP_MAX_LOGPROB_GAP = 0.25
 
 
 @pytest.fixture(autouse=True)
@@ -218,9 +208,6 @@ def test_speculative_decoding_matches_reference(
         outputs_1_lst=spec_outputs,
         name_0="reference",
         name_1=f"spec:{method}",
-        max_logprob_gap=(
-            MTP_MAX_LOGPROB_GAP if method == "mtp" else ALMOST_EQUAL_MAX_LOGPROB_GAP
-        ),
     )
     # Equivalence alone passes even if every draft is rejected, so where drafts
     # can realistically hit, require at least one acceptance. Truncated layers
