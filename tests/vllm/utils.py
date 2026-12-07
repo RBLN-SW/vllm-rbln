@@ -201,7 +201,6 @@ def check_outputs_almost_equal(
     outputs_1_lst: list[TokensTextLogprobs],
     name_0: str,
     name_1: str,
-    max_logprob_gap: float = ALMOST_EQUAL_MAX_LOGPROB_GAP,
 ) -> None:
     """check_outputs_equal, minus the flips no arithmetic could avoid: a
     divergence survives only when the two picks are the step's leading pair and
@@ -213,7 +212,7 @@ def check_outputs_almost_equal(
         outputs_1_lst=outputs_1_lst,
         name_0=name_0,
         name_1=name_1,
-        max_logprob_gap=max_logprob_gap,
+        max_logprob_gap=ALMOST_EQUAL_MAX_LOGPROB_GAP,
         max_rank=ALMOST_EQUAL_MAX_RANK,
     )
 

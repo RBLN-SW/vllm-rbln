@@ -103,7 +103,9 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import vllm_rbln.utils as rbln_utils
+from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
+from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
 from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
 from vllm_rbln.v1.attention.backends.minimax_m3 import (
     MSA_SPARSE_BLOCK_SIZE,
@@ -118,6 +120,8 @@ from vllm_rbln.v1.spec_decode.eagle3_pp import (
     aux_slots_captured,
     aux_slots_received,
 )
+
+logger = init_logger(__name__)
 
 
 def _per_head_norm(
@@ -1284,10 +1288,24 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
                 frames = self.vision_tower.vision_model.vision_segment_max_frames
                 bounds.append(frames * info.get_max_video_frame_tokens())
 
-            budgets = sorted(
-                vllm_config.additional_config.encoder_token_budgets
-            ) or sorted(set(bounds))
+            rbln_config = vllm_config.additional_config
             max_tokens = max(bounds)
+            # One compiled encoder shape per budget; an image or video segment
+            # is padded to the smallest that holds its patches.
+            budgets = sorted(rbln_config.encoder_token_budgets)
+            if not budgets:
+                # Unset: powers of two from the default prefill chunk counted in
+                # patches up to the longest prefill chunk in output tokens (the
+                # default one at least).
+                default_chunk = RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
+                top = max(default_chunk, rbln_config.max_prefill_chunk_size)
+                budgets = [default_chunk // merge**2]
+                while budgets[-1] * 2 < top:
+                    budgets.append(budgets[-1] * 2)
+                budgets.append(top)
+                # No budget above the largest input. Each modality's own bound
+                # is a budget: an image and a video segment differ.
+                budgets = sorted({b for b in budgets if b < max_tokens} | set(bounds))
             if budgets[-1] < max_tokens:
                 raise ValueError(
                     f"encoder_token_budgets {budgets} must reach "
@@ -1296,6 +1314,10 @@ class RBLNMiniMaxM3SparseForConditionalGeneration(
                     "the resize limits in --mm-processor-kwargs."
                 )
             self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
+            logger.info(
+                "Vision encoder buckets: patches=%s",
+                self.mm_encoder_patch_buckets,
+            )
 
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
         self._rotary_tables: tuple[rbln_utils.RotaryTable, ...] | None = None
