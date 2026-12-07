@@ -303,7 +303,7 @@ def test_warm_up_runs_every_bucket_once_full():
 
     model.warmup_mm_encoder()
 
-    assert calls == [(18, 18), (45, 45), (90, 90)]
+    assert calls == [(90, 90), (45, 45), (18, 18)]
 
 
 def _vllm_config(
