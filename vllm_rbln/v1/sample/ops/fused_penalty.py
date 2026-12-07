@@ -54,9 +54,6 @@ _IDENTITY[MUL] = 1.0
 
 
 class FusedPenaltyPlan(NamedTuple):
-    rows: int
-    row_vocab: int
-    k: int
     cidx: torch.Tensor  # [rows, k] int32 chunk ids
     lanes: torch.Tensor  # [rows, 3, k, CHUNK] fp16 (add, mul, sub)
 
@@ -225,10 +222,7 @@ class FusedPenaltyState:
         if args is None:
             return None
         step = self.update(*args, vocab_size, num_rows)
-        if step is None:
-            return None
-        rows, row_vocab, k, cidx, lanes = step
-        return FusedPenaltyPlan(rows, row_vocab, k, cidx.to(device), lanes.to(device))
+        return None if step is None else _to_device(step, device)
 
     def _extract_update_args(
         self,
@@ -360,12 +354,7 @@ class FusedPenaltyState:
                 slots = req.chunk_to_slot
                 for chunk in list(slots)[n:]:
                     del slots[chunk]
-        if step is None:
-            return None
-        num_rows, row_vocab, k, cidx, lanes = step
-        return FusedPenaltyPlan(
-            num_rows, row_vocab, k, cidx.to(device), lanes.to(device)
-        )
+        return None if step is None else _to_device(step, device)
 
     def forget(self, req_ids: Iterable[str]) -> None:
         """Drop finished requests. A step lists only the requests it schedules,
@@ -373,19 +362,15 @@ class FusedPenaltyState:
         for rid in req_ids:
             self._reqs.pop(rid, None)
 
-    def k_buckets(self, logits_shape: torch.Size) -> tuple[int, ...]:
-        """Every `k` a plan for `logits_shape` can take."""
-        return k_buckets(logits_shape[1], self.base_buckets)
+    def k_buckets(self, vocab_size: int) -> tuple[int, ...]:
+        """Every `k` a plan over `vocab_size` can take."""
+        return k_buckets(vocab_size, self.base_buckets)
 
     def identity_plan(
-        self, logits_shape: torch.Size, device: torch.device, k: int
+        self, num_rows: int, device: torch.device, k: int
     ) -> FusedPenaltyPlan:
         """A plan that changes nothing, at chunk-slot count `k`. Used for warm-up."""
-        num_rows, vocab_size = logits_shape
-        rows, row_vocab, k, cidx, lanes = self._copy_out(
-            [], vocab_size, num_rows, k, {}
-        )
-        return FusedPenaltyPlan(rows, row_vocab, k, cidx.to(device), lanes.to(device))
+        return _to_device(self._copy_out([], num_rows, k, {}), device)
 
     def update(
         self,
@@ -398,13 +383,12 @@ class FusedPenaltyState:
         biases: dict[int, dict[int, float]],
         vocab_size: int,
         num_rows: int,
-    ) -> tuple[int, int, int, torch.Tensor, torch.Tensor] | None:
-        """Write this step's new tokens into the lanes. Return
-        (rows, row_vocab, k, cidx, lanes).
+    ) -> FusedPenaltyPlan | None:
+        """Write this step's new tokens into the lanes. Return the host plan.
 
         `num_rows` is the padded batch. Rows past `len(req_ids)` are identity.
-        `k` is the smallest bucket that fits the live requests. None when one of
-        them uses more chunks than any bucket holds.
+        `k` is the smallest bucket that fits the live requests. None when a
+        request's lane values do not fit fp16.
         """
         reqs = self._sync_requests(
             req_ids,
@@ -475,20 +459,18 @@ class FusedPenaltyState:
         return reqs
 
     def _fit_and_copy_out(self, reqs, vocab_size, num_rows, edits):
-        """`_copy_out` at the smallest k that fits `reqs`, None when none does."""
+        """`_copy_out` at the smallest k that fits `reqs`, None when a request's
+        lanes do not fit fp16."""
         live = [req for req in reqs if req is not None]
         if not all(req.fits for req in live):
             return None
         need = max((req.used for req in live), default=0)
-        k = next((b for b in k_buckets(vocab_size, self.base_buckets) if b >= need), 0)
-        if not k:
-            return None
-        return self._copy_out(reqs, vocab_size, num_rows, k, edits)
+        k = min(b for b in k_buckets(vocab_size, self.base_buckets) if b >= need)
+        return self._copy_out(reqs, num_rows, k, edits)
 
-    def _copy_out(self, reqs, vocab_size, num_rows, k, edits):
+    def _copy_out(self, reqs, rows, k, edits):
         """Fill the step buffers. `reqs[i]` is row i's request or None, and
         `edits[i]` its (slot, lane, parameter, value) overrides."""
-        rows = num_rows
         if (
             self._cidx is None
             or self._lanes is None
@@ -513,24 +495,21 @@ class FusedPenaltyState:
                 lanes[i, parameter, slot, lane] = value
             # After the edits, so slot 0's duplicates carry them.
             lanes[i, :, n:] = lanes[i, :, :1]
-        return (
-            rows,
-            vocab_size,
-            k,
-            torch.from_numpy(cidx),
-            torch.from_numpy(lanes),
-        )
+        return FusedPenaltyPlan(torch.from_numpy(cidx), torch.from_numpy(lanes))
+
+
+def _to_device(plan: FusedPenaltyPlan, device: torch.device) -> FusedPenaltyPlan:
+    return FusedPenaltyPlan(plan.cidx.to(device), plan.lanes.to(device))
 
 
 def apply_fused_penalty(
     logits: torch.Tensor,
     cidx: torch.Tensor,
     lanes: torch.Tensor,
-    rows: int,
-    row_vocab: int,
-    k: int,
 ) -> torch.Tensor:
-    l3 = logits.view(rows, row_vocab // CHUNK, CHUNK)
+    rows, vocab_size = logits.shape
+    k = cidx.shape[1]
+    l3 = logits.view(rows, vocab_size // CHUNK, CHUNK)
     i3 = cidx.view(rows, k, 1).expand(rows, k, CHUNK)
     v = torch.gather(l3, 1, i3) + lanes[:, ADD]
     mul = lanes[:, MUL]

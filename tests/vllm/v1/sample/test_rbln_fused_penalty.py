@@ -112,13 +112,12 @@ def test_state_matches_dense_across_steps(num_rows, vocab, base):
             num_rows,
         )
         assert plan is not None
-        rows, row_vocab, k, cidx, lanes = plan
+        cidx, lanes = plan
+        k = cidx.shape[1]
         assert k in buckets
         ks.append(k)
         logits = torch.randn(num_rows, vocab) * 3
-        got = apply_fused_penalty(
-            logits.clone(), cidx, lanes.float(), rows, row_vocab, k
-        )
+        got = apply_fused_penalty(logits.clone(), cidx, lanes.float())
         want = dense_reference(
             logits[: len(ids)],
             [r["prompt"] for r in live],
@@ -166,8 +165,10 @@ def test_k_drops_back_after_a_long_request_leaves():
     state = FusedPenaltyState((64, 128))
     vocab = 16384  # 256 chunks per row
     long_prompt = [c * 64 for c in range(200)]
-    assert _update(state, {"long": long_prompt, "a": [1]}, vocab, 2)[2] == 256
-    assert _update(state, {"a": [1], "b": [3]}, vocab, 2)[2] == 64
+    assert (
+        _update(state, {"long": long_prompt, "a": [1]}, vocab, 2).cidx.shape[1] == 256
+    )
+    assert _update(state, {"a": [1], "b": [3]}, vocab, 2).cidx.shape[1] == 64
 
 
 def test_a_prefill_step_keeps_the_decoding_requests():
@@ -257,7 +258,7 @@ def test_warm_up_skips_fused_graphs_for_an_unsupported_vocab(monkeypatch):
 def test_request_touching_every_chunk_fits_the_cap(num_rows):
     vocab = 151936  # 2374 chunks
     every = {"r": [c * 64 for c in range(2374)]}
-    assert _update(FusedPenaltyState(), every, vocab, num_rows)[2] == 2374
+    assert _update(FusedPenaltyState(), every, vocab, num_rows).cidx.shape[1] == 2374
 
 
 def _run_sampler(params, logits, fused: bool, expect_kinds: set[str]):
@@ -462,10 +463,8 @@ def test_draft_plan_matches_upstream_target_and_bonus_rows():
 
         plan = state.plan_with_drafts(md, batch, counts, num_spec, vocab, "cpu")
         assert plan is not None
-        logits = torch.randn(plan.rows, vocab) * 3
-        got = apply_fused_penalty(
-            logits.clone(), plan.cidx, plan.lanes.float(), plan.rows, vocab, plan.k
-        )
+        logits = torch.randn(plan.cidx.shape[0], vocab) * 3
+        got = apply_fused_penalty(logits.clone(), plan.cidx, plan.lanes.float())
 
         want_target = upstream.apply_logits_processors(
             logits[:num_tokens].clone(), md, SimpleNamespace(num_draft_tokens=counts)

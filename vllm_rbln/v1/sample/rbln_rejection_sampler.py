@@ -626,10 +626,7 @@ def rbln_rejection_sample(
         assert lanes is not None and bonus_logits is not None
         # One plan covers the target rows, then the bonus rows.
         logits = torch.cat([target_logits, bonus_logits])
-        rows, vocab_size = logits.shape
-        logits = apply_fused_penalty(
-            logits, cidx, lanes, rows, vocab_size, cidx.shape[1]
-        )
+        logits = apply_fused_penalty(logits, cidx, lanes)
         num_targets = target_logits.shape[0]
         target_logits, bonus_logits = logits[:num_targets], logits[num_targets:]
     target_logits = target_logits / temperature.unsqueeze(-1)
