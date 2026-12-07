@@ -227,3 +227,24 @@ def test_signed_reencode_matches_the_table_on_every_code():
     as_a_graph_reads_them = codes.view(torch.int8).float()
     got = staging.signed_fp8_reencode(as_a_graph_reads_them).to(torch.int8)
     assert torch.equal(got.view(torch.uint8), kv_format.E4M3FN_TO_RBLN[codes.long()])
+
+
+def test_glm5_conv_runs_follow_the_rank_band_of_each_kind():
+    # 3 kinds of 4 channels on 2 ranks: this rank's slab is channels 0..11,
+    # the GPU page is [kind 0: rank 0, rank 1][kind 1: ...][kind 2: ...].
+    page = {}
+    for kind in range(3):
+        for rank in range(2):
+            for c in range(4):
+                page[(kind, rank, c)] = (kind * 8 + rank * 4 + c) * 6
+    for lo, hi in ((0, 6), (6, 12), (3, 9)):
+        runs = glm5.conv_runs(lo, hi, 4, 2, 1, 6)
+        assert sum(run for _, _, run in runs) == (hi - lo) * 6
+        covered = []
+        for local, remote, run in runs:
+            assert local == (len(covered)) * 6
+            for i in range(run // 6):
+                c = lo + len(covered)
+                assert remote + i * 6 == page[(c // 4, 1, c % 4)]
+                covered.append(c)
+        assert covered == list(range(lo, hi))
