@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
@@ -43,18 +43,16 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-import vllm_rbln.utils as rbln_utils
-from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.layers.quantization.inkling2 import (
     RBLNInkling2QuantConfig,
 )
-from vllm_rbln.model_executor.models.inkling import (
+from vllm_rbln.models.inkling.model import (
     RBLNInklingConvRing,
     RBLNInklingKVCache,
 )
-from vllm_rbln.model_executor.models.interfaces import SupportsRBLNMultiModal
-from vllm_rbln.patches.inkling2.processing import (
+from vllm_rbln.models.inkling2.processing import (
     IMAGE_MARKER_ID,
     IMAGE_PAD_ID,
     IMAGE_PLACEHOLDER,
@@ -64,9 +62,9 @@ from vllm_rbln.patches.inkling2.processing import (
     Inkling2MultiModalProcessor,
     Inkling2ProcessingInfo,
 )
+from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
+from vllm_rbln.models.vision import RotaryTable
 from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
-
-logger = init_logger(__name__)
 
 _LOOP_STREAMS = ("attn", "k", "v", "mlp")
 _PACKED_FP4 = "float4_e2m1fn"
@@ -821,8 +819,10 @@ class RBLNInkling2VisionEncoder(nn.Module):
     dummy_inputs=Inkling2DummyInputsBuilder,
 )
 class RBLNInkling2ForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsRBLNMultiModal
+    nn.Module, SupportsMultiModal, SupportsRBLNEncoderGraph
 ):
+    rbln_encoder_input_keys = ("vision_pixels",)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config
@@ -863,27 +863,43 @@ class RBLNInkling2ForConditionalGeneration(
             soft_cap=config.final_logit_softcapping,
         )
         self.visual: RBLNInkling2VisionEncoder | None = None
-        self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
+        # Host copies for staging an image, taken once the weights are loaded.
         self._pos_table: torch.Tensor | None = None
-        self._rotary: rbln_utils.RotaryTable | None = None
-        self.mm_encoder_patch_buckets: list[int] = []
+        self._rotary: RotaryTable | None = None
         model_config = vllm_config.model_config
         vision_config = model_config.hf_config.vision_config
         mm_config = model_config.get_multimodal_config()
         if vision_config is None or mm_config.get_limit_per_prompt("image") == 0:
             return
         self.visual = RBLNInkling2VisionEncoder(vision_config, config.hidden_size)
+
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        if modality.startswith("image"):
+            return IMAGE_PLACEHOLDER + "<|unused_200054|>"
+        raise ValueError("Only image modality is supported")
+
+    def get_language_model(self) -> nn.Module:
+        return self.model
+
+    @classmethod
+    def get_rbln_encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:
+        """Unset, powers of two from the default prefill chunk counted in
+        patches up to the longest prefill chunk in output tokens (the default
+        one at least), then the largest image."""
+        model_config = vllm_config.model_config
+        vision_config = model_config.hf_config.vision_config
+        mm_config = model_config.get_multimodal_config()
+        if vision_config is None or mm_config.get_limit_per_prompt("image") == 0:
+            return []
         info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
         max_tokens = info.get_mm_max_tokens_per_item(
             seq_len=model_config.max_model_len, mm_counts={"image": 1}
         )["image"]
-        merge = self.visual.merge_size
         rbln_config = vllm_config.additional_config
         budgets = sorted(rbln_config.encoder_token_budgets)
         if not budgets:
-            # Unset: powers of two from the default prefill chunk counted in
-            # patches up to the longest prefill chunk in output tokens (the
-            # default one at least), then the largest image.
+            merge = vision_config["adapter_merge_size"]
             default_chunk = RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
             top = max(default_chunk, rbln_config.max_prefill_chunk_size)
             budgets = [default_chunk // merge**2]
@@ -897,83 +913,46 @@ class RBLNInkling2ForConditionalGeneration(
                 "tokens, the largest image the processor takes at max_model_len "
                 f"{model_config.max_model_len}. Add a budget that large."
             )
-        self.mm_encoder_patch_buckets = [b * merge**2 for b in budgets]
-        logger.info("Vision encoder buckets: patches=%s", self.mm_encoder_patch_buckets)
+        return budgets
 
-    @classmethod
-    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality.startswith("image"):
-            return IMAGE_PLACEHOLDER + "<|unused_200054|>"
-        raise ValueError("Only image modality is supported")
-
-    def get_language_model(self) -> nn.Module:
-        return self.model
-
-    def compile_mm_encoder(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
-        if self.visual is None:
-            return
-        embeddings = self.visual.backbone.embeddings
-        grid = math.isqrt(embeddings.position_embedding.shape[0])
-        table = embeddings.position_embedding.detach().float().cpu()
-        self._pos_table = table.view(grid, grid, -1).permute(2, 0, 1).unsqueeze(0)
-        half = self.visual.backbone.layers[0].self_attn.head_dim // 2
-        inv_freq = 10000.0 ** -(torch.arange(0, half, 2, dtype=torch.float) / half)
-        self._rotary = rbln_utils.RotaryTable(inv_freq)
-        weight = embeddings.patch_embedding.weight
-        self._mm_encoder = rbln_utils.BufferedVisionEncoder(
-            compile_fn(self.visual.eval()),
-            specs_by_bucket={
-                size: self._mm_input_specs(size)
-                for size in self.mm_encoder_patch_buckets
-            },
-            device=weight.device,
-            dtype=weight.dtype,
-        )
-
-    def warmup_mm_encoder(self) -> None:
-        if self._mm_encoder is None:
-            return
-        buffered_encoder = self._mm_encoder
-        with torch.inference_mode():
-            for bucket_size in sorted(self.mm_encoder_patch_buckets, reverse=True):
-                inputs = buffered_encoder.input_buffers.warmup_inputs(
-                    bucket_size, fill_overrides={"key_bias": 0.0}
-                )
-                buffered_encoder.encoder(*inputs)
-
-    def _mm_input_specs(self, bucket_size: int) -> list[rbln_utils.EncoderInput]:
+    def get_rbln_encoder_module(self) -> nn.Module:
         assert self.visual is not None
+        return self.visual
+
+    def get_rbln_encoder_input_specs(self, token_budget: int) -> list[EncoderInput]:
+        assert self.visual is not None
+        bucket_size = token_budget * self.visual.merge_size**2
         embeddings = self.visual.backbone.embeddings
         attn = self.visual.backbone.layers[0].self_attn
         return [
-            rbln_utils.EncoderInput(
+            EncoderInput(
                 "patches",
                 (bucket_size, embeddings.patch_embedding.in_features),
                 axis=0,
                 pad=0.0,
                 use_registered_host_buffer=True,
             ),
-            rbln_utils.EncoderInput(
+            EncoderInput(
                 "pos_embeds",
                 (bucket_size, embeddings.patch_embedding.out_features),
                 axis=0,
                 pad=0.0,
             ),
-            rbln_utils.EncoderInput(
+            EncoderInput(
                 "cos",
                 (bucket_size, attn.head_dim),
                 axis=0,
                 pad=1.0,
                 dtype=torch.float32,
             ),
-            rbln_utils.EncoderInput(
+            EncoderInput(
                 "sin",
                 (bucket_size, attn.head_dim),
                 axis=0,
                 pad=0.0,
                 dtype=torch.float32,
             ),
-            rbln_utils.EncoderInput(
+            EncoderInput(
                 "key_bias",
                 (1, 1, bucket_size),
                 axis=2,
@@ -982,31 +961,52 @@ class RBLNInkling2ForConditionalGeneration(
             ),
         ]
 
-    def _encoder_inputs(
-        self, pixels: torch.Tensor, rows: int, cols: int
-    ) -> tuple[list[torch.Tensor], int]:
-        """Stage one image's `[rows * cols, 40, 40, 3]` raw RGB cells (padding
-        pixels at -1) for its smallest bucket."""
-        buffered_encoder = self._mm_encoder
-        assert (
-            self.visual is not None
-            and buffered_encoder is not None
-            and self._pos_table is not None
-            and self._rotary is not None
-        )
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        assert self.visual is not None
+        merge = self.visual.merge_size
+        return [
+            EncoderItemSpec(
+                input_size=rows * cols * merge**2, output_tokens=rows * cols
+            )
+            for _, rows, cols in mm_kwargs["vision_grid_thw"].tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        grid_thw = mm_kwargs["vision_grid_thw"]
+        items = mm_kwargs["vision_pixels"].split(grid_thw.prod(-1).tolist())
+        return {
+            "vision_pixels": torch.cat([items[i] for i in indices]),
+            "vision_grid_thw": grid_thw[indices],
+        }
+
+    def prepare_rbln_encoder_replay_buffers(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[list[torch.Tensor]]:
+        """One run an image: its `[rows * cols, 40, 40, 3]` raw RGB cells
+        (padding pixels at -1) as 2x2 native patches a cell."""
+        assert self.visual is not None
+        embeddings = self.visual.backbone.embeddings
+        if self._pos_table is None:
+            num_rows = math.isqrt(embeddings.position_embedding.shape[0])
+            table = embeddings.position_embedding.detach().float().cpu()
+            self._pos_table = table.view(num_rows, num_rows, -1).permute(2, 0, 1)[None]
+            half = self.visual.backbone.layers[0].self_attn.head_dim // 2
+            exponent = torch.arange(0, half, 2, dtype=torch.float) / half
+            self._rotary = RotaryTable(10000.0**-exponent)
+        assert self._rotary is not None
+        ((_, rows, cols),) = mm_kwargs["vision_grid_thw"].tolist()
         merge = self.visual.merge_size
         num_tokens = rows * cols
         num_patches = num_tokens * merge**2
-        fits = [b for b in self.mm_encoder_patch_buckets if b >= num_patches]
-        assert fits, (
-            f"an image of {num_patches} patches exceeds the vision encoder's "
-            f"{self.mm_encoder_patch_buckets[-1]}-patch bucket"
-        )
-        dtype = self.visual.backbone.embeddings.patch_embedding.weight.dtype
+        dtype = embeddings.patch_embedding.weight.dtype
         # transformers' Inkling2ImageProcessor: [0, 255] (and the -1 padding)
         # to [-1, 1]; each cell is 2x2 native patches of (py, px, c) features.
         side = PATCH_SIZE // merge
-        cells = pixels.to("cpu", torch.float32) / 127.5 - 1.0
+        cells = mm_kwargs["vision_pixels"].to("cpu", torch.float32) / 127.5 - 1.0
         patches = cells.view(num_tokens, merge, side, merge, side, 3).transpose(2, 3)
         patches = patches.reshape(num_patches, -1).to(dtype)
         height, width = rows * merge, cols * merge
@@ -1022,35 +1022,14 @@ class RBLNInkling2ForConditionalGeneration(
         row, col = order // width + 1, order % width + 1
         cos = torch.cat((cos[col], cos[row], cos[col], cos[row]), dim=-1)
         sin = torch.cat((sin[col], sin[row], sin[col], sin[row]), dim=-1)
-        bucket_size = fits[0]
-        key_bias = torch.full((1, 1, bucket_size), _MASKED)
-        key_bias[..., :num_patches] = 0.0
-        inputs = buffered_encoder.input_buffers.stage(
-            bucket_size, [patches, pos_embeds, cos, sin, key_bias], num_patches
-        )
-        return inputs, num_tokens
+        key_bias = torch.zeros(1, 1, num_patches)
+        return [[patches, pos_embeds, cos, sin, key_bias]]
 
     def embed_multimodal(self, **kwargs: object) -> tuple[torch.Tensor, ...]:
-        pixels = kwargs.get("vision_pixels")
-        grid_thw = kwargs.get("vision_grid_thw")
-        if pixels is None or grid_thw is None:
-            return ()
-        assert isinstance(pixels, torch.Tensor) and isinstance(grid_thw, torch.Tensor)
-        assert self._mm_encoder is not None
-        embeds = []
-        start = 0
-        with torch.inference_mode():
-            for _, rows, cols in grid_thw.tolist():
-                inputs, num_tokens = self._encoder_inputs(
-                    pixels[start : start + rows * cols], rows, cols
-                )
-                embeds.append(
-                    rbln_utils.run_mm_encoder(
-                        self._mm_encoder.encoder, inputs, num_tokens
-                    )
-                )
-                start += rows * cols
-        return tuple(embeds)
+        # The encoder graph manager runs every image it is sent.
+        raise NotImplementedError(
+            "Inkling2 on RBLN takes images, not precomputed image embeddings"
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1061,16 +1040,8 @@ class RBLNInkling2ForConditionalGeneration(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        mm_embeds: torch.Tensor | None = None,
-        mm_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        if mm_embeds is not None and inputs_embeds is None:
-            assert mm_mask is not None
-            # Image rows replace the normed text embeddings, as upstream.
-            text_embeds = self.model.embed_input_ids(input_ids)
-            inputs_embeds = torch.where(mm_mask > 0.5, mm_embeds, text_embeds)
-            input_ids = None
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
@@ -1165,9 +1136,6 @@ class RBLNInkling2ForConditionalGeneration(
                 load(f"model.layers.{i}.message_query", query)
         if missing := params.keys() - loaded:
             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
-        for module in self.modules():
-            if isinstance(module, RBLNInkling2MoE):
-                module.process_weights_after_loading()
         return loaded
 
 

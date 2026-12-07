@@ -216,6 +216,7 @@ class RBLNWorker(WorkerBase):
             "compressed-tensors",
             "modelopt_mixed",
             "modelopt_fp4",
+            "inkling2",
         ):
             raise ValueError(f"{quantization} quantization is not supported on RBLN.")
         n_model_bytes = sum(
