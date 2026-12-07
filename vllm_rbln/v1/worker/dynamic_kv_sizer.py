@@ -28,19 +28,19 @@ import torch
 import torch.rbln  # noqa: F401  # a hard dependency; see pyproject.
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
-from vllm.v1.core.kv_cache_planning import (
-    _max_memory_usage_bytes_from_groups,
-    _pool_bytes_per_block,
-    get_kv_cache_config_builder,
-    get_kv_cache_groups,
-)
+
+# Looked up on the module at call time: vllm-rbln patches the memory usage
+# (DeepSeek-V4's windows) after this module may have been imported.
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
 from vllm_rbln.compilation.backends import program_input_bindings, set_compile_stage
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.attention.kv_cache_bindings import kv_cache_tensor_key
+from vllm_rbln.v1.core.kv_cache_config_builder import fixed_pool_bytes
 from vllm_rbln.v1.core.utils import sub_block_size_in_use
+from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
 from vllm_rbln.v1.worker.attn_utils import init_kv_cache
 from vllm_rbln.v1.worker.kv_placement import (
     ChipletMemory,
@@ -125,6 +125,12 @@ def kv_cache_config_at(cfg: KVCacheConfig, num_blocks: int) -> KVCacheConfig:
     scaled.kv_cache_tensors = copy.deepcopy(cfg.kv_cache_tensors)
     rescale_kv_cache_config(scaled, num_blocks)
     return scaled
+
+
+def has_only_fixed_kv_caches(cfg: KVCacheConfig) -> bool:
+    return bool(cfg.kv_cache_tensors) and all(
+        isinstance(tensor, RBLNFixedKVCacheTensor) for tensor in cfg.kv_cache_tensors
+    )
 
 
 def empty_rbln_device_caches() -> bool:
@@ -240,15 +246,18 @@ class DynamicKvSizer:
         estimate = estimate_available_memory(**estimate_kwargs)
         if self.mode is not DynamicKvMode.ACTIVE:
             return estimate
-        groups = get_kv_cache_groups(
+        builder = kv_cache_planning.get_kv_cache_config_builder(self.vllm_config)
+        groups = builder.get_kv_cache_groups(
             self.vllm_config, dict(self.model_runner.get_kv_cache_spec())
         )
         # Mirrors vllm's capacity check, which holds back the null block.
-        one_request = _max_memory_usage_bytes_from_groups(
-            get_kv_cache_config_builder(self.vllm_config), self.vllm_config, groups
-        )
+        one_request = kv_cache_planning._max_memory_usage_bytes_from_groups(
+            builder, self.vllm_config, groups
+        ) + fixed_pool_bytes(groups)
         if groups:
-            one_request += _pool_bytes_per_block(self.vllm_config, groups)
+            one_request += kv_cache_planning._pool_bytes_per_block_from_builder(
+                builder, self.vllm_config, groups
+            )
         if estimate < one_request:
             logger.warning(
                 "[Dynamic KV] the pre-compile estimate (%.2f GiB) is short of one "
@@ -283,6 +292,8 @@ class DynamicKvSizer:
                 self.mode_reason,
                 kv_cache_config.num_blocks,
             )
+            return kv_cache_config
+        if has_only_fixed_kv_caches(kv_cache_config):
             return kv_cache_config
         compile_num_blocks = COMPILE_KV_CACHE_NUM_BLOCKS
         if compile_num_blocks >= kv_cache_config.num_blocks:
@@ -404,15 +415,30 @@ class DynamicKvSizer:
         )
         return DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES if in_use is not None else 0
 
-    def compute_num_blocks(self) -> int | None:
+    def compute_num_blocks(self) -> int | float | None:
         """How many KV blocks fit this device, from the placement and a memory
-        snapshot. Reallocates nothing; None means the path is not in play."""
+        snapshot. Reallocates nothing; None means the path is not in play, and
+        infinity that only fixed-capacity caches are here to bound it."""
         if self.mode is DynamicKvMode.PINNED:
             logger.info(
                 "[Dynamic KV] %s is set; leaving the KV cache alone.",
                 self.mode_reason,
             )
             return None
+        if self.mode is DynamicKvMode.ACTIVE and has_only_fixed_kv_caches(
+            self.model_runner.kv_cache_config
+        ):
+            if torch.rbln.is_dummy_device():
+                return None
+            snapshot, _ = self.memory_snapshot(self.device)
+            for unit, memory in snapshot.items():
+                budget = int(memory.total * self.cache_config.gpu_memory_utilization)
+                if memory.used > budget:
+                    raise RuntimeError(
+                        f"[Dynamic KV] fixed caches and model exceed the memory "
+                        f"budget on {unit}: used={memory.used}, budget={budget}."
+                    )
+            return float("inf")
         if self.kv_blocks_before_shrink is None:
             # The branch that cancelled the shrink already logged why.
             logger.warning(
@@ -441,10 +467,12 @@ class DynamicKvSizer:
         programs = list(self.programs)
         kv_caches = self.model_runner.kv_caches
         assert kv_caches is not None
-        # One name a byte window: layers on one extent share it.
+        # One name a byte window: layers on one extent share it. A fixed-capacity
+        # cache does not grow with the block count, so it is not a KV input.
         allocations: dict[tuple, str] = {}
         for name, cache in zip(kv_caches.names, kv_caches.caches, strict=True):
-            allocations.setdefault(kv_cache_tensor_key(cache), name)
+            if name not in self.model_runner.fixed_kv_cache_tensors:
+                allocations.setdefault(kv_cache_tensor_key(cache), name)
         selected = select_kv_inputs(programs, allocations, self.program_inputs)
         hint_blocks = self.model_runner.kv_cache_config.num_blocks
         groups: dict[int, tuple[list[Any], Any]] = {}
@@ -628,6 +656,11 @@ class DynamicKvSizer:
             return None
         self.kv_blocks_before_shrink = None
 
+        if has_only_fixed_kv_caches(self.model_runner.kv_cache_config):
+            rescale_kv_cache_config(self.model_runner.kv_cache_config, target)
+            self.cache_config.num_gpu_blocks = target
+            return target
+
         current = self.model_runner.kv_cache_config.num_blocks
         if target == current and self.model_runner.kv_caches is not None:
             logger.info(
@@ -745,7 +778,12 @@ class DynamicKvSizer:
         if mr.kv_caches is not None:
             self.release_kv_cache_tensors(old_cfg)
         mr.kv_caches = init_kv_cache(
-            mr.vllm_config, new_cfg, mr.attn_groups, mr.kernel_block_sizes, mr.device
+            mr.vllm_config,
+            new_cfg,
+            mr.attn_groups,
+            mr.kernel_block_sizes,
+            mr.device,
+            mr.fixed_kv_cache_tensors,
         )
 
         # Warm-up latched the adaptive buffer sizes at the old num_blocks;

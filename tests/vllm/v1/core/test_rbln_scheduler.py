@@ -71,7 +71,7 @@ def test_window_prefix_hit_shares_pages_without_state_copies(
     from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 
     from vllm_rbln.platform import RblnPlatform
-    from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
     register_all_kvcache_specs(None)
     RblnPlatform.register_custom_kv_cache_specs(None)
@@ -162,7 +162,7 @@ def test_window_prefix_hit_inside_compressed_blocks(
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     from vllm_rbln.platform import RblnPlatform
-    from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
     register_all_kvcache_specs(None)
     RblnPlatform.register_custom_kv_cache_specs(None)
@@ -278,7 +278,7 @@ def test_single_request_window_pool_retains_both_mtp_replay_boundaries(
 ):
     from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 
-    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4WindowCache
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
     from vllm_rbln.platform import RblnPlatform
 
     register_all_kvcache_specs(None)
@@ -360,7 +360,7 @@ def test_window_pools_admit_full_batches_through_prefill_and_rollback(
     from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4WindowCache
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
     from vllm_rbln.platform import RblnPlatform
     from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowManager
 

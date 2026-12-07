@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_rbln.logger import init_logger
 from vllm_rbln.patches.registry import register_patch
-from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 from vllm_rbln.v1.worker.utils import (
     dynamic_kv_unsupported_reason,
     rescale_kv_cache_config,
