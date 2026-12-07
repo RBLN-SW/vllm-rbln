@@ -59,6 +59,7 @@ from vllm_rbln.v1.core.rbln_kv_cache_manager import (
 )
 from vllm_rbln.v1.core.utils import (
     DecodeBatchBudget,
+    has_short_conv_ring,
     is_prefill,
     is_strict_kv_producer,
     should_defer_spec_step,
@@ -257,6 +258,13 @@ class RBLNScheduler(Scheduler):
 
         self._prefill_chunk_size = rbln_config.max_prefill_chunk_size
         self._is_mm_prefix_lm = self.vllm_config.model_config.is_mm_prefix_lm
+        # NOTE(RBLN): an Inkling prefix-cache hit resumes the short-convolution
+        # ring that the step ending its last block stored. A step the encoder
+        # budget or cache cut short leaves the next one starting mid-block, so
+        # no step may run past the next block boundary.
+        self._steps_end_on_blocks = self.cache_config.enable_prefix_caching and (
+            has_short_conv_ring(self.vllm_config.model_config)
+        )
 
         # NOTE(RBLN): a prompt's block-boundary state is kept by a producer and
         # allocated by a consumer only where the connector scheduler exchanges
@@ -510,6 +518,11 @@ class RBLNScheduler(Scheduler):
             if self._splits_on_mm_prefix(request):
                 num_new_tokens = self._mm_prefix_split(
                     request, request.num_computed_tokens, num_new_tokens
+                )
+            if self._steps_end_on_blocks:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self.block_size - request.num_computed_tokens % self.block_size,
                 )
 
             # Schedule encoder inputs.
@@ -922,6 +935,11 @@ class RBLNScheduler(Scheduler):
                     if self._splits_on_mm_prefix(request):
                         num_new_tokens = self._mm_prefix_split(
                             request, num_computed_tokens, num_new_tokens
+                        )
+                    if self._steps_end_on_blocks:
+                        num_new_tokens = min(
+                            num_new_tokens,
+                            self.block_size - num_computed_tokens % self.block_size,
                         )
 
                     # Schedule encoder inputs.
