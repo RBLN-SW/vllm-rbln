@@ -11,21 +11,31 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""compressed-tensors experts through the registered RBLN config.
 
-A real upstream AfmoeMoE is built on CPU from the config vLLM resolves for
-"compressed-tensors", with the schemes of arcee-ai/Trinity-Large-Thinking-FP8-Block
-(fp8 weights in 128x128 blocks, dynamic per-128-group fp8 activations) and
-RedHatAI/Trinity-Large-Thinking-NVFP4 (NVFP4 weights and activations, group 16).
-The reference dequantises the same weights and follows the HF routing.
-"""
-
+import pickle
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.model_executor.layers.quantization import get_quantization_config
+
+from vllm_rbln.patches.quantization import register_rbln_fp8_config
+
+
+def test_the_fp8_config_pickles_to_reach_a_spawned_engine_core():
+    register_rbln_fp8_config()
+    config_cls = get_quantization_config("fp8")
+    assert config_cls.__name__ == "RBLNFp8Config"
+    assert pickle.loads(pickle.dumps(config_cls)) is config_cls
+
+
+# compressed-tensors experts through the registered RBLN config: the RBLN AfmoeMoE
+# on CPU, with the schemes of arcee-ai/Trinity-Large-Thinking-FP8-Block (fp8 in
+# 128x128 blocks, dynamic per-128-group fp8 activations) and
+# RedHatAI/Trinity-Large-Thinking-NVFP4 (NVFP4 weights and activations, group 16),
+# against a reference that dequantises the same weights and follows HF routing.
 
 HIDDEN, INTER, EXPERTS, TOP_K, ROUTE_SCALE, BLOCK = 128, 128, 8, 2, 2.448, 128
 FP4_GROUP = 16
@@ -68,6 +78,7 @@ def _quant_config(weight_strategy: str = "block") -> dict:
 
 @contextmanager
 def _build_block(tmp_path, weight_strategy="block", use_w8a8=False, shared=0):
+    from transformers import AfmoeConfig
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
         destroy_distributed_environment,
@@ -76,10 +87,9 @@ def _build_block(tmp_path, weight_strategy="block", use_w8a8=False, shared=0):
         init_distributed_environment,
     )
     from vllm.model_executor.layers.quantization import get_quantization_config
-    from vllm.model_executor.models.afmoe import AfmoeMoE
-    from vllm.transformers_utils.configs.afmoe import AfmoeConfig
 
     from tests.vllm.vllm_config import make_vllm_config
+    from vllm_rbln.models.afmoe.model import AfmoeMoE
 
     config = AfmoeConfig(
         hidden_size=HIDDEN,
@@ -90,6 +100,9 @@ def _build_block(tmp_path, weight_strategy="block", use_w8a8=False, shared=0):
         score_func="sigmoid",
         route_norm=True,
         route_scale=ROUTE_SCALE,
+        # Trinity's single group; HF's AfmoeConfig has no default for either.
+        n_group=1,
+        topk_group=1,
     )
     quant_config = get_quantization_config("compressed-tensors").from_config(
         _quant_config(weight_strategy)
