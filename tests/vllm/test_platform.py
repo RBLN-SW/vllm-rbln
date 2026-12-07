@@ -830,15 +830,63 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="rbln-use-custom-kernel"):
             reconfigure(custom_kernel)
 
-    def test_gdn_models_keep_the_kv_cache_in_the_activation_dtype(
-        self, reconfigure, gdn
+    @pytest.mark.parametrize(
+        "dtype, cache_dtype",
+        [
+            (torch.bfloat16, "float16"),
+            # The kernels take a 16-bit page's state beside bfloat16 activations.
+            (torch.float16, "auto"),
+        ],
+    )
+    def test_gdn_models_refuse_another_16_bit_kv_cache(
+        self, reconfigure, gdn, dtype, cache_dtype
     ):
-        def fp8_cache(config):
+        def other_16_bit_cache(config):
             gdn(config)
-            config.cache_config.cache_dtype = "fp8"
+            config.model_config.dtype = dtype
+            config.cache_config.cache_dtype = cache_dtype
 
         with pytest.raises(ValueError, match="kv-cache-dtype"):
-            reconfigure(fp8_cache)
+            reconfigure(other_16_bit_cache)
+
+    # Unlike a 16-bit page, an fp8 page's bytes take either 16-bit activation dtype.
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_gdn_state_takes_an_fp8_page_as_its_bytes(self, reconfigure, gdn, dtype):
+        # The page holds the 16-bit states' bytes: twice the block of a page in
+        # the activation dtype.
+        def fp8_cache(block_scale):
+            def mutate(config):
+                gdn(config)
+                config.model_config.dtype = dtype
+                config.cache_config.cache_dtype = "fp8"
+                config.cache_config.block_size *= block_scale
+
+            return mutate
+
+        with pytest.raises(ValueError, match="must fit in a full-attention"):
+            reconfigure(fp8_cache(1))
+        assert reconfigure(fp8_cache(2)).cache_config.cache_dtype == "fp8"
+
+    def test_gdn_models_take_16_bit_activations(self, reconfigure, gdn):
+        # The fp32 option applies after the KV cache rule, and the state is
+        # sized in its 16-bit cells either way, so each reaches this refusal.
+        def fp32(cache_dtype, enforced):
+            def mutate(config):
+                gdn(config)
+                config.cache_config.cache_dtype = cache_dtype
+                config.cache_config.block_size *= 2
+                if enforced:
+                    config.additional_config = replace(
+                        config.additional_config, enforce_model_fp32=True
+                    )
+                else:
+                    config.model_config.dtype = torch.float32
+
+            return mutate
+
+        for cache_dtype, enforced in (("auto", True), ("fp8", True), ("fp8", False)):
+            with pytest.raises(ValueError, match="GatedDeltaNet kernels take 16-bit"):
+                reconfigure(fp32(cache_dtype, enforced))
 
     def test_every_gdn_prefill_chunk_size_is_a_multiple_of_128(self, reconfigure, gdn):
         def chunks(sizes):

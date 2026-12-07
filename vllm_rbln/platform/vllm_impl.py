@@ -248,12 +248,14 @@ def _validate(vllm_config: "VllmConfig") -> None:
         # cover the recurrent state, with any remainder as padding.
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
-        if kv_dtype != model_config.dtype:
+        if get_dtype_size(kv_dtype) != 1 and not (
+            kv_dtype == model_config.dtype == torch.bfloat16
+        ):
             raise ValueError(
-                "A GatedDeltaNet state is declared in the activation dtype as a "
-                "full-attention KV block on RBLN, so the KV cache has to keep "
-                f"that dtype; got --kv-cache-dtype {cache_config.cache_dtype} "
-                f"for dtype {model_config.dtype}."
+                "A GatedDeltaNet state is kept in a full-attention KV block on "
+                "RBLN, in bfloat16 with bfloat16 activations or as an fp8 page's "
+                f"bytes; got --kv-cache-dtype {cache_config.cache_dtype} for dtype "
+                f"{model_config.dtype}."
             )
         token_bytes = (
             2
@@ -265,7 +267,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             num_v_heads
             * text_config.linear_key_head_dim
             * text_config.linear_value_head_dim
-            * get_dtype_size(model_config.dtype)
+            * 2
         )
         if cache_config.block_size * token_bytes < state_bytes:
             raise ValueError(
@@ -639,6 +641,11 @@ def _override(vllm_config: "VllmConfig") -> None:
 
     logger.info("Using model_config.dtype for RBLN: %s", model_config.dtype)
 
+    if _runs_gated_delta_net(vllm_config) and model_config.dtype.itemsize != 2:
+        raise ValueError(
+            "The GatedDeltaNet kernels take 16-bit activations on RBLN; got dtype "
+            f"{model_config.dtype}."
+        )
     if (
         _keeps_recurrent_state(vllm_config)
         and vllm_config.speculative_config is not None
