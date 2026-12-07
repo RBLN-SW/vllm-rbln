@@ -2,25 +2,32 @@
 # for more info about CODEOWNERS file
 
 # vllm_rbln
-/vllm_rbln/compilation @rebel-cjlee @rebel-minkyu
-/vllm_rbln/distributed @rebel-ykchoi @rebel-jinhwan @rebel-jongwonlee @rebel-huijong
+/vllm_rbln/compilation @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
+/vllm_rbln/distributed @rebel-ykchoi @rebel-jinhwan @rebel-jongwonlee @rebel-huijong @rebel-cjlee @rebel-eunik
 /vllm_rbln/distributed/ec_transfer @rebel-eunji @rebel-jonghewk
-/vllm_rbln/lora @rebel-cjlee @rebel-minkyu
-/vllm_rbln/model_executor @rebel-cjlee @rebel-minkyu
-/vllm_rbln/model_executor/model_loader @rebel-cjlee @rebel-minkyu @rebel-eunji @rebel-jonghewk
+/vllm_rbln/lora @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
+/vllm_rbln/model_executor @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
+/vllm_rbln/model_executor/model_loader @rebel-eunji @rebel-jonghewk
 /vllm_rbln/model_executor/models/optimum @rebel-eunji @rebel-jonghewk
-/vllm_rbln/models @rebel-cjlee @rebel-minkyu
-/vllm_rbln/patches @rebel-cjlee @rebel-minkyu
-/vllm_rbln/utils/optimum @rebel-eunji @rebel-jonghewk
-/vllm_rbln/v1 @rebel-cjlee @rebel-minkyu
+/vllm_rbln/models @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/patches @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
+/vllm_rbln/platform @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/platform/optimum_impl.py @rebel-eunji @rebel-jonghewk
+/vllm_rbln/platform/vllm_impl.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
+/vllm_rbln/utils @rebel-eunji @rebel-jonghewk @rebel-cjlee
+/vllm_rbln/v1 @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
 /vllm_rbln/v1/**/optimum_* @rebel-eunji @rebel-jonghewk
 /vllm_rbln/v1/core/prefix_cache_manager @rebel-eunji @rebel-jonghewk
-/vllm_rbln/v1/sample @rebel-eunji @rebel-jonghewk
-/vllm_rbln/v1/worker/ec_disagg_helpers.py @rebel-eunji @rebel-jonghewk
+/vllm_rbln/v1/metrics @rebel-eunji @rebel-jonghewk @rebel-cjlee
+/vllm_rbln/v1/worker/dynamic_kv_sizer.py @rebel-eunji @rebel-jonghewk
+/vllm_rbln/v1/worker/kv_placement.py @rebel-eunji @rebel-jonghewk
 /vllm_rbln/v1/worker/mega_cache.py @rebel-eunji @rebel-jonghewk
-/vllm_rbln/v1/worker/metrics.py @rebel-eunji @rebel-jonghewk
-/vllm_rbln/v1/worker/rbln_model_runner.py @rebel-cjlee @rebel-minkyu @rebel-jonghewk
-/vllm_rbln/v1/worker/utils.py @rebel-cjlee @rebel-minkyu @rebel-eunji @rebel-jonghewk
+/vllm_rbln/v1/worker/utils.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/__init__.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/config.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/envs.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/forward_context.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
+/vllm_rbln/logger.py @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
 
 # test
-/tests/vllm @rebel-cjlee
+/tests/vllm @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
