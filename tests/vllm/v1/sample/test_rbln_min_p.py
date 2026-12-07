@@ -98,7 +98,7 @@ def test_unaligned_vocab_keeps_the_eager_min_p(monkeypatch):
     sampler._compiled_min_p_sample = MagicMock()
     top_k_top_p = MagicMock(return_value=(torch.zeros(2), None))
     monkeypatch.setattr(sampler.topk_topp_sampler, "forward", top_k_top_p)
-    vocab = 50272  # opt-125m, not a multiple of 128
+    vocab = 50272  # opt-125m, not a multiple of 64
     params = SamplingParams(temperature=1.0, min_p=0.3)
     batch = build_input_batch([("0", params), ("1", params)], vocab_size=vocab)
     sampler.sample(torch.randn(2, vocab), batch.sampling_metadata)
