@@ -12,9 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MultiConnector forwards its child connectors' worker-side KV events.
+"""The KV connector patches: the RBLN transfer topology reaches upstream's own
+construction sites, and MultiConnector forwards its child connectors'
+worker-side KV events.
 
-Stub children and event configuration only; no worker or scheduler is started.
+Upstream builds ``TransferTopology`` inside its NIXL ``register_kv_caches``,
+which the host-bounce path delegates to, so the substitution has to be a patch
+rather than a call this side owns. The MultiConnector and backported
+``on_kv_cache_ready`` (vllm-project/vllm#66574) tests use stub children and
+event configuration only; no worker or scheduler is started.
 """
 
 from __future__ import annotations
@@ -27,10 +33,40 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
 
-from vllm_rbln.patches.multi_connector import (
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology import (
+    RblnTransferTopology,
+)
+from vllm_rbln.patches.kv_connector import (
     _build_init,
     get_kv_connector_kv_cache_events,
+    multi_connector_on_kv_cache_ready,
+    on_kv_cache_ready,
 )
+from vllm_rbln.patches.registry import get_registered_patch_descriptors
+
+
+def test_one_registration_installs_it():
+    # Duplicate targets raise, but two registrations of this class against
+    # different targets would both apply and the later one would decide what
+    # upstream reads.
+    assert (
+        sum(
+            d.replacement is RblnTransferTopology
+            for d in get_registered_patch_descriptors()
+        )
+        == 1
+    )
+
+
+def test_the_name_nixl_binds_later_is_the_patched_one():
+    # The target is the module that defines the class, not the one that reads
+    # it: upstream's worker binds it with `from ... import`, and what that name
+    # ends up holding is the part the registry's identity check cannot see.
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        base_worker as upstream_nixl,
+    )
+
+    assert upstream_nixl.TransferTopology is RblnTransferTopology
 
 
 class _Child:
@@ -149,3 +185,24 @@ def test_two_reporting_children_construct_without_events(
         )._connectors
         == children
     )
+
+
+def test_every_connector_has_the_hook():
+    # LMCache's multiprocess connector refuses a worker whose base class lacks
+    # the attribute, so its presence is the contract, not an implementation.
+    assert KVConnectorBase_V1.on_kv_cache_ready is on_kv_cache_ready
+    assert MultiConnector.on_kv_cache_ready is multi_connector_on_kv_cache_ready
+
+
+def test_multi_connector_tells_every_child_in_order():
+    calls: list[int] = []
+    multi = SimpleNamespace(
+        _connectors=[
+            SimpleNamespace(on_kv_cache_ready=lambda i=i: calls.append(i))
+            for i in range(3)
+        ]
+    )
+
+    multi_connector_on_kv_cache_ready(multi)
+
+    assert calls == [0, 1, 2]
