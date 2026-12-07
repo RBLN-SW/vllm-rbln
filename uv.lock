@@ -1795,7 +1795,7 @@ wheels = [
 
 [[package]]
 name = "optimum-rbln"
-version = "0.13.0a0"
+version = "0.13.0a2"
 source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "accelerate" },
@@ -1809,9 +1809,9 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c8/54/5e637a314586926ac503f0f035ad784130c760f75963f503704146790cbc/optimum_rbln-0.13.0a0.tar.gz", hash = "sha256:d786669a5c97dcbeb04886c72990b5adc9aa065387bf1c48da17b9581fac196d", size = 706329, upload-time = "2026-12-01T07:25:46.891Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/8a/787c61994df70c19f1022f0b579218c1ec2866912280cb4c1b1dc5dcba85/optimum_rbln-0.13.0a2.tar.gz", hash = "sha256:99017e160f8eca87fc2ae0c5689dac3336a7331f605bdbd2ebb6cf0f318314e2", size = 714272, upload-time = "2026-12-07T09:48:25.156Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/d6/6870983179782cda8bdfa050a0e4875fc14d804dce6be0176de19235782c/optimum_rbln-0.13.0a0-py3-none-any.whl", hash = "sha256:d33e2c5b84bf1c073d6689593975a3eb48c49c259fc552bcf537b486e2b62d24", size = 799206, upload-time = "2026-12-01T07:25:45.017Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/14/a542ac7c76369d8b6841c48a23a289dc2c9ca742ca11f050ebe97a02e780/optimum_rbln-0.13.0a2-py3-none-any.whl", hash = "sha256:ab508bf34a1075e01ee3992351b9d5ac5774900a1ef46965c9139e9ce8338128", size = 797882, upload-time = "2026-12-07T09:48:23.294Z" },
 ]
 
 [[package]]
@@ -2855,15 +2855,17 @@ wheels = [
 
 [[package]]
 name = "tokenizers"
-version = "0.22.1"
+version = "0.23.3"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "huggingface-hub" },
 ]
-sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.22.1/tokenizers-0.22.1.tar.gz", hash = "sha256:61de6522785310a309b3407bac22d99c4db5dba349935e99e4d15ea2226af2d9" }
+sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.23.3/tokenizers-0.23.3.tar.gz", hash = "sha256:cded33237c77caeef62944d32aa9a7ef42bdce2b3497e18d137e072a8c4be438" }
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.22.1/tokenizers-0.22.1-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:e2ef6063d7a84994129732b47e7915e8710f27f99f3a3260b8a38fc7ccd083f4" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.22.1/tokenizers-0.22.1-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:a0f307d490295717726598ef6fa4f24af9d484809223bbc253b201c740a06390" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.23.3/tokenizers-0.23.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "md5:afe505a64e67528eb936d0f58c2db256" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.23.3/tokenizers-0.23.3-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:e05ab7baf7f47b406a95fea6f3b0a484b2ddcd9e1d14b68844c457eb755085a3" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.23.3/tokenizers-0.23.3-cp314-cp314t-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:5cc24bb457dd4a8af89c8fcb40074d570129ec473df2a866c276ee55db4749d7" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/tokenizers/0.23.3/tokenizers-0.23.3-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:82eb480f6f1c21cea3349dec32cf1a6384c6c1e775f00f83b0d51197bc013687" },
 ]
 
 [[package]]
@@ -2983,7 +2985,7 @@ wheels = [
 
 [[package]]
 name = "transformers"
-version = "5.15.1"
+version = "5.16.1"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -2996,9 +2998,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.15.1/transformers-5.15.1.tar.gz", hash = "sha256:27c996bd9075ddc82d40f8590dfdc81ea45f611bfca477e0db5d7fd257a482f7" }
+sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.16.1/transformers-5.16.1.tar.gz", hash = "sha256:17b0eac726ddc55e84ac58946063e0c6d37fd000c456b581f050ea0f4e822869" }
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.15.1/transformers-5.15.1-py3-none-any.whl", hash = "sha256:b7cdf238ff583e3a58dbc7fa34da1aaf091ce063141f65a30538160bd5afe93f" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.16.1/transformers-5.16.1-py3-none-any.whl", hash = "sha256:2f2d5b98a5ad3718713653734298fa620754ed683702a635ebb587df3ed29c7e" },
 ]
 
 [[package]]
@@ -3268,7 +3270,7 @@ requires-dist = [
     { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", specifier = ">=0.13.0a0,<0.13.1", index = "https://pypi.org/simple/" },
+    { name = "optimum-rbln", specifier = ">=0.13.0a2,<0.13.1", index = "https://pypi.org/simple/" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },
