@@ -41,11 +41,9 @@ from vllm_rbln.logger import init_logger
 
 from . import kv_format
 from .staging import (
-    HbmStagedHostPath,
+    BlockMajorStaging,
     as_rbln_metadata,
-    bound_bytes,
     fp8_keys,
-    intercepted,
     publish_as_upstream,
     query_upstream_peer,
     signed_fp8_reencode,
@@ -228,7 +226,7 @@ class _DsMlaRegions:
         return shapes
 
 
-class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
+class DsMlaGpuConsumer(_DsMlaRegions, BlockMajorStaging):
     """Receives fp8_ds_mla latents and GPU indexer pages into block-major HBM
     staging and converts them on device."""
 
@@ -245,23 +243,10 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
         latents = [n for n in layers if _kind(n) == "latent"]
         indexers = [n for n in layers if _kind(n) == "key"]
         num_blocks = layers[latents[0]].shape[0]
-        self._block_spans = []
-        sizes = [0, 0]
-        for group, names in enumerate((latents, indexers)):
-            for n in names:
-                page = layers[n][0].numel()
-                self._block_spans.append(
-                    (layers[n].data_ptr(), page, num_blocks, group, sizes[group])
-                )
-                sizes[group] += page
-        blocks: tuple[list, list] = ([], [])
-        self._block_devs: tuple[list, list] = ([], [])
-        for _ in range(num_blocks):
-            for group in (0, 1):
-                tensor, dev = bound_bytes(sizes[group])
-                blocks[group].append(tensor)
-                self._block_devs[group].append(dev)
-        self._block_sizes = sizes
+        blocks = self._allocate_block_major(
+            layers, [latents, indexers], [torch.uint8, torch.uint8]
+        )
+        sizes = self._block_sizes
         self._latent_names, self._indexer_names = latents, indexers
         self._tokens = layers[latents[0]].shape[1]
         self._latent_in = [t.view(torch.int8) for t in blocks[0]]
@@ -286,35 +271,6 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
             len(latents),
             len(indexers),
         )
-
-    def _registered_ranges(self, ranges):
-        device_id = ranges[0][2]
-        return [
-            (dev, self._block_sizes[group], device_id, "")
-            for group in (0, 1)
-            for dev in self._block_devs[group]
-        ]
-
-    def _block_addr(self, addr: int) -> int:
-        for base, page, num_blocks, group, offset in self._block_spans:
-            if base <= addr < base + page * num_blocks:
-                block, inner = divmod(addr - base, page)
-                return self._block_devs[group][block] + offset + inner
-        raise RuntimeError(
-            f"RBLN NIXL: local descriptor {hex(addr)} is outside the staging"
-        )
-
-    def register_local_xfer_handler(self, block_size: int, **kwargs):
-        agent = self.nixl_wrapper
-
-        def get_xfer_descs(rows, mem_type):
-            staged = rows.copy()
-            for row in staged:
-                row[0] = self._block_addr(int(row[0]))
-            return agent.get_xfer_descs(staged, mem_type)
-
-        with intercepted(self, get_xfer_descs=get_xfer_descs):
-            return super().register_local_xfer_handler(block_size, **kwargs)
 
     def _query_agent_meta(
         self, sock, remote_pp_rank, remote_tp_rank, expected_engine_id

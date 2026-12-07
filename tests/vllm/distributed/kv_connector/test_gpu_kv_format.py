@@ -22,6 +22,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl import gpu_form
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.gpu_format import (
     glm5,
     kv_format,
+    minimax_m3,
     staging,
 )
 
@@ -44,15 +45,19 @@ def test_worker_class_is_the_base_without_a_gpu_kv_format():
 
 
 @pytest.mark.parametrize(
-    "kv_role,mixin",
+    "kv_format_name,kv_role,mixin",
     [
-        ("kv_producer", glm5.Glm5GpuProducer),
-        ("kv_consumer", glm5.Glm5GpuConsumer),
-        ("kv_both", glm5.Glm5GpuConsumer),
+        ("glm5", "kv_producer", glm5.Glm5GpuProducer),
+        ("glm5", "kv_consumer", glm5.Glm5GpuConsumer),
+        ("glm5", "kv_both", glm5.Glm5GpuConsumer),
+        ("minimax_m3", "kv_producer", minimax_m3.MinimaxM3GpuProducer),
+        ("minimax_m3", "kv_both", minimax_m3.MinimaxM3GpuConsumer),
     ],
 )
-def test_worker_class_puts_the_role_mixin_ahead_of_the_base(kv_role, mixin):
-    config = _vllm_config(kv_role, gpu_kv_format="glm5")
+def test_worker_class_puts_the_role_mixin_ahead_of_the_base(
+    kv_format_name, kv_role, mixin
+):
+    config = _vllm_config(kv_role, gpu_kv_format=kv_format_name)
     mro = gpu_format.worker_class(_Base, config).__mro__
     assert mro.index(mixin) < mro.index(_Base)
 

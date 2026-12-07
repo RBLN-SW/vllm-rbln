@@ -2008,6 +2008,17 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             or [self.nixl_memory_type] * num_remote_regions
         )
 
+    def _validate_whole_engine_handshake(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+    ) -> None:
+        """Upstream's own check, for a peer its whole-engine lists serve."""
+        super()._validate_remote_agent_handshake(
+            nixl_agent_meta, remote_tp_size, remote_dcp_size
+        )
+
     def _validate_remote_agent_handshake(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -2064,7 +2075,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                     "RBLN NIXL: a KV cache that packs K and V into one block "
                     "requires equal P/D block sizes."
                 )
-            super()._validate_remote_agent_handshake(
+            self._validate_whole_engine_handshake(
                 nixl_agent_meta, remote_tp_size, remote_dcp_size
             )
             return

@@ -23,7 +23,7 @@ connector reads it.
 
 from vllm.config import VllmConfig
 
-GPU_KV_FORMATS = ("flash_attn", "ds_mla", "glm5")
+GPU_KV_FORMATS = ("flash_attn", "ds_mla", "glm5", "minimax_m3")
 
 
 def worker_class(base: type, vllm_config: VllmConfig) -> type:
@@ -42,6 +42,14 @@ def worker_class(base: type, vllm_config: VllmConfig) -> type:
         from . import glm5
 
         mixin = glm5.Glm5GpuProducer if produces else glm5.Glm5GpuConsumer
+    elif kv_format == "minimax_m3":
+        from . import minimax_m3
+
+        mixin = (
+            minimax_m3.MinimaxM3GpuProducer
+            if produces
+            else minimax_m3.MinimaxM3GpuConsumer
+        )
     elif kv_format == "ds_mla":
         from . import ds_mla
 
