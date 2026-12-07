@@ -105,15 +105,15 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.models.vision import GridThwEncoderItems
-from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
-from vllm_rbln.utils import EncoderInput, RotaryTable
-from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
-from vllm_rbln.v1.attention.backends.minimax_m3 import (
+from vllm_rbln.models.minimax_m3.attention import (
     MSA_SPARSE_BLOCK_SIZE,
     RBLNMiniMaxM3IndexerBackend,
     RBLNMiniMaxM3SparseBackend,
 )
+from vllm_rbln.models.vision import GridThwEncoderItems
+from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
+from vllm_rbln.utils import EncoderInput, RotaryTable
+from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
 from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import register_kv_cache

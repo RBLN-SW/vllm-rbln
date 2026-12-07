@@ -11,21 +11,3 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-from vllm_rbln.patches.registry import add_registration
-
-_MODULE = "vllm_rbln.model_executor.models.inkling"
-
-
-@add_registration(
-    reason=(
-        "Upstream's Inkling binds CUDA / Triton / FA4 kernels"
-        "attention kernel takes its per-head relative-position bias, so the RBLN"
-        "need to replace"
-    )
-)
-def register_inkling() -> None:
-    from vllm.model_executor.models import ModelRegistry
-
-    for arch in ("InklingForCausalLM", "InklingForConditionalGeneration"):
-        ModelRegistry.register_model(arch, f"{_MODULE}:RBLNInklingForCausalLM")
