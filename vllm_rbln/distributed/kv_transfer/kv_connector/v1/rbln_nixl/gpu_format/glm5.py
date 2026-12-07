@@ -25,18 +25,35 @@ any other read gets a runtime-private copy that later RDMA writes never reach.
 """
 
 import bisect
+import dataclasses
 import time
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
+from rebel.kv_cache import aligned_tensor
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlAgentMetadata
 
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.metadata import (
     ChipletSplitAxis,
+    RblnNixlAgentMetadata,
+    connector_option,
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.registration import (
     RSD_SHARDS,
 )
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import (
+    Piece,
+    _grid_descs,
+)
 from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.attention.backends.glm5_next import (
+    KDA_CONV,
+    KDA_STATE,
+    kda_cache_name,
+    kda_cache_role,
+    kda_rank_groups,
+)
 
 from . import kv_format
 from .staging import (
@@ -45,6 +62,8 @@ from .staging import (
     fp8_keys,
     intercepted,
     line_position,
+    publish_as_upstream,
+    query_upstream_peer,
     wait_device,
 )
 
@@ -53,9 +72,16 @@ logger = init_logger(__name__)
 # Staging segments the descriptors of a converted region are computed in. They
 # name no memory; `_locate` maps them to a block allocation before any prep.
 _VIRTUAL_BASE = 1 << 56
+# The pooled index-K page of the upstream GPU engine: 64 pools of 4 tokens,
+# their keys then their fp32 scales.
+_INDEXER_SUBPAGE_POOLS = 64
 _LINE = 128
 # An int8 line reaches a graph with its 8 B groups in this order.
 _LINE_ORDER = [a * 64 + b * 8 + c for b in range(8) for a in range(2) for c in range(8)]
+
+
+def _gpu_backend(worker) -> str:
+    return connector_option(worker.vllm_config, "gpu_attn_backend", "FLASH_ATTN")
 
 
 class _Entry(NamedTuple):
@@ -182,6 +208,28 @@ def _compiled(fn, inputs, *extra):
             for o in out if isinstance(out, tuple) else (out,):
                 o.reshape(-1)[-8:].cpu()
     return graph
+
+
+def conv_runs(
+    lo: int, hi: int, kind_channels: int, tp: int, rank: int, per_channel: int
+) -> list[tuple[int, int, int]]:
+    """(local offset, remote offset, length) of the byte runs that channels
+    `[lo, hi)` of this rank's conv slab are in the GPU page.
+
+    The slab is this rank's channels of each kind side by side; the GPU page
+    holds every rank's channels of a kind side by side, kind by kind.
+    """
+    runs = []
+    c = lo
+    while c < hi:
+        kind, within = divmod(c, kind_channels)
+        end = min(hi, (kind + 1) * kind_channels)
+        remote = kind * kind_channels * tp + rank * kind_channels + within
+        runs.append(
+            ((c - lo) * per_channel, remote * per_channel, (end - c) * per_channel)
+        )
+        c = end
+    return runs
 
 
 class _Glm5Regions:
@@ -404,6 +452,19 @@ class Glm5GpuConsumer(_Glm5Regions):
         self._staged_bases = [a.base for a in table]
         self._staged_devs = devs
         self._kv_entries = list(entries.values())
+        kinds_of: dict[int, str] = {}
+        for i in latent:
+            kinds_of[i] = "latent"
+        for i, _ in states:
+            kinds_of[i] = "state"
+        for i, _ in self._indexer_regions(geoms):
+            kinds_of[i] = "indexer"
+        for i, _ in conv_regions:
+            kinds_of[i] = "conv"
+        for i, (entry, _, _, _) in enumerate(regions):
+            if i not in kinds_of and entry.data_ptr() in self._plain_entries:
+                kinds_of[i] = "plain"
+        self._region_kinds = kinds_of
         self._plain_blocks = blocks["plain"]
         self._staged_rows: list[tuple[Any, Any]] = []
         self._staged_pending: dict[str, dict] = {}
@@ -411,6 +472,7 @@ class Glm5GpuConsumer(_Glm5Regions):
         self._latents = latent_entries
         self._indexers = indexers
         self._convs = convs
+        self._conv_index = dict(conv_regions)
 
         if convs:
             taps, kinds, rows, lanes = convs[0].shape[1:]
@@ -643,6 +705,10 @@ class Glm5GpuConsumer(_Glm5Regions):
                     f"{covered[:4]}; the staging moves whole pages"
                 )
             by_kind["plain"].setdefault(block, []).append(key)
+        # A region read in pieces names its block once per piece.
+        for kind in ("latent", "state", "indexer", "conv"):
+            for block, layers in by_kind[kind].items():
+                by_kind[kind][block] = list(dict.fromkeys(layers))
 
         dst: list[torch.Tensor] = []
         src: list[torch.Tensor] = []
@@ -712,13 +778,223 @@ class Glm5GpuConsumer(_Glm5Regions):
             (time.perf_counter() - start) * 1e3,
         )
 
+    # ---- a GPU peer: one whole page a layer, no chiplet areas ----
+
+    _gpu_peers: set[str]
+
+    def _query_agent_meta(
+        self, sock, remote_pp_rank, remote_tp_rank, expected_engine_id
+    ):
+        backend = _gpu_backend(self)
+        base, rtt, offset = query_upstream_peer(
+            self, sock, remote_pp_rank, remote_tp_rank, expected_engine_id, backend
+        )
+        if base.block_size != self.block_size:
+            raise RuntimeError(
+                f"RBLN NIXL: GPU peer {expected_engine_id} runs "
+                f"{base.block_size}-token blocks and this engine "
+                f"{self.block_size}-token ones"
+            )
+        if not base.region_names or not base.region_group_ids:
+            raise RuntimeError(
+                f"RBLN NIXL: GPU peer {expected_engine_id} names no region, and the "
+                "GLM-5.3 caches pair by name"
+            )
+        # A GPU engine names a KDA layer's conv and ssm state; this rank names
+        # the same bytes by the head group it holds, one group a rank here.
+        groups = kda_rank_groups(self.vllm_config, self.topo.tp_size)
+        if groups != 1:
+            raise RuntimeError(
+                "RBLN NIXL: a GPU peer's KDA state pairs with one state cache a "
+                f"rank, and this rank holds {groups}"
+            )
+
+        def ours(name):
+            prefix, sep, role = name.rpartition(".")
+            if sep and role in ("ssm", "conv"):
+                return kda_cache_name(
+                    prefix, KDA_STATE if role == "ssm" else KDA_CONV, 0, groups
+                )
+            return name
+
+        names = [ours(n) for n in base.region_names]
+        n = len(base.kv_caches_base_addr)
+        meta = RblnNixlAgentMetadata(
+            **{
+                f.name: getattr(base, f.name)
+                for f in dataclasses.fields(NixlAgentMetadata)
+                if f.name != "region_names"
+            },
+            region_names=names,
+            kv_area_slices=[[0]] * n,
+            kv_split_axes=[ChipletSplitAxis.HEAD] * n,
+            kv_per_block=1,
+        )
+        if not hasattr(self, "_gpu_peers"):
+            self._gpu_peers = set()
+        self._gpu_peers.add(expected_engine_id)
+        return meta, rtt, offset
+
+    def _peer_kda_names(self, nixl_agent_meta, remote_tp_rank, remote_tp_size):
+        if nixl_agent_meta.engine_id in getattr(self, "_gpu_peers", ()):
+            return nixl_agent_meta
+        return super()._peer_kda_names(nixl_agent_meta, remote_tp_rank, remote_tp_size)
+
+    def _gpu_peer_plan(self, meta) -> tuple[list[int], list[list[Piece]]]:
+        """One piece an entry: our area against the part of the peer's whole
+        page its slice is, or of this rank's head band of it."""
+        peer_index = {name: i for i, name in enumerate(meta.region_names)}
+        areas, tp, rank = self._kv_areas, self.topo.tp_size, self.tp_rank
+        tokens_per_slice = self.block_size // RSD_SHARDS
+        region_ids: list[int] = []
+        plans: list[list[Piece]] = []
+        for logical, name in enumerate(self._gpu_names):
+            kind = self._region_kinds.get(logical)
+            peer = peer_index.get(name)
+            if kind is None or peer is None:
+                continue
+            page = meta.block_lens[peer]
+            geometry = self._logical_region_geometry[logical]
+            slices = geometry.slices
+            for k, place in enumerate(geometry.areas):
+                region_id = logical * areas + k
+                length = self.block_len_per_layer[region_id]
+                # Replicas of a slice each read it; a cut slice reads its part.
+                slice_id = place.slice_id
+                if kind in ("latent", "indexer", "plain"):
+                    expect = length * slices
+                    tokens = (
+                        slice_id * tokens_per_slice,
+                        (slice_id + 1) * tokens_per_slice,
+                    )
+                    runs = [(0, slice_id * length, length)]
+                elif kind == "state":
+                    expect = length * slices * tp
+                    tokens = (0, self.block_size)
+                    runs = [(0, (rank * slices + slice_id) * length, length)]
+                else:
+                    conv = self._convs[self._conv_index[logical]]
+                    taps, kinds, rows, lanes = conv.shape[1:]
+                    per_channel = (taps - 1) * conv.element_size()
+                    kind_channels = rows * lanes
+                    slab = kinds * kind_channels
+                    expect = slab * tp * per_channel
+                    tokens = (0, self.block_size)
+                    runs = conv_runs(
+                        slice_id * slab // slices,
+                        (slice_id + 1) * slab // slices,
+                        kind_channels,
+                        tp,
+                        rank,
+                        per_channel,
+                    )
+                if page != expect:
+                    raise RuntimeError(
+                        f"RBLN NIXL: GPU peer region {name} is {page}B a block, and "
+                        f"this rank's {kind} staging expects {expect}B"
+                    )
+                for local_offset, remote_offset, run in runs:
+                    region_ids.append(region_id)
+                    plans.append(
+                        [Piece(local_offset, peer, remote_offset, run, 1, tokens)]
+                    )
+        if not region_ids:
+            raise RuntimeError(
+                "RBLN NIXL: no region of this rank pairs with the GPU peer"
+            )
+        return region_ids, plans
+
+    def _head_matched_plan(
+        self,
+        nixl_agent_meta,
+        remote_tp_rank,
+        remote_tp_size,
+        registered_layer_names=None,
+        peer_areas=None,
+    ):
+        if nixl_agent_meta.engine_id in getattr(self, "_gpu_peers", ()):
+            return self._gpu_peer_plan(nixl_agent_meta)
+        return super()._head_matched_plan(
+            nixl_agent_meta,
+            remote_tp_rank,
+            remote_tp_size,
+            registered_layer_names,
+            peer_areas,
+        )
+
+    def _add_remote_agent_head_matched(
+        self,
+        nixl_agent_meta,
+        remote_tp_rank,
+        remote_tp_size,
+        remote_dcp_size=1,
+        registered_layer_names=None,
+    ):
+        engine_id = nixl_agent_meta.engine_id
+        if engine_id not in getattr(self, "_gpu_peers", ()):
+            return super()._add_remote_agent_head_matched(
+                nixl_agent_meta,
+                remote_tp_rank,
+                remote_tp_size,
+                remote_dcp_size,
+                registered_layer_names,
+            )
+        agent_key = divmod(remote_tp_rank, remote_tp_size)
+        if agent_key in self._remote_agents.get(engine_id, {}):
+            return self._remote_agents[engine_id][agent_key]
+        self._refuse_decode_context_parallel(remote_dcp_size)
+        _, plans = self._gpu_peer_plan(nixl_agent_meta)
+        bases = np.asarray(nixl_agent_meta.kv_caches_base_addr, dtype=np.uint64)
+        lens = np.asarray(nixl_agent_meta.block_lens, dtype=np.uint64)
+        blocks = np.arange(nixl_agent_meta.num_blocks, dtype=np.uint64)
+        parts = []
+        for (piece,) in plans:
+            starts = (
+                bases[piece.remote_region]
+                + blocks * lens[piece.remote_region]
+                + piece.remote_offset
+            )
+            parts.append(
+                _grid_descs(starts, piece.length, (1, 1), nixl_agent_meta.device_id)
+            )
+        blocks_data = np.concatenate(parts)
+        self._register_remote_engine_prelude(
+            nixl_agent_meta, remote_tp_size, remote_dcp_size
+        )
+        remote_agent_name = self.nixl_wrapper.add_remote_agent(
+            nixl_agent_meta.agent_metadata
+        )
+        if engine_id not in self.dst_num_blocks:
+            self._record_remote_region_ledger(engine_id, nixl_agent_meta)
+        self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
+            nixl_agent_meta.kv_caches_base_addr
+        )
+        (mem_type,) = set(self.dst_region_mem_types[engine_id])
+        descs = self.nixl_wrapper.get_xfer_descs(blocks_data, mem_type)
+        self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
+            self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
+        )
+        logger.info(
+            "RBLN NIXL: %d remote descriptor(s) from GPU peer %s rank %d over "
+            "%d piece(s) a block.",
+            len(blocks_data),
+            engine_id,
+            remote_tp_rank,
+            len(plans),
+        )
+        return remote_agent_name
+
 
 class Glm5GpuProducer(_Glm5Regions):
-    """An RBLN prefill engine serving GLM-5.3 KV in the GPU format.
+    """An RBLN prefill engine serving GLM-5.3 KV the way a GPU engine's
+    connector advertises it: one whole page a layer and block, in host memory,
+    under upstream's metadata and hash.
 
-    Each converted cache is served from a copy this rank rewrites on the host
-    after the step that finishes a prompt, so it costs what a GPU engine's
-    cache would not. It exists to exercise `Glm5GpuConsumer`.
+    The pages are rewritten on the host after the step that finishes a
+    prompt, which a GPU engine's own cache would not cost. A KDA layer's state
+    is one page over every head, named `<layer>.ssm`, and its conv history
+    `<layer>.conv`, as the two regions upstream registers for a Mamba-style
+    layer. It exists to exercise `Glm5GpuConsumer`.
     """
 
     #: Block ids per request still being prefilled; None until registration.
@@ -726,82 +1002,154 @@ class Glm5GpuProducer(_Glm5Regions):
 
     def _region_geometries(self, regions):
         geoms, area_descs = super()._region_geometries(regions)
-        geoms, area_descs = list(geoms), list(area_descs)
+        names = self._gpu_names
+        nblocks = regions[0][0].shape[0]
+        groups = kda_rank_groups(self.vllm_config, self.topo.tp_size)
+        groups_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        # Blocks come per KV-cache group, regions pair by transfer group.
+        kv_groups_by_layer = {
+            name: gi
+            for gi, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for name in group.layer_names
+        }
 
-        def serve(i, stage, dev):
-            nblocks, block_len = stage.shape[1], stage.shape[2]
-            geoms[i] = geoms[i]._replace(
-                areas=tuple(
-                    type(p)(
-                        dev + p.slice_id * nblocks * block_len, block_len, p.slice_id
-                    )
-                    for p in geoms[i].areas
-                )
-            )
+        def owner_of(name):
+            aux = self._block_aux_specs.get(name)
+            return name if aux is None else aux.owner
 
-        def staged(slices, nblocks, block_len):
-            tensor, dev = bound_bytes(slices * nblocks * block_len)
-            area_descs.append((dev, tensor.numel()))
-            return tensor.view(slices, nblocks, block_len), dev
+        def group_of(name):
+            return groups_by_layer[owner_of(name)]
 
-        latent = self._latent_regions(regions, geoms)
-        latent_stages = []
-        self._served_latents = []
-        for i in latent:
-            entry, geom = regions[i][0], geoms[i]
-            stage, dev = staged(
-                geom.slices, entry.shape[0], 2 * geom.areas[0].block_len
-            )
-            serve(i, stage, dev)
-            latent_stages.append((stage, dev))
-            self._served_latents.append((self._gpu_names[i], entry, stage))
-        self._served_states = []
-        for i, j in self._state_regions(regions, geoms, latent):
-            stage, dev = latent_stages[j]
-            geom = geoms[i]
-            if (
-                geom.slices != stage.shape[0]
-                or 2 * geom.areas[0].block_len != stage.shape[2]
+        def kv_group_of(name):
+            return kv_groups_by_layer[owner_of(name)]
+
+        entry_of = {name: regions[i][0] for i, name in enumerate(names)}
+        latent = {names[i] for i in self._latent_regions(regions, geoms)}
+        indexer = {names[i]: names[k] for i, k in self._indexer_regions(geoms)}
+        scales = set(indexer.values())
+        kda_states: dict[str, list[str]] = {}
+        kda_conv: dict[str, str] = {}
+        for name in names:
+            if name in self._block_state_layers:
+                prefix, _, group = kda_cache_role(name, groups)
+                kda_states.setdefault(prefix, [None] * groups)[group] = name
+            elif (
+                name in self._block_aux_specs
+                and self._block_aux_specs[name].owner in self._block_state_layers
             ):
-                raise RuntimeError(
-                    "RBLN NIXL: a KDA state region is cut unlike the latent on "
-                    "its storage"
+                prefix, role, _ = kda_cache_role(name, groups)
+                if role == KDA_CONV:
+                    kda_conv[prefix] = name
+                else:
+                    raise RuntimeError(
+                        f"RBLN NIXL: the GPU format of a KDA {role} cache ({name}) "
+                        "is not described"
+                    )
+        kda_names = set().union(*kda_states.values()) | set(kda_conv.values())
+        served: list[tuple[str, str, int, int]] = []
+        self._kv_group: dict[str, int] = {}
+        for name in names:
+            entry = entry_of[name]
+            page = entry[0].numel() * entry.element_size()
+            if name in latent:
+                served.append((name, "latent", page * 2, group_of(name)))
+                self._kv_group[name] = kv_group_of(name)
+            elif name in indexer:
+                pools = entry.shape[1]
+                served.append(
+                    (name, "indexer", pools * (entry.shape[-1] + 4), group_of(name))
                 )
-            serve(i, stage, dev)
-            self._served_states.append((self._gpu_names[i], regions[i][0], stage))
-        self._served_indexers = []
-        for i, k in self._indexer_regions(geoms):
-            entry, geom = regions[i][0], geoms[i]
-            pools = geom.areas[0].block_len // entry.shape[-1]
-            stage, dev = staged(
-                geom.slices, entry.shape[0], pools * (entry.shape[-1] + 4)
-            )
-            serve(i, stage, dev)
-            self._served_indexers.append(
-                (self._gpu_names[i], entry, regions[k][0], stage, pools)
-            )
-        conv_regions, convs = self._conv_regions(regions, geoms)
-        conv_stages = []
-        for entry in convs:
-            taps, kinds, rows, lanes = entry.shape[1:]
-            history = (taps - 1) * kinds * rows * lanes * entry.element_size()
-            conv_stages.append(
-                staged(RSD_SHARDS, entry.shape[0], history // RSD_SHARDS)
-            )
-        self._served_convs = []
-        for i, j in conv_regions:
-            if geoms[i].slices != RSD_SHARDS:
+                self._kv_group[name] = kv_group_of(name)
+            elif name in scales or name in kda_names:
+                continue
+            else:
+                served.append((name, "plain", page, group_of(name)))
+                self._kv_group[name] = kv_group_of(name)
+        for prefix, members in kda_states.items():
+            if any(m is None for m in members):
                 raise RuntimeError(
-                    f"RBLN NIXL: a KDA conv ring cut {geoms[i].slices} ways"
+                    f"RBLN NIXL: KDA layer {prefix} is missing a state group"
                 )
-            serve(i, *conv_stages[j])
-            self._served_convs.append(
-                (self._gpu_names[i], regions[i][0], conv_stages[j][0])
+            owner_group = group_of(members[0])
+            self._kv_group[f"{prefix}.ssm"] = kv_group_of(members[0])
+            for m in members:
+                self._kv_group[m] = kv_group_of(m)
+            self._kv_group[f"{prefix}.conv"] = kv_group_of(kda_conv[prefix])
+            heads = entry_of[members[0]][0].numel() // (2 * kv_format.KDA_DIM**2)
+            served.append(
+                (
+                    f"{prefix}.ssm",
+                    "state",
+                    groups * heads * kv_format.KDA_DIM**2 * 4,
+                    owner_group,
+                )
             )
+            conv = entry_of[kda_conv[prefix]]
+            taps, kinds, rows, lanes = conv.shape[1:]
+            served.append(
+                (
+                    f"{prefix}.conv",
+                    "conv",
+                    (taps - 1) * kinds * rows * lanes * conv.element_size(),
+                    group_of(kda_conv[prefix]),
+                )
+            )
+        self._host_pages: dict[str, torch.Tensor] = {}
+        for name, _, page, _ in served:
+            self._host_pages[name] = (
+                aligned_tensor(nblocks * page // 2)
+                .view(torch.uint8)
+                .view(nblocks, page)
+            )
+        ranges = [(t.data_ptr(), t.numel(), 0, "") for t in self._host_pages.values()]
+        descs = self.nixl_wrapper.get_reg_descs(ranges, "DRAM")
+        self.nixl_wrapper.register_memory(descs, backends=["RBLN"])
+        self._registered_descs.append(descs)
+        self._served = served
+        self._entry_of = entry_of
+        self._kda_states, self._kda_conv, self._indexer_scale = (
+            kda_states,
+            kda_conv,
+            indexer,
+        )
         self._serving = {}
         self._prompt_left: dict[str, int] = {}
         self._prompt_len: dict[str, int] = {}
+        logger.info(
+            "RBLN NIXL: GLM-5.3 GPU-format host pages on rank %d: %d region(s), "
+            "%d block(s), %.1f MiB.",
+            self.tp_rank,
+            len(served),
+            nblocks,
+            sum(t.numel() for t in self._host_pages.values()) / 2**20,
+        )
         return geoms, area_descs
+
+    def _publish_handshake_metadata(self, base_meta: NixlAgentMetadata) -> None:
+        super()._publish_handshake_metadata(base_meta)
+        if self._serving is None:
+            return
+        nblocks = next(iter(self._host_pages.values())).shape[0]
+        backend = _gpu_backend(self)
+        publish_as_upstream(
+            self,
+            dataclasses.replace(
+                base_meta,
+                kv_caches_base_addr=[
+                    self._host_pages[n].data_ptr() for n, _, _, _ in self._served
+                ],
+                num_blocks=nblocks,
+                block_lens=[page for _, _, page, _ in self._served],
+                block_strides=[page for _, _, page, _ in self._served],
+                region_num_blocks=[nblocks] * len(self._served),
+                region_group_ids=[group for _, _, _, group in self._served],
+                region_names=[n for n, _, _, _ in self._served],
+                region_mem_types=["DRAM"] * len(self._served),
+                attn_backend_name=backend,
+                physical_blocks_per_logical_kv_block=1,
+            ),
+            backend,
+        )
 
     def on_step_executed(self, scheduler_output) -> None:
         serving = self._serving
@@ -820,18 +1168,6 @@ class Glm5GpuProducer(_Glm5Regions):
                     have.extend(more)
         for req_id in scheduler_output.finished_req_ids:
             serving.pop(req_id, None)
-        group_of = {
-            name: gi
-            for gi, group in enumerate(self.kv_cache_config.kv_cache_groups)
-            for name in group.layer_names
-        }
-
-        def write(stage, block, raw):
-            raw = raw.contiguous().view(torch.uint8).reshape(stage.shape[0], -1)
-            for i in range(stage.shape[0]):
-                stage[i, block].copy_(raw[i])
-
-        written = False
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
             if req_id not in serving:
                 continue
@@ -839,43 +1175,63 @@ class Glm5GpuProducer(_Glm5Regions):
             # A producer stops one token short of the prompt.
             if self._prompt_left[req_id] > 1:
                 continue
-            blocks = serving[req_id]
-            for name, entry, stage in self._served_latents:
-                for b in blocks[group_of[name]]:
-                    rows = kv_format.latent_to_gpu_bf16(entry.select(0, b).cpu())
+            done = self._prompt_len[req_id] - self._prompt_left[req_id]
+            self._write_host_pages(serving[req_id], done)
+
+    def _write_host_pages(self, blocks: list[list[int]], done: int) -> None:
+        for name, kind, _, _ in self._served:
+            host = self._host_pages[name]
+            for i, b in enumerate(blocks[self._kv_group[name]]):
+                if kind == "latent":
+                    rows = kv_format.latent_to_gpu_bf16(
+                        self._entry_of[name].select(0, b).cpu()
+                    )
                     # The consumer's cast keeps the sign of a tiny negative,
                     # not of a negative zero.
                     rows[(rows == 0) & torch.signbit(rows)] = -(2.0**-10)
-                    write(stage, b, rows)
-            for name, entry, stage in self._served_states:
-                for b in blocks[group_of[name]]:
-                    page = entry.select(0, b).cpu()
-                    heads = page.numel() // (2 * kv_format.KDA_DIM * kv_format.KDA_DIM)
-                    write(stage, b, kv_format.state_to_gpu(page, heads))
-            done = self._prompt_len[req_id] - self._prompt_left[req_id]
-            for name, entry, stage in self._served_convs:
-                for b in blocks[group_of[name.rsplit(".", 1)[0] + ".0"]]:
-                    ring = entry.select(0, b).cpu()
+                    raw = rows
+                elif kind == "indexer":
+                    key = self._entry_of[name].select(0, b).cpu()
+                    scale = self._entry_of[self._indexer_scale[name]].select(0, b).cpu()
+                    raw = kv_format.indexer_to_gpu(
+                        key, scale.float().reshape(-1), _INDEXER_SUBPAGE_POOLS
+                    )
+                elif kind == "plain":
+                    raw = self._entry_of[name].select(0, b).cpu()
+                elif kind == "state":
+                    # The state caches of one layer sit in distinct KV-cache
+                    # groups, so each has its own block of the request.
+                    prefix = name[: -len(".ssm")]
+                    raw = torch.cat(
+                        [
+                            kv_format.state_to_gpu(
+                                self._entry_of[m]
+                                .select(0, blocks[self._kv_group[m]][i])
+                                .cpu(),
+                                self._entry_of[m][0].numel()
+                                // (2 * kv_format.KDA_DIM**2),
+                            )
+                            for m in self._kda_states[prefix]
+                        ]
+                    )
+                else:
+                    ring = (
+                        self._entry_of[self._kda_conv[name[: -len(".conv")]]]
+                        .select(0, b)
+                        .cpu()
+                    )
                     taps = ring.shape[0]
                     history = torch.stack(
                         [ring[(done - (taps - 1) + t) % taps] for t in range(taps - 1)]
                     )
-                    write(
-                        stage,
-                        b,
-                        history.reshape(taps - 1, history.shape[1], -1).permute(
-                            1, 2, 0
-                        ),
+                    # The ring holds, per tap, q and k of every head group and
+                    # then v of every group; the GPU page holds q, k and v of
+                    # every head in turn.
+                    groups = history.shape[1] // 3
+                    order = (
+                        [2 * g for g in range(groups)]
+                        + [2 * g + 1 for g in range(groups)]
+                        + [2 * groups + g for g in range(groups)]
                     )
-            for name, key_entry, scale_entry, stage, pools in self._served_indexers:
-                for b in blocks[group_of[name]]:
-                    key = key_entry.select(0, b).cpu()
-                    scale = scale_entry.select(0, b).cpu().float().reshape(-1)
-                    write(stage, b, kv_format.indexer_to_gpu(key, scale, pools))
-            written = True
-        if written:
-            wait_device(
-                *(t[2] for t in self._served_latents),
-                *(t[3] for t in self._served_indexers),
-                *(t[2] for t in self._served_convs),
-            )
+                    raw = history[:, order].reshape(taps - 1, -1).permute(1, 0)
+                host[b].copy_(raw.contiguous().view(torch.uint8).reshape(-1))
