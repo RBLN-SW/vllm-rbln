@@ -596,6 +596,41 @@ class TestSamplerTiming:
         assert ctx._graph_latency is None
 
 
+class TestDraftSync:
+    def test_drafter_waits_for_the_forward_inside_the_graph_sum(self, monkeypatch):
+        order: list[str] = []
+        monkeypatch.setattr(
+            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
+        )
+
+        def propose(self, *args, **kwargs):
+            order.append("draft")
+            return "drafts"
+
+        monkeypatch.setattr(pm, "_propose_draft_token_ids", propose)
+        runner = _Runner()
+        ctx = wm.get_performance_context(runner)
+        ctx.start_pass()
+
+        assert pm.propose_draft_token_ids(runner) == "drafts"
+        assert order == ["sync", "draft"]
+        assert ctx._graph_latency is not None
+
+    def test_outside_a_pass_does_not_sync(self, monkeypatch):
+        order: list[str] = []
+        monkeypatch.setattr(
+            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
+        )
+        monkeypatch.setattr(
+            pm,
+            "_propose_draft_token_ids",
+            lambda self, *a, **k: order.append("draft"),
+        )
+
+        pm.propose_draft_token_ids(_Runner())
+        assert order == ["draft"]
+
+
 class TestModelExecutable:
     @pytest.mark.parametrize(
         "intermediate, expected",
@@ -911,7 +946,7 @@ class TestDescriptors:
             for d in registry.get_registered_patch_descriptors()
             if d.owner_module == "vllm_rbln.patches.metrics"
         ]
-        assert len(ours) == 12
+        assert len(ours) == 13
         for descriptor in ours:
             owner, attr = registry._resolve_patch_target_owner(descriptor.target)
             assert hasattr(owner, attr), descriptor.target

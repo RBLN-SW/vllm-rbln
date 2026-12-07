@@ -17,7 +17,9 @@ The shared context records execute_model through sample_tokens as E2E and
 sums the model call, sampler, and blocking bookkeeping as MODEL + SAMPLE.
 A measured non-last prefill chunk closes its model call with a device synchronize.
 Spec decode's postprocess gather also holds a blocking read, so its profiler
-region is included in that sum. Drafter time stays in the E2E residual.
+region is included in that sum. EAGLE/MTP drafts before bookkeeping, so the
+drafter call starts with a device synchronize counted in that sum. Drafter time
+stays in the E2E residual.
 Non-last PP ranks close their pass after the hand-off waits on compute.
 With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs
 completed on the calling thread during the model call.
@@ -60,6 +62,7 @@ _determine_batch_execution_and_padding = (
 )
 _bookkeeping_sync = RBLNModelRunner._bookkeeping_sync
 _shutdown = RBLNWorker.shutdown
+_propose_draft_token_ids = RBLNModelRunner.propose_draft_token_ids
 
 
 @functools.wraps(_execute_model)
@@ -93,6 +96,17 @@ def warmup_model(self, *args, **kwargs):
 def materialize(self, *args, **kwargs):
     _materialize(self, *args, **kwargs)
     torch.rbln.synchronize()
+
+
+@functools.wraps(_propose_draft_token_ids)
+def propose_draft_token_ids(self, *args, **kwargs):
+    ctx = get_performance_context(self)
+    if ctx.in_pass:
+        # The drafter's first host read would otherwise absorb the forward's wait.
+        start = time.perf_counter()
+        torch.rbln.synchronize()
+        ctx.add_graph_time(time.perf_counter() - start)
+    return _propose_draft_token_ids(self, *args, **kwargs)
 
 
 @functools.wraps(_bookkeeping_sync)
@@ -268,6 +282,12 @@ def _register_patches() -> None:
             load_model,
             "Wraps the compiled model_executable once it exists; it is an instance "
             "attribute, so it cannot be replaced through the registry.",
+        ),
+        (
+            f"{_RUNNER}.propose_draft_token_ids",
+            propose_draft_token_ids,
+            "EAGLE/MTP drafts before bookkeeping; the drafter's D2H would hide the "
+            "last prefill chunk's forward from MODEL + SAMPLE.",
         ),
         (
             f"{_RUNNER}._bookkeeping_sync",
