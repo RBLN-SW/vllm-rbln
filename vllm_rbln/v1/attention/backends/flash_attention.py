@@ -515,13 +515,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
             self.sinks is None
         )
 
-        # forward() dispatches on (sliding_window, is_causal, is_normal), and
-        # only the flash causal target hands the fp8 dequant scales and the
-        # real cache dtype to the compiled op -- and only on the
-        # rbln_custom_ops path (the rbln_triton_ops kernels take neither).
-        # Every other target would read the uint8 byte container as raw bytes
-        # with no scales, so reject those combinations here rather than
-        # producing garbage. All the dispatch inputs are fixed by __init__.
+        # The sliding-window cache layout is selected by the metadata in forward().
         if self.kv_cache_dtype.startswith("fp8"):
             if self.use_custom_kernel:
                 raise NotImplementedError(
@@ -529,11 +523,10 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     "--rbln-use-custom-kernel: the rbln_triton_ops "
                     "attention kernels take no dequant scales."
                 )
-            if self.sliding_window is not None or not self.is_causal or self.is_normal:
+            if not self.is_causal or self.is_normal:
                 raise NotImplementedError(
-                    "fp8 KV cache is only supported by the flash causal "
-                    "attention path (causal attention, "
-                    "block_size != max_model_len, no sliding window); got "
+                    "fp8 KV cache requires flash causal or paged sliding-window "
+                    "attention; got "
                     f"sliding_window={self.sliding_window}, "
                     f"is_causal={self.is_causal}, is_normal={self.is_normal}."
                 )
@@ -659,6 +652,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
                 # whole table.
+                cache_dtype = _fp8_cache_dtype(self.kv_cache_dtype)
                 attn_output = sliding_window_attention_v1(
                     query,
                     key,
@@ -671,8 +665,19 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     self.sinks,
                     attn_mask=attn_metadata.swa_attn_masks,
                     is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                    cache_dtype=cache_dtype,
+                    k_quantize_scale=layer._k_scale
+                    if cache_dtype is not None
+                    else None,
+                    v_quantize_scale=layer._v_scale
+                    if cache_dtype is not None
+                    else None,
                 )
             else:
+                if self.kv_cache_dtype.startswith("fp8"):
+                    raise NotImplementedError(
+                        "fp8 KV cache requires paged sliding-window attention."
+                    )
                 assert self.sliding_window == kv_cache.size(-2), (
                     "SWA kernel_block_size must match window_size"
                 )
