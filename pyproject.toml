@@ -43,7 +43,7 @@ dependencies = [
     "torchaudio",
     "torchcodec",
     "torch-rbln>=0.13.0.dev0,<0.13.1 ; platform_machine == 'x86_64'",
-    "optimum-rbln>=0.13.0a0,<0.13.1",
+    "optimum-rbln>=0.13.0a1,<0.13.1",
     "numba==0.65.0",
 ]
 
