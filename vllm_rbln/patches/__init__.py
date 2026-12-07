@@ -32,6 +32,7 @@ from . import (
     compressed_tensors_config,
     deepseek_mtp,
     deepseek_v2,
+    deepseek_v4,
     distributed_utils,
     dynamic_kv,
     ec_connector_factory,

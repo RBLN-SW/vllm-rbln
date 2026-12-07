@@ -52,6 +52,7 @@ from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 from vllm_rbln import envs
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
 from vllm_rbln.v1.kv_cache import window_splits_block
 from vllm_rbln.v1.worker.kv_placement import ChipletMemory, Unit
 
@@ -480,6 +481,19 @@ def rescale_kv_cache_config(cfg: KVCacheConfig, num_blocks: int) -> None:
     if old_num_blocks <= 0:
         raise ValueError(f"cannot rescale a KV cache config of {old_num_blocks} blocks")
     cfg.num_blocks = num_blocks
+    from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
+
+    if any(isinstance(t, RBLNFixedKVCacheTensor) for t in cfg.kv_cache_tensors):
+        offset = 0
+        for tensor in cfg.kv_cache_tensors:
+            assert len(tensor.layers) == 1
+            if not isinstance(tensor, RBLNFixedKVCacheTensor):
+                tensor.layer_stride = tensor.block_stride * num_blocks
+            tensor.offset = offset
+            offset += tensor.layer_stride
+        for tensor in cfg.kv_cache_tensors:
+            tensor.size = offset
+        return
     for kv_tensor in cfg.kv_cache_tensors:
         kv_tensor.size = (kv_tensor.size * num_blocks) // old_num_blocks
         kv_tensor.layer_stride = (kv_tensor.layer_stride * num_blocks) // old_num_blocks
@@ -1132,7 +1146,10 @@ def prepare_kernel_block_sizes(
             kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
         if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
             continue
-        if isinstance(kv_cache_spec, SlidingWindowSpec):
+        if isinstance(kv_cache_spec, RBLNDeepseekV4WindowSpec):
+            # Independent window pools retain the manager's physical pages.
+            kernel_block_sizes.append(kv_cache_spec.block_size)
+        elif isinstance(kv_cache_spec, SlidingWindowSpec):
             # The shift kernel holds one window per block; the append kernel
             # gathers whole blocks around the window, whatever their size, so
             # it takes the block where upstream's block table refuses a window

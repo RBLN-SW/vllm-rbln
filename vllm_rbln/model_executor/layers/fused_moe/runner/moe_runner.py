@@ -44,12 +44,55 @@ def _routing_mask_dtype(
     # fused op keeps the weights' own dtype there and a widened mask would just
     # promote the whole [E, t] table for nothing.
     dtype = routing_weights.dtype
-    bias_is_routed = use_grouped_topk or scoring_func == "sigmoid"
+    bias_is_routed = use_grouped_topk or scoring_func in ("sigmoid", "sqrtsoftplus")
     if e_score_correction_bias is None or not bias_is_routed:
         return dtype
     if e_score_correction_bias.dtype.itemsize > dtype.itemsize:
         return e_score_correction_bias.dtype
     return dtype
+
+
+def _apply_sqrtsoftplus_topk(
+    router_logits_2d,  # [T, E]
+    top_k,
+    renormalize,
+    e_score_correction_bias=None,
+    expert_ids=None,  # [T, >=top_k] expert ids; trailing padding is ignored
+):
+    """DeepSeek-V4 routing: scores sqrt(softplus(logits)); experts from the top-k of
+    scores + bias, or `expert_ids` (hash routing); weights are the unbiased scores,
+    renormalized. Returns [E, T]."""
+    scores_t = F.softplus(router_logits_2d.float()).sqrt().transpose(0, 1)  # [E, T]
+    if expert_ids is None:
+        scores_for_topk = scores_t
+        if e_score_correction_bias is not None:
+            scores_for_topk = scores_t + e_score_correction_bias.unsqueeze(1)
+        _, selected_experts = torch.topk(scores_for_topk, k=top_k, dim=0)
+        topk_weights = scores_t.gather(0, selected_experts)
+        if renormalize:
+            topk_weights = topk_weights / topk_weights.sum(
+                dim=0, keepdim=True
+            ).clamp_min(1e-20)
+        masked_routing_weights = torch.zeros_like(scores_t)
+        masked_routing_weights.scatter_(0, selected_experts, topk_weights)
+        return masked_routing_weights
+    # A one-hot mask avoids unfused gather/scatter operations on the host.
+    # Sum with a matmul so a single-token decode also stays on the device.
+    ids_t = expert_ids[:, :top_k].transpose(0, 1).float()  # [top_k, T]
+    experts = torch.arange(
+        scores_t.shape[0], device=scores_t.device, dtype=torch.float32
+    ).unsqueeze(1)  # [E, 1]
+    mask = torch.zeros_like(scores_t)
+    for k in range(top_k):
+        mask = mask + (experts == ids_t[k : k + 1]).float()
+    topk_weights = scores_t * mask.clamp_max(1.0)  # [E, T]
+    if renormalize:
+        ones = torch.ones(
+            1, scores_t.shape[0], device=scores_t.device, dtype=scores_t.dtype
+        )
+        denom = torch.matmul(ones, topk_weights)  # [1, T]
+        topk_weights = topk_weights / denom.clamp_min(1e-20)
+    return topk_weights
 
 
 class RBLNMoERunner(MoERunner):
@@ -137,6 +180,7 @@ class RBLNMoERunner(MoERunner):
         hidden_states: torch.Tensor,
         router: Callable[[torch.Tensor], torch.Tensor] | None = None,
         routing_weights: torch.Tensor | None = None,
+        expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert (router is None) != (routing_weights is None)
         assert self._quant_method is not None
@@ -155,7 +199,19 @@ class RBLNMoERunner(MoERunner):
                 hidden_flat = F.pad(
                     hidden_flat, (0, 0, 0, max_pad - t), value=0.0
                 )  # [max_pad, H]
+            if expert_ids is not None:
+                expert_ids = expert_ids.reshape(t, -1)
+                if self.use_dispatch_all2all:
+                    expert_ids = expert_ids[:, : self.top_k]
+                if t < max_pad:
+                    expert_ids = F.pad(expert_ids, (0, 0, 0, max_pad - t))
 
+            if self.use_dispatch_all2all and expert_ids is not None:
+                expert_ids = (
+                    get_dp_group()
+                    .all_gather(expert_ids.unsqueeze(0), dim=0)
+                    .reshape(R * max_pad, -1)
+                )  # [R*max_pad, top_k]
             if self.use_dispatch_all2all or routing_weights is not None:
                 # --- Router DP path: local routing → all_gather logits ---
                 # The model's own weights are gathered the same way.
@@ -180,13 +236,20 @@ class RBLNMoERunner(MoERunner):
                     R * max_pad, E
                 )  # [R*max_pad, E]
             if not self.use_dispatch_all2all:
-                # -- origin/dev path: all-gather hidden first → router on full tokens --
-                # all-gather hidden_states across DP ranks (also serves as dispatch)
-                hidden_for_gather = hidden_flat.unsqueeze(0)  # [1, max_pad, H]
-                all_hidden = get_dp_group().all_gather(
-                    hidden_for_gather, dim=0
-                )  # [R, max_pad, H]
-                gathered_hidden = all_hidden.reshape(R * max_pad, H_dim)
+                hidden_for_gather = hidden_flat
+                if expert_ids is not None:
+                    # Carry the device-aligned ID rows with their source tokens.
+                    hidden_for_gather = torch.cat(
+                        [hidden_flat, expert_ids.to(hidden_flat.dtype)], dim=-1
+                    )
+                all_hidden = (
+                    get_dp_group()
+                    .all_gather(hidden_for_gather.unsqueeze(0), dim=0)
+                    .reshape(R * max_pad, -1)
+                )
+                gathered_hidden = all_hidden[:, :H_dim]
+                if expert_ids is not None:
+                    expert_ids = all_hidden[:, H_dim : H_dim + self.top_k]
 
                 if router is not None:
                     # Router on all gathered tokens (no Router DP)
@@ -244,6 +307,14 @@ class RBLNMoERunner(MoERunner):
                         all_router_logits_t
                     )  # [E, R*max_pad]
                     masked_routing_weights.scatter_(0, selected_experts, topk_weights)
+            elif scoring_func == "sqrtsoftplus":
+                masked_routing_weights = _apply_sqrtsoftplus_topk(
+                    all_router_logits,
+                    self.top_k,
+                    renormalize,
+                    e_score_correction_bias,
+                    expert_ids,
+                )  # [E, R*max_pad]
             elif scoring_func == "softmax":
                 if use_grouped_topk:
                     masked_routing_weights = _apply_grouped_topk_torch(
@@ -478,6 +549,14 @@ class RBLNMoERunner(MoERunner):
                     ).clamp_min(1e-20)
                 masked_routing_weights = torch.zeros_like(router_logits_t)  # [E, t]
                 masked_routing_weights.scatter_(0, selected_experts, topk_weights)
+        elif scoring_func == "sqrtsoftplus":
+            masked_routing_weights = _apply_sqrtsoftplus_topk(
+                router_logits_2d,
+                self.top_k,
+                renormalize,
+                e_score_correction_bias,
+                None if expert_ids is None else expert_ids.reshape(num_tokens, -1),
+            )  # [E, t]
         elif scoring_func == "softmax":
             if use_grouped_topk:
                 masked_routing_weights = _apply_grouped_topk_torch(

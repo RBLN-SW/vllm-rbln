@@ -259,6 +259,7 @@ class RBLNWorker(WorkerBase):
                 "fp8",
                 "compressed-tensors",
                 "modelopt_mixed",
+                "deepseek_v4_fp8",
                 "modelopt_fp4",
                 "inkling2",
             )
@@ -316,6 +317,9 @@ class RBLNWorker(WorkerBase):
             ):
                 # The fp8 weights and both NVFP4 scales are float dtypes and are
                 # counted by element_size() below
+                nbits_per_param = 4
+                packed_num_elems = 8 // 4
+            elif quantization == "deepseek_v4_fp8":
                 nbits_per_param = 4
                 packed_num_elems = 8 // 4
             elif quantization == "int4":
@@ -499,7 +503,7 @@ class RBLNWorker(WorkerBase):
         if not self.dynamic_kv.defers_kv_registration:
             self.model_runner.register_kv_caches_with_connector()
 
-    def compute_dynamic_kv_num_blocks(self) -> int | None:
+    def compute_dynamic_kv_num_blocks(self) -> int | float | None:
         """RPC target of the engine's dynamic-KV patch; see
         `DynamicKvSizer.compute_num_blocks`."""
         with set_current_vllm_config(self.vllm_config, check_compile=False):

@@ -67,7 +67,10 @@ from vllm_rbln.v1.core.utils import (
     should_defer_spec_step,
     sub_block_size_in_use,
 )
-from vllm_rbln.v1.kv_cache import RBLNMambaManager
+from vllm_rbln.v1.kv_cache import (
+    RBLNDeepseekV4CacheCoordinator,
+    RBLNMambaManager,
+)
 
 logger = init_logger(__name__)
 
@@ -110,8 +113,7 @@ class RBLNEncoderCacheManager(EncoderCacheManager):
 
 @dataclass
 class RBLNSchedulerOutput(SchedulerOutput):
-    """SchedulerOutput extended with KV cache copy operations for sub-block
-    prefix caching."""
+    """KV copies applied before the forward pass."""
 
     kv_cache_copy_ops: list[KVCacheCopyOp] = field(default_factory=list)
 
@@ -1297,7 +1299,20 @@ class RBLNScheduler(Scheduler):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        if kv_cache_block_copies:
+        paged_copy_ops = []
+        coordinator = self.kv_cache_manager.coordinator
+        if isinstance(coordinator, RBLNDeepseekV4CacheCoordinator):
+            for copy in kv_cache_block_copies:
+                group_id, num_tokens = coordinator.partial_block_copies.pop(
+                    copy.dst_block_id
+                )
+                paged_copy_ops.append(
+                    KVCacheCopyOp(
+                        group_id, copy.src_block_id, copy.dst_block_id, num_tokens
+                    )
+                )
+            kv_cache_block_copies = []
+        elif kv_cache_block_copies:
             # The copies run with this step, the first non-empty one at or after
             # it (seq sched_step_seq + 1).
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
@@ -1323,13 +1338,14 @@ class RBLNScheduler(Scheduler):
         )
 
         # Drain pending copy ops from the KV cache manager.
-        # Source-block refs are kept alive until update_from_output(),
+        # Copy endpoint refs are kept alive until update_from_output(),
         # which runs after the model runner finishes (safe for async
         # scheduling / pipeline parallelism).
         if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
             scheduler_output.kv_cache_copy_ops = (
                 self.kv_cache_manager.drain_pending_copy_ops()
             )
+        scheduler_output.kv_cache_copy_ops.extend(paged_copy_ops)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1409,6 +1425,23 @@ class RBLNScheduler(Scheduler):
         data.all_token_ids.clear()
         return data
 
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        result = super()._update_request_with_output(request, new_token_ids, is_stale)
+        if (
+            isinstance(
+                self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
+            )
+            and self.num_prefill_lookahead
+            and not is_stale
+            and request.num_computed_tokens - request.num_in_flight_tokens
+            == request.num_prompt_tokens
+        ):
+            # The final prompt hash needs the first confirmed generated token.
+            self.kv_cache_manager.cache_blocks(request, request.num_prompt_tokens)
+        return result
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> dict[str, Any] | None:
@@ -1434,6 +1467,15 @@ class RBLNScheduler(Scheduler):
             if scheduler_output.kv_cache_copy_ops:
                 self.kv_cache_manager.release_copy_ops(
                     scheduler_output.kv_cache_copy_ops
+                )
+
+        if isinstance(
+            self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
+        ):
+            pool = self.kv_cache_manager.block_pool
+            for op in scheduler_output.kv_cache_copy_ops:
+                pool.free_blocks(
+                    [pool.blocks[op.src_block_id], pool.blocks[op.dst_block_id]]
                 )
 
         return result
