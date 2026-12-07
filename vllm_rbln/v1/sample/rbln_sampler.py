@@ -72,8 +72,9 @@ def rbln_min_p_sample(
     log_min_p: torch.Tensor,
 ) -> torch.Tensor:
     """Temperature, min_p, then top-k top-p. `k` and `p` are never None here, so
-    one graph serves every filter combination."""
-    logits = logits.div_(temperature.to(logits.dtype).unsqueeze(dim=1))
+    one graph serves every filter combination. The cut runs in float32: in
+    bfloat16, log(0.05) and a scaled gap of -3.008 both round to -3.0."""
+    logits = logits.float().div_(temperature.unsqueeze(dim=1))
     probs = torch.nn.functional.softmax(apply_min_p(logits, log_min_p), dim=-1)
     return torch.ops.rbln.top_k_top_p(probs, k, p)
 

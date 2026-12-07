@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
@@ -25,6 +26,8 @@ from vllm_rbln.v1.sample.ops.fused_penalty import active_argmax_invariant
 from vllm_rbln.v1.sample.ops.min_p import apply_min_p, graph_log_min_p
 from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 
+from . import utils
+from .test_rbln_sampler import ROWS, WEIGHTED, sample
 from .utils import build_input_batch
 
 
@@ -39,6 +42,22 @@ def test_apply_min_p_matches_the_probability_rule():
     assert torch.equal(got < -1000, want)
     assert torch.equal(got[~want], logits[~want])
     assert torch.equal(got.softmax(-1)[want], torch.zeros(int(want.sum())))
+
+
+@pytest.mark.use_device
+def test_min_p_cut_holds_for_bfloat16_logits():
+    """Qwen3-0.6B's logits at the cut: 8.75 and 6.34375 scale to a gap of -3.0078,
+    below log(0.05) = -2.9957, but bfloat16 rounds both to -3.0."""
+    row = torch.full((utils.VOCAB_SIZE,), -20.0)
+    row[WEIGHTED[31]] = 8.75
+    row[WEIGHTED[0]] = 6.34375
+    params = SamplingParams(temperature=0.8, min_p=0.05)
+
+    samples = sample(
+        logits=row.to(torch.bfloat16).expand(ROWS, -1), params=[params] * ROWS
+    )
+
+    assert (samples == WEIGHTED[31]).all(), samples.unique().tolist()
 
 
 def _min_p_proc(values):
