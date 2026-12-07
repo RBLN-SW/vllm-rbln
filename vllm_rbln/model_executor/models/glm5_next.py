@@ -799,8 +799,8 @@ class RBLNGlm5NextDSA(nn.Module):
         )
         q_mla = torch.matmul(q.transpose(1, 2), w_uk)  # [B, H, T, L]
         latent_cache, block_table, metadata = self.latent_cache.inputs()
-        # No k_pe (GLM-5.3 has no rope channels): dsa runs the pool-pick kernel.
-        o = torch.ops.rbln_custom_ops.dsa(
+        # No k_pe (GLM-5.3 has no rope channels): sparse_mla runs the pool-pick kernel.
+        o = torch.ops.rbln_custom_ops.sparse_mla(
             q_mla,
             kv_c,
             None,
