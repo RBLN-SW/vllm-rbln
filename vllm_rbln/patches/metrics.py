@@ -17,12 +17,16 @@ The shared context records execute_model through sample_tokens as E2E and
 sums the model call, sampler, and blocking bookkeeping as MODEL + SAMPLE.
 A measured non-last prefill chunk closes its model call with a device synchronize.
 Spec decode's postprocess gather also holds a blocking read, so its profiler
-region is included in that sum. Drafter time stays in the E2E residual.
+region is included in that sum. EAGLE/MTP drafts before bookkeeping, so the
+drafter call starts with a device synchronize counted in that sum. Drafter time
+stays in the E2E residual.
 Non-last PP ranks close their pass after the hand-off waits on compute.
 With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs
 completed on the calling thread during the model call.
 Multimodal encoder calls through their existing CPU output copy are reported
 per input shape as ENCODER. Input preparation is outside that interval.
+Warm-up and the dynamic-KV materialize end with a device synchronize, so the
+first measured pass does not wait behind their graph runs.
 """
 
 import contextlib
@@ -43,10 +47,13 @@ from vllm_rbln.v1.metrics.performance import (
     get_performance_context,
     metrics_enabled,
 )
+from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
 from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
 from vllm_rbln.v1.worker.rbln_worker import RBLNWorker
 
 _execute_model = RBLNModelRunner.execute_model
+_warmup_model = RBLNModelRunner.warmup_model
+_materialize = DynamicKvSizer.materialize
 _sample_tokens = RBLNModelRunner.sample_tokens
 _sample = RBLNModelRunner._sample
 _load_model = RBLNModelRunner.load_model
@@ -55,6 +62,7 @@ _determine_batch_execution_and_padding = (
 )
 _bookkeeping_sync = RBLNModelRunner._bookkeeping_sync
 _shutdown = RBLNWorker.shutdown
+_propose_draft_token_ids = RBLNModelRunner.propose_draft_token_ids
 
 
 @functools.wraps(_execute_model)
@@ -76,6 +84,30 @@ def sample_tokens(self, *args, **kwargs):
     output = _sample_tokens(self, *args, **kwargs)
     get_performance_context(self).end_pass()
     return output
+
+
+@functools.wraps(_warmup_model)
+def warmup_model(self, *args, **kwargs):
+    _warmup_model(self, *args, **kwargs)
+    torch.rbln.synchronize()
+
+
+@functools.wraps(_materialize)
+def materialize(self, *args, **kwargs):
+    _materialize(self, *args, **kwargs)
+    torch.rbln.synchronize()
+
+
+@functools.wraps(_propose_draft_token_ids)
+def propose_draft_token_ids(self, *args, **kwargs):
+    ctx = get_performance_context(self)
+    # Only EAGLE/MTP drafts before bookkeeping, where the drafter's first host read
+    # would otherwise absorb the forward's wait.
+    if ctx.in_pass and self.speculative_config.use_eagle():
+        start = time.perf_counter()
+        torch.rbln.synchronize()
+        ctx.add_graph_time(time.perf_counter() - start)
+    return _propose_draft_token_ids(self, *args, **kwargs)
 
 
 @functools.wraps(_bookkeeping_sync)
@@ -211,10 +243,23 @@ def timed_region(name: str):
 
 _RUNNER = "vllm_rbln.v1.worker.rbln_model_runner.RBLNModelRunner"
 _WORKER = "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
+_DYNAMIC_KV = "vllm_rbln.v1.worker.dynamic_kv_sizer.DynamicKvSizer"
 
 
 def _register_patches() -> None:
     for target, replacement, reason in (
+        (
+            f"{_RUNNER}.warmup_model",
+            warmup_model,
+            "Graph runs return before the device finishes them; without a drain the "
+            "first measured pass waits behind the warm-up graphs.",
+        ),
+        (
+            f"{_DYNAMIC_KV}.materialize",
+            materialize,
+            "Runs every graph again after the KV resize, just before the first "
+            "request; without a drain the first measured prefill waits behind them.",
+        ),
         (
             f"{_RUNNER}.execute_model",
             execute_model,
@@ -238,6 +283,12 @@ def _register_patches() -> None:
             load_model,
             "Wraps the compiled model_executable once it exists; it is an instance "
             "attribute, so it cannot be replaced through the registry.",
+        ),
+        (
+            f"{_RUNNER}.propose_draft_token_ids",
+            propose_draft_token_ids,
+            "EAGLE/MTP drafts before bookkeeping; the drafter's D2H would hide the "
+            "last prefill chunk's forward from MODEL + SAMPLE.",
         ),
         (
             f"{_RUNNER}._bookkeeping_sync",
