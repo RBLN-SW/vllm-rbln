@@ -56,7 +56,9 @@ class BaseSpeculator(ABC):
         num_sampled: np.ndarray,
     ) -> np.ndarray:
         """[num_reqs, num_speculative_tokens] drafts, in batch order, from the
-        history the step's sampled tokens already joined."""
+        history the step's sampled tokens already joined. No columns on a step
+        the speculator skips, after which the scheduler has to schedule no
+        drafts (`num_spec_tokens_to_schedule`)."""
 
     def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
         """Requests finished (not preempted), before their slots are freed so

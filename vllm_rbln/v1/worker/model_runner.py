@@ -1714,9 +1714,11 @@ class RBLNModelRunner:
         num_sampled = pending.async_output.num_sampled()
         self.postprocess_sampled(input_batch, pending.async_output, num_sampled)
         self.model_state.postprocess_state(input_batch.idx_mapping_np, num_sampled)
-        self.draft_tokens_np[input_batch.idx_mapping_np] = self.speculator.propose(
+        drafts = self.speculator.propose(
             input_batch, pending.attn_metadata, pending.hidden_states, num_sampled
         )
+        # No columns from a speculator that skipped the step.
+        self.draft_tokens_np[input_batch.idx_mapping_np, : drafts.shape[1]] = drafts
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         """The drafts the last step proposed, once. The scheduler takes real

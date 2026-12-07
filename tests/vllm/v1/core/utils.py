@@ -671,7 +671,8 @@ class _Held:
     # marks[p] identifies tokens[: p + 1]; a KV slot is valid for this request
     # at position p only if it holds that mark.
     marks: list[int] = field(default_factory=list)
-    # Sampled since it was last admitted, so its next step carries drafts.
+    # Sampled since it was last admitted, on a step its drafter did not skip, so
+    # its next step carries drafts.
     drafting: bool = False
     # Leading tokens the runner has recorded; a late runner records a step's
     # tokens before its next step, not when the step returns.
@@ -723,15 +724,21 @@ class RunnerModel:
     A step lands at the position this runner's own state gives, never at the
     scheduler's count, which under async assumes drafts still unverified.
     A ``late`` runner, as under async scheduling with a drafter, records a
-    step's tokens and drafts before its next step.
+    step's tokens and drafts before its next step. With ``drafts_prefill``
+    unset it drafts nothing on a prefill step, as Gemma4Speculator.
     """
 
     def __init__(
-        self, accept: Accept, arrivals: dict[str, Arrival], late: bool = False
+        self,
+        accept: Accept,
+        arrivals: dict[str, Arrival],
+        late: bool = False,
+        drafts_prefill: bool = True,
     ) -> None:
         self.accept = accept
         self.arrivals = arrivals
         self.late = late
+        self.drafts_prefill = drafts_prefill
         self.held: dict[str, _Held] = {}
         # (block id, offset) -> mark of the token prefix whose KV the slot holds.
         self.slots: dict[tuple[int, int], int | None] = {}
@@ -748,14 +755,18 @@ class RunnerModel:
             if held is None or not ran.sampled:
                 continue
             held.recorded = len(held.tokens)
-            held.drafting = True
+            held.drafting = self._drafts(frame.out)
+
+    def _drafts(self, out: RBLNSchedulerOutput) -> bool:
+        """Whether the drafter runs for the requests that sample on ``out``."""
+        return self.drafts_prefill or not step_is_prefill(out, strict_kv_producer=False)
 
     def will_draft(self, req_id: str) -> bool:
         """Whether the runner holds drafts for ``req_id`` once it records."""
         if self.unrecorded is not None:
             ran = self.unrecorded.ran.get(req_id)
             if ran is not None and ran.sampled:
-                return True
+                return self._drafts(self.unrecorded.out)
         return self.held[req_id].drafting
 
     @staticmethod
@@ -829,7 +840,7 @@ class RunnerModel:
                     )
                 if not self.late:
                     held.recorded = len(held.tokens)
-                    held.drafting = True
+                    held.drafting = self._drafts(out)
             held.kv_len = end + accepted
             ran[req_id] = _Ran(
                 num_scheduled, num_drafts, accepted, sampled, held.kv_len
@@ -872,7 +883,13 @@ class EngineSim:
     ) -> None:
         self.sched = sched
         self.is_async = isinstance(sched, RBLNAsyncScheduler)
-        self.runner = RunnerModel(accept, arrivals, late=self.is_async)
+        spec = sched.vllm_config.speculative_config
+        self.runner = RunnerModel(
+            accept,
+            arrivals,
+            late=self.is_async,
+            drafts_prefill=spec is None or not spec.use_gemma4_mtp(),
+        )
         self.queue: deque[_Frame] = deque()
         # KV-valid tokens per request as of the outputs delivered so far.
         self.settled: dict[str, int] = {}
@@ -1032,19 +1049,24 @@ class EngineSim:
             )
         self.settled.update(admitted)
 
-        if step_is_prefill(out, strict_kv_producer=False):
+        is_prefill_step = step_is_prefill(out, strict_kv_producer=False)
+        if is_prefill_step:
             assert len(out.num_scheduled_tokens) == 1, "a prefill shares its step"
         for req in sched.running:
             req_id = req.request_id
             held = runner.held.get(req_id)
-            if held is None or req_id in admitted or not runner.will_draft(req_id):
-                continue
-            if req_id not in out.num_scheduled_tokens:
+            if (
+                held is None
+                or req_id in admitted
+                or req_id not in out.num_scheduled_tokens
+                or is_prefill_step
+            ):
                 continue
             # A decode step: the window opens where the request would be had
             # every draft still in flight been accepted, and is 1 + num_spec_tokens
-            # tokens unless max_model_len cuts it. Under async a structured
-            # request with nothing in flight decodes one token.
+            # tokens unless max_model_len cuts it. A request the runner holds no
+            # drafts for decodes one token, and so under async does a structured
+            # request with nothing in flight.
             num_scheduled = out.num_scheduled_tokens[req_id]
             in_flight = self._in_flight(req_id)
             unseen_rejections = sum(ran.drafts - ran.accepted for ran in in_flight)
@@ -1055,7 +1077,9 @@ class EngineSim:
             self.num_undeferred_structured_decodes += (
                 req.use_structured_output and not out.pending_structured_output_tokens
             )
-            one_token = self.is_async and req.use_structured_output and not in_flight
+            one_token = not runner.will_draft(req_id) or (
+                self.is_async and req.use_structured_output and not in_flight
+            )
             full = 1 if one_token else 1 + sched.num_spec_tokens
             window = min(full, max_model_len - 1 - starts[req_id])
             assert num_scheduled == window, (
@@ -1129,8 +1153,10 @@ class EngineSim:
                 assert confirmed == held.kv_len, f"{state}; KV-valid {held.kv_len}"
 
 
-def create_sim_scheduler(*, async_scheduling: bool, **config) -> RBLNScheduler:
-    return create_rbln_scheduler(
+def create_sim_scheduler(
+    *, async_scheduling: bool, gemma4_mtp: bool = False, **config
+) -> RBLNScheduler:
+    sched = create_rbln_scheduler(
         async_scheduling=async_scheduling,
         speculative_method="draft_model",
         max_num_seqs=SIM_MAX_SEQS,
@@ -1139,6 +1165,10 @@ def create_sim_scheduler(*, async_scheduling: bool, **config) -> RBLNScheduler:
         # num_speculative_tokens=None runs without a drafter.
         **{"num_blocks": 1000, "num_speculative_tokens": SIM_NUM_SPEC, **config},
     )
+    if gemma4_mtp:
+        # The drafter that skips a prefill step, which opt-125m cannot build.
+        sched.vllm_config.speculative_config.use_gemma4_mtp = lambda: True
+    return sched
 
 
 # Each workload is its arrivals and the scheduler config it needs.

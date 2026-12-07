@@ -52,6 +52,7 @@ def test_gemma4_drafts_from_each_request_s_last_verified_position():
         positions=np.array([[8, 9, 10], [4, 5, 6]]),
         query_len_after_padding=3,
         num_reqs_after_padding=2,
+        decode_graph_eligible=True,
     )
     hidden = torch.arange(6, dtype=torch.float32).view(6, 1)
 
@@ -86,12 +87,39 @@ def test_gemma4_runs_no_draft_on_a_step_that_sampled_nothing(lockstep):
         positions=np.array([[4, 5, 6]]),
         query_len_after_padding=3,
         num_reqs_after_padding=1,
+        decode_graph_eligible=False,
     )
 
     drafts = spec.propose(batch, {}, torch.zeros(3, 1), num_sampled=np.array([0]))
 
     assert spec._run_draft.called == lockstep
-    assert drafts.tolist() == [[6, 6]]
+    assert drafts.tolist() == ([[6, 6]] if lockstep else [[]])
+
+
+def test_gemma4_drafts_nothing_on_a_prefill_step():
+    # The step that ends a prompt samples a token, yet the assistant's pass is
+    # not run for it: the first decode verifies no drafts.
+    spec = object.__new__(Gemma4Speculator)
+    spec.strict_kv_producer = False
+    spec.dp_lockstep = False
+    spec.req_states = RequestState(1, 20, 8, torch.device("cpu"))
+    spec.req_states.total_len.np[:] = [4]
+    spec._run_draft = mock.MagicMock(return_value=np.array([[5, 6]], dtype=np.int32))
+    batch = SimpleNamespace(
+        num_reqs=1,
+        idx_mapping_np=np.array([0]),
+        window_offsets_np=None,
+        num_scheduled_tokens=np.array([3]),
+        positions=np.array([[0, 1, 2]]),
+        query_len_after_padding=3,
+        num_reqs_after_padding=1,
+        decode_graph_eligible=False,
+    )
+
+    drafts = spec.propose(batch, {}, torch.zeros(3, 1), num_sampled=np.array([1]))
+
+    assert drafts.shape == (1, 0)
+    spec._run_draft.assert_not_called()
 
 
 def test_a_gemma4_producer_runs_no_draft():
