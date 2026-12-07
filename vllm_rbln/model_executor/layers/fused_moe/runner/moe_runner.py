@@ -205,7 +205,7 @@ class RBLNMoERunner(MoERunner):
             )
             num_expert_group = getattr(self.router, "num_expert_group", None)
             topk_group = getattr(self.router, "topk_group", None)
-            use_grouped_topk = num_expert_group is not None
+            use_grouped_topk = num_expert_group is not None and num_expert_group > 1
 
             if routing_weights is not None:
                 masked_routing_weights = all_router_logits_t  # [E, R*max_pad]
@@ -443,7 +443,7 @@ class RBLNMoERunner(MoERunner):
         e_score_correction_bias = getattr(self.router, "e_score_correction_bias", None)
         num_expert_group = getattr(self.router, "num_expert_group", None)
         topk_group = getattr(self.router, "topk_group", None)
-        use_grouped_topk = num_expert_group is not None
+        use_grouped_topk = num_expert_group is not None and num_expert_group > 1
 
         if routing_weights is not None:
             masked_routing_weights = routing_weights  # [E, t]

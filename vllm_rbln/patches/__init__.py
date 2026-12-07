@@ -58,6 +58,7 @@ from . import (
     multiproc_executor,
     muse_glimmer,
     nan_logprobs,
+    nemotron_h,
     oot,
     qwen2_moe,
     qwen3_moe,
