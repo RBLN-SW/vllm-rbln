@@ -524,7 +524,11 @@ class RBLNGlm5NextKDA(nn.Module):
         decay = self.A_log.exp().view(-1, 1) * (
             f.float() + self.dt_bias.view(shape[2:])
         )
-        g = self.lower_bound * torch.sigmoid(decay)  # [B, T, H, D] f32
+        # Preserve the small negative log-decays that control long-lived KDA state.
+        g = self.lower_bound * (
+            torch.exp(torch.minimum(decay, torch.zeros_like(decay)))
+            / (1.0 + torch.exp(-torch.abs(decay)))
+        )  # [B, T, H, D] f32
         beta = torch.sigmoid(self.b_proj(hidden_states)[0].float())  # [B, T, H]
 
         g = g.transpose(1, 2)
@@ -1340,6 +1344,14 @@ class _RBLNGlm5NextMultiModalProcessor(Glm5NextMultiModalProcessor):
         ]
 
 
+def _rotary_table(visual: nn.Module) -> rbln_utils.RotaryTable:
+    """The cos/sin table of the vision tower's 2D-RoPE, one axis at a time:
+    upstream's inverse frequencies at even exponents over `rotary_dim`."""
+    rope = visual.rotary_pos_emb
+    exponents = torch.arange(0, rope.rotary_dim, 2, dtype=torch.float32)
+    return rbln_utils.RotaryTable(1.0 / rope.base ** (exponents / rope.rotary_dim))
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     _RBLNGlm5NextMultiModalProcessor,
     info=RBLNGlm5NextProcessingInfo,
@@ -1401,6 +1413,7 @@ class RBLNGlm5NextForConditionalGeneration(
             self.visual = PPMissingLayer()
         self.config.image_token_index = hf_config.image_token_id
         self._mm_encoder: rbln_utils.BufferedVisionEncoder | None = None
+        self._rotary_table: rbln_utils.RotaryTable | None = None
 
     def get_language_model(self) -> nn.Module:
         return self
@@ -1418,6 +1431,7 @@ class RBLNGlm5NextForConditionalGeneration(
             device=self.visual.device,
             dtype=self.visual.dtype,
         )
+        self._rotary_table = _rotary_table(self.visual)
 
     def warmup_mm_encoder(self) -> None:
         visual = self.visual
@@ -1426,7 +1440,7 @@ class RBLNGlm5NextForConditionalGeneration(
         buffered_encoder = self._mm_encoder
         assert buffered_encoder is not None
         with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
+            for bucket_size in sorted(self.mm_encoder_patch_buckets, reverse=True):
                 # Every entry valid: the warm-up never masks a key.
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
@@ -1464,6 +1478,9 @@ class RBLNGlm5NextForConditionalGeneration(
     ) -> list[torch.Tensor]:
         """Stage one frame's patches and host-built attention inputs.
 
+        The 2D RoPE layout is `[h, w, h, w]` across each head. Both
+        spatial axes share a table and every frame uses the same positions.
+
         See EncoderInputBuffers for the lifetime of the returned tensors.
         """
         visual = self.visual
@@ -1474,24 +1491,28 @@ class RBLNGlm5NextForConditionalGeneration(
 
         t, h, w = grid_thw
         merge = visual.spatial_merge_size
-        order = (
+        spatial_order = (
             torch.arange(h * w)
             .view(h // merge, merge, w // merge, merge)
             .permute(0, 2, 1, 3)
             .flatten()
             .repeat(t)
         )
-        rope = visual.rotary_pos_emb
-        exponents = torch.arange(0, rope.rotary_dim, 2, dtype=torch.float32)
-        inv_freq = 1.0 / rope.base ** (exponents / rope.rotary_dim)
-        freqs_h = torch.outer((order // w).float(), inv_freq)
-        freqs_w = torch.outer((order % w).float(), inv_freq)
-        angles = torch.cat([freqs_h, freqs_w, freqs_h, freqs_w], dim=-1)
+        spatial_table = self._rotary_table
+        assert spatial_table is not None, (
+            "Vision RoPE table is uninitialized. Call compile_mm_encoder() first."
+        )
+        cos_rows, sin_rows = spatial_table.rows(max(h, w))
+        h_ids, w_ids = spatial_order // w, spatial_order % w
+        cos_h, cos_w = cos_rows[h_ids], cos_rows[w_ids]
+        sin_h, sin_w = sin_rows[h_ids], sin_rows[w_ids]
+        cos = torch.cat([cos_h, cos_w, cos_h, cos_w], dim=-1)
+        sin = torch.cat([sin_h, sin_w, sin_h, sin_w], dim=-1)
         key_bias = torch.zeros(1, 1, bucket_size)
         key_bias[..., num_patches:] = -30000.0
         return buffered_encoder.input_buffers.stage(
             bucket_size,
-            [pixel_values, angles.cos(), angles.sin(), key_bias],
+            [pixel_values, cos, sin, key_bias],
             num_patches,
         )
 

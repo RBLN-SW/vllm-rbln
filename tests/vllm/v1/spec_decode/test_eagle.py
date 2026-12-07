@@ -834,7 +834,6 @@ class TestLoadModel:
         proposer = make_eagle_proposer()
         monkeypatch.setattr(eagle_module, "compile", lambda fn, **kwargs: fn)
         monkeypatch.setattr(eagle_module, "build_process_group_dict", lambda: {})
-        proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
 
         def load_draft(self, target_model):
             assert self.supports_mm_inputs
@@ -909,7 +908,6 @@ class TestLoadModel:
         proposer = make_eagle_proposer(num_speculative_tokens=1)
         monkeypatch.setattr(eagle_module, "compile", lambda fn, **kwargs: fn)
         monkeypatch.setattr(eagle_module, "build_process_group_dict", lambda: {})
-        proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
         proposer.load_model(target_model=object())
         assert proposer.draft_has_moe is False
 
@@ -922,7 +920,6 @@ class TestLoadModel:
         proposer = make_eagle_proposer(num_speculative_tokens=1)
         monkeypatch.setattr(eagle_module, "compile", lambda fn, **kwargs: fn)
         monkeypatch.setattr(eagle_module, "build_process_group_dict", lambda: {})
-        proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
         proposer.load_model(target_model=object())
         assert proposer.draft_has_moe is True
 
@@ -935,14 +932,11 @@ class TestLoadModel:
         )
         monkeypatch.setattr(eagle_module, "build_process_group_dict", lambda: {})
         proposer = make_eagle_proposer(num_speculative_tokens=1)
-        proposer.runner = SimpleNamespace(
-            compile_context=object(), runtime_holder=[None]
-        )
 
         proposer.load_model(target_model=object())
         assert proposer.model_executable is sentinel
         assert captured["fullgraph"] is True
-        assert "compile_context" in captured
+        assert captured["model_trace_method"] == "export"
 
     def test_wrapper_composes_model_forward(self, monkeypatch):
         # The wrapper runs the draft model, reshapes the hidden states,
@@ -968,7 +962,6 @@ class TestLoadModel:
         monkeypatch.setattr(proposer, "model_returns_tuple", lambda: False)
         monkeypatch.setattr(eagle_module, "compile", lambda fn, **kwargs: fn)
         monkeypatch.setattr(eagle_module, "build_process_group_dict", lambda: {})
-        proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
         proposer.load_model(target_model=object())
 
         h = proposer.hidden_size
@@ -999,7 +992,6 @@ class TestLoadModel:
         self._stub_super_load_model(monkeypatch, model)
         monkeypatch.setattr(eagle_module, "compile", lambda fn, **kwargs: fn)
         monkeypatch.setattr(eagle_module, "build_process_group_dict", lambda: {})
-        proposer.runner = SimpleNamespace(compile_context=None, runtime_holder=None)
         proposer.load_model(target_model=object())
 
         # Taking that branch at all depends on load_model lifting d2t off the
@@ -1360,10 +1352,8 @@ class TestGemma4Drafting:
                 assert positions.flatten().tolist() == [1, 3]
                 torch.testing.assert_close(hidden, torch.full_like(hidden, step))
 
-    # Window 8 over blocks of 4: not yet full, starting mid-block, starting on
-    # a block boundary.
     @pytest.mark.parametrize("position", [3, 10, 11])
-    def test_sliding_mask_keeps_the_oldest_key_at_a_block_boundary(self, position):
+    def test_draft_step_reads_at_the_query_position(self, position):
         from tests.vllm.v1.attention.utils import make_attention_spec, make_builder
         from tests.vllm.vllm_config import make_vllm_config
         from vllm_rbln.v1.spec_decode import gemma4 as gemma4_module
@@ -1400,10 +1390,5 @@ class TestGemma4Drafting:
         metadata, _, _ = proposer._build_draft_step(1, torch.tensor([position]))
         md = metadata["draft.layer"]
         assert md.kv_caches[md.kv_cache_positions["draft.layer"]] is runner.kv_caches[0]
-        assert md.seq_lens.flatten().tolist() == [position + 1]
-        first_key = max(position - 7, 0) // block_size * block_size
-        visible = md.attn_masks.flatten().nonzero().flatten() + first_key
-        assert visible.tolist() == list(range(max(position - 7, 0), position + 1))
-        assert (
-            md.attn_masks.numel() == ((8 + block_size) // block_size + 1) * block_size
-        )
+        assert md.seq_lens.flatten().tolist() == [position]
+        assert md.attn_masks is None

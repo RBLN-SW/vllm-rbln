@@ -993,6 +993,7 @@ def build_worker(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
         NixlBaseConnectorWorker,
     )
+    from vllm.platforms import current_platform
     from vllm.v1.kv_cache_interface import KVCacheTensor
 
     from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.pull_worker import (  # noqa: E501
@@ -1006,6 +1007,7 @@ def build_worker(
         self.vllm_config = vllm_config
         self.engine_id = engine_id
         self.kv_cache_config = kv_cache_config
+        self.device_type = current_platform.device_type
         self.kv_buffer_device = kv_buffer_device
         self.use_mla = use_mla
         self._block_size = {}

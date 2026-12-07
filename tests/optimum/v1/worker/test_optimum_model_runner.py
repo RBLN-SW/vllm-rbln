@@ -45,7 +45,7 @@ from vllm.multimodal.inputs import (
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.v1.core.sched.output import CachedRequestData
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ECConnectorOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 
 import vllm_rbln.v1.worker.optimum_model_runner as runner_module
@@ -125,7 +125,7 @@ def model_runner(request):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_custom_sampler_follows_fused_sampling_flag(monkeypatch, enabled):
     monkeypatch.setattr(
-        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn, ctx: fn
+        "vllm_rbln.v1.sample.rbln_sampler.compile_sampler", lambda fn: fn
     )
     config = get_vllm_config(use_fused_sampling=enabled)
     runner = RBLNOptimumModelRunner(config, DEVICE)
@@ -314,13 +314,17 @@ def test_may_reorder_batch_follows_model_metadata(
     assert model_runner.input_batch.num_tokens_no_spec[:2].tolist() == expected_lengths
 
 
-def test_load_model_skips_the_pad_block_pool_on_the_ec_producer(
-    model_runner, monkeypatch
-):
-    # The producer runs only the vision encoder, so the model comes with
-    # kv_block_adapter None; load_model must not go looking for KV blocks.
-    model = MockModelWrapper(max_num_seqs=model_runner.scheduler_config.max_num_seqs)
+def test_load_model_skips_decoder_checks_on_the_ec_producer(model_runner, monkeypatch):
+    class EncoderOnlyModel(MockModelWrapper, RBLNOptimumMultimodalMixin):
+        def get_language_model(self):
+            # Only batch-sort metadata is available without a decoder runtime.
+            return SimpleNamespace(
+                rbln_config=SimpleNamespace(requires_batch_sort=False)
+            )
+
+    model = EncoderOnlyModel(max_num_seqs=model_runner.scheduler_config.max_num_seqs)
     model.kv_block_adapter = None
+    model_runner.dtype = torch.bfloat16
     monkeypatch.setattr(runner_module, "get_optimum_model", lambda vllm_config: model)
     model_runner.vllm_config.ec_transfer_config = ECTransferConfig(
         ec_connector="RblnECNixlConnector", ec_role="ec_producer"
@@ -331,6 +335,37 @@ def test_load_model_skips_the_pad_block_pool_on_the_ec_producer(
 
     assert model_runner.model is model
     assert not hasattr(model_runner, "available_blocks")
+
+
+@pytest.fixture
+def multimodal_model_runner(model_runner, monkeypatch):
+    language_model = SimpleNamespace(rbln_config=SimpleNamespace(dtype=torch.bfloat16))
+
+    class MultimodalModel(MockModelWrapper, RBLNOptimumMultimodalMixin):
+        def get_language_model(self):
+            return language_model
+
+    model = MultimodalModel(
+        max_num_seqs=model_runner.scheduler_config.max_num_seqs, dtype=torch.float32
+    )
+    model.kv_block_adapter = SimpleNamespace(_estimated_num_blocks=lambda: NUM_BLOCKS)
+    monkeypatch.setattr(runner_module, "get_optimum_model", lambda vllm_config: model)
+    return model_runner
+
+
+def test_load_multimodal_model_accepts_matching_decoder_dtype(multimodal_model_runner):
+    multimodal_model_runner.dtype = torch.bfloat16
+
+    multimodal_model_runner.load_model()
+
+
+def test_load_multimodal_model_rejects_mismatched_decoder_dtype(
+    multimodal_model_runner,
+):
+    multimodal_model_runner.dtype = torch.float32
+
+    with pytest.raises(AssertionError, match="Internal dtype mismatch"):
+        multimodal_model_runner.load_model()
 
 
 def test_pool_hands_build_pooling_cursor_the_seq_lens_tensor(model_runner):
@@ -916,6 +951,30 @@ def test_execute_model_on_the_ec_producer_enters_the_connector_on_an_idle_step(
     # must enter it even when nothing new was scheduled.
     assert entered == [idle_step]
     assert output is EMPTY_MODEL_RUNNER_OUTPUT
+
+
+def test_optimum_nixl_consumer_reports_a_missing_embedding():
+    @contextlib.contextmanager
+    def connector_output(*args, **kwargs):
+        yield ECConnectorOutput()
+
+    runner = _mm_runner([IMG_A], {})
+    runner._ec_read_grants = runner._ec_consumer_only = True
+    runner.requests = {"image": SimpleNamespace(mm_features=runner.mm_features)}
+    runner.maybe_get_ec_connector_output = connector_output
+    runner._execute_mm_encoder = Mock(side_effect=AssertionError("no vision runtime"))
+    model_input = SimpleNamespace(
+        is_prompt=True,
+        running_requests_ids=["image"],
+        input_positions=torch.tensor([[0]]),
+        input_tokens=torch.zeros((1, 8), dtype=torch.long),
+    )
+    schedule = SimpleNamespace(scheduled_new_reqs=[object()])
+
+    result, output = RBLNOptimumModelRunner._preprocess(runner, model_input, schedule)
+    assert result is None
+    assert output.ec_connector_worker_meta.request_ids == {"image"}
+    runner._execute_mm_encoder.assert_not_called()
 
 
 def test_update_states_rejects_a_streaming_request(model_runner):
