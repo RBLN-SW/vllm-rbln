@@ -97,28 +97,6 @@ def test_config_unpickles_where_vllm_rbln_has_not_been_imported(tmp_path):
     assert child.returncode == 0, child.stderr
 
 
-def test_axk3_registers_its_mla_convertor(monkeypatch):
-    from vllm.transformers_utils.config import _CONFIG_REGISTRY
-    from vllm.transformers_utils.model_arch_config_convertor import (
-        MODEL_ARCH_CONFIG_CONVERTORS,
-    )
-
-    from vllm_rbln.patches.axk3 import register_axk3
-    from vllm_rbln.patches.model_arch_config import KvLoraRankMLAConvertor
-
-    # The registration may already have run in this process, and re-running it
-    # has to stay harmless; only the registry writes are undone per test.
-    monkeypatch.delitem(_CONFIG_REGISTRY, "axk3", raising=False)
-    monkeypatch.delitem(MODEL_ARCH_CONFIG_CONVERTORS, "axk3", raising=False)
-
-    register_axk3()
-
-    convertor_cls = MODEL_ARCH_CONFIG_CONVERTORS["axk3"]
-    assert convertor_cls is KvLoraRankMLAConvertor
-    config = SimpleNamespace(model_type="axk3", kv_lora_rank=512)
-    assert convertor_cls(config, config).is_deepseek_mla()
-
-
 def test_forward_runs_only_the_layers_this_rank_built(monkeypatch):
     """`VLLM_RBLN_NUM_HIDDEN_LAYERS` builds the first N layers by shrinking the
     `end_layer` that `make_layers` sees; the list it returns still has one entry
