@@ -23,28 +23,20 @@ from vllm_rbln.patches.registry import (
     register_patch,
 )
 
-# TODO(vllm-rbln): the modules this list leaves out serve the upstream models
-# and runner features the model runner does not support yet; import each again
-# as its model or feature moves onto it.
 # ruff: noqa: F401
 from . import (
     attention,
-    axk2,
-    axk3,
     distributed_utils,
     dynamic_kv,
-    ec_connector_factory,
+    ec_connector,
     engine_core,
     gemma4,
     glm5_next,
-    kv_cache_ready,
-    kv_connector_factory,
-    kv_connector_utils,
+    kv_connector,
     metrics,
     model_arch_config,
     models,
     models_utils,
-    multi_connector,
     multiproc_executor,
     nan_logprobs,
     oot,
