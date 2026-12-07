@@ -36,16 +36,6 @@ from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import RBLNMambaSpec
 
 
-def rbln_state_dtype(cache_config) -> str:
-    # The kernels' state_dtype, in mamba_ssm_cache_dtype's names: "bfloat16"
-    # (the default) keeps the state as the activation dtype's values,
-    # "float16" / "float32" (--mamba-ssm-cache-dtype, as Nemotron-H's HF config
-    # asks for float32) as dlfloat16 bits, the closest the 16-bit cells hold
-    # to either, stored and computed without a cast.
-    ssm_dtype = getattr(cache_config, "mamba_ssm_cache_dtype", "auto")
-    return ssm_dtype if ssm_dtype in ("float16", "float32") else "bfloat16"
-
-
 class RBLNMamba2BlockAuxCache(RBLNGDNBlockAuxCache):
     """A block-aux cache of a Mamba-2 layer (its short-conv rings, its MTP draft
     buffer), under its owner's backend."""
@@ -64,11 +54,6 @@ class RBLNMambaMixer2(MambaMixer2):
                 f"The RBLN Mamba-2 layer covers Nemotron-H only; got {architecture}."
             )
         super().__init__(*args, **kwargs)
-        if self.n_groups % self.tp_size:
-            raise NotImplementedError(
-                "The RBLN Mamba-2 layer shards whole groups over TP ranks; got "
-                f"{self.n_groups} groups over tensor_parallel_size={self.tp_size}"
-            )
         for label, dim in (("state", self.ssm_state_size), ("head", self.head_dim)):
             if dim % STATE_LANES:
                 raise NotImplementedError(
@@ -142,9 +127,8 @@ class RBLNMambaMixer2(MambaMixer2):
         # The KV cache's dtype, so the state shares its buffer without a dtype
         # view in the graph (a re-export rebuilds a mutated view with as_strided,
         # which drops the dtype): a 16-bit cache's own, or an fp8 one's uint8
-        # container, the 16-bit states' bytes, which the kernels reinterpret.
-        # The state's precision is the kernels' state_dtype (rbln_state_dtype), not
-        # its container: either way it takes 16 bits a value in these cells.
+        # container of the 16-bit states' bytes. Either way a value takes 16 bits,
+        # in the format of the kernels' state_dtype (see forward).
         dtype = self._kv_cache_dtype()
         return (torch.uint8 if dtype.itemsize == 1 else dtype,)
 
@@ -245,6 +229,15 @@ class RBLNMambaMixer2(MambaMixer2):
         value = (hidden_states.float() * dt.unsqueeze(-1)).to(hidden_states.dtype)
         value = value.permute(0, 2, 3, 1, 4)
         state = resolve_kv_cache(metadata, self.prefix)
+        # The kernels' state_dtype, in mamba_ssm_cache_dtype's names: "bfloat16"
+        # (the default) keeps the state as the activation dtype's values,
+        # "float16" / "float32" (--mamba-ssm-cache-dtype, as Nemotron-H's HF config
+        # asks for float32) as dlfloat16 bits, the closest the 16-bit cells hold
+        # to either, stored and computed without a cast.
+        assert self.cache_config is not None
+        state_dtype = self.cache_config.mamba_ssm_cache_dtype
+        if state_dtype not in ("float16", "float32"):
+            state_dtype = "bfloat16"
         if metadata.is_prefill:
             assert metadata.valid_mask is not None
             valid_mask = metadata.valid_mask[..., :seq_len]
@@ -259,7 +252,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 metadata.load_blocks,
                 metadata.has_initial_state,
                 store_index=metadata.store_blocks,
-                state_dtype=rbln_state_dtype(getattr(self, "cache_config", None)),
+                state_dtype=state_dtype,
             )
         elif self.drafts is None:
             core = torch.ops.rbln_custom_ops.mamba2_decode(
@@ -270,7 +263,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 state,
                 metadata.load_blocks,
                 store_index=metadata.store_blocks,
-                state_dtype=rbln_state_dtype(getattr(self, "cache_config", None)),
+                state_dtype=state_dtype,
             )
         else:
             assert seq_len == self.num_spec + 1, seq_len
@@ -287,7 +280,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 draft_index=metadata.load_blocks,
                 store_index=metadata.store_blocks,
                 draft_store_index=metadata.store_blocks,
-                state_dtype=rbln_state_dtype(getattr(self, "cache_config", None)),
+                state_dtype=state_dtype,
             )
         # [batch, groups, ratio, seq, P] -> [batch, seq, heads, P]
         core = core.permute(0, 3, 1, 2, 4).reshape(batch, seq_len, heads, head_dim)

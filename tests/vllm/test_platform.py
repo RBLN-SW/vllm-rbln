@@ -779,7 +779,11 @@ class TestRejectedConfigs:
             return mutate
 
         reconfigure(nemotron_h())
-        for parallel in (dict(tensor_parallel_size=2), dict(pipeline_parallel_size=2)):
+        for parallel in (
+            dict(tensor_parallel_size=2),
+            dict(pipeline_parallel_size=2),
+            dict(data_parallel_size=2),
+        ):
             with pytest.raises(ValueError, match="single rank"):
                 reconfigure(nemotron_h(**parallel))
 

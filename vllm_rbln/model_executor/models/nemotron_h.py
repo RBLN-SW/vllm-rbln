@@ -57,6 +57,8 @@ class RBLNNemotronHMTP(NemotronHMTP):
 
     @staticmethod
     def _find_quant_config(*args, **kwargs):
+        # Dynamo builds a module proxy with a bare `__new__(cls)`, which upstream's
+        # version asserts against; that copy needs no quant config.
         if kwargs.get("vllm_config") is None:
             return None
         return NemotronHMTP._find_quant_config(*args, **kwargs)

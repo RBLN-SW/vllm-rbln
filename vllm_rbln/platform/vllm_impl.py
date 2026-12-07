@@ -290,21 +290,16 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 "vLLM path yet: its attention kernels read the KV cache in another "
                 "layout than the state, which shares that cache's blocks."
             )
-        if parallel_config.data_parallel_size > 1:
-            raise ValueError(
-                "Nemotron-H runs with data_parallel_size 1 on the RBLN vLLM path for "
-                "now: its latent MoE routes the full hidden state while the experts "
-                "read the latent one, and RBLNMoERunner's DP gather routes what it "
-                f"gathers; got data_parallel_size={parallel_config.data_parallel_size}."
-            )
         if (
             parallel_config.tensor_parallel_size > 1
             or parallel_config.pipeline_parallel_size > 1
+            or parallel_config.data_parallel_size > 1
         ):
             raise ValueError(
                 "Nemotron-H runs on a single rank on the RBLN vLLM path for now; "
                 f"got tensor_parallel_size={parallel_config.tensor_parallel_size}, "
-                f"pipeline_parallel_size={parallel_config.pipeline_parallel_size}."
+                f"pipeline_parallel_size={parallel_config.pipeline_parallel_size}, "
+                f"data_parallel_size={parallel_config.data_parallel_size}."
             )
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
