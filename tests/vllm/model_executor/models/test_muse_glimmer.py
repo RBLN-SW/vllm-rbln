@@ -123,10 +123,10 @@ def test_warmup_runs_the_encoder_once_over_each_bucket(model):
 
     model.warmup_mm_encoder()
 
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [64, 128]
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [128, 64]
     # Warm-up compiles the shapes a request's image arrives in.
     request, _ = model._encoder_inputs(torch.zeros(3, 8 * PATCH, 8 * PATCH))
-    assert [(x.shape, x.dtype) for x in encoder.call_args_list[0].args] == [
+    assert [(x.shape, x.dtype) for x in encoder.call_args_list[-1].args] == [
         (x.shape, x.dtype) for x in request
     ]
 

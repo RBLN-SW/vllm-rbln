@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_METHOD_BUILDERS,
     ModelOptMixedPrecisionConfig,
 )
+from vllm.platforms import current_platform
 
 from vllm_rbln.model_executor.layers.quantization.modelopt_fp8 import (
     RBLNModelOptFp8LinearMethod,
@@ -28,7 +29,9 @@ from vllm_rbln.model_executor.layers.quantization.modelopt_mxfp8 import (
     RBLNModelOptMxFp8LinearMethod,
 )
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+    RBLNModelOptNvFp4Config,
     RBLNModelOptNvFp4FusedMoE,
+    RBLNModelOptNvFp4LinearMethod,
 )
 from vllm_rbln.patches import add_registration
 
@@ -63,6 +66,17 @@ def register_rbln_modelopt_mixed_config() -> None:
 
 @add_registration(
     reason=(
+        "Override the built-in ModelOpt NVFP4 (modelopt_fp4) config so the "
+        "routed experts it quantizes dequantise through the RBLN "
+        "group-dequantise custom op instead of the upstream CUDA kernels."
+    )
+)
+def register_rbln_modelopt_fp4_config() -> None:
+    register_quantization_config("modelopt_fp4")(RBLNModelOptNvFp4Config)
+
+
+@add_registration(
+    reason=(
         "Upstream's generic ModelOptLinearMethod requantises a fused layer's "
         "halves to one max scale, which is lossy and needs an eager fp8 quant "
         "this platform cannot run at load time. LINEAR_METHOD_BUILDERS is "
@@ -91,3 +105,23 @@ def register_rbln_modelopt_mxfp8_linear_method() -> None:
     LINEAR_METHOD_BUILDERS["MXFP8"] = lambda config, prefix: (
         RBLNModelOptMxFp8LinearMethod()
     )
+
+
+def _build_nvfp4_linear_method(config, prefix) -> RBLNModelOptNvFp4LinearMethod:
+    if not current_platform.is_cr13():
+        raise ValueError("ModelOpt NVFP4 linear layers require an RBLN-CR13 target")
+    return RBLNModelOptNvFp4LinearMethod(config)
+
+
+@add_registration(
+    reason=(
+        "vLLM's generic NVFP4 linear method runs the CUDA cutlass (W4A4) or "
+        "Marlin (W4A16) GEMM. RBLN keeps the packed e2m1 weight and both "
+        "scales as loaded and dequantizes per group in the compiled graph "
+        "(W4A16). LINEAR_METHOD_BUILDERS is the hook build_linear_method "
+        "reads first."
+    )
+)
+def register_rbln_modelopt_nvfp4_linear_method() -> None:
+    for algo in ("NVFP4", "W4A16_NVFP4"):
+        LINEAR_METHOD_BUILDERS[algo] = _build_nvfp4_linear_method
