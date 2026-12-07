@@ -70,6 +70,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 import vllm_rbln.envs as envs
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
     finalize_kv_cache_registrations,
+    notify_step_executed,
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
@@ -648,6 +649,8 @@ class RBLNWorker(WorkerBase):
             intermediate_tensors = self.model_runner.recv_intermediate_tensors()
 
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if has_kv_transfer_group():
+            notify_step_executed(get_kv_transfer_group(), scheduler_output)
         if isinstance(output, ModelRunnerOutput | NoneType):
             return output
 

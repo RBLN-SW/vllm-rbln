@@ -19,7 +19,7 @@ on the wrapper alone is silently skipped.
 """
 
 from collections.abc import Iterator
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
@@ -28,6 +28,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
 
 logger = init_logger(__name__)
 
@@ -75,6 +78,18 @@ class SupportsBlockAuxKVCaches(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class SupportsStepExecuted(Protocol):
+    """A connector that rewrites what it serves once a step has run.
+
+    A producer serving another engine's KV format keeps a converted copy of
+    its cache, and the step that finishes a prompt is the last point before a
+    consumer may read it.
+    """
+
+    def on_step_executed(self, scheduler_output: "SchedulerOutput") -> None: ...
+
+
 def iter_kv_connectors(
     connector: KVConnectorBase_V1,
 ) -> Iterator[KVConnectorBase_V1]:
@@ -98,6 +113,14 @@ def finalize_kv_cache_registrations(connector: KVConnectorBase_V1) -> None:
                 "Finalizing KV cache registration for %s", type(child).__name__
             )
             child.finalize_kv_cache_registration()
+
+
+def notify_step_executed(
+    connector: KVConnectorBase_V1, scheduler_output: "SchedulerOutput"
+) -> None:
+    for child in iter_kv_connectors(connector):
+        if isinstance(child, SupportsStepExecuted):
+            child.on_step_executed(scheduler_output)
 
 
 def flush_deferred_loads(connector: KVConnectorBase_V1) -> None:

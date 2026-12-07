@@ -83,18 +83,24 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
     _pending_kv_caches: dict[str, torch.Tensor] | None
     #: None where nobody named one, which is not the same as a width of 0.
     _stripe_width: int | None
+    #: The NIC the RBLN backend listens and registers host memory on. Unnamed,
+    #: it registers a host staging pool once per data NIC.
+    _listen_ip: str | None
 
     @property
-    def _backend_extra(self) -> dict[str, int]:
+    def _backend_extra(self) -> dict[str, Any]:
         """What the adapter takes beyond the arguments every call passes.
 
         0 is a width the adapter accepts and a missing one means "keep the
         plugin default", so the test is on absence, not on truthiness. Both
         calls that reach the adapter read it from here.
         """
-        if self._stripe_width is None:
-            return {}
-        return {"stripe_width": self._stripe_width}
+        extra: dict[str, Any] = {}
+        if self._stripe_width is not None:
+            extra["stripe_width"] = self._stripe_width
+        if self._listen_ip is not None:
+            extra["listen_ip"] = self._listen_ip
+        return extra
 
     def _check_pp_constraints(self) -> None:
         if self.vllm_config.parallel_config.pipeline_parallel_size <= 1:
@@ -877,6 +883,12 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
 
         self.host_xfer_buffers = xfer_buffers
 
+    def _canonical_kv_layers(self) -> set[str]:
+        return canonical_kv_layers(
+            self.kv_cache_config,
+            {name: self._unwrapped_layer_spec(name) for name in self._layer_specs},
+        )
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Wire KV caches into NIXL.
 
@@ -897,10 +909,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         # One region per buffer: sliding-window views alias a full-attention
         # layer's storage but count blocks differently, and KV-sharing layers
         # own neither a buffer nor a spec. Inspect the transfer specs only.
-        canonical = canonical_kv_layers(
-            self.kv_cache_config,
-            {name: self._unwrapped_layer_spec(name) for name in self._layer_specs},
-        )
+        canonical = self._canonical_kv_layers()
         if self._block_state_layers or self._block_aux_specs:
             if self.use_host_buffer:
                 raise NotImplementedError(
