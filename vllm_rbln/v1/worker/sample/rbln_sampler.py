@@ -99,10 +99,10 @@ FusedGraphKind = Literal["penalize", "greedy", "top_k_top_p"]
 
 
 def _fused_graph_fn(
-    kind: FusedGraphKind, rows: int, row_vocab: int, k: int
+    kind: FusedGraphKind, rows: int, vocab_size: int, k: int
 ) -> Callable[..., torch.Tensor]:
     def penalize(logits, cidx, lanes):
-        return apply_fused_penalty(logits, cidx, lanes, rows, row_vocab, k)
+        return apply_fused_penalty(logits, cidx, lanes)
 
     def greedy(logits, cidx, lanes):
         return rbln_greedy_sample(penalize(logits, cidx, lanes))
@@ -118,7 +118,7 @@ def _fused_graph_fn(
     }
     fn = graphs[kind]
     # Dynamo caps compiled entries per code object, so each key gets its own.
-    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{row_vocab}_k{k}")
+    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{vocab_size}_k{k}")
     return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
 
 
@@ -197,12 +197,12 @@ class RBLNSampler(Sampler):
         no_min_p = torch.full((rows,), float("-inf"), device=self.device)
         self._min_p(logits.clone(), temperature, keep_k, keep_p, no_min_p)
         # Largest first, as the model graphs.
-        for chunks in reversed(self._fused.k_buckets(logits.shape)):
-            plan = self._fused.identity_plan(logits.shape, self.device, chunks)
+        for chunks in reversed(self._fused.k_buckets(logits.shape[-1])):
+            plan = self._fused.identity_plan(rows, self.device, chunks)
             cidx, lanes = plan.cidx, plan.lanes
-            self._fused_graph("greedy", plan)(logits.clone(), cidx, lanes)
-            self._fused_graph("penalize", plan)(logits.clone(), cidx, lanes)
-            self._fused_graph("top_k_top_p", plan)(
+            self._fused_graph("greedy", logits, plan)(logits.clone(), cidx, lanes)
+            self._fused_graph("penalize", logits, plan)(logits.clone(), cidx, lanes)
+            self._fused_graph("top_k_top_p", logits, plan)(
                 logits.clone(), cidx, lanes, temperature, keep_k, keep_p
             )
 
@@ -267,9 +267,9 @@ class RBLNSampler(Sampler):
         )
 
     def _fused_graph(
-        self, kind: FusedGraphKind, plan: FusedPenaltyPlan
+        self, kind: FusedGraphKind, logits: torch.Tensor, plan: FusedPenaltyPlan
     ) -> Callable[..., torch.Tensor]:
-        key = (kind, plan.rows, plan.row_vocab, plan.k)
+        key = (kind, *logits.shape, plan.cidx.shape[1])
         fn = self._fused_graphs.get(key)
         if fn is None:
             fn = self._fused_graphs[key] = _compile(_fused_graph_fn(*key))
@@ -298,7 +298,7 @@ class RBLNSampler(Sampler):
         self._process(req_logits, idx_mapping_np, pos_np, fused=plan is not None)
         if not is_random.any():
             if plan is not None:
-                greedy = self._fused_graph("greedy", plan)
+                greedy = self._fused_graph("greedy", logits, plan)
                 return greedy(logits, plan.cidx, plan.lanes).view(-1), logits
             return self._greedy(logits).view(-1), logits
 
@@ -358,7 +358,7 @@ class RBLNSampler(Sampler):
             assert self._min_p is not None
             if plan is not None:
                 # min_p reads the penalized logits.
-                penalize = self._fused_graph("penalize", plan)
+                penalize = self._fused_graph("penalize", logits, plan)
                 logits = penalize(logits, plan.cidx, plan.lanes)
             log_min_p = np.full(rows, -np.inf, dtype=np.float32)
             log_min_p[:num_reqs][min_p > 0] = np.log(min_p[min_p > 0])
@@ -370,7 +370,7 @@ class RBLNSampler(Sampler):
             )
         else:
             assert plan is not None
-            sampled = self._fused_graph("top_k_top_p", plan)(
+            sampled = self._fused_graph("top_k_top_p", logits, plan)(
                 logits,
                 plan.cidx,
                 plan.lanes,

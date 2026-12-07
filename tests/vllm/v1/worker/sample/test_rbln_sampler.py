@@ -276,13 +276,20 @@ def test_a_row_without_min_p_keeps_its_draw_beside_a_min_p_row():
     assert sampler._min_p.call_count == 16
 
 
-def test_an_unaligned_vocab_keeps_min_p_and_warm_up_off_the_fused_graphs(logits):
-    # 64 is not a multiple of the fused graphs' 128.
+def test_an_unaligned_vocab_keeps_min_p_and_warm_up_off_the_fused_graphs():
+    vocab = 96  # not a multiple of the fused graphs' 64-token chunk
+    host = torch.full((NUM_REQS, vocab), -4.0)
+    host[torch.arange(NUM_REQS), torch.tensor([3, 17, 40, 95])] = 8.0
+    logits = host.to(torch.bfloat16).to("rbln")
     params = SamplingParams(temperature=1.0, min_p=0.5, **PENALTIES)
-    sampler = _graphs_only(_sampler(*[params] * NUM_REQS, fused_sampling=True))
+    req_states = RequestState(NUM_REQS, 16, vocab, torch.device("rbln"))
+    sampler = RBLNSampler(NUM_REQS, vocab, "rbln", req_states, fused_sampling=True)
+    for i in range(NUM_REQS):
+        sampler.add_request(i, params)
+    sampler = _graphs_only(sampler)
     sampler._min_p = MagicMock(wraps=sampler._min_p)
     sampler.warm_up(logits.clone())
-    assert _sample(sampler, logits, NUM_REQS) == [3, 17, 40, 63]
+    assert _sample(sampler, logits, NUM_REQS) == [3, 17, 40, 95]
     sampler._min_p.assert_not_called()
     assert not sampler._fused_graphs
 
@@ -294,7 +301,7 @@ def test_warm_up_compiles_the_fused_graphs_of_every_chunk_bucket():
     req_states = RequestState(NUM_REQS, 16, vocab, torch.device("rbln"))
     sampler = RBLNSampler(NUM_REQS, vocab, "rbln", req_states, fused_sampling=True)
     logits = torch.zeros(NUM_REQS, vocab, dtype=torch.bfloat16).to("rbln")
-    buckets = sampler._fused.k_buckets(logits.shape)
+    buckets = sampler._fused.k_buckets(vocab)
     assert len(buckets) > 1
 
     sampler.warm_up(logits)
