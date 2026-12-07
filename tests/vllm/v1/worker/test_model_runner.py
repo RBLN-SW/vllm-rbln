@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
@@ -47,6 +48,7 @@ from tests.vllm.v1.worker.utils import (
 from vllm_rbln.models.interfaces import EncoderInput
 from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.attn_utils import KVCaches
 from vllm_rbln.v1.worker.dp_utils import (
     BatchDescriptor,
@@ -472,20 +474,25 @@ def _copy(
     block_copies=None,
     aux: tuple[tuple[str, torch.Tensor], ...] = (),
     shared: dict[str, str] | None = None,
+    aux_specs: dict[str, RBLNBlockAuxSpec] | None = None,
 ):
-    """Apply a step's KV copies. Each group is (manager block size, kernel
-    block size, its layers as (name, cache, block axis)), `aux` the block-aux
-    caches beside them, and `shared` the KV-shared layers to their targets;
-    block b of every cache holds b in every element before."""
+    """Apply a step's KV copies. Each group is (manager block size or spec,
+    kernel block size, its layers as (name, cache, block axis)), `aux` the
+    block-aux caches beside them, `aux_specs` the grouped layers' block-aux
+    specs, and `shared` the KV-shared layers to their targets; block b of
+    every cache holds b in every element before."""
     runner = object.__new__(RBLNModelRunner)
     runner.shared_kv_cache_layers = shared or {}
+    runner.aux_kv_cache_specs = aux_specs or {}
     runner.block_tables = object()
     runner.req_states = RequestState(1, 16, 8, torch.device("cpu"))
     runner.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(
                 layer_names=[name for name, _, _ in layers],
-                kv_cache_spec=SimpleNamespace(block_size=block_size),
+                kv_cache_spec=SimpleNamespace(block_size=block_size)
+                if isinstance(block_size, int)
+                else block_size,
             )
             for block_size, _, layers in groups
         ]
@@ -549,6 +556,34 @@ def test_a_sub_block_copy_cuts_the_hit_rows_of_a_flat_scale_cache():
     )
     assert (keys[2, :3] == 1).all() and (keys[2, 3:] == 2).all()
     assert (scales[2, :3] == 1).all() and (scales[2, 3:] == 2).all()
+
+
+@pytest.mark.parametrize("ratio", [4, 128])
+@pytest.mark.parametrize("uniform", [False, True])
+def test_a_compressed_copy_cuts_states_and_takes_its_aux_rows(ratio, uniform):
+    # DeepSeek-V4's compressed cache holds a state per `ratio` tokens, and its
+    # scale rows sit in a block-aux cache beside it.
+    spec = MLAAttentionSpec(
+        block_size=8 * ratio,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.float32,
+        tokens_per_state=ratio,
+    )
+    if uniform:
+        spec = UniformTypeKVCacheSpecs(
+            block_size=8 * ratio, kv_cache_specs={"kv": spec}
+        )
+    kv, scale, window = torch.zeros(4, 8, 2), torch.zeros(4, 8), torch.zeros(4, 8)
+    _copy(
+        [(spec, 8 * ratio, [("kv", kv, 0)])],
+        [KVCacheCopyOp(0, 1, 2, num_tokens=3 * ratio)],
+        aux=(("scale", scale), ("window", window)),
+        aux_specs={"scale": RBLNBlockAuxSpec("kv", (8,), torch.float32)},
+    )
+    for cache in (kv, scale):
+        assert (cache[2, :3] == 1).all() and (cache[2, 3:] == 2).all()
+    assert (window[2] == 2).all()
 
 
 def test_a_kv_shared_layer_is_copied_once_through_its_target(monkeypatch):
@@ -650,6 +685,7 @@ def test_a_recurrent_state_views_its_page_and_its_aux_caches_follow_the_owner():
             groups,
             [BLOCK_SIZE] * 3,
             torch.device(current_platform.device_type),
+            {},
         )
 
     caches = dict(zip(kv.names, kv.caches, strict=True))
@@ -697,6 +733,7 @@ def test_a_recurrent_state_of_two_tensors_is_refused():
             groups,
             [BLOCK_SIZE],
             torch.device(current_platform.device_type),
+            {},
         )
 
 
@@ -1877,6 +1914,7 @@ class TestGatedDeltaNetOnTheAttentionPool:
                 attn_groups,
                 [kernel_block_size or block_size] + [block_size] * (len(groups) - 1),
                 torch.device(current_platform.device_type),
+                {},
             )
         return kv, kv_cache_config, state
 
@@ -2012,6 +2050,7 @@ def test_a_layer_reading_another_s_kv_views_its_cache(monkeypatch):
             groups,
             [BLOCK_SIZE],
             torch.device(current_platform.device_type),
+            {},
         )
 
     caches = dict(zip(kv.names, kv.caches, strict=True))
@@ -2689,6 +2728,7 @@ def test_a_backend_stride_order_permutes_the_allocation_not_the_view(monkeypatch
                 groups,
                 [BLOCK_SIZE],
                 torch.device(current_platform.device_type),
+                {},
             )
         return kv.caches[0], kv.block_axes["full.0"]
 

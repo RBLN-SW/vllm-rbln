@@ -25,11 +25,15 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_rbln.patches.deepseek_v4 import deepseek_v4_kv_cache_groups
-from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4ForCausalLM
+from vllm_rbln.v1.core.kv_cache_config_builder import RBLNKVCacheConfigBuilder
+from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
+
+_groups = RBLNDeepseekV4ForCausalLM.get_kv_cache_groups
 
 
 def test_config_keeps_upstream_quantization_without_mamba_setup():
+    from vllm.config import AttentionConfig
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     hf_config = SimpleNamespace(
@@ -38,6 +42,7 @@ def test_config_keeps_upstream_quantization_without_mamba_setup():
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
+        attention_config=AttentionConfig(indexer_sparse_logits=False),
         speculative_config=None,
         kv_transfer_config=None,
     )
@@ -127,9 +132,13 @@ def cache_config():
             tensor_parallel_size=1, decode_context_parallel_size=1
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
+        device_config=SimpleNamespace(device_type="rbln"),
         num_prefill_lookahead_tokens=0,
         cache_config=SimpleNamespace(
-            num_gpu_blocks_override=None, prefix_cache_retention_interval=None
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            enable_extensible_kv_cache=False,
+            resolved_gpu_memory_utilization=0.9,
         ),
     )
 
@@ -192,7 +201,7 @@ def test_window_pages_hash_finely_without_changing_physical_sizes(
     kv_config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
-        kv_cache_groups=deepseek_v4_kv_cache_groups(cache_config, specs),
+        kv_cache_groups=_groups(cache_config, specs),
     )
     assert resolve_kv_cache_block_sizes(kv_config, cache_config) == (
         8 if windows_only else 64,
@@ -224,7 +233,7 @@ def test_partial_prefix_boundary_must_align_compressed_entries(
     kv = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
-        kv_cache_groups=deepseek_v4_kv_cache_groups(cache_config, specs),
+        kv_cache_groups=_groups(cache_config, specs),
     )
     with pytest.raises(ValueError, match="must be a multiple"):
         resolve_kv_cache_block_sizes(kv, cache_config)
@@ -237,14 +246,16 @@ def test_fixed_windows_are_reserved_before_paged_sizing(
     from vllm_rbln.patches.dynamic_kv import check_enough_kv_cache_blocks_after_resize
     from vllm_rbln.v1.worker.dynamic_kv_sizer import kv_cache_config_at
 
-    groups = deepseek_v4_kv_cache_groups(cache_config, cache_specs)
+    groups = _groups(cache_config, cache_specs)
     page = cache_specs["csa"].page_size_bytes + cache_specs["hca"].page_size_bytes
     fixed = 3 * (
         cache_specs["swa"].page_size_bytes + cache_specs["compressor"].page_size_bytes
     )
     memory = fixed + num_blocks * page
-    cfg = engine_core.get_kv_cache_configs(cache_config, [cache_specs], [memory])[0]
-    assert kv_cache_utils._get_kv_cache_bytes_per_block(groups) == page
+    cfg = engine_core.get_kv_cache_configs(
+        cache_config, [cache_specs], [memory], groups
+    )[0]
+    assert RBLNKVCacheConfigBuilder()._get_pool_bytes_per_block(None, groups) == page
     assert cfg.num_blocks == num_blocks
     check_enough_kv_cache_blocks_after_resize(cache_config, cfg)
     with pytest.raises(ValueError, match="needs 6"):
@@ -271,7 +282,9 @@ def test_pp_reconciliation_keeps_fixed_windows(cache_config, cache_specs, overri
         6 * cache_specs["hca"].page_size_bytes,
         3 * cache_specs["compressor"].page_size_bytes,
     ]
-    configs = engine_core.get_kv_cache_configs(cache_config, workers, memories)
+    configs = engine_core.get_kv_cache_configs(
+        cache_config, workers, memories, _groups(cache_config, cache_specs)
+    )
     for cfg, memory in zip(configs, memories, strict=True):
         assert cfg.num_blocks == 6
         assert sum(t.layer_stride for t in cfg.kv_cache_tensors) <= memory
@@ -292,7 +305,10 @@ def test_auto_fit_accounts_for_fixed_windows_and_null_block(cache_config, cache_
         cache_specs["swa"].page_size_bytes + cache_specs["compressor"].page_size_bytes
     )
     cfg = engine_core.get_kv_cache_configs(
-        cache_config, [cache_specs], [fixed + 5 * page]
+        cache_config,
+        [cache_specs],
+        [fixed + 5 * page],
+        _groups(cache_config, cache_specs),
     )[0]
     assert cache_config.model_config.max_model_len == 48
     assert cfg.num_blocks == 5
@@ -305,9 +321,7 @@ def test_non_v4_states_keep_upstream_block_accounting(dtype):
         KVCacheGroupSpec(["layer.0", "layer.1"], spec),
         KVCacheGroupSpec(["layer.2"], spec),
     ]
-    assert (
-        kv_cache_utils._get_kv_cache_bytes_per_block(groups) == 2 * spec.page_size_bytes
-    )
+    assert RBLNKVCacheConfigBuilder()._get_pool_bytes_per_block(None, groups) is None
 
 
 def test_glm_states_do_not_add_to_the_shared_attention_pool():
@@ -332,9 +346,7 @@ def test_glm_states_do_not_add_to_the_shared_attention_pool():
             MambaSpec(block_size=16, shapes=((16, 32),), dtypes=(torch.uint8,)),
         ),
     ]
-    assert kv_cache_utils._get_kv_cache_bytes_per_block(groups) == sum(
-        spec.page_size_bytes for spec in specs.values()
-    )
+    assert RBLNKVCacheConfigBuilder()._get_pool_bytes_per_block(None, groups) is None
 
 
 def test_window_allocation_is_bounded_by_running_requests():
@@ -356,7 +368,7 @@ def test_window_allocation_is_bounded_by_running_requests():
         head_size=768,
         dtype=torch.uint8,
     )
-    groups = deepseek_v4_kv_cache_groups(
+    groups = _groups(
         config,
         {
             "layers.0.attn": MLAAttentionSpec(
@@ -369,7 +381,7 @@ def test_window_allocation_is_bounded_by_running_requests():
             "layers.0.window": window,
         },
     )
-    cfg = kv_cache_utils.get_kv_cache_config_from_groups(config, groups, 1 << 30)
+    cfg = RBLNKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 64)
     state = next(t for t in cfg.kv_cache_tensors if t.layers == ["layers.0.window"])
     assert cfg.num_blocks == 64
     assert state.layer_stride == 3 * window.page_size_bytes

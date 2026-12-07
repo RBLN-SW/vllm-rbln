@@ -42,7 +42,13 @@ from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -339,6 +345,9 @@ class RBLNModelRunner:
 
         # Set in initialize_kv_cache, as is kv_cache_config.
         self.kv_caches: KVCaches | None = None
+        # Fixed-capacity caches, kept across a dynamic-KV resize.
+        self.fixed_kv_cache_tensors: dict[str, torch.Tensor] = {}
+        self.aux_kv_cache_specs: dict[str, RBLNBlockAuxSpec] = {}
         # Indexed by KV cache group id.
         self.attn_groups: list[list[AttentionGroup]] = []
         self.kernel_block_sizes: list[int] = []
@@ -515,6 +524,7 @@ class RBLNModelRunner:
             self.attn_groups,
             self.kernel_block_sizes,
             self.device,
+            self.fixed_kv_cache_tensors,
         )
         forward_context = self.vllm_config.compilation_config.static_forward_context
         aux_specs: dict[str, RBLNBlockAuxSpec] = {
@@ -524,6 +534,7 @@ class RBLNModelRunner:
         }
         if self.strict_kv_producer:
             aux_specs = {n: s for n, s in aux_specs.items() if not s.verify_only}
+        self.aux_kv_cache_specs = aux_specs
         if aux_specs and has_kv_transfer_group():
             connectors = list(iter_kv_connectors(get_kv_transfer_group()))
             if unsupported := [
@@ -750,6 +761,13 @@ class RBLNModelRunner:
     def warmup_model(self) -> None:
         logger.info("Compiling and warming up the model.")
         extra_hash_factors: dict[str, object] = {}
+        if self.fixed_kv_cache_tensors and self.cache_config.enable_prefix_caching:
+            # Prefix caching enlarges these static inputs, but vLLM omits the
+            # flag from its hash.
+            extra_hash_factors["fixed_kv_cache_sizes"] = {
+                name: tensor.numel()
+                for name, tensor in self.fixed_kv_cache_tensors.items()
+            }
         manager = self.model_state.encoder_graph_manager
         if manager is not None:
             extra_hash_factors["encoder_token_budgets"] = manager.token_budgets
@@ -928,12 +946,19 @@ class RBLNModelRunner:
                     # A block's tokens are its second-to-last axis, or its only
                     # one in the DSA indexer's scale cache.
                     token_axis = max(cache.dim() - 3, 0)
-                    dsts.append(
-                        cache.select(axis, dst).narrow(token_axis, 0, num_tokens)
-                    )
-                    srcs.append(
-                        cache.select(axis, src).narrow(token_axis, 0, num_tokens)
-                    )
+                    rows = self._cache_rows(group, name, num_tokens)
+                    dsts.append(cache.select(axis, dst).narrow(token_axis, 0, rows))
+                    srcs.append(cache.select(axis, src).narrow(token_axis, 0, rows))
+            if num_tokens is None:
+                continue
+            # A sub-block hit's block-aux rows, which the whole-block copies
+            # below take anyway: a row a block, its tokens the first axis.
+            for name, aux in self.aux_kv_cache_specs.items():
+                if aux.prefix_cacheable and aux.owner in group.layer_names:
+                    cache = self.kv_caches.caches[self.kv_caches.positions[name]]
+                    rows = self._cache_rows(group, aux.owner, num_tokens)
+                    dsts.append(cache[dst].narrow(0, 0, rows))
+                    srcs.append(cache[src].narrow(0, 0, rows))
         # A block-aux cache, a row a block, is in no group: a whole-block copy
         # takes its row too, as a recurrent state's conv ring.
         grouped = {
@@ -949,6 +974,18 @@ class RBLNModelRunner:
                     dsts.append(cache[copy.dst_block_id])
                     srcs.append(cache[copy.src_block_id])
         torch._foreach_copy_(dsts, srcs)
+
+    @staticmethod
+    def _cache_rows(group, layer_name: str, num_tokens: int) -> int:
+        """The rows of `layer_name`'s block that hold `num_tokens` tokens: a
+        compressed MLA cache (DeepSeek-V4) holds one a `tokens_per_state`."""
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = spec.kv_cache_specs[layer_name]
+        if not isinstance(spec, MLAAttentionSpec):
+            return num_tokens
+        assert num_tokens % spec.tokens_per_state == 0, (num_tokens, spec)
+        return num_tokens // spec.tokens_per_state
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput

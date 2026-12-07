@@ -482,13 +482,7 @@ def make_request(
     num_hash_lookahead_tokens: int = 0,
 ) -> Request:
     _ensure_none_hash()
-    hasher = get_request_block_hasher(block_size, sha256)
-    if num_hash_lookahead_tokens:
-        from vllm_rbln.v1.core.rbln_kv_cache_manager import (
-            get_request_block_hasher as get_lookahead_hasher,
-        )
-
-        hasher = get_lookahead_hasher(block_size, sha256, num_hash_lookahead_tokens)
+    hasher = get_request_block_hasher(block_size, sha256, num_hash_lookahead_tokens)
     return Request(
         request_id=request_id,
         prompt_token_ids=prompt_token_ids,

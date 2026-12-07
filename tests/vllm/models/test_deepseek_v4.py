@@ -37,7 +37,7 @@ def test_model_validates_compression_and_indexer_constraints(
 ):
     from vllm.config import AttentionConfig
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
 
     monkeypatch.setattr(
         dsv4,
@@ -49,9 +49,7 @@ def test_model_validates_compression_and_indexer_constraints(
     )
     monkeypatch.setattr(dsv4, "LogitsProcessor", lambda vocab_size: torch.nn.Identity())
     config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(compress_ratios=[0, 4, 128], vocab_size=16)
-        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(vocab_size=16)),
         quant_config=None,
         attention_config=AttentionConfig(indexer_kv_dtype=indexer_dtype),
         additional_config=SimpleNamespace(prefill_chunk_size=chunks),
@@ -75,7 +73,7 @@ def test_attention_rejects_unsupported_window_before_allocating_caches(
     import vllm.distributed.parallel_state as parallel_state
     from vllm.config import set_current_vllm_config
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
     from tests.vllm.vllm_config import make_vllm_config
 
     monkeypatch.setattr(
@@ -93,7 +91,8 @@ def test_attention_rejects_unsupported_window_before_allocating_caches(
         o_groups=1,
         sliding_window=window,
         rms_norm_eps=1e-6,
-        compress_ratios=[0],
+        layer_types=["sliding_attention"],
+        compress_rates={},
         num_hidden_layers=1,
         hidden_size=16,
     )
@@ -118,7 +117,7 @@ def test_compressor_preserves_state_across_prefill_chunks(monkeypatch, chunked):
     import vllm.distributed.parallel_state as parallel_state
     from vllm.config import set_current_vllm_config
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
     from tests.vllm.vllm_config import make_vllm_config
 
     class NoRope(torch.nn.Module):
@@ -167,7 +166,7 @@ def test_compressor_preserves_state_across_prefill_chunks(monkeypatch, chunked):
 
 
 def test_mtp_masks_only_position_zero_embeddings():
-    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4MTPLayer
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4MTPLayer
 
     class Projection(torch.nn.Module):
         def forward(self, x):
@@ -195,11 +194,11 @@ def test_mtp_masks_only_position_zero_embeddings():
 @pytest.mark.parametrize("query_len", [3, 4])
 def test_compressor_padding_does_not_index_past_the_rope_table(monkeypatch, query_len):
     import vllm.distributed.parallel_state as parallel_state
+    from transformers import DeepseekV4Config
     from vllm.config import set_current_vllm_config
     from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
-    from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
     from tests.vllm.vllm_config import make_vllm_config
 
     monkeypatch.setattr(
@@ -253,9 +252,9 @@ def test_compressor_padding_does_not_index_past_the_rope_table(monkeypatch, quer
 def test_rope_matches_upstream_with_activation_dtype_coefficients(
     monkeypatch, nested, ratio, inverse, layout, dtype
 ):
+    from transformers import DeepseekV4Config
     from vllm.config import set_current_vllm_config
     from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
-    from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config
 
     from tests.vllm.vllm_config import make_vllm_config
     from vllm_rbln.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
@@ -355,7 +354,7 @@ def test_exponent_scales_preserve_the_e8m0_value(dtype):
     [(2048, 4, 2048), (2048, 128, 8192), (8192, 128, 8192), (16384, 128, 16384)],
 )
 def test_paged_block_size_follows_the_cache_shard_contract(block_size, ratio, expected):
-    from vllm_rbln.model_executor.models.deepseek_v4 import _paged_block_size
+    from vllm_rbln.models.deepseek_v4.model import _paged_block_size
 
     config = SimpleNamespace(cache_config=SimpleNamespace(block_size=block_size))
     assert _paged_block_size(config, ratio) == expected
@@ -367,7 +366,7 @@ def test_indexer_cache_specs_survive_engine_block_size_update(block_size, execut
     from vllm.config import set_current_vllm_config
 
     from tests.vllm.vllm_config import make_vllm_config
-    from vllm_rbln.model_executor.models.deepseek_v4 import (
+    from vllm_rbln.models.deepseek_v4.model import (
         RBLNDeepseekV4AuxCache,
         RBLNDeepseekV4PagedCache,
     )
@@ -393,7 +392,7 @@ def test_cache_inputs_use_names_in_the_rank_local_cache_order():
 
     from tests.vllm.vllm_config import make_vllm_config
     from vllm_rbln.forward_context import set_forward_context
-    from vllm_rbln.model_executor.models.deepseek_v4 import (
+    from vllm_rbln.models.deepseek_v4.model import (
         RBLNDeepseekV4AuxCache,
         RBLNDeepseekV4PagedCache,
         RBLNDeepseekV4WindowCache,
@@ -428,7 +427,7 @@ def test_cache_inputs_use_names_in_the_rank_local_cache_order():
 @pytest.mark.parametrize("retention", [128, 512, 2048])
 def test_window_pool_reserves_periodic_prefixes(segment, block_size, retention):
     from tests.vllm.vllm_config import make_vllm_config
-    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4WindowCache
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
 
     window = RBLNDeepseekV4WindowCache.__new__(RBLNDeepseekV4WindowCache)
     torch.nn.Module.__init__(window)
@@ -453,9 +452,13 @@ def test_window_pool_reserves_periodic_prefixes(segment, block_size, retention):
 
 @pytest.mark.parametrize("is_prefill", [False, True])
 def test_window_metadata_preserves_absolute_positions(is_prefill):
-    from tests.vllm.v1.attention.utils import make_builder, make_common_attn_metadata
+    from tests.vllm.v1.attention.utils import (
+        build_metadata,
+        make_builder,
+        make_common_attn_metadata,
+    )
     from tests.vllm.vllm_config import make_vllm_config
-    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4WindowCache
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
 
     window = RBLNDeepseekV4WindowCache.__new__(RBLNDeepseekV4WindowCache)
     torch.nn.Module.__init__(window)
@@ -472,7 +475,8 @@ def test_window_metadata_preserves_absolute_positions(is_prefill):
         config, spec=spec, builder_cls=window.get_attn_backend().get_builder_cls()
     )
     count = 1 if is_prefill else 2
-    metadata = builder.build(
+    metadata = build_metadata(
+        builder,
         make_common_attn_metadata(
             num_reqs=count,
             query_start_loc=torch.tensor([0, 4, 8][: count + 1]),
@@ -492,16 +496,20 @@ def test_window_metadata_preserves_absolute_positions(is_prefill):
     assert metadata.cache_offsets.flatten().tolist() == expected_end
 
 
-@pytest.mark.parametrize("target_layers", [6, 43])
-def test_mtp_compression_uses_checkpoint_tail(target_layers):
-    from vllm_rbln.model_executor.models.deepseek_v4 import _compress_ratio
+@pytest.mark.parametrize("target_layers", [4, 43])
+def test_compression_follows_layer_types_and_mtp_is_uncompressed(target_layers):
+    from transformers import DeepseekV4Config
 
-    config = SimpleNamespace(
-        compress_ratios=[4, 128] * 22 + [0],
-        num_hidden_layers=target_layers,
-        num_nextn_predict_layers=1,
+    from vllm_rbln.models.deepseek_v4.model import _compress_ratio
+
+    config = DeepseekV4Config(
+        num_hidden_layers=43, compress_ratios=[0, 0] + [4, 128] * 20 + [4, 0]
     )
-    assert _compress_ratio(config, target_layers) == 0
+    # hf_overrides truncates the target after the config is built.
+    config.num_hidden_layers = target_layers
+    ratios = [_compress_ratio(config, i) for i in range(target_layers + 1)]
+    assert ratios[:4] == [0, 0, 4, 128]
+    assert ratios[-1] == 0
 
 
 @pytest.mark.parametrize("stages", [1, 2, 3])
@@ -509,8 +517,8 @@ def test_mtp_compression_uses_checkpoint_tail(target_layers):
 def test_target_preserves_streams_for_drafting(monkeypatch, stages, tokens):
     from vllm.sequence import IntermediateTensors
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
-    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4Model
+    import vllm_rbln.models.deepseek_v4.model as dsv4
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4Model
 
     class StampStreams(torch.nn.Module):
         def forward(self, positions, streams, input_ids):
@@ -550,7 +558,7 @@ def test_target_preserves_streams_for_drafting(monkeypatch, stages, tokens):
 
 @pytest.mark.parametrize("stages", [1, 2])
 def test_mtp_loads_own_embedding_on_last_pp_stage(monkeypatch, stages):
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
 
     group = SimpleNamespace(world_size=stages, is_last_rank=True)
     monkeypatch.setattr(dsv4, "get_pp_group", lambda: group)
@@ -567,25 +575,14 @@ def test_mtp_loads_own_embedding_on_last_pp_stage(monkeypatch, stages):
 
 
 @pytest.mark.parametrize("sampled_only", [False, True])
-@pytest.mark.parametrize("prefill", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_head_relocation_preserves_reduction(monkeypatch, sampled_only, prefill, dtype):
+def test_head_relocation_preserves_reduction(sampled_only, dtype):
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
     from tests.vllm.vllm_config import make_vllm_config
-    from vllm_rbln.model_executor.models.deepseek_v4 import _hc_head_hidden
+    from vllm_rbln.models.deepseek_v4.model import _hc_head_hidden
 
-    reads = []
-    residual_read = torch.ops.rbln_custom_ops.residual_read
-
-    def read(x, weight, eps):
-        reads.append(tuple(x.shape))
-        return residual_read(x, weight, eps)
-
-    monkeypatch.setattr(dsv4, "is_prefill_step", lambda: prefill)
-    monkeypatch.setattr(torch.ops.rbln_custom_ops, "residual_read", read)
     rng = torch.Generator().manual_seed(7)
     streams = torch.randn(2, 4, 3, 8, generator=rng).to(dtype)
     fn = torch.randn(4, 32, generator=rng)
@@ -604,7 +601,6 @@ def test_head_relocation_preserves_reduction(monkeypatch, sampled_only, prefill,
         flat = flat[:, -1]
         expected = expected[:, -1]
     actual = _hc_head_hidden(flat, 4, fn, scale, base, 1e-5, 1e-6, norm)
-    assert reads == ([] if prefill else [(2, 1 if sampled_only else 3, 8)])
     assert actual.dtype == dtype
     torch.testing.assert_close(actual, expected)
 
@@ -691,7 +687,7 @@ def mhc_metadata():
 
 @pytest.mark.parametrize("prefill", [True, False])
 def test_every_step_runs_the_mhc_on_the_cut_kernels(monkeypatch, mhc_metadata, prefill):
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
 
     calls = _mhc_kernels(monkeypatch)
     layer = _mhc_layer(dsv4.RBLNDeepseekV4DecoderLayer)
@@ -718,7 +714,7 @@ def test_the_model_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
 ):
     from vllm.sequence import IntermediateTensors
 
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
 
     monkeypatch.setattr(
         dsv4,
@@ -747,7 +743,7 @@ def test_the_drafter_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
     monkeypatch,
     mhc_metadata,
 ):
-    import vllm_rbln.model_executor.models.deepseek_v4 as dsv4
+    import vllm_rbln.models.deepseek_v4.model as dsv4
 
     class Projection(torch.nn.Module):
         def forward(self, x):

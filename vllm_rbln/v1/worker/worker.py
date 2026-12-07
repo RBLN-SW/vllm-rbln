@@ -217,6 +217,7 @@ class RBLNWorker(WorkerBase):
             "modelopt_mixed",
             "modelopt_fp4",
             "inkling2",
+            "deepseek_v4_fp8",
         ):
             raise ValueError(f"{quantization} quantization is not supported on RBLN.")
         n_model_bytes = sum(
@@ -302,7 +303,7 @@ class RBLNWorker(WorkerBase):
         tp_rank = get_tp_group().rank_in_group
         return {(pp_rank, tp_rank): metadata}
 
-    def compute_dynamic_kv_num_blocks(self) -> int | None:
+    def compute_dynamic_kv_num_blocks(self) -> int | float | None:
         """RPC target of the engine's dynamic-KV patch; see
         `DynamicKvSizer.compute_num_blocks`."""
         with set_current_vllm_config(self.vllm_config, check_compile=False):
