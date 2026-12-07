@@ -597,6 +597,33 @@ class TestSamplerTiming:
 
 
 class TestModelExecutable:
+    @pytest.mark.parametrize(
+        "intermediate, expected",
+        [
+            pytest.param(True, 6 * MS, id="intermediate-chunk"),
+            pytest.param(False, 1 * MS, id="other-pass"),
+        ],
+    )
+    def test_only_an_intermediate_chunk_waits_for_the_device(
+        self, monkeypatch, clock, intermediate, expected
+    ):
+        # The call returns at submission; the wait carries the device time.
+        def fake_load_model(self, *args, **kwargs):
+            self.model_executable = lambda: clock.advance(1 * MS)
+
+        monkeypatch.setattr(pm, "_load_model", fake_load_model)
+        monkeypatch.setattr(torch.rbln, "synchronize", lambda: clock.advance(5 * MS))
+        runner = _Runner(is_intermediate_chunked_prefill=intermediate)
+        pm.load_model(runner)
+        ctx = wm.get_performance_context(runner)
+
+        runner.model_executable()  # warm-up
+        assert clock.now == pytest.approx(1 * MS)
+
+        ctx.start_pass()
+        runner.model_executable()
+        assert ctx._graph_latency == pytest.approx(expected)
+
     def test_the_executable_is_timed_only_inside_a_pass(self, monkeypatch):
         calls: list[dict] = []
 
@@ -859,6 +886,24 @@ class TestShutdown:
         assert order == ["shutdown"]
 
 
+class TestBootDrain:
+    @pytest.mark.parametrize(
+        ("wrapper", "original"),
+        [("warmup_model", "_warmup_model"), ("materialize", "_materialize")],
+    )
+    def test_drains_the_device_after_the_graph_runs(
+        self, monkeypatch, wrapper, original
+    ):
+        order: list[str] = []
+        monkeypatch.setattr(pm, original, lambda self: order.append("graphs"))
+        monkeypatch.setattr(
+            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
+        )
+
+        getattr(pm, wrapper)(types.SimpleNamespace())
+        assert order == ["graphs", "sync"]
+
+
 class TestDescriptors:
     def test_every_target_resolves_to_an_existing_attribute(self):
         ours = [
@@ -866,7 +911,7 @@ class TestDescriptors:
             for d in registry.get_registered_patch_descriptors()
             if d.owner_module == "vllm_rbln.patches.metrics"
         ]
-        assert len(ours) == 10
+        assert len(ours) == 12
         for descriptor in ours:
             owner, attr = registry._resolve_patch_target_owner(descriptor.target)
             assert hasattr(owner, attr), descriptor.target

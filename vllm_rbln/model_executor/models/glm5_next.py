@@ -524,7 +524,11 @@ class RBLNGlm5NextKDA(nn.Module):
         decay = self.A_log.exp().view(-1, 1) * (
             f.float() + self.dt_bias.view(shape[2:])
         )
-        g = self.lower_bound * torch.sigmoid(decay)  # [B, T, H, D] f32
+        # Preserve the small negative log-decays that control long-lived KDA state.
+        g = self.lower_bound * (
+            torch.exp(torch.minimum(decay, torch.zeros_like(decay)))
+            / (1.0 + torch.exp(-torch.abs(decay)))
+        )  # [B, T, H, D] f32
         beta = torch.sigmoid(self.b_proj(hidden_states)[0].float())  # [B, T, H]
 
         g = g.transpose(1, 2)
@@ -1436,7 +1440,7 @@ class RBLNGlm5NextForConditionalGeneration(
         buffered_encoder = self._mm_encoder
         assert buffered_encoder is not None
         with torch.inference_mode():
-            for bucket_size in self.mm_encoder_patch_buckets:
+            for bucket_size in sorted(self.mm_encoder_patch_buckets, reverse=True):
                 # Every entry valid: the warm-up never masks a key.
                 inputs = buffered_encoder.input_buffers.warmup_inputs(
                     bucket_size, fill_overrides={"key_bias": 0.0}
