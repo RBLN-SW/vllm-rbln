@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, fields
 from typing import ClassVar
 
 import torch
+from rebel.ops.torch_custom_ops.kda import HEAD_DIM as KDA_HEAD_DIM
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
@@ -77,10 +79,18 @@ def kda_cache_role(name: str, rank_groups: int) -> tuple[str, str, int]:
     return prefix, KDA_DRAFT, k - rank_groups - 1
 
 
+# Weyl sequences frac(position * a + channel * b), drawn here in float64: the device
+# computes elementwise math in dlfloat16, which cannot resolve small draws.
+_DITHER_POSITION = (math.sqrt(5.0) - 1.0) / 2.0
+_DITHER_CHANNEL = math.sqrt(2.0) - 1.0
+
+
 @dataclass
 class RBLNGlm5NextStateMetadata(RBLNFlashAttentionMetadata):
     load_blocks: torch.Tensor | None = None
     store_blocks: torch.Tensor | None = None
+    # [B, 1 + drafts, Dk] uniform draws of a decode or verify step's KDA decay dither.
+    decay_dither: torch.Tensor | None = None
 
 
 class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
@@ -129,6 +139,15 @@ class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
             if not defer_staging:
                 self.stage(metadata, group_shared)
             return metadata
+        decay_dither = None
+        if not is_prefill:
+            spec = self.vllm_config.speculative_config
+            tokens = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+            position = num_computed_tokens.double() + torch.arange(tokens)
+            channel = torch.arange(KDA_HEAD_DIM, dtype=torch.float64) * _DITHER_CHANNEL
+            decay_dither = torch.frac(
+                position.unsqueeze(-1) * _DITHER_POSITION + channel
+            ).float()
         num_computed_tokens = num_computed_tokens[:num_reqs]
         seq_lens = seq_lens[:num_reqs]
         load_pos = num_computed_tokens - 1
@@ -150,6 +169,7 @@ class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
             **{f.name: getattr(metadata, f.name) for f in fields(metadata)},
             load_blocks=load_blocks,
             store_blocks=store_blocks,
+            decay_dither=decay_dither,
         )
         if not defer_staging:
             self.stage(metadata, group_shared)
@@ -164,6 +184,9 @@ class RBLNGlm5NextMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         if isinstance(metadata, RBLNGlm5NextStateMetadata):
             metadata.load_blocks = self._stage(metadata.load_blocks, "load_blocks")
             metadata.store_blocks = self._stage(metadata.store_blocks, "store_blocks")
+            metadata.decay_dither = self._stage(
+                metadata.decay_dither, "decay_dither", group_shared
+            )
 
 
 class RBLNGlm5NextCacheBackend(AttentionBackend):

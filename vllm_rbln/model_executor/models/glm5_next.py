@@ -123,6 +123,9 @@ KDA_CONV_RING = 4
 # The KDA q / k L2 norm's eps (the reference modeling's l2norm):
 # x * rsqrt(sum(x^2) + eps).
 KDA_QK_NORM_EPS = 1e-6
+# The decode kernels' smallest exact decay: exp(-step) = 1 - 2^-7 is a dlfloat16
+# value, and the state (spacing 2^-10 below 1) holds a 2^-7 change to within 1/8.
+_KDA_DECAY_STEP = -math.log1p(-(2.0**-7))
 
 
 class _RBLNGlm5NextCache(nn.Module, AttentionLayerBase):
@@ -536,6 +539,13 @@ class RBLNGlm5NextKDA(nn.Module):
         beta = torch.sigmoid(self.b_proj(hidden_states)[0].float())  # [B, T, H]
 
         g = g.transpose(1, 2)
+        if not metadata.is_prefill:
+            # Decode and verify round the dlfloat16 state each step, which drops a
+            # decay below ~1e-3. A smaller one becomes a full step on a fraction
+            # |g| / step of the draws, which keeps its mean.
+            draw = metadata.decay_dither[:, None, :tokens] * _KDA_DECAY_STEP
+            step = (draw < -g).to(g.dtype) * -_KDA_DECAY_STEP
+            g = torch.where(g > -_KDA_DECAY_STEP, step, g)
         beta = beta.transpose(1, 2).to(hidden_states.dtype)
         pad = -tokens % KDA_CHUNK if metadata.is_prefill else 0
         if metadata.is_prefill:

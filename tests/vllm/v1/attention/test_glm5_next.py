@@ -132,3 +132,33 @@ def test_verify_reads_where_the_previous_verify_wrote(
         state_load_pos=torch.tensor([previous_last], dtype=torch.int32),
     )
     assert blocks == ([expected[0]], [expected[1]])
+
+
+# A decode or verify step's KDA decay dither: a uniform draw per token and key
+# channel, drawn on the host because the device cannot resolve small ones.
+def _draws(cfg, computed, is_prefill=False):
+    md = _builder(cfg, 1 << 21).build(
+        make_common_attn_metadata(
+            num_reqs=len(computed),
+            query_start_loc=torch.arange(len(computed) + 1),
+            seq_lens=torch.tensor(computed) + 1,
+            block_table_tensor=torch.ones(len(computed), 1, dtype=torch.int32),
+        ),
+        torch.tensor(computed),
+        is_prefill=is_prefill,
+        batch_pad=len(computed),
+    )
+    return md.decay_dither
+
+
+def test_decode_draws_are_uniform_down_to_small_probabilities(cfg):
+    steps = 4096
+    draws = _draws(cfg, list(range(1_000_000, 1_000_000 + steps)))
+    assert draws.shape == (steps, 1, 128)
+    for p in (1e-4, 1e-3, 1e-2, 0.1, 0.5):
+        hits = (draws < p).sum(dim=0).float()
+        assert (hits - steps * p).abs().max() <= 4, (p, hits.min(), hits.max())
+
+
+def test_prefill_has_no_draws(cfg):
+    assert _draws(cfg, [0], is_prefill=True) is None
