@@ -54,7 +54,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     is_latent,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.attention.backends.glm5_next import kda_rank_groups
+from vllm_rbln.models.glm5_next.attention import kda_rank_groups
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.utils import canonical_kv_layers
 

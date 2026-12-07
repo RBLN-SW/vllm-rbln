@@ -57,7 +57,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import (
     pair_area,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.attention.backends.glm5_next import (
+from vllm_rbln.models.glm5_next.attention import (
     KDA_CONV,
     kda_cache_name,
     kda_cache_role,

@@ -58,7 +58,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 
-from vllm_rbln.v1.attention.backends.inkling import (
+from vllm_rbln.models.inkling.attention import (
     RBLNInklingAttentionBackend,
     RBLNInklingAttentionMetadata,
 )

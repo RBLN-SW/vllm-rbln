@@ -23,8 +23,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_rbln.utils as rbln_utils
-
-from .flash_attention import (
+from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionBackend,
     RBLNFlashAttentionMetadata,
     RBLNFlashAttentionMetadataBuilder,

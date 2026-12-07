@@ -24,7 +24,7 @@ from vllm.config import set_current_vllm_config
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from tests.vllm.vllm_config import make_vllm_config
-from vllm_rbln.v1.attention.backends.inkling import (
+from vllm_rbln.models.inkling.attention import (
     RBLNInklingAttentionMetadata,
     RBLNInklingAttentionMetadataBuilder,
 )
@@ -50,7 +50,7 @@ def builder():
         )
 
 
-def _common(query_lens, seq_lens, block_table):
+def _common(query_lens, seq_lens, block_table, positions):
     starts = [0]
     for n in query_lens:
         starts.append(starts[-1] + n)
@@ -60,6 +60,7 @@ def _common(query_lens, seq_lens, block_table):
         query_start_loc=torch.tensor(starts, dtype=torch.int32),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
         block_table_tensor=torch.tensor(block_table, dtype=torch.int32),
+        positions=positions,
     )
 
 
@@ -80,8 +81,13 @@ def test_decode_rings_follow_each_rows_blocks_and_pad_with_null(builder):
     # Row 0 stays in its second block; row 1's token is the first of its
     # second block, so it loads the ring of block 30 and stores to block 31.
     md = builder.build(
-        _common([1, 1], [300, BLOCK + 1], [[10, 11, 0], [30, 31, 0]]),
-        torch.tensor([299, BLOCK]),
+        0,
+        _common(
+            [1, 1],
+            [300, BLOCK + 1],
+            [[10, 11, 0], [30, 31, 0]],
+            torch.tensor([299, BLOCK]),
+        ),
         batch_pad=4,
         is_prefill=False,
     )
@@ -97,8 +103,8 @@ def test_decode_rings_follow_each_rows_blocks_and_pad_with_null(builder):
 
 def test_first_prefill_chunk_starts_from_an_empty_ring(builder):
     md = builder.build(
-        _common([128], [128], [[5, 6, 0]]),
-        torch.arange(128),
+        0,
+        _common([128], [128], [[5, 6, 0]], torch.arange(128)),
         batch_pad=1,
         is_prefill=True,
     )
@@ -113,8 +119,13 @@ def test_first_prefill_chunk_starts_from_an_empty_ring(builder):
 
 def test_prefill_chunk_entering_a_block_loads_the_previous_one(builder):
     md = builder.build(
-        _common([128], [2 * BLOCK + 64], [[5, 6, 7]]),
-        torch.arange(2 * BLOCK - 64, 2 * BLOCK + 64),
+        0,
+        _common(
+            [128],
+            [2 * BLOCK + 64],
+            [[5, 6, 7]],
+            torch.arange(2 * BLOCK - 64, 2 * BLOCK + 64),
+        ),
         batch_pad=1,
         is_prefill=True,
     )
@@ -149,8 +160,13 @@ def test_sliding_window_rings_sit_in_kv_cache_blocks():
     # KV cache blocks 3 and 7 are kernel blocks 6, 7 and 14, 15. Row 0's token
     # starts the second half of block 7; row 1's starts block 7.
     md = swa.build(
-        _common([1, 1], [BLOCK + window + 1, BLOCK + 1], [[6, 7, 14, 15]] * 2),
-        torch.tensor([BLOCK + window, BLOCK]),
+        0,
+        _common(
+            [1, 1],
+            [BLOCK + window + 1, BLOCK + 1],
+            [[6, 7, 14, 15]] * 2,
+            torch.tensor([BLOCK + window, BLOCK]),
+        ),
         batch_pad=2,
         is_prefill=False,
     )

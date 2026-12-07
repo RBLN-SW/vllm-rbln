@@ -20,8 +20,8 @@ import pytest
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
     RBLNModelOptNvFp4Config,
 )
-from vllm_rbln.model_executor.models import inkling
-from vllm_rbln.model_executor.models.inkling import RBLNInklingForCausalLM
+from vllm_rbln.models.inkling import model as inkling
+from vllm_rbln.models.inkling.model import RBLNInklingForCausalLM
 
 MAPPER = RBLNInklingForCausalLM.hf_to_vllm_mapper
 EXPERTS = "model.llm.layers.3.mlp.experts."
@@ -150,8 +150,8 @@ def test_stream_conv_adds_the_conv_rounded_once(monkeypatch):
     from vllm.config import set_current_vllm_config
 
     from tests.vllm.vllm_config import make_vllm_config
+    from vllm_rbln.models.inkling.attention import RBLNInklingAttentionMetadata
     from vllm_rbln.v1.attention import kv_cache_bindings
-    from vllm_rbln.v1.attention.backends.inkling import RBLNInklingAttentionMetadata
 
     tokens, channels = 16, 128
     with set_current_vllm_config(make_vllm_config(block_size=128)):

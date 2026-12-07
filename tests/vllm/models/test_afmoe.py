@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The patched AfmoeMoE block against the Trinity (AfMoE) routing it serves.
+"""The RBLN AfmoeMoE block against the Trinity (AfMoE) routing it serves.
 
-A real upstream AfmoeMoE is built on CPU, so the router upstream's factory picks
-for this config and the RBLN MoE runner and expert kernel are the ones the model
-runs. The reference follows the HF modeling code: sigmoid scores, the expert bias
-only in the selection, renormalised top-k weights times route_scale, plus the
-shared expert.
+It is built on CPU through upstream's constructor, so the router upstream's
+factory picks for this config and the RBLN MoE runner and expert kernel are the
+ones the model runs. The reference follows the HF modeling code: sigmoid scores,
+the expert bias only in the selection, renormalised top-k weights times
+route_scale, plus the shared expert.
 """
 
 from types import SimpleNamespace
@@ -32,6 +32,7 @@ HIDDEN, INTER, EXPERTS, TOP_K, ROUTE_SCALE = 64, 32, 8, 2, 2.448
 
 @pytest.fixture
 def afmoe_block(tmp_path):
+    from transformers import AfmoeConfig
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
         destroy_distributed_environment,
@@ -39,10 +40,9 @@ def afmoe_block(tmp_path):
         ensure_model_parallel_initialized,
         init_distributed_environment,
     )
-    from vllm.model_executor.models.afmoe import AfmoeMoE
-    from vllm.transformers_utils.configs.afmoe import AfmoeConfig
 
     from tests.vllm.vllm_config import make_vllm_config
+    from vllm_rbln.models.afmoe.model import AfmoeMoE
 
     config = AfmoeConfig(
         hidden_size=HIDDEN,
@@ -53,6 +53,9 @@ def afmoe_block(tmp_path):
         score_func="sigmoid",
         route_norm=True,
         route_scale=ROUTE_SCALE,
+        # Trinity's single group; HF's AfmoeConfig has no default for either.
+        n_group=1,
+        topk_group=1,
     )
     # A MoE model, or ensure_model_parallel_initialized creates no EP group.
     vllm_config = make_vllm_config(model="Qwen/Qwen3-30B-A3B", dtype="float32")
@@ -114,7 +117,7 @@ def _reference(block, x: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("batch, seq", [(1, 5), (2, 3)])
-def test_patched_forward_matches_hf_routing(afmoe_block, monkeypatch, batch, seq):
+def test_the_moe_block_matches_hf_routing(afmoe_block, monkeypatch, batch, seq):
     _set_tokens(monkeypatch, batch * seq)
     x = torch.randn(batch, seq, HIDDEN, generator=torch.Generator().manual_seed(1))
 

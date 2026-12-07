@@ -23,6 +23,7 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     CkptCtx,
     KNvfp4Dynamic,
     KNvfp4Static,
+    ModelOptMixedPrecisionConfig,
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
     Shapes,
@@ -266,3 +268,20 @@ def _nvfp4_moe(
         swiglu_beta=layer.swiglu_beta,
     )
     return out.reshape(orig_shape)
+
+
+class RBLNModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
+    """ModelOpt MIXED_PRECISION config for RBLN."""
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if isinstance(layer, RoutedExperts):
+            quant_algo = self._resolve_quant_algo(prefix)
+            if quant_algo == "NVFP4":
+                return RBLNModelOptNvFp4FusedMoE(self.nvfp4_config, layer.moe_config)
+            if quant_algo == "W4A16_NVFP4":
+                return RBLNModelOptNvFp4FusedMoE(
+                    self.w4a16_nvfp4_config, layer.moe_config
+                )
+        return super().get_quant_method(layer, prefix)

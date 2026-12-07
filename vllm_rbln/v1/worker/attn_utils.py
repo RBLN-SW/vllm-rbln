@@ -207,7 +207,11 @@ def init_kv_cache(
             continue
         shape = (kv_cache_config.num_blocks, *aux_spec.block_shape)
         kind = (aux_spec.owner, shape, aux_spec.dtype)
-        key = (extent_of[aux_spec.owner], shape, aux_spec.dtype, ordinals[kind])
+        home = (
+            extent_of[aux_spec.owner],
+            view_infos_by_layer[aux_spec.owner].view_shape,
+        )
+        key = (home, shape, aux_spec.dtype, ordinals[kind])
         ordinals[kind] += 1
         if (cache := aux_tensors.get(key)) is None:
             cache = torch.empty(shape, dtype=aux_spec.dtype, device=device)
