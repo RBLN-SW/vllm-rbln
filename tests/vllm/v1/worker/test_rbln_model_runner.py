@@ -115,6 +115,8 @@ def _make_runner_stub(**attrs):
     runner.mrope_positions = None
     runner.use_async_scheduling = False
     runner._prev_async_output = None
+    runner.fixed_kv_cache_tensors = {}
+    runner.aux_kv_cache_specs = {}
     runner.kv_cache_whole_block_copy = set()
     for key, value in attrs.items():
         setattr(runner, key, value)
@@ -829,11 +831,19 @@ class TestEcConsumer:
     [[1024, 2304, 12288], []],
     ids=["encoder", "no-local-encoder"],
 )
-def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, buckets):
+@pytest.mark.parametrize("ring_bytes", [0, 24, 48])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_warmup_keys_the_bundle_on_encoder_buckets_and_fixed_cache_sizes(
+    monkeypatch, buckets, ring_bytes, prefix_caching
+):
     from tests.vllm.vllm_config import make_vllm_config
 
-    vllm_config = make_vllm_config()
-    factors = {"mm_encoder_patch_buckets": [1024, 2304, 12288]} if buckets else {}
+    vllm_config = make_vllm_config(enable_prefix_caching=prefix_caching)
+    factors: dict[str, object] = (
+        {"mm_encoder_patch_buckets": [1024, 2304, 12288]} if buckets else {}
+    )
+    if ring_bytes and prefix_caching:
+        factors["fixed_kv_cache_sizes"] = {"ring": ring_bytes}
     expected = mr.mega_cache.config_signature(vllm_config, extra_hash_factors=factors)
     cache = SimpleNamespace(
         config_signature=mr.mega_cache.config_signature, load=Mock(), save=Mock()
@@ -842,6 +852,7 @@ def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, b
     monkeypatch.setattr(mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
     runner = _make_runner_stub(
         vllm_config=vllm_config,
+        cache_config=vllm_config.cache_config,
         model_config=SimpleNamespace(model="m3"),
         model=SimpleNamespace(mm_encoder_patch_buckets=buckets),
         supports_mm_inputs=True,
@@ -849,6 +860,9 @@ def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, b
         offload_context=nullcontext,
         drafter=None,
         _warmup_mm_encoder=Mock(),
+        fixed_kv_cache_tensors={"ring": torch.empty(ring_bytes, dtype=torch.int8)}
+        if ring_bytes
+        else {},
     )
 
     runner.warmup_model()
@@ -1881,6 +1895,46 @@ class TestProcessKvCacheCopyOps:
         r._process_kv_cache_copy_ops([KVCacheCopyOp(1, 1, 2, 8)])
         assert (kv[0, 2] == 0.0).all()
         assert (kv[1, 2] == 6.0).all()
+
+    @pytest.mark.parametrize("ratio", [4, 128])
+    @pytest.mark.parametrize("uniform", [False, True])
+    def test_compressed_copy_uses_entries_and_includes_aux(self, ratio, uniform):
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+
+        from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+        kv = torch.zeros(4, 8, 16)
+        scale = torch.zeros(4, 8)
+        window = torch.full((2, 4, 8), -1.0)
+        kv[1].fill_(7)
+        scale[1].fill_(9)
+        groups = _copy_groups(["kv"])
+        groups.kv_cache_groups[0].kv_cache_spec = MLAAttentionSpec(
+            block_size=8 * ratio,
+            num_kv_heads=1,
+            head_size=16,
+            dtype=torch.float32,
+            tokens_per_state=ratio,
+        )
+        if uniform:
+            groups.kv_cache_groups[0].kv_cache_spec = UniformTypeKVCacheSpecs(
+                block_size=8 * ratio,
+                kv_cache_specs={"kv": groups.kv_cache_groups[0].kv_cache_spec},
+            )
+        runner = self._runner(
+            kv_caches=[kv, scale, window],
+            kv_cache_names=["kv", "scale", "window"],
+            kv_cache_block_axes={"kv": 0, "scale": 0, "window": 0},
+            kv_cache_config=groups,
+            _kernel_block_sizes=[8 * ratio],
+            aux_kv_cache_specs={"scale": RBLNBlockAuxSpec("kv", (8,), torch.float32)},
+            model_config=SimpleNamespace(use_mla=True, enforce_eager=True),
+        )
+        runner._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3 * ratio)])
+        for cache in (kv, scale):
+            assert torch.equal(cache[2, :3], cache[1, :3])
+            assert torch.count_nonzero(cache[2, 3:]) == 0
+        assert (window == -1).all()
 
     def test_a_block_copy_moves_the_whole_page_of_every_cache(self):
         latent = torch.zeros(4, 8, 2)

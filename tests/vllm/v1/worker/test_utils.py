@@ -322,6 +322,7 @@ def _make_model_config(
     # Duck-typed stub exposing the config getters the functions read.
     cfg = SimpleNamespace()
     cfg.get_num_layers = lambda pc: num_layers
+    cfg.get_total_num_hidden_layers = lambda: num_layers
     cfg.get_vocab_size = lambda: vocab_size
     cfg.get_hidden_size = lambda: hidden_size
     cfg.get_num_kv_heads = lambda pc: num_kv_heads
@@ -339,6 +340,7 @@ def _make_parallel_config(
     ws = tp_size if world_size is None else world_size
     return SimpleNamespace(
         tensor_parallel_size=tp_size,
+        pipeline_parallel_size=1,
         data_parallel_size=dp_size,
         world_size=ws,
         world_size_across_dp=ws
@@ -499,6 +501,23 @@ class TestGetKvCacheNames:
 
 
 class TestPrepareKernelBlockSizes:
+    @pytest.mark.parametrize("block_size, window", [(64, 16), (128, 256)])
+    def test_independent_window_pages_keep_the_physical_block_size(
+        self, block_size, window
+    ):
+        from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+
+        spec = RBLNDeepseekV4WindowSpec(
+            num_state_slots=33,
+            blocks_per_request=4,
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float32,
+            sliding_window=window,
+        )
+        assert prepare_kernel_block_sizes(_kv_config(spec), [[]]) == [block_size]
+
     @pytest.mark.parametrize("spec_cls", [SlidingWindowSpec, RBLNSlidingWindowSpec])
     def test_sliding_window_uses_window(self, spec_cls):
         # Either sliding-window spec with a window that divides the block ->
