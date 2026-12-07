@@ -1297,6 +1297,91 @@ class TestPeerRegionView:
             self.DRAFT_LEN,  # region 3 = our 13 (draft, V)
         ]
 
+    @classmethod
+    def _sharing(cls, w):
+        """Make every layer's buffer one a sliding-window layer of another
+        cache group aliases, as registration names such a region."""
+        members = [
+            [name, f"{name}.swa"]
+            for name in w.local_seen_layer_names
+            for _ in range(cls.RPL)
+        ]
+        w._set_region_layers(members)
+        w.kv_cache_config.transfer_group_index_by_layer = {
+            name: group
+            for full, swa in members
+            for name, group in ((full, 0), (swa, 1))
+        }
+        return members
+
+    def test_a_buffer_two_groups_share_moves_at_each_group_s_blocks(self):
+        # One group's blocks alone leave the other group's on the producer:
+        # the decoder then generates from KV it never read, without an error.
+        w = self._consumer(uniform_lens=True)
+        members = self._sharing(w)
+        peer = _agent_meta(
+            engine_id="p",
+            kv_caches_base_addr=[self.PEER_BASE * (i + 1) for i in range(len(members))],
+            block_lens=[self.TARGET_LEN] * len(members),
+            num_blocks=2,
+            region_names=[full for full, _ in members],
+            region_group_ids=[0] * len(members),
+            region_members=members,
+            layer_group_ids=dict(w.kv_cache_config.transfer_group_index_by_layer),
+        )
+
+        pairs = w._pair_regions(peer)
+
+        every_region = list(range(w.num_regions))
+        assert sorted(zip(pairs.group, pairs.remote, pairs.local)) == [
+            (group, region, region) for group in (0, 1) for region in every_region
+        ]
+        # A region names one group, which is not every layer's on it; the
+        # layers' groups agree, so the block lists pair group for group.
+        assert pairs.groups_match
+
+    def test_a_layer_in_another_group_on_the_peer_is_told_apart(self):
+        w = self._consumer(uniform_lens=True)
+        members = self._sharing(w)
+        peer_groups = dict.fromkeys(w.kv_cache_config.transfer_group_index_by_layer, 0)
+        peer = _agent_meta(
+            engine_id="p",
+            kv_caches_base_addr=[self.PEER_BASE * (i + 1) for i in range(len(members))],
+            block_lens=[self.TARGET_LEN] * len(members),
+            num_blocks=2,
+            region_names=[full for full, _ in members],
+            region_group_ids=[0] * len(members),
+            region_members=members,
+            layer_group_ids=peer_groups,
+        )
+
+        assert not w._pair_regions(peer).groups_match
+
+    def test_a_stage_pairs_the_layers_aliasing_its_buffers_too(self):
+        # A stage's registered names are one layer a buffer; narrowing ours to
+        # those would refuse the stage for the aliasing layers it also holds.
+        w = self._consumer(uniform_lens=True)
+        self._sharing(w)
+        stage = [[n, f"{n}.swa"] for n in ("l5", "l6") for _ in range(self.RPL)]
+        peer = _agent_meta(
+            engine_id="p",
+            kv_caches_base_addr=[self.PEER_BASE * (i + 1) for i in range(len(stage))],
+            block_lens=[self.TARGET_LEN] * len(stage),
+            num_blocks=2,
+            region_names=[full for full, _ in stage],
+            region_group_ids=[0] * len(stage),
+            region_members=stage,
+            layer_group_ids={
+                n: g for full, swa in stage for n, g in ((full, 0), (swa, 1))
+            },
+            pp_size=4,
+        )
+
+        pairs = w._pair_regions(peer)
+
+        assert pairs.partner == [10, 11, 12, 13]
+        assert sorted(set(pairs.group)) == [0, 1]
+
     def test_the_peer_list_carries_the_chunk_range_at_equal_tp(self):
         """A peer with our TP degree is served by the list upstream builds,
         while ours carries the chunk range like any other shard's. A prepared

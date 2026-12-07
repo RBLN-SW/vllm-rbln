@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from typing import Any
 
@@ -56,7 +56,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.glm5_next.attention import kda_rank_groups
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
-from vllm_rbln.v1.worker.utils import canonical_kv_layers
+from vllm_rbln.v1.worker.utils import canonical_kv_layers, kv_cache_extents
 
 logger = init_logger(__name__)
 
@@ -463,8 +463,20 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         ]
         self.region_group_ids = [group_of[layer] for layer in region_layers]
         # Upstream pairs a peer's regions with ours through the layers each
-        # holds, and every region here is one area of one layer's cache.
-        self._set_region_layers([[layer] for layer in region_layers])
+        # holds, at each such layer's group's blocks. A region is one area of
+        # a buffer; a layer aliasing it without regions of its own holds it too.
+        extents = kv_cache_extents(self.kv_cache_config)
+        registered = set(region_layers)
+        unregistered_on: defaultdict[tuple[int, int], list[str]] = defaultdict(list)
+        for layer, extent in extents.items():
+            if layer in group_of and layer not in registered:
+                unregistered_on[extent].append(layer)
+        self._set_region_layers(
+            [
+                [layer, *unregistered_on.get(extents.get(layer, (-1, -1)), ())]
+                for layer in region_layers
+            ]
+        )
 
         self._logical_region_kv_heads = self._logical_head_bands(layer_regions)
         self._logical_region_local_heads = list(logical_kv_heads)

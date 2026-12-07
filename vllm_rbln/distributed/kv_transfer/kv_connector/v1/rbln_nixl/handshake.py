@@ -1548,22 +1548,30 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
 
     def _pair_regions(self, nixl_agent_meta: NixlAgentMetadata) -> _RegionPairs:
         """Upstream's pairing, also for a pipelined peer stage holding part of
-        our layers.
+        our layers, and for a region whose layers are in several cache groups.
 
         Upstream refuses a peer missing a layer of ours unless this side is the
         pipelined one. A peer stage pairs only the layers it holds; the rest
         pair with its other stages (`_nixl_handshake` walks every one).
         """
         assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
-        if nixl_agent_meta.pp_size <= 1:
-            return super()._pair_regions(nixl_agent_meta)
-        held = set(nixl_agent_meta.registered_layer_names)
         ours = self._regions_by_layer
-        self._regions_by_layer = {n: r for n, r in ours.items() if n in held}
+        if nixl_agent_meta.pp_size > 1:
+            held = {n for names in nixl_agent_meta.region_members for n in names}
+            self._regions_by_layer = {n: r for n, r in ours.items() if n in held}
         try:
-            return super()._pair_regions(nixl_agent_meta)
+            pairs = super()._pair_regions(nixl_agent_meta)
         finally:
             self._regions_by_layer = ours
+        # Upstream also compares the one group a region names, which holds
+        # here for one of the layers on a shared buffer. The layers' own
+        # groups are what the block lists are indexed by.
+        local_groups = self.kv_cache_config.transfer_group_index_by_layer
+        layer_groups_match = all(
+            local_groups.get(layer, group) == group
+            for layer, group in nixl_agent_meta.layer_group_ids.items()
+        )
+        return replace(pairs, groups_match=layer_groups_match)
 
     def _register_remote_engine_prelude(
         self,
@@ -2112,6 +2120,14 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 )
             # Equal TP, or host staging's one region per layer: local region i
             # IS remote region i, which upstream's descriptor math assumes.
+            if (
+                isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
+                and nixl_agent_meta.pp_size > 1
+            ):
+                # Upstream holds every rank of an engine to one pairing, and a
+                # pipeline stage arrives as a rank pairing its own layers. The
+                # per-shard lists pair a stage; nothing reads this entry.
+                self._dst_pairs.pop(nixl_agent_meta.engine_id, None)
             return super().add_remote_agent(
                 nixl_agent_meta, remote_tp_rank, remote_tp_size, remote_dcp_size
             )

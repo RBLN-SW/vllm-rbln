@@ -791,6 +791,53 @@ class TestRegisterKvCachesImpl:
 
         assert worker.region_group_ids == [0, 0, 0, 0]
 
+    def test_a_region_names_every_layer_aliasing_its_buffer(self, monkeypatch):
+        # Upstream moves a region at the blocks of each group one of its layers
+        # is in. Naming the registered layer alone leaves out the group of a
+        # layer that aliases the same buffer.
+        worker = _prep_impl_worker(monkeypatch)
+        spec = _impl_layer_spec()
+        worker._layer_specs = {"l0": spec, "l1": spec}
+        worker.kv_cache_config.kv_cache_tensors = [
+            KVCacheTensor(
+                size=0, layers=list(names), layer_stride=1, block_stride=1, offset=i
+            )
+            for i, names in enumerate((("l0", "l0.swa"), ("l1",)))
+        ]
+        worker.kv_cache_config.kv_cache_tensors[0].layer_stride = 0
+        worker.kv_cache_config.transfer_group_index_by_layer = {
+            "l0": 0,
+            "l1": 0,
+            "l0.swa": 1,
+        }
+        kv_caches = _impl_kv_caches(num_blocks=worker.num_blocks)
+
+        with _registering(worker, _impl_topo(_split_kv(worker.num_blocks))):
+            worker._register_kv_caches_impl(kv_caches)
+
+        assert worker.region_members == [["l0", "l0.swa"]] * 2 + [["l1"]] * 2
+        assert worker.region_group_ids == [0, 0, 0, 0]
+
+    def test_a_layer_with_regions_of_its_own_is_named_by_those_alone(self, monkeypatch):
+        # Block-state layers register every layer, aliases included. Naming an
+        # alias on its neighbour's regions as well would count them twice, and
+        # a pipeline stage and a whole engine would then count differently.
+        worker = _prep_impl_worker(monkeypatch)
+        spec = _impl_layer_spec()
+        worker._layer_specs = {"l0": spec, "l1": spec}
+        worker.kv_cache_config.kv_cache_tensors = [
+            KVCacheTensor(
+                size=0, layers=["l0", "l1"], layer_stride=0, block_stride=1, offset=0
+            )
+        ]
+        worker.kv_cache_config.transfer_group_index_by_layer = {"l0": 0, "l1": 1}
+        kv_caches = _impl_kv_caches(num_blocks=worker.num_blocks)
+
+        with _registering(worker, _impl_topo(_split_kv(worker.num_blocks))):
+            worker._register_kv_caches_impl(kv_caches)
+
+        assert worker.region_members == [["l0"]] * 2 + [["l1"]] * 2
+
     def test_registers_with_vram_segment_and_captures_xfer_tables(self, monkeypatch):
         worker = _prep_impl_worker(monkeypatch)
         spec = _impl_layer_spec()
@@ -1327,10 +1374,16 @@ class TestRegisterKvCachesImpl:
         spec = _impl_layer_spec(page_size_bytes=4096)
         worker._layer_specs = {"l0": spec, "l1": spec}
         worker.kv_cache_config = MagicMock(
-            kv_cache_tensors=[object(), object()],
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=0, layers=[name], layer_stride=1, block_stride=1, offset=i
+                )
+                for i, name in enumerate(("l0", "l1"))
+            ],
             kv_cache_groups=[
                 SimpleNamespace(layer_names=["l0", "l1"], kv_cache_spec=None)
             ],
+            transfer_group_index_by_layer={"l0": 0, "l1": 0},
         )
         kv_caches = _impl_kv_caches(num_blocks=worker.num_blocks)
 
