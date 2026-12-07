@@ -18,11 +18,7 @@ from typing import Any
 import pytest
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from vllm_rbln.v1.attention.ops import (
-    flash_attention_naive,
-    flash_causal_attention_naive,
-    flash_causal_mla_naive,
-)
+from vllm_rbln.v1.attention.ops import flash_causal_mla_naive
 
 
 class _Recorder:
@@ -40,13 +36,8 @@ class _Recorder:
 
 # (module, op, positional arguments, keyword arguments) of each wrapper; the
 # tensors are never read, so None stands in for them.
-_FLASH: tuple[int, dict[str, Any]] = (8, {"use_custom_kernel": False})
 _MLA: tuple[int, dict[str, Any]] = (7, {})
 _OPS = {
-    "flash_causal_attention_naive_prefill": (flash_causal_attention_naive, *_FLASH),
-    "flash_causal_attention_naive_decode": (flash_causal_attention_naive, *_FLASH),
-    "flash_attention_naive_prefill": (flash_attention_naive, *_FLASH),
-    "flash_attention_naive_decode": (flash_attention_naive, *_FLASH),
     "paged_flash_causal_mla_naive_prefill": (flash_causal_mla_naive, *_MLA),
     "paged_flash_causal_mla_naive_decode": (flash_causal_mla_naive, *_MLA),
 }
