@@ -34,10 +34,9 @@ from vllm.model_executor.models import muse_glimmer
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
-from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
+from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
 from vllm_rbln.models.vision import GridThwEncoderItems
 from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
-from vllm_rbln.utils import EncoderInput
 
 _MASKED = -30000.0
 

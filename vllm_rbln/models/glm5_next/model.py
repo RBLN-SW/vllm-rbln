@@ -121,7 +121,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-import vllm_rbln.utils as rbln_utils
+from vllm_rbln.forward_context import is_prefill_step
 from vllm_rbln.models.glm5_next.attention import (
     KDA_CONV,
     KDA_DRAFT,
@@ -131,10 +131,9 @@ from vllm_rbln.models.glm5_next.attention import (
     RBLNGlm5NextStateMetadata,
     kda_cache_name,
 )
-from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.models.vision import GridThwEncoderItems
+from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
+from vllm_rbln.models.vision import GridThwEncoderItems, RotaryTable
 from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
-from vllm_rbln.utils import EncoderInput, is_prefill_step
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadata,
 )
@@ -1502,12 +1501,12 @@ class _RBLNGlm5NextMultiModalProcessor(Glm5NextMultiModalProcessor):
         ]
 
 
-def _rotary_table(visual: nn.Module) -> rbln_utils.RotaryTable:
+def _rotary_table(visual: nn.Module) -> RotaryTable:
     """The cos/sin table of the vision tower's 2D-RoPE, one axis at a time:
     upstream's inverse frequencies at even exponents over `rotary_dim`."""
     rope = visual.rotary_pos_emb
     exponents = torch.arange(0, rope.rotary_dim, 2, dtype=torch.float32)
-    return rbln_utils.RotaryTable(1.0 / rope.base ** (exponents / rope.rotary_dim))
+    return RotaryTable(1.0 / rope.base ** (exponents / rope.rotary_dim))
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -1536,7 +1535,7 @@ class Glm5NextForConditionalGeneration(
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         hf_config = vllm_config.model_config.hf_config
         self.mm_embeds_dtype = vllm_config.model_config.dtype
-        self._rotary_table: rbln_utils.RotaryTable | None = None
+        self._rotary_table: RotaryTable | None = None
         mm_config = vllm_config.model_config.multimodal_config
         modalities = [
             m for m in ("image", "video") if mm_config.get_limit_per_prompt(m) > 0

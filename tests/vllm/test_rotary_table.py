@@ -14,7 +14,7 @@
 
 import torch
 
-from vllm_rbln.utils import RotaryTable
+from vllm_rbln.models.vision import RotaryTable
 
 
 def _direct(positions: torch.Tensor, inv_freq: torch.Tensor):

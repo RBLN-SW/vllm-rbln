@@ -18,7 +18,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_rbln.utils import EncoderInput, EncoderInputBuffers
+from vllm_rbln.models.interfaces import EncoderInput
+from vllm_rbln.v1.worker.encoder_graph import EncoderInputBuffers
 
 
 def _specs(bucket_size):
