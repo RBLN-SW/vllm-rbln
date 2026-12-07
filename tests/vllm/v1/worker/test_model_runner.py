@@ -16,6 +16,7 @@
 # attention metadata it binds. No model is loaded or compiled.
 
 import contextlib
+import zlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -34,8 +35,24 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 import vllm_rbln.v1.worker.dp_utils as dp_utils
+from tests.vllm.v1.core.utils import (
+    ACCEPTS,
+    PREEMPTION_WITH_AN_OUTPUT_IN_FLIGHT,
+    PREFILLS_BETWEEN_DECODE_STEPS,
+    SIM_BLOCK,
+    SIM_CHUNK,
+    SIM_MAX_SEQS,
+    SIM_NUM_SPEC,
+    UP_TO_MAX_MODEL_LEN,
+    EngineSim,
+    RunnerModel,
+    create_sim_scheduler,
+    random_workload,
+)
 from tests.vllm.v1.worker.utils import (
     BLOCK_SIZE,
     EncoderGraphModel,
@@ -47,6 +64,7 @@ from tests.vllm.v1.worker.utils import (
 )
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.worker.async_utils import AsyncOutput
 from vllm_rbln.v1.worker.attn_utils import KVCaches
 from vllm_rbln.v1.worker.dp_utils import (
     BatchDescriptor,
@@ -1185,6 +1203,339 @@ class TestStep:
             assert (hit[..., 256:, :] == 2).all()
             assert (cache.select(axis, 4).cpu() == 3).all()
             assert (cache.select(axis, 5).cpu() == 5).all()
+
+
+class _HostAsyncOutput(AsyncOutput):
+    """`AsyncOutput` over host tensors, which have no device event to wait on."""
+
+    def __init__(self, model_runner_output, sampler_output, num_sampled_tokens, **_):
+        self.model_runner_output = model_runner_output
+        self.sampler_output = sampler_output
+        self.num_sampled_tokens = num_sampled_tokens
+        self.fail_fast = False
+
+    def sampled_token_ids(self) -> np.ndarray:
+        return self.sampler_output.sampled_token_ids.numpy()
+
+
+def _deferring_runner(make_model_runner, monkeypatch, num_drafts=2, **overrides):
+    """A runner as under async scheduling with a drafter. Its forward computes
+    nothing, `_sample_tokens` stands in for its sampler, and the caller sets
+    `runner.speculator.propose`."""
+    import vllm_rbln.v1.worker.model_runner as module
+
+    one_stage = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(module, "get_pp_group", lambda: one_stage)
+    monkeypatch.setattr(module, "AsyncOutput", _HostAsyncOutput)
+    # A host drafter builds without a draft model; upstream keeps it sync.
+    runner = make_model_runner(
+        speculative_config={"method": "ngram", "num_speculative_tokens": num_drafts},
+        **overrides,
+    )
+    runner.defers_spec_step = True
+    runner.speculator = MagicMock()
+    runner._model_forward = lambda *args, **kwargs: torch.zeros(1)
+    return runner
+
+
+def _sample_tokens(runner, tokens: list[list[int]]):
+    """`sample_tokens` on the step just executed, each request drawing its row
+    of `tokens`. A verifying step's output is as the device rejection sampler
+    leaves it: unread, a -1 after each row's last token."""
+    verifies = runner.execute_model_state.input_batch.window_offsets_np is not None
+    width = runner.num_speculative_steps + 1 if verifies else 1
+    sampled = torch.full((len(tokens), width), -1, dtype=torch.int32)
+    for row, row_tokens in enumerate(tokens):
+        sampled[row, : len(row_tokens)] = torch.tensor(row_tokens, dtype=torch.int32)
+    num_sampled = (
+        None if verifies else torch.tensor([len(t) for t in tokens], dtype=torch.int32)
+    )
+    output = SamplerOutput(
+        sampled_token_ids=sampled,
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=num_sampled,
+        num_rejected=num_sampled,
+    )
+    runner.sample = lambda *args: (output, num_sampled, num_sampled)
+    return runner.sample_tokens(None)
+
+
+def _verify(runner, req_ids: list[str], num_computed_tokens: list[int]):
+    """Schedule a verification of each request, as RBLNAsyncScheduler does:
+    a -1 for each draft."""
+    k = runner.num_speculative_steps
+    out = schedule_cached(
+        req_ids=req_ids,
+        num_computed_tokens=num_computed_tokens,
+        num_scheduled_tokens=dict.fromkeys(req_ids, k + 1),
+    )
+    out.scheduled_spec_decode_tokens = {r: [-1] * k for r in req_ids}
+    return out
+
+
+class TestAsyncSchedulingWithADrafter:
+    @pytest.fixture
+    def runner(self, make_model_runner, monkeypatch):
+        runner = _deferring_runner(make_model_runner, monkeypatch)
+        runner.speculator.propose.return_value = np.array([[21, 22]], dtype=np.int32)
+        runner.execute_model(schedule_new("a", prompt_token_ids=[[1, 2, 3]]))
+        return runner
+
+    @staticmethod
+    def _history(runner, req_id: str) -> list[int]:
+        slot = runner.req_states.req_id_to_index[req_id]
+        return runner.req_states.all_token_ids.np[
+            slot, : runner.req_states.total_len.np[slot]
+        ].tolist()
+
+    def test_a_step_returns_before_its_tokens_are_read_or_its_drafter_runs(
+        self, runner
+    ):
+        output = _sample_tokens(runner, [[7]])
+
+        assert self._history(runner, "a") == [1, 2, 3]
+        runner.speculator.propose.assert_not_called()
+        assert output.get_output().sampled_token_ids == [[7]]
+
+    def test_the_next_step_reads_the_tokens_then_drafts_from_them(self, runner):
+        _sample_tokens(runner, [[7]])
+        drafted_from = []
+
+        def propose(batch, _, __, num_sampled):
+            drafted_from.append((self._history(runner, "a"), num_sampled.tolist()))
+            return np.array([[21, 22]], dtype=np.int32)
+
+        runner.speculator.propose.side_effect = propose
+        runner.execute_model(_verify(runner, ["a"], [3]))
+
+        assert drafted_from == [([1, 2, 3, 7], [1])]
+        # The scheduler's placeholders are the drafts the runner holds.
+        batch = runner.execute_model_state.input_batch
+        assert batch.input_ids.tolist() == [[7, 21, 22]]
+        assert batch.draft_sampled_np.tolist() == [21, 22, -1]
+
+    def test_a_decode_runs_from_the_tokens_the_runner_holds(self, runner):
+        _sample_tokens(runner, [[7]])
+        runner.execute_model(_verify(runner, ["a"], [3]))
+        # One draft accepted, then 8; the scheduler counted both drafts in.
+        output = _sample_tokens(runner, [[21, 8]])
+        runner.speculator.propose.return_value = np.array([[31, 32]], dtype=np.int32)
+
+        runner.execute_model(_verify(runner, ["a"], [6]))
+
+        assert output.get_output().sampled_token_ids == [[21, 8]]
+        assert self._history(runner, "a")[:5] == [1, 2, 3, 7, 21]
+        batch = runner.execute_model_state.input_batch
+        assert batch.positions.tolist() == [[5, 6, 7]]
+        assert batch.input_ids.tolist() == [[8, 31, 32]]
+
+    def test_a_count_further_ahead_than_a_step_of_drafts_is_refused(self, runner):
+        _sample_tokens(runner, [[7]])
+
+        with pytest.raises(AssertionError, match="3 past the last token"):
+            runner.execute_model(_verify(runner, ["a"], [6]))
+
+    def test_the_engine_is_handed_the_drafts_of_the_step_it_defers(
+        self, make_model_runner, monkeypatch
+    ):
+        # "b" sits out the prefill step of "a", so the last step drafted for
+        # "a" alone; each request's own drafts are what its grammar checks.
+        runner = _deferring_runner(make_model_runner, monkeypatch)
+        runner.speculator.propose.return_value = np.array([[41, 42]], dtype=np.int32)
+        runner.execute_model(schedule_new("b", prompt_token_ids=[[4, 5]]))
+        _sample_tokens(runner, [[6]])
+        runner.execute_model(schedule_new("a", prompt_token_ids=[[1, 2, 3]]))
+        _sample_tokens(runner, [[7]])
+        runner.speculator.propose.return_value = np.array([[21, 22]], dtype=np.int32)
+
+        runner.execute_model(_verify(runner, ["a", "b"], [3, 2]))
+
+        drafts = runner.take_draft_token_ids()
+        assert dict(zip(drafts.req_ids, drafts.draft_token_ids, strict=True)) == {
+            "a": [21, 22],
+            "b": [41, 42],
+        }
+
+    def test_shutdown_waits_for_the_tokens_of_a_step_nothing_read(self, runner):
+        output = _sample_tokens(runner, [[7]])
+        output.sampled_token_ids = MagicMock()
+
+        runner.wait_for_pending_sampled()
+
+        output.sampled_token_ids.assert_called_once_with()
+        assert runner.pending_spec_step is None
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_a_drafter_defers_its_step_under_async_scheduling(
+    monkeypatch, async_scheduling
+):
+    from vllm.config import set_current_vllm_config
+    from vllm.platforms import current_platform
+
+    import vllm_rbln.v1.worker.model_runner as module
+    from tests.vllm.vllm_config import local_model_path
+
+    one_stage = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(module, "get_pp_group", lambda: one_stage)
+    config = make_runner_config(
+        model="meta-llama/Llama-3.1-8B-Instruct",
+        speculative_config={
+            "method": "eagle3",
+            "model": local_model_path("yuhuili/EAGLE3-LLaMA3.1-Instruct-8B"),
+            "num_speculative_tokens": 2,
+        },
+        async_scheduling=async_scheduling,
+    )
+    with set_current_vllm_config(config):
+        runner = RBLNModelRunner(config, torch.device(current_platform.device_type))
+
+    assert runner.defers_spec_step == async_scheduling
+    assert runner.rejection_sampler.defers_read == async_scheduling
+
+
+class _RunnerBehindTheScheduler(RunnerModel):
+    """The simulation's runner model with the real runner beside it.
+
+    The model says where each step lands and what it draws. The real runner
+    executes that step on a forward that computes nothing and samples what the
+    model drew, and the scheduler is fed the real runner's output.
+    """
+
+    def __init__(self, accept, arrivals, runner) -> None:
+        super().__init__(accept, arrivals, late=True)
+        self.real = runner
+        runner.speculator.propose = self._propose
+        # What the stand-in drafter last proposed for each request.
+        self.drafted: dict[str, list[int]] = {}
+
+    def _propose(self, input_batch, attn_metadata, hidden_states, num_sampled):
+        states = self.real.req_states
+        drafts = np.zeros(
+            (input_batch.num_reqs, self.real.num_speculative_steps), dtype=np.int32
+        )
+        for row, req_id in enumerate(input_batch.req_ids):
+            slot = input_batch.idx_mapping_np[row]
+            total = int(states.total_len.np[slot])
+            assert states.all_token_ids.np[slot, :total].tolist() == (
+                self.held[req_id].tokens
+            ), f"{req_id}: drafted from a history without the step's tokens"
+            drafts[row] = [
+                100_000 + zlib.crc32(f"{req_id}:{total}:{i}".encode()) % 10_000
+                for i in range(drafts.shape[1])
+            ]
+            self.drafted[req_id] = drafts[row].tolist()
+        return drafts
+
+    def execute(self, out):
+        real = self.real
+        # The last step's drafter reads the model as that step left it.
+        real.resolve_spec_step()
+        frame = super().execute(out)
+        real.execute_model(out)
+        if not out.total_num_scheduled_tokens:
+            return frame
+
+        input_batch = real.execute_model_state.input_batch
+        offsets = input_batch.window_offsets_np
+        ran = [frame.ran[req_id] for req_id in input_batch.req_ids]
+        for row, (req_id, step) in enumerate(zip(input_batch.req_ids, ran)):
+            held = self.held[req_id]
+            base = step.scheduled - step.drafts
+            position = step.kv_after - step.accepted - base
+            # A window that would cross max_model_len is shifted back onto
+            # computed positions; the scheduled tokens follow those.
+            first = 0 if offsets is None else int(offsets[row])
+            window = slice(first, first + step.scheduled)
+            assert input_batch.positions[row, window].tolist() == list(
+                range(position, position + step.scheduled)
+            ), f"{req_id}: the step does not run from position {position}"
+            assert input_batch.input_ids[row, window].tolist() == (
+                held.tokens[position : position + base]
+                + self.drafted.get(req_id, [])[: step.drafts]
+            ), f"{req_id}: the step does not read its own tokens and drafts"
+
+        recorded = real.req_states.total_len.np.copy()
+        output = _sample_tokens(real, [step.sampled for step in ran])
+        assert (real.req_states.total_len.np == recorded).all()
+        frame.runner_output = _CheckedOutput(output, frame)
+        return frame
+
+
+class _CheckedOutput(AsyncModelRunnerOutput):
+    """The real runner's output, checked against the model's step when read."""
+
+    def __init__(self, output: AsyncModelRunnerOutput, frame) -> None:
+        self.output = output
+        self.frame = frame
+
+    def get_output(self) -> ModelRunnerOutput:
+        output = self.output.get_output()
+        sampled = dict(zip(output.req_ids, output.sampled_token_ids, strict=True))
+        for req_id, step in self.frame.ran.items():
+            assert sampled[req_id] == step.sampled
+        return output
+
+    def get_kv_connector_output(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("arrivals", "config"),
+    [
+        pytest.param(*PREFILLS_BETWEEN_DECODE_STEPS, id="prefills"),
+        pytest.param(*UP_TO_MAX_MODEL_LEN, id="max_model_len"),
+        pytest.param(*PREEMPTION_WITH_AN_OUTPUT_IN_FLIGHT, id="preemption"),
+        # Prompts sharing stems under prefix caching, stopped by max_tokens
+        # and by an EOS.
+        pytest.param(*random_workload(6), id="prefix_hits6"),
+        pytest.param(*random_workload(7), id="prefix_hits7"),
+    ],
+)
+@pytest.mark.parametrize("accept", ACCEPTS)
+def test_behind_the_async_scheduler_every_step_runs_from_its_own_tokens_and_drafts(
+    make_model_runner, monkeypatch, arrivals, config, accept
+):
+    # RBLNAsyncScheduler behind the engine's batch queue: each step is
+    # scheduled before the previous one returns, with -1 for its drafts and a
+    # position that takes the drafts in flight as accepted.
+    sched = create_sim_scheduler(async_scheduling=True, **config)
+    vllm_config = make_runner_config(
+        speculative_config={"method": "ngram", "num_speculative_tokens": SIM_NUM_SPEC},
+        max_model_len=sched.max_model_len,
+        max_num_seqs=SIM_MAX_SEQS,
+        max_num_batched_tokens=SIM_CHUNK,
+        block_size=SIM_BLOCK,
+    )
+    model_config = vllm_config.model_config
+    runner = _deferring_runner(
+        make_model_runner,
+        monkeypatch,
+        vllm_config=vllm_config,
+        kv_cache_config=make_kv_cache_config(
+            num_blocks=sched.kv_cache_config.num_blocks,
+            spec=FullAttentionSpec(
+                block_size=SIM_BLOCK,
+                num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+            ),
+        ),
+    )
+    simulation = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
+    simulation.runner = _RunnerBehindTheScheduler(
+        accept, simulation.runner.arrivals, runner
+    )
+
+    simulation.run(arrivals)
+
+    for arrival in arrivals:
+        assert (
+            simulation.emitted[arrival.req_id],
+            simulation.finish_reason[arrival.req_id],
+        ) == arrival.expected(sched.max_model_len)
+    assert not runner.req_states.req_id_to_index
 
 
 def _producer() -> KVTransferConfig:

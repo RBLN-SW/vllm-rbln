@@ -28,7 +28,7 @@ from vllm_rbln.patches import register_patch
         "refilling batch_queue, so the pipeline runs one microbatch deep, and "
         "it takes the last stage's latest drafts, not those of the step the "
         "scheduler just updated. Upstream avoids it only under async "
-        "scheduling, which RBLN turns off with PP and spec decode."
+        "scheduling, which RBLN turns off with PP."
     ),
     key="vllm_rbln.patches.engine_core.post_step",
     owner_module="vllm_rbln.patches.engine_core",

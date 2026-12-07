@@ -196,10 +196,14 @@ class RBLNRejectionSampler(RejectionSampler):
         num_speculative_steps: int,
         max_num_reqs: int,
         synthetic_conditional_rates: np.ndarray | None = None,
+        defers_read: bool = False,
     ) -> None:
         super().__init__(sampler, num_speculative_steps, synthetic_conditional_rates)
         self.sampler: RBLNSampler = sampler
         self.max_num_reqs = max_num_reqs
+        # The graph's output is returned on the device, unread: its reader
+        # counts each row's tokens up to the first placeholder.
+        self.defers_read = defers_read
         self._graph = _compile(rbln_rejection_sample)
         # The graph inputs in the logits' dtype, by the upload they came from.
         self._cast: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -281,6 +285,16 @@ class RBLNRejectionSampler(RejectionSampler):
             bonus_token_ids,
         )
 
+        if self.defers_read and logprobs_dims is None:
+            # Upstream's counts are device tensors read with the tokens; here
+            # `AsyncOutput.num_sampled` counts them on the host.
+            return SamplerOutput(
+                sampled_token_ids=out[:num_reqs],
+                logprobs_tensors=None,
+                num_nans=num_nans,
+                num_sampled=None,  # type: ignore[arg-type]
+                num_rejected=None,  # type: ignore[arg-type]
+            )
         sampled_np = out.cpu().numpy().astype(np.int64)[:num_reqs]
         num_sampled = (sampled_np != PLACEHOLDER_TOKEN_ID).sum(axis=1).astype(np.int32)
         sampled_np[sampled_np == PLACEHOLDER_TOKEN_ID] = 0

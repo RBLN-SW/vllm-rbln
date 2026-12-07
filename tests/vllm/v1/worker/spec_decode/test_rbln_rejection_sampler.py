@@ -52,6 +52,7 @@ def _verify(
     graph: bool,
     fused: bool = False,
     synthetic=None,
+    defers_read: bool = False,
     **sampler_kwargs,
 ):
     """As the eager verification's tests: a 3-token prompt, one sampled token
@@ -92,13 +93,16 @@ def _verify(
     )
     host = torch.tensor(logits, dtype=torch.float)
     if graph:
-        verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, synthetic)
+        verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, synthetic, defers_read)
         verifier._graph = MagicMock(wraps=verifier._graph)
         out = verifier(host.to(torch.bfloat16).to("rbln"), batch)
     else:
         verifier = None
         out = RejectionSampler(sampler, K, synthetic)(host, batch)
     sampled = out.sampled_token_ids.cpu().tolist()
+    if out.num_sampled is None:
+        # An unread output: each row's tokens end at its first placeholder.
+        return [[t for t in row if t != -1] for row in sampled], verifier, out
     num_sampled = out.num_sampled.tolist()
     num_rejected = [len(d) + 1 - n for d, n in zip(drafts, num_sampled)]
     assert out.num_rejected.tolist() == num_rejected
@@ -217,13 +221,28 @@ def test_min_p_verifies_the_drafts_on_the_graph():
     assert _sampled_bonus(verifier)
 
 
-def test_logprobs_verify_the_drafts_on_the_graph():
+def test_a_deferred_read_hands_the_graph_output_over_unread():
+    rng = random.Random(0)
+    drafts = [[30, 40, 50], [60, 70], [], [80]]
+    logits = _logits(drafts, rng)
+    want, _, _ = _verify([GREEDY] * 4, drafts, logits, graph=True)
+    got, _, out = _verify([GREEDY] * 4, drafts, logits, graph=True, defers_read=True)
+    assert out.num_sampled is None and out.num_rejected is None
+    assert out.sampled_token_ids.device.type == "rbln"
+    assert got == want
+
+
+# Logprobs gather at the sampled tokens, so the read is not deferred for them.
+@pytest.mark.parametrize("defers_read", [False, True])
+def test_logprobs_verify_the_drafts_on_the_graph(defers_read):
     rng = random.Random(1)
     drafts = [[30, 40], [60, 70, 80]]
     logits = _logits(drafts, rng)
     params = SamplingParams(temperature=0.0, logprobs=2)
     want, _, eager = _verify([params] * 2, drafts, logits, graph=False)
-    got, verifier, out = _verify([params] * 2, drafts, logits, graph=True)
+    got, verifier, out = _verify(
+        [params] * 2, drafts, logits, graph=True, defers_read=defers_read
+    )
     assert got == want
     assert _sampled_bonus(verifier)
     want_lp, got_lp = eager.logprobs_tensors, out.logprobs_tensors

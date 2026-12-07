@@ -310,9 +310,6 @@ def create_rbln_scheduler(
         speculative_config.method = speculative_method
         if speculative_method == "mtp":
             speculative_config.disable_eagle_block_drop = True
-    # The platform turns async off under speculative decoding. A caller asking
-    # for both gets the scheduler as it would run with that refusal lifted.
-    scheduler_config.async_scheduling = async_scheduling
     scheduler_cls = RBLNAsyncScheduler if async_scheduling else RBLNScheduler
     return scheduler_cls(
         vllm_config=vllm_config,

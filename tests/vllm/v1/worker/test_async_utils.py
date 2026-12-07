@@ -71,6 +71,27 @@ def test_the_output_holds_the_tokens_each_request_sampled():
     assert output.get_kv_connector_output() is None
 
 
+def test_an_unread_verification_ends_each_request_at_its_first_placeholder():
+    # A rejection sampler that defers its read hands over the verified rows
+    # as the graph wrote them, without the counts.
+    output = AsyncOutput(
+        ModelRunnerOutput(req_ids=["r0", "r1"], sampled_token_ids=[]),
+        SamplerOutput(
+            sampled_token_ids=torch.tensor([[7, 8, -1], [9, -1, -1]]).to("rbln"),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=None,
+            num_rejected=None,
+        ),
+        None,
+        fail_fast=False,
+        rank=0,
+        dp_rank=0,
+    )
+    assert output.num_sampled().tolist() == [2, 1]
+    assert output.get_output().sampled_token_ids == [[7, 8], [9]]
+
+
 @pytest.mark.parametrize("failure_stage", ["copy", "logprobs"])
 @pytest.mark.parametrize(
     ("fail_fast", "disabled", "should_exit"),
