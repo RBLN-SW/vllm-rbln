@@ -995,15 +995,18 @@ class TestFlashImplInit:
         with pytest.raises(AssertionError):
             make_impl(cfg, sinks=torch.zeros(4))
 
-    def test_is_normal_true_when_block_equals_max_and_no_sinks(self, cfg_square):
-        assert make_impl(cfg_square).is_normal is True
-
-    def test_is_normal_false_when_block_differs(self, cfg):
-        # cfg has block_size (1024) != max_model_len (32).
-        assert make_impl(cfg).is_normal is False
-
-    def test_is_normal_false_when_sinks_present(self, cfg_square):
-        assert make_impl(cfg_square, sinks=torch.zeros(8)).is_normal is False
+    @pytest.mark.parametrize(
+        "block_matches_max, has_sinks, expected",
+        [
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
+        ],
+    )
+    def test_is_normal(self, cfg, cfg_square, block_matches_max, has_sinks, expected):
+        config = cfg_square if block_matches_max else cfg
+        sinks = torch.zeros(8) if has_sinks else None
+        assert make_impl(config, sinks=sinks).is_normal is expected
 
 
 @pytest.mark.use_device
