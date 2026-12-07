@@ -34,6 +34,8 @@ SUPPORTED_MODELS: dict[str, str] = {
     "Eagle3MiniMaxM2ForCausalLM": "vllm_rbln.models.llama_eagle3.model:Eagle3LlamaForCausalLM",
     "LlamaForCausalLMEagle3": "vllm_rbln.models.llama_eagle3.model:Eagle3LlamaForCausalLM",
     "EagleLlamaForCausalLM": "vllm_rbln.models.llama_eagle.model:EagleLlamaForCausalLM",
+    "ExaoneForCausalLM": "vllm_rbln.models.exaone.model:ExaoneForCausalLM",
+    "Gemma2ForCausalLM": "vllm_rbln.models.gemma2.model:Gemma2ForCausalLM",
     "Gemma3ForCausalLM": "vllm_rbln.models.gemma3.model:Gemma3ForCausalLM",
     "Gemma4ForCausalLM": "vllm_rbln.models.gemma4.model:Gemma4ForCausalLM",
     "Gemma4ForConditionalGeneration": "vllm_rbln.models.gemma4.model:Gemma4ForConditionalGeneration",
@@ -48,6 +50,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "MiniMaxM2ForCausalLM": "vllm_rbln.models.minimax_m2.model:MiniMaxM2ForCausalLM",
     "MiniMaxM3SparseForCausalLM": "vllm_rbln.models.minimax_m3.model:RBLNMiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration": "vllm_rbln.models.minimax_m3.model:MiniMaxM3SparseForConditionalGeneration",
+    "MistralForCausalLM": "vllm_rbln.models.mistral.model:MistralForCausalLM",
     "MuseGlimmerForCausalLM": "vllm_rbln.models.muse_glimmer.model:MuseGlimmerForCausalLM",
     "MuseGlimmerForConditionalGeneration": "vllm_rbln.models.muse_glimmer.model:MuseGlimmerForCausalLM",
     # Upstream serves Muse-Glimmer's DFlash assistant with the generic draft.
