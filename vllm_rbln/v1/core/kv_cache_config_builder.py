@@ -23,13 +23,62 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec, RBLNFixedKVCacheTensor
+
+
+def window_pool_pages(
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> list[tuple[str, int, int | None]] | None:
+    """Each layer's page bytes and, for a DeepSeek-V4 window, its fixed slot
+    count (None for a paged cache); None when no group is a window."""
+    if not any(
+        isinstance(group.kv_cache_spec, RBLNDeepseekV4WindowSpec)
+        for group in kv_cache_groups
+    ):
+        return None
+    pages: list[tuple[str, int, int | None]] = []
+    for group in kv_cache_groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, RBLNDeepseekV4WindowSpec):
+            pages += [
+                (name, spec.page_size_bytes, spec.num_state_slots)
+                for name in group.layer_names
+            ]
+        else:
+            assert isinstance(spec, UniformTypeKVCacheSpecs), spec
+            pages += [
+                (name, spec.kv_cache_specs[name].page_size_bytes, None)
+                for name in group.layer_names
+            ]
+    return pages
+
+
+def fixed_pool_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
+    """The bytes of the fixed-capacity caches, which no block count scales."""
+    pages = window_pool_pages(kv_cache_groups) or []
+    return sum(page * slots for _, page, slots in pages if slots is not None)
+
 
 class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
-    """Upstream's placement, except recurrent states that the model groups onto
-    MLA latent blocks (GLM-5.3's KDA): each state group's i-th layer shares the
-    i-th MLA latent cache, and the indexer caches follow, as vLLM 0.31 placed
-    GLM-5.3. Upstream's placement cannot express it: under a layer-outer layout
-    it refuses several groups of mixed page sizes."""
+    """Upstream's placement, except in two layouts upstream cannot express.
+
+    Recurrent states that the model groups onto MLA latent blocks (GLM-5.3's
+    KDA): each state group's i-th layer shares the i-th MLA latent cache, and
+    the indexer caches follow. Under a layer-outer layout upstream refuses
+    several groups of mixed page sizes.
+
+    DeepSeek-V4's windows: every layer takes a region of its own, since the
+    paged caches' and the windows' pages differ in size and in how the
+    compiler cuts them over the chiplets, and a window's region holds its fixed
+    slot count whatever the paged block count."""
+
+    def _get_pool_bytes_per_block(
+        self, vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
+    ) -> int | None:
+        pages = window_pool_pages(kv_cache_groups)
+        if pages is None:
+            return None
+        return sum(page for _, page, slots in pages if slots is None)
 
     def get_kv_cache_config_from_groups(
         self,
@@ -37,6 +86,10 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
         num_blocks: int,
     ) -> KVCacheConfig:
+        if (pages := window_pool_pages(kv_cache_groups)) is not None:
+            return self._window_pool_config(
+                vllm_config, kv_cache_groups, pages, num_blocks
+            )
         attn_groups = [
             group
             for group in kv_cache_groups
@@ -104,6 +157,40 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+            prefix_cache_retention_interval=(
+                vllm_config.cache_config.prefix_cache_retention_interval
+            ),
+        )
+
+    def _window_pool_config(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_groups: list[KVCacheGroupSpec],
+        pages: list[tuple[str, int, int | None]],
+        num_blocks: int,
+    ) -> KVCacheConfig:
+        extents = [
+            page * (num_blocks if slots is None else slots) for _, page, slots in pages
+        ]
+        size = sum(extents)
+        tensors: list[KVCacheTensor] = []
+        offset = 0
+        for (name, page, slots), extent in zip(pages, extents, strict=True):
+            tensor_type = KVCacheTensor if slots is None else RBLNFixedKVCacheTensor
+            tensors.append(
+                tensor_type(
+                    size=size,
+                    layers=[name],
+                    layer_stride=extent,
+                    block_stride=page,
+                    offset=offset,
+                )
+            )
+            offset += extent
+        return KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=tensors,
             kv_cache_groups=kv_cache_groups,
             prefix_cache_retention_interval=(
                 vllm_config.cache_config.prefix_cache_retention_interval

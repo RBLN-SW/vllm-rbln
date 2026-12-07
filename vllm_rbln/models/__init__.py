@@ -23,6 +23,8 @@ SUPPORTED_MODELS: dict[str, str] = {
     # Upstream serves V3.2's MTP draft with DeepSeek's off CUDA and ROCm.
     "DeepseekV32MTPModel": "vllm_rbln.models.deepseek_mtp.model:DeepSeekMTP",
     "DeepseekV3ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
+    "DeepseekV4ForCausalLM": "vllm_rbln.models.deepseek_v4.model:RBLNDeepseekV4ForCausalLM",
+    "DeepSeekV4MTPModel": "vllm_rbln.models.deepseek_v4.model:RBLNDeepseekV4MTP",
     # Upstream serves V3.2 with the V3 class off CUDA and ROCm.
     "DeepseekV32ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
     "DFlashDraftModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
