@@ -34,8 +34,8 @@ from vllm_rbln.model_executor.layers.quantization import inkling2 as quant
 from vllm_rbln.model_executor.layers.quantization.inkling2 import (
     RBLNInkling2QuantConfig,
 )
-from vllm_rbln.model_executor.models import inkling2
-from vllm_rbln.model_executor.models.inkling2 import (
+from vllm_rbln.models.inkling2 import model as inkling2
+from vllm_rbln.models.inkling2.model import (
     RBLNInkling2Attention,
     RBLNInkling2ForConditionalGeneration,
     RBLNInkling2MoE,
@@ -43,12 +43,13 @@ from vllm_rbln.model_executor.models.inkling2 import (
     RBLNInkling2ProcessingInfo,
     RBLNInkling2VisionEncoder,
 )
-from vllm_rbln.patches.inkling2.processing import (
+from vllm_rbln.models.inkling2.processing import (
     IMAGE_MARKER_ID,
     IMAGE_PAD_ID,
     Inkling2DummyInputsBuilder,
     Inkling2MultiModalProcessor,
 )
+from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
 EXPERTS, HIDDEN, INTER = 2, 64, 64
 
@@ -352,16 +353,18 @@ def vision_model():
     torch.nn.Module.__init__(model)
     model.model = SimpleNamespace(num_layers=0, core=[])
     model.visual = RBLNInkling2VisionEncoder(VISION, TEXT_HIDDEN)
-    model.mm_encoder_patch_buckets = [16, 64]
+    model._pos_table = model._rotary = None
     checkpoint = _vision_checkpoint()
     model.load_weights(checkpoint.items())
-    return model, checkpoint
+    # Token budgets of 4 and 16: patch buckets of 16 and 64.
+    manager = RBLNEncoderGraphManager(model, [4, 16], torch.device("cpu"))
+    return manager, checkpoint
 
 
 def test_images_match_upstream_in_any_bucket(vision_model):
-    model, checkpoint = vision_model
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
+    manager, checkpoint = vision_model
+    manager.compile(lambda encoder: Mock(wraps=encoder))
+    encoder = manager.encoder
     # The 3 x 2 image lands on the 3 x 4 one's stale rows in the 64-patch
     # bucket; the 2 x 2 one fills the 16-patch bucket.
     grids = [(3, 4), (3, 2), (2, 2)]
@@ -373,9 +376,11 @@ def test_images_match_upstream_in_any_bucket(vision_model):
     images[1][-1, 30:] = -1
     images = [image.to(torch.bfloat16) for image in images]
 
-    embeds = model.embed_multimodal(
-        vision_pixels=torch.cat(images),
-        vision_grid_thw=torch.tensor([[1, rows, cols] for rows, cols in grids]),
+    embeds = manager.execute(
+        {
+            "vision_pixels": torch.cat(images),
+            "vision_grid_thw": torch.tensor([[1, r, c] for r, c in grids]),
+        }
     )
 
     assert [call.args[0].shape[0] for call in encoder.call_args_list] == [64, 64, 16]
@@ -385,36 +390,49 @@ def test_images_match_upstream_in_any_bucket(vision_model):
 
 
 def test_warmup_runs_the_encoder_once_over_each_bucket(vision_model):
-    model, _ = vision_model
-    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
-    encoder = model._mm_encoder.encoder
+    manager, _ = vision_model
+    manager.compile(lambda encoder: Mock(wraps=encoder))
+    encoder = manager.encoder
 
-    model.warmup_mm_encoder()
+    manager.warmup()
 
     assert [call.args[0].shape[0] for call in encoder.call_args_list] == [64, 16]
     # Warm-up compiles the shapes a request's image arrives in.
-    request, _ = model._encoder_inputs(torch.zeros(4, 40, 40, 3), 2, 2)
+    warmup_args = encoder.call_args_list[-1].args
+    manager.execute(
+        {
+            "vision_pixels": torch.zeros(4, 40, 40, 3),
+            "vision_grid_thw": torch.tensor([[1, 2, 2]]),
+        }
+    )
     assert [(x.shape, x.dtype) for x in encoder.call_args_list[-1].args] == [
-        (x.shape, x.dtype) for x in request
+        (x.shape, x.dtype) for x in warmup_args
     ]
+
+
+def test_precomputed_embeddings_are_refused(vision_model):
+    manager, _ = vision_model
+    assert manager.execute({"image_embeds": torch.zeros(4, TEXT_HIDDEN)}) is None
+    with pytest.raises(NotImplementedError, match="precomputed"):
+        manager.model.embed_multimodal(image_embeds=torch.zeros(4, TEXT_HIDDEN))
 
 
 def test_vision_layers_trace_as_regions(vision_model):
     from vllm_rbln.compilation.compiler import compile
 
-    model, _ = vision_model
+    manager, _ = vision_model
     graphs = []
 
     def capture(graph, inputs, **kwargs):
         graphs.append(graph)
         return graph.forward
 
-    model.compile_mm_encoder(
+    manager.compile(
         lambda encoder: compile(
             encoder, backend=capture, fullgraph=True, use_cache=False
         )
     )
-    model.warmup_mm_encoder()
+    manager.warmup()
 
     assert len(graphs) == 2
     for graph in graphs:
@@ -426,61 +444,47 @@ def test_vision_layers_trace_as_regions(vision_model):
         assert len(calls) == VISION["num_hidden_layers"]
 
 
-def _build_with_token_budgets(monkeypatch, budgets, *, max_model_len):
-    """The model with its text half stubbed out."""
-    for name in ("RBLNInkling2Model", "ParallelLMHead", "LogitsProcessor"):
-        monkeypatch.setattr(inkling2, name, lambda *args, **kwargs: None)
+def _token_budgets(monkeypatch, budgets, *, max_model_len):
     monkeypatch.setattr(
         inkling2.MULTIMODAL_REGISTRY,
         "get_processing_info",
         lambda config: RBLNInkling2ProcessingInfo(SimpleNamespace(model_config=config)),
     )
-    text_config = SimpleNamespace(
-        loop_config=None,
-        hidden_size=TEXT_HIDDEN,
-        padded_vocab_size=8,
-        vocab_size=8,
-        final_logit_softcapping=None,
-    )
     mm_config = SimpleNamespace(get_limit_per_prompt=lambda modality: 1)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=text_config,
             hf_config=SimpleNamespace(vision_config=VISION),
             max_model_len=max_model_len,
             get_multimodal_config=lambda: mm_config,
         ),
-        parallel_config=SimpleNamespace(world_size_across_dp=1),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
-        speculative_config=None,
         additional_config=RBLNConfig(
             encoder_token_budgets=budgets, prefill_chunk_size=512
         ),
     )
-    return RBLNInkling2ForConditionalGeneration(vllm_config=vllm_config)
+    return RBLNInkling2ForConditionalGeneration.get_rbln_encoder_token_budgets(
+        vllm_config
+    )
 
 
 @pytest.mark.parametrize(
-    ("budgets", "max_model_len", "buckets"),
+    ("budgets", "max_model_len", "resolved"),
     [
-        ([256, 64], 256, [256, 1024]),
+        ([256, 64], 256, [64, 256]),
         # Unset: 128, 256 and 512 output tokens, then the largest image, 52 x 52
         # cells from upstream's 2048-pixel dummy image.
-        ([], 4096, [512, 1024, 2048, 10816]),
-        ([], 144, [512, 576]),
+        ([], 4096, [128, 256, 512, 2704]),
+        ([], 144, [128, 144]),
     ],
 )
-def test_token_budgets_resolve_to_patch_buckets(
-    monkeypatch, budgets, max_model_len, buckets
-):
-    model = _build_with_token_budgets(monkeypatch, budgets, max_model_len=max_model_len)
-
-    assert model.mm_encoder_patch_buckets == buckets
+def test_token_budgets_resolve(monkeypatch, budgets, max_model_len, resolved):
+    assert _token_budgets(monkeypatch, budgets, max_model_len=max_model_len) == (
+        resolved
+    )
 
 
 def test_token_budgets_below_the_largest_image_are_refused(monkeypatch):
     with pytest.raises(ValueError, match="must reach 256 output tokens"):
-        _build_with_token_budgets(monkeypatch, [64], max_model_len=256)
+        _token_budgets(monkeypatch, [64], max_model_len=256)
 
 
 def _processor(monkeypatch, max_model_len):

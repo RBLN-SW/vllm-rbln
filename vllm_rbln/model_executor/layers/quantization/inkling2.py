@@ -21,7 +21,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-from vllm_rbln.patches.inkling2.config import INKLING2_ARCHITECTURES
+from vllm_rbln.models.inkling2.config import INKLING2_ARCHITECTURES
 
 _COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
 _CONFIG_FILE = "hf_quant_config.json"
