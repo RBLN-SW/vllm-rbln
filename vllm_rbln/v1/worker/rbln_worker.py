@@ -259,7 +259,9 @@ class RBLNWorker(WorkerBase):
                 "fp8",
                 "compressed-tensors",
                 "modelopt_mixed",
+                "deepseek_v4_fp8",
                 "modelopt_fp4",
+                "inkling2",
             )
 
             if quantization == "compressed-tensors":
@@ -287,8 +289,15 @@ class RBLNWorker(WorkerBase):
                         f"{num_bits_set}; not supported."
                     )
 
+                weight_types = {
+                    group_cfg.get("weights", {}).get("type")
+                    for group_cfg in groups.values()
+                }
                 if num_bits == 8:
                     quantization = "fp8"
+                elif num_bits == 4 and weight_types == {"float"}:
+                    # NVFP4: two fp4 values a uint8, like modelopt's.
+                    quantization = "nvfp4"
                 elif num_bits == 4:
                     quantization = "int4"
                 else:
@@ -300,9 +309,17 @@ class RBLNWorker(WorkerBase):
             if quantization == "fp8":
                 nbits_per_param = 8
                 packed_num_elems = 1
-            elif quantization in ("modelopt_mixed", "modelopt_fp4"):
+            elif quantization in (
+                "modelopt_mixed",
+                "modelopt_fp4",
+                "nvfp4",
+                "inkling2",
+            ):
                 # The fp8 weights and both NVFP4 scales are float dtypes and are
                 # counted by element_size() below
+                nbits_per_param = 4
+                packed_num_elems = 8 // 4
+            elif quantization == "deepseek_v4_fp8":
                 nbits_per_param = 4
                 packed_num_elems = 8 // 4
             elif quantization == "int4":
@@ -486,7 +503,7 @@ class RBLNWorker(WorkerBase):
         if not self.dynamic_kv.defers_kv_registration:
             self.model_runner.register_kv_caches_with_connector()
 
-    def compute_dynamic_kv_num_blocks(self) -> int | None:
+    def compute_dynamic_kv_num_blocks(self) -> int | float | None:
         """RPC target of the engine's dynamic-KV patch; see
         `DynamicKvSizer.compute_num_blocks`."""
         with set_current_vllm_config(self.vllm_config, check_compile=False):

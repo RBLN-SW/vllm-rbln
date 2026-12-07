@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 import vllm_rbln.v1.attention.backends.flash_attention as flash_attention
 from tests.vllm.v1.attention.utils import (
@@ -1173,6 +1174,102 @@ class TestForwardSlidingWindow:
 
 
 @pytest.mark.use_device
+class TestForwardFullAttention:
+    """A full-attention layer hands gqa the builder's tensors as they are (the
+    prefill block table stays [P]); --rbln-use-custom-kernel keeps the per-family
+    rbln_triton_ops kernels."""
+
+    HEADS, DIM = 8, 128  # make_impl defaults; num_queries_per_kv is 1
+
+    def _forward(self, config, monkeypatch, ops, name, is_prefill):
+        impl = make_impl(config)
+        query_len = 2 if is_prefill else 1
+        md = make_builder(config).build(
+            _cam(
+                num_reqs=1,
+                query_start_loc=[0, query_len],
+                seq_lens=[6],
+                block_table=[[4, 5, 6, 7]],
+            ),
+            torch.arange(query_len) + 6 - query_len,
+            batch_pad=1 if is_prefill else 2,
+            is_prefill=is_prefill,
+        )
+        b_size = md.seq_lens.shape[0]
+        recorded = []
+
+        def record(*args, **kwargs):
+            recorded.append((args, kwargs))
+            return torch.zeros(b_size, self.HEADS, 1, query_len, self.DIM)
+
+        monkeypatch.setattr(ops, name, record, raising=False)
+        scale = torch.tensor(1.0)
+        layer = SimpleNamespace(_k_scale=scale, _v_scale=scale.clone())
+        qkv = torch.zeros(b_size * query_len, self.HEADS, self.DIM)
+        impl.forward(
+            layer,
+            qkv,
+            qkv,
+            qkv,
+            torch.zeros(1, 1, 1, 1, 4, 1),
+            md,
+            torch.zeros_like(qkv),
+        )
+        ((args, kwargs),) = recorded
+        return impl, layer, md, args, kwargs
+
+    @pytest.mark.parametrize("causal", [True, False])
+    @pytest.mark.parametrize("is_prefill", [True, False])
+    def test_calls_gqa(self, cfg, cfg_noncausal, monkeypatch, causal, is_prefill):
+        _, layer, md, args, kwargs = self._forward(
+            cfg if causal else cfg_noncausal,
+            monkeypatch,
+            torch.ops.rbln_custom_ops,
+            "gqa",
+            is_prefill,
+        )
+        assert md.block_tables.dim() == (1 if is_prefill else 2)
+        assert args[4] is md.seq_lens and args[6] is md.block_tables
+        assert kwargs["is_causal"] is causal
+        assert kwargs["attn_mask"] is (None if causal else md.attn_masks)
+        assert kwargs["null_block_id"] == NULL_BLOCK_ID
+        # cfg's block_size is not max_model_len: a causal layer is flash causal,
+        # the one family that hands gqa the dequant scales.
+        assert kwargs["k_quantize_scale"] is (layer._k_scale if causal else None)
+        assert kwargs["v_quantize_scale"] is (layer._v_scale if causal else None)
+
+    @pytest.mark.parametrize("causal", [True, False])
+    @pytest.mark.parametrize("normal", [True, False])
+    @pytest.mark.parametrize("is_prefill", [True, False])
+    def test_custom_kernel_calls_the_triton_op(
+        self, monkeypatch, causal, normal, is_prefill
+    ):
+        config = make_vllm_config(
+            max_model_len=MAX_LEN,
+            block_size=MAX_LEN if normal else 1024,
+            max_num_batched_tokens=CHUNK,
+            additional_config={"use_custom_kernel": True},
+            attention_config={"use_non_causal": not causal},
+        )
+        family = ("" if normal else "flash_") + ("causal_" if causal else "")
+        phase = "prefill" if is_prefill else "decode"
+        impl, _, md, args, kwargs = self._forward(
+            config,
+            monkeypatch,
+            torch.ops.rbln_triton_ops,
+            f"{family}attention_naive_{phase}",
+            is_prefill,
+        )
+        mask = () if causal else (md.attn_masks,)
+        if normal:
+            order = (*mask, md.seq_lens, impl.scale, md.block_tables)
+        else:
+            order = (*mask, impl.scale, md.seq_lens, md.block_tables)
+        assert all(a is b for a, b in zip(args[4:], (*order, impl.scale), strict=True))
+        assert not kwargs
+
+
+@pytest.mark.use_device
 class TestForwardSharedKV:
     """A KV-shared layer passes no K/V: it reads its target's cache at the
     query's own position with k / v None, unmasked, and writes nothing."""
@@ -1222,10 +1319,8 @@ class TestForwardSharedKV:
             return torch.zeros(2, self.HEADS, 1, 1, self.DIM)
 
         for name in (
-            "flash_attention_naive_decode",
             "sliding_window_attention_v1",
             "sliding_window_attention_naive_decode",
-            "flash_causal_attention_naive_decode",
         ):
             monkeypatch.setattr(
                 flash_attention, name, record if name == target else _unexpected(name)
