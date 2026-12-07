@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     RBLNGDNBlockAuxCache,
+    rbln_state_dtype,
 )
 from vllm_rbln.v1.attention.backends.mamba2_attn import (
     RBLNMamba2AttentionBackend,
@@ -107,12 +108,6 @@ class RBLNMambaMixer2(MambaMixer2):
                 verify_only=True,
             )
 
-    def _kv_cache_dtype(self) -> torch.dtype:
-        assert self.model_config is not None and self.cache_config is not None
-        return kv_cache_dtype_str_to_dtype(
-            self.cache_config.cache_dtype, self.model_config
-        )
-
     def get_state_shape(self) -> tuple[tuple[int, ...]]:
         # A full-attention KV block, as RBLNQwenGatedDeltaNetAttention declares
         # its state: the kernels keep a rank's states at the start of the page.
@@ -128,8 +123,11 @@ class RBLNMambaMixer2(MambaMixer2):
         # view in the graph (a re-export rebuilds a mutated view with as_strided,
         # which drops the dtype): a 16-bit cache's own, or an fp8 one's uint8
         # container of the 16-bit states' bytes. Either way a value takes 16 bits,
-        # in the format of the kernels' state_dtype (see forward).
-        dtype = self._kv_cache_dtype()
+        # in the format of the kernels' state_dtype (rbln_state_dtype).
+        assert self.model_config is not None and self.cache_config is not None
+        dtype = kv_cache_dtype_str_to_dtype(
+            self.cache_config.cache_dtype, self.model_config
+        )
         return (torch.uint8 if dtype.itemsize == 1 else dtype,)
 
     def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec | None:
@@ -229,15 +227,7 @@ class RBLNMambaMixer2(MambaMixer2):
         value = (hidden_states.float() * dt.unsqueeze(-1)).to(hidden_states.dtype)
         value = value.permute(0, 2, 3, 1, 4)
         state = resolve_kv_cache(metadata, self.prefix)
-        # The kernels' state_dtype, in mamba_ssm_cache_dtype's names: "bfloat16"
-        # (the default) keeps the state as the activation dtype's values,
-        # "float16" / "float32" (--mamba-ssm-cache-dtype, as Nemotron-H's HF config
-        # asks for float32) as dlfloat16 bits, the closest the 16-bit cells hold
-        # to either, stored and computed without a cast.
-        assert self.cache_config is not None
-        state_dtype = self.cache_config.mamba_ssm_cache_dtype
-        if state_dtype not in ("float16", "float32"):
-            state_dtype = "bfloat16"
+        state_dtype = rbln_state_dtype(self.model_config, self.cache_config)
         if metadata.is_prefill:
             assert metadata.valid_mask is not None
             valid_mask = metadata.valid_mask[..., :seq_len]

@@ -144,6 +144,7 @@ def _run(layer, vllm_config, builder, state, hidden, common, positions, prefill,
         metadata, [state], [state], infos, kv_cache_positions={PREFIX: 0}
     )
     layer.conv_ssm_forward = MethodType(RBLNMambaMixer2.conv_ssm_forward, layer)
+    layer.model_config = vllm_config.model_config
     layer.cache_config = vllm_config.cache_config
     with set_forward_context(
         {PREFIX: metadata},

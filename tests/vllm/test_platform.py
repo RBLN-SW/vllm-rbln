@@ -766,26 +766,91 @@ class TestRejectedConfigs:
             with pytest.raises(ValueError, match="single rank"):
                 reconfigure(widened)
 
-    def test_mamba2_models_run_on_a_single_rank(self, reconfigure):
-        def nemotron_h(**parallel):
-            def mutate(config):
-                text_config = config.model_config.hf_text_config
-                text_config.model_type = "nemotron_h"
-                text_config.mamba_num_heads = 8
-                text_config.ssm_state_size = 16
-                text_config.mamba_head_dim = 16
-                _ranks(**parallel)(config)
+    @pytest.fixture
+    def nemotron_h(self):
+        """The hook sees a Mamba-2 model, Nemotron-H, with 32 heads."""
 
-            return mutate
+        def mutate(config):
+            model_config = config.model_config
+            text_config = model_config.hf_text_config
+            text_config.model_type = "nemotron_h"
+            text_config.mamba_num_heads = 32
+            # 32 x 8 x a token's K and V: a state fills a full-attention page
+            # at block_size 256.
+            text_config.ssm_state_size = 8
+            text_config.mamba_head_dim = (
+                2
+                * model_config.get_num_kv_heads(config.parallel_config)
+                * model_config.get_head_size()
+            )
+            config.cache_config.block_size = 256
 
-        reconfigure(nemotron_h())
+        return mutate
+
+    def test_mamba2_models_run_on_a_single_rank(self, reconfigure, nemotron_h):
+        reconfigure(nemotron_h)
         for parallel in (
             dict(tensor_parallel_size=2),
             dict(pipeline_parallel_size=2),
             dict(data_parallel_size=2),
         ):
+
+            def widened(config, parallel=parallel):
+                nemotron_h(config)
+                _ranks(**parallel)(config)
+
             with pytest.raises(ValueError, match="single rank"):
-                reconfigure(nemotron_h(**parallel))
+                reconfigure(widened)
+
+    @pytest.mark.parametrize(
+        "dtype, cache_dtype", [(torch.bfloat16, "float16"), (torch.float16, "auto")]
+    )
+    def test_mamba2_models_refuse_another_16_bit_kv_cache(
+        self, reconfigure, nemotron_h, dtype, cache_dtype
+    ):
+        def other_16_bit_cache(config):
+            nemotron_h(config)
+            config.model_config.dtype = dtype
+            config.cache_config.cache_dtype = cache_dtype
+
+        with pytest.raises(ValueError, match="kv-cache-dtype"):
+            reconfigure(other_16_bit_cache)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_mamba2_state_takes_an_fp8_page_as_its_bytes(
+        self, reconfigure, nemotron_h, dtype
+    ):
+        def fp8_cache(block_scale):
+            def mutate(config):
+                nemotron_h(config)
+                config.model_config.dtype = dtype
+                config.cache_config.cache_dtype = "fp8"
+                config.cache_config.block_size *= block_scale
+
+            return mutate
+
+        with pytest.raises(ValueError, match="must fit in a full-attention"):
+            reconfigure(fp8_cache(1))
+        assert reconfigure(fp8_cache(2)).cache_config.cache_dtype == "fp8"
+
+    def test_mamba2_models_take_16_bit_activations(self, reconfigure, nemotron_h):
+        def fp32(cache_dtype, enforced):
+            def mutate(config):
+                nemotron_h(config)
+                config.cache_config.cache_dtype = cache_dtype
+                config.cache_config.block_size *= 2
+                if enforced:
+                    config.additional_config = replace(
+                        config.additional_config, enforce_model_fp32=True
+                    )
+                else:
+                    config.model_config.dtype = torch.float32
+
+            return mutate
+
+        for cache_dtype, enforced in (("auto", True), ("fp8", True), ("fp8", False)):
+            with pytest.raises(ValueError, match="Mamba-2 kernels take 16-bit"):
+                reconfigure(fp32(cache_dtype, enforced))
 
     @pytest.mark.parametrize("model", ["gdn", "glm5_next"])
     def test_recurrent_state_models_speculate_with_their_mtp_head_only(
@@ -829,15 +894,63 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="rbln-use-custom-kernel"):
             reconfigure(custom_kernel)
 
-    def test_gdn_models_keep_the_kv_cache_in_the_activation_dtype(
-        self, reconfigure, gdn
+    @pytest.mark.parametrize(
+        "dtype, cache_dtype",
+        [
+            (torch.bfloat16, "float16"),
+            # The kernels take a 16-bit page's state beside bfloat16 activations.
+            (torch.float16, "auto"),
+        ],
+    )
+    def test_gdn_models_refuse_another_16_bit_kv_cache(
+        self, reconfigure, gdn, dtype, cache_dtype
     ):
-        def fp8_cache(config):
+        def other_16_bit_cache(config):
             gdn(config)
-            config.cache_config.cache_dtype = "fp8"
+            config.model_config.dtype = dtype
+            config.cache_config.cache_dtype = cache_dtype
 
         with pytest.raises(ValueError, match="kv-cache-dtype"):
-            reconfigure(fp8_cache)
+            reconfigure(other_16_bit_cache)
+
+    # Unlike a 16-bit page, an fp8 page's bytes take either 16-bit activation dtype.
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_gdn_state_takes_an_fp8_page_as_its_bytes(self, reconfigure, gdn, dtype):
+        # The page holds the 16-bit states' bytes: twice the block of a page in
+        # the activation dtype.
+        def fp8_cache(block_scale):
+            def mutate(config):
+                gdn(config)
+                config.model_config.dtype = dtype
+                config.cache_config.cache_dtype = "fp8"
+                config.cache_config.block_size *= block_scale
+
+            return mutate
+
+        with pytest.raises(ValueError, match="must fit in a full-attention"):
+            reconfigure(fp8_cache(1))
+        assert reconfigure(fp8_cache(2)).cache_config.cache_dtype == "fp8"
+
+    def test_gdn_models_take_16_bit_activations(self, reconfigure, gdn):
+        # The fp32 option applies after the KV cache rule, and the state is
+        # sized in its 16-bit cells either way, so each reaches this refusal.
+        def fp32(cache_dtype, enforced):
+            def mutate(config):
+                gdn(config)
+                config.cache_config.cache_dtype = cache_dtype
+                config.cache_config.block_size *= 2
+                if enforced:
+                    config.additional_config = replace(
+                        config.additional_config, enforce_model_fp32=True
+                    )
+                else:
+                    config.model_config.dtype = torch.float32
+
+            return mutate
+
+        for cache_dtype, enforced in (("auto", True), ("fp8", True), ("fp8", False)):
+            with pytest.raises(ValueError, match="kernels take 16-bit activations"):
+                reconfigure(fp32(cache_dtype, enforced))
 
     def test_every_gdn_prefill_chunk_size_is_a_multiple_of_128(self, reconfigure, gdn):
         def chunks(sizes):
