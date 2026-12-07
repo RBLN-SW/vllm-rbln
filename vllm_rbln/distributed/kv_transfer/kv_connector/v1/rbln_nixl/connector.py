@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlPushConnector,
 )
 
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl import gpu_format
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.base_scheduler import (
     RblnNixlSchedulerBase,
 )
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
         NixlConnectorMetadata,
     )
     from vllm.forward_context import ForwardContext
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
@@ -115,6 +117,11 @@ class RblnNixlConnectorBase(NixlBaseConnector, SupportsKVCacheRegistrationFinali
         if self.connector_worker is not None:
             self.connector_worker.finalize_kv_cache_registration()
 
+    def on_step_executed(self, scheduler_output: "SchedulerOutput") -> None:
+        worker = self.connector_worker
+        if worker is not None and hasattr(worker, "on_step_executed"):
+            worker.on_step_executed(scheduler_output)
+
 
 class RblnNixlPullConnector(
     RblnNixlConnectorBase, NixlPullConnector, SupportsDeferredLoad
@@ -138,9 +145,9 @@ class RblnNixlPullConnector(
                 vllm_config, self.engine_id, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = RblnNixlPullConnectorWorker(
-                vllm_config, self.engine_id, kv_cache_config
-            )
+            self.connector_worker = gpu_format.worker_class(
+                RblnNixlPullConnectorWorker, vllm_config
+            )(vllm_config, self.engine_id, kv_cache_config)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Keep this step's read; `flush_deferred_load` issues it.

@@ -36,7 +36,11 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
 
 def _vllm_config(*, kv_buffer_device="cpu", engine_id="engine-0", has_transfer=True):
     transfer = (
-        SimpleNamespace(engine_id=engine_id, kv_buffer_device=kv_buffer_device)
+        SimpleNamespace(
+            engine_id=engine_id,
+            kv_buffer_device=kv_buffer_device,
+            get_from_extra_config=lambda key, default: default,
+        )
         if has_transfer
         else None
     )
