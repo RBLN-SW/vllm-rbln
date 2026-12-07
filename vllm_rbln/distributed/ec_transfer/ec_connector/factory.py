@@ -12,10 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING
+
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 
+if TYPE_CHECKING:
+    from vllm.config import ECTransferConfig
+
+_NIXL_CONNECTOR_NAME = "RblnECNixlConnector"
+
+
+def resolve_nixl_read_grants(
+    ec_config: "ECTransferConfig | None", *, enable_by_default: bool = False
+) -> bool:
+    """Read the NIXL grant flag or initialize it during platform setup."""
+    if ec_config is None or ec_config.ec_connector != _NIXL_CONNECTOR_NAME:
+        return False
+    if enable_by_default:
+        ec_config.ec_connector_extra_config.setdefault("read_grants", True)
+    return bool(ec_config.get_from_extra_config("read_grants", False))
+
+
 ECConnectorFactory.register_connector(
-    "RblnECNixlConnector",
+    _NIXL_CONNECTOR_NAME,
     "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector",
-    "RblnECNixlConnector",
+    _NIXL_CONNECTOR_NAME,
 )
