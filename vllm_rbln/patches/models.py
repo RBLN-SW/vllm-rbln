@@ -28,3 +28,23 @@ def register_rbln_models() -> None:
 
     for architecture, model_cls in SUPPORTED_MODELS.items():
         ModelRegistry.register_model(architecture, model_cls)
+
+
+@add_registration(
+    reason=(
+        "A.X K2 and A.X K3 are vendored here until upstream vLLM ships them. "
+        "Registering their configs and MLA convertors through upstream's "
+        "registries keeps the architectures resolvable the way upstream "
+        "resolves every other one."
+    )
+)
+def register_vendored_model_configs() -> None:
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    from vllm_rbln.models.axk2.config import AXK2Config
+    from vllm_rbln.models.axk3.config import AXK3Config
+    from vllm_rbln.patches.model_arch_config import register_mla_convertor
+
+    for model_type, config_cls in (("axk2", AXK2Config), ("axk3", AXK3Config)):
+        _CONFIG_REGISTRY[model_type] = config_cls
+        register_mla_convertor(model_type)
