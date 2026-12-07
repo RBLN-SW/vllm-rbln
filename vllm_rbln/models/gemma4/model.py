@@ -37,9 +37,9 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
+from vllm_rbln.forward_context import is_prefill_step
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
-from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.utils import EncoderInput, is_prefill_step
+from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 
 # fp32 like upstream: the patch embedder scales by 2 * (x - 0.5) before

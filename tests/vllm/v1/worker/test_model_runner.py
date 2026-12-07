@@ -44,7 +44,7 @@ from tests.vllm.v1.worker.utils import (
     schedule_cached,
     schedule_new,
 )
-from vllm_rbln.utils import EncoderInput
+from vllm_rbln.models.interfaces import EncoderInput
 from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 from vllm_rbln.v1.worker.attn_utils import KVCaches

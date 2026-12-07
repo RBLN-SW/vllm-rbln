@@ -542,7 +542,7 @@ def test_token_budgets_must_hold_an_image(monkeypatch):
 @pytest.fixture
 def vision_encoder_model():
     import vllm_rbln.models.minimax_m3.model as m3
-    from vllm_rbln.utils import RotaryTable
+    from vllm_rbln.models.vision import RotaryTable
 
     model = m3.MiniMaxM3SparseForConditionalGeneration.__new__(
         m3.MiniMaxM3SparseForConditionalGeneration
