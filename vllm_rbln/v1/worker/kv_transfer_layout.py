@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engine-owned sub-block window geometry for connectors that address blocks."""
+"""Engine-owned kernel-block window geometry for connectors that address blocks."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -36,10 +36,11 @@ class PagedWindowTransferLayout:
     The scheduler's groups and block ids are unchanged, and no buffer is copied
     or allocated. Native connectors continue to receive the kernel geometry.
 
-    A sliding window narrower than a scheduler block is served by kernel pages
-    of window size, several per block. The connector moves whole blocks: the
-    pages register as one block-sized view and the reported window rounds up to
-    whole blocks, which still covers every page the scheduler keeps.
+    A sliding window narrower than a scheduler block is served by kernel blocks
+    of window size, several per scheduler block. The connector moves whole
+    scheduler blocks: the kernel blocks register as one block-sized view and the
+    reported window rounds up to whole blocks, which still covers every kernel
+    block the scheduler keeps.
     """
 
     def __init__(
@@ -135,7 +136,7 @@ class PagedWindowTransferLayout:
     def register_caches(
         self, caches: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
-        """Return live allocations in group order, sub-block windows as blocks.
+        """Return live allocations in group order, kernel-block windows as blocks.
 
         Unknown names (draft aliases and non-transferred scratch) are excluded.
         A call after resizing rebuilds every view from the new kernel tensors.
@@ -146,15 +147,17 @@ class PagedWindowTransferLayout:
                 cache = caches[name]
                 if name in self.paged_windows:
                     blocks = self.kv_cache_config.num_blocks
-                    pages = cache.shape[0]
-                    if pages % blocks or not cache.is_contiguous():
+                    kernel_blocks = cache.shape[0]
+                    if kernel_blocks % blocks or not cache.is_contiguous():
                         raise ValueError(
-                            f"{name}: expected contiguous kernel pages tiling "
+                            f"{name}: expected contiguous kernel blocks tiling "
                             f"{blocks} blocks, got {tuple(cache.shape)} "
                             f"stride {cache.stride()}"
                         )
                     *head, tokens, width = cache.shape[1:]
-                    cache = cache.view(blocks, *head, tokens * pages // blocks, width)
+                    cache = cache.view(
+                        blocks, *head, tokens * kernel_blocks // blocks, width
+                    )
                 elif cache.dim() == 2:
                     cache = cache.unsqueeze(-1)
                 result[name] = cache

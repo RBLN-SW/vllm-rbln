@@ -94,9 +94,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
-# Connectors that read a sub-block window's kernel pages themselves. Every other
-# one maps one page to one block id, so it gets those pages as whole blocks.
-_KERNEL_PAGE_CONNECTORS = frozenset(
+# Connectors that read a window's kernel blocks themselves. Every other one takes
+# one tensor row per block id, so it gets them as whole scheduler blocks.
+_KERNEL_BLOCK_CONNECTORS = frozenset(
     {
         "RblnNixlConnector",
         "RblnNixlPullConnector",
@@ -305,7 +305,7 @@ class RBLNWorker(WorkerBase):
                     transfer.kv_connector, transfer.kv_connector_extra_config
                 )
             )
-            native = [name for name in leaves if name in _KERNEL_PAGE_CONNECTORS]
+            native = [name for name in leaves if name in _KERNEL_BLOCK_CONNECTORS]
             if len(native) < len(leaves):
                 layout = PagedWindowTransferLayout(self.vllm_config, kv_cache_config)
                 if layout.projects and native:

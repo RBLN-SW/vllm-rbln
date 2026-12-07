@@ -170,7 +170,7 @@ def _initialize(monkeypatch, connector, children=()):
         ),
     ],
 )
-def test_sub_block_window_reports_whole_blocks_to_a_block_addressed_connector(
+def test_kernel_block_window_reports_whole_blocks_to_a_block_addressed_connector(
     monkeypatch, connector, children
 ):
     worker, native, received = _initialize(monkeypatch, connector, children)
@@ -183,13 +183,13 @@ def test_sub_block_window_reports_whole_blocks_to_a_block_addressed_connector(
 @pytest.mark.parametrize(
     "connector", ["RblnNixlPushConnector", "RBLNLMCacheConnectorV1"]
 )
-def test_kernel_page_connectors_keep_the_window_pages(monkeypatch, connector):
+def test_kernel_block_connectors_keep_the_window_kernel_blocks(monkeypatch, connector):
     worker, native, received = _initialize(monkeypatch, connector)
     assert received is native
     assert worker.model_runner.paged_window_layout is None
 
 
-def test_window_kernel_pages_register_as_their_scheduler_blocks():
+def test_window_kernel_blocks_register_as_their_scheduler_blocks():
     config, native, caches = _paged_window_inputs()
     layout = PagedWindowTransferLayout(config, native)
     registered = layout.register_caches(caches)
@@ -199,7 +199,7 @@ def test_window_kernel_pages_register_as_their_scheduler_blocks():
     assert torch.equal(registered["window"][1].flatten(), window[4:8].flatten())
     assert registered["attention"] is caches["attention"]
     caches["window"] = window[:6]
-    with pytest.raises(ValueError, match="kernel pages tiling 4 blocks"):
+    with pytest.raises(ValueError, match="kernel blocks tiling 4 blocks"):
         layout.register_caches(caches)
 
 
