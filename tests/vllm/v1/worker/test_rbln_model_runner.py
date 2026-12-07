@@ -885,7 +885,7 @@ def test_warmup_compiles_prefill_at_every_prefill_chunk_size():
 
     runner.run_model_graphs()
 
-    assert calls[:2] == [((1, 128, True), {}), ((1, 256, True), {})]
+    assert calls[:2] == [((1, 256, True), {}), ((1, 128, True), {})]
 
 
 @pytest.mark.parametrize(("query_len", "padded"), [(100, 128), (128, 128), (129, 256)])
@@ -916,7 +916,7 @@ def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(
 
 @pytest.mark.parametrize(
     ("strict_kv_producer", "sampled", "verifies"),
-    [(True, [1], False), (False, [1, 2, 4], True)],
+    [(True, [1], False), (False, [4, 2, 1], True)],
 )
 def test_a_producer_warms_the_sampler_at_one_request(
     monkeypatch, strict_kv_producer, sampled, verifies
@@ -3087,10 +3087,30 @@ class TestDecodeGraphShapes:
         shapes = mr.RBLNModelRunner.decode_graph_shapes(runner)
         calls = self._dummies(runner)
         assert len(calls) == len(shapes) + 2
-        assert [args for args, _ in calls[:2]] == [(1, 128, True), (1, 256, True)]
-        for (num_reqs, query_len, override), (args, kw) in zip(shapes, calls[2:]):
-            assert args == (num_reqs, query_len, False)
-            assert kw == {"num_tokens_padded_override": override}
+        assert [args for args, _ in calls[:2]] == [(1, 256, True), (1, 128, True)]
+        issued = [
+            (*args[:2], kw["num_tokens_padded_override"]) for args, kw in calls[2:]
+        ]
+        assert all(args[2] is False for args, _ in calls[2:])
+        assert sorted(issued, key=repr) == sorted(shapes, key=repr)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"buckets": [1, 2, 4], "specialized": False},
+            {"buckets": [4, 1, 2], "specialized": True, "num_spec": 3},
+        ],
+    )
+    def test_decode_dummies_run_largest_first(self, kwargs):
+        # A later graph only reuses the compiler's pooled buffers when an
+        # earlier one was at least as large.
+        calls = self._dummies(self._runner(**kwargs))
+        padded = [
+            kw["num_tokens_padded_override"] or args[0] * args[1]
+            for args, kw in calls[2:]
+        ]
+        assert padded == sorted(padded, reverse=True)
+        assert len(set(padded)) > 1
 
     @pytest.mark.parametrize(
         ("kwargs", "expected"),
@@ -3130,7 +3150,7 @@ class TestDecodeGraphShapes:
         runner.is_strict_kv_producer = True
         assert mr.RBLNModelRunner.decode_graph_shapes(runner) == []
         calls = self._dummies(runner)
-        assert [args for args, _ in calls] == [(1, 128, True), (1, 256, True)]
+        assert [args for args, _ in calls] == [(1, 256, True), (1, 128, True)]
 
 
 @pytest.mark.parametrize(

@@ -178,9 +178,11 @@ class RBLNMoERunner(MoERunner):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        router: Callable[[torch.Tensor], torch.Tensor],
+        router: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        routing_weights: torch.Tensor | None = None,
         expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        assert (router is None) != (routing_weights is None)
         assert self._quant_method is not None
 
         if self.moe_parallel_config.dp_size > 1:
@@ -204,16 +206,20 @@ class RBLNMoERunner(MoERunner):
                 if t < max_pad:
                     expert_ids = F.pad(expert_ids, (0, 0, 0, max_pad - t))
 
-            if self.use_dispatch_all2all:
-                if expert_ids is not None:
-                    expert_ids = (
-                        get_dp_group()
-                        .all_gather(expert_ids.unsqueeze(0), dim=0)
-                        .reshape(R * max_pad, -1)
-                    )  # [R*max_pad, top_k]
+            if self.use_dispatch_all2all and expert_ids is not None:
+                expert_ids = (
+                    get_dp_group()
+                    .all_gather(expert_ids.unsqueeze(0), dim=0)
+                    .reshape(R * max_pad, -1)
+                )  # [R*max_pad, top_k]
+            if self.use_dispatch_all2all or routing_weights is not None:
                 # --- Router DP path: local routing → all_gather logits ---
-                router_logits = router(hidden_states)
-                router_logits_2d = router_logits.reshape(t, -1)  # [t, E]
+                # The model's own weights are gathered the same way.
+                if router is not None:
+                    router_logits = router(hidden_states)
+                    router_logits_2d = router_logits.reshape(t, -1)  # [t, E]
+                if routing_weights is not None:
+                    router_logits_2d = routing_weights.transpose(0, 1)  # [t, E]
                 E = router_logits_2d.shape[-1]
 
                 if t < max_pad:
@@ -229,7 +235,7 @@ class RBLNMoERunner(MoERunner):
                 all_router_logits = all_rl_flat.reshape(
                     R * max_pad, E
                 )  # [R*max_pad, E]
-            else:
+            if not self.use_dispatch_all2all:
                 hidden_for_gather = hidden_flat
                 if expert_ids is not None:
                     # Carry the device-aligned ID rows with their source tokens.
@@ -245,10 +251,11 @@ class RBLNMoERunner(MoERunner):
                 if expert_ids is not None:
                     expert_ids = all_hidden[:, H_dim : H_dim + self.top_k]
 
-                # Router on all gathered tokens (no Router DP)
-                all_router_logits = router(gathered_hidden)  # [R*max_pad, E]
-                all_router_logits = all_router_logits.reshape(R * max_pad, -1)
-                E = all_router_logits.shape[-1]
+                if router is not None:
+                    # Router on all gathered tokens (no Router DP)
+                    all_router_logits = router(gathered_hidden)  # [R*max_pad, E]
+                    all_router_logits = all_router_logits.reshape(R * max_pad, -1)
+                    E = all_router_logits.shape[-1]
 
             # --- topk + softmax on all gathered tokens ---
             # [E, R*max_pad] for dim=0 topk (select top_k experts per token)
@@ -263,7 +270,9 @@ class RBLNMoERunner(MoERunner):
             topk_group = getattr(self.router, "topk_group", None)
             use_grouped_topk = num_expert_group is not None
 
-            if scoring_func == "sigmoid":
+            if routing_weights is not None:
+                masked_routing_weights = all_router_logits_t  # [E, R*max_pad]
+            elif scoring_func == "sigmoid":
                 if use_grouped_topk:
                     masked_routing_weights = _apply_grouped_topk_torch(
                         all_router_logits,
@@ -326,9 +335,9 @@ class RBLNMoERunner(MoERunner):
                         topk_weights = F.softmax(topk_weights, dim=0)
                     else:
                         # pre_norm: softmax first, then topk
-                        routing_weights = F.softmax(all_router_logits_t, dim=0)
+                        routing_probs = F.softmax(all_router_logits_t, dim=0)
                         topk_weights, selected_experts = torch.topk(
-                            routing_weights, k=self.top_k, dim=0
+                            routing_probs, k=self.top_k, dim=0
                         )
                     masked_routing_weights = torch.zeros_like(
                         all_router_logits_t
@@ -492,13 +501,13 @@ class RBLNMoERunner(MoERunner):
             return final_hidden_states
 
         # --- DP == 1 path ---
-        router_logits = router(hidden_states)
-
-        # topk + softmax → masked_routing_weights
         orig_shape = hidden_states.shape
         num_tokens = orig_shape[:-1].numel()
-        router_logits_2d = router_logits.reshape(num_tokens, -1)
+        if router is not None:
+            router_logits = router(hidden_states)
+            router_logits_2d = router_logits.reshape(num_tokens, -1)
 
+        # topk + softmax → masked_routing_weights
         # transpose to [E, t] for dim=0 topk (matching detach_topk branch)
         scoring_func = getattr(self.router, "scoring_func", "softmax")
         renormalize = getattr(self.router, "renormalize", False)
@@ -507,7 +516,9 @@ class RBLNMoERunner(MoERunner):
         topk_group = getattr(self.router, "topk_group", None)
         use_grouped_topk = num_expert_group is not None
 
-        if scoring_func == "sigmoid":
+        if routing_weights is not None:
+            masked_routing_weights = routing_weights  # [E, t]
+        elif scoring_func == "sigmoid":
             if use_grouped_topk:
                 masked_routing_weights = _apply_grouped_topk_torch(
                     router_logits_2d,
@@ -567,9 +578,9 @@ class RBLNMoERunner(MoERunner):
                     topk_weights = F.softmax(topk_weights, dim=0)
                 else:
                     # pre_norm: softmax first, then topk
-                    routing_weights = F.softmax(router_logits_t, dim=0)
+                    routing_probs = F.softmax(router_logits_t, dim=0)
                     topk_weights, selected_experts = torch.topk(
-                        routing_weights, k=self.top_k, dim=0
+                        routing_probs, k=self.top_k, dim=0
                     )
                 masked_routing_weights = torch.zeros_like(router_logits_t)  # [E, t]
                 masked_routing_weights.scatter_(0, selected_experts, topk_weights)

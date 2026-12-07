@@ -23,6 +23,8 @@ With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs
 completed on the calling thread during the model call.
 Multimodal encoder calls through their existing CPU output copy are reported
 per input shape as ENCODER. Input preparation is outside that interval.
+Warm-up and the dynamic-KV materialize end with a device synchronize, so the
+first measured pass does not wait behind their graph runs.
 """
 
 import contextlib
@@ -43,10 +45,13 @@ from vllm_rbln.v1.metrics.performance import (
     get_performance_context,
     metrics_enabled,
 )
+from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
 from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
 from vllm_rbln.v1.worker.rbln_worker import RBLNWorker
 
 _execute_model = RBLNModelRunner.execute_model
+_warmup_model = RBLNModelRunner.warmup_model
+_materialize = DynamicKvSizer.materialize
 _sample_tokens = RBLNModelRunner.sample_tokens
 _sample = RBLNModelRunner._sample
 _load_model = RBLNModelRunner.load_model
@@ -76,6 +81,18 @@ def sample_tokens(self, *args, **kwargs):
     output = _sample_tokens(self, *args, **kwargs)
     get_performance_context(self).end_pass()
     return output
+
+
+@functools.wraps(_warmup_model)
+def warmup_model(self, *args, **kwargs):
+    _warmup_model(self, *args, **kwargs)
+    torch.rbln.synchronize()
+
+
+@functools.wraps(_materialize)
+def materialize(self, *args, **kwargs):
+    _materialize(self, *args, **kwargs)
+    torch.rbln.synchronize()
 
 
 @functools.wraps(_bookkeeping_sync)
@@ -211,10 +228,23 @@ def timed_region(name: str):
 
 _RUNNER = "vllm_rbln.v1.worker.rbln_model_runner.RBLNModelRunner"
 _WORKER = "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
+_DYNAMIC_KV = "vllm_rbln.v1.worker.dynamic_kv_sizer.DynamicKvSizer"
 
 
 def _register_patches() -> None:
     for target, replacement, reason in (
+        (
+            f"{_RUNNER}.warmup_model",
+            warmup_model,
+            "Graph runs return before the device finishes them; without a drain the "
+            "first measured pass waits behind the warm-up graphs.",
+        ),
+        (
+            f"{_DYNAMIC_KV}.materialize",
+            materialize,
+            "Runs every graph again after the KV resize, just before the first "
+            "request; without a drain the first measured prefill waits behind them.",
+        ),
         (
             f"{_RUNNER}.execute_model",
             execute_model,
