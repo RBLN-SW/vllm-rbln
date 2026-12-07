@@ -67,7 +67,7 @@ def _quant_config(weight_strategy: str = "block") -> dict:
 
 
 @contextmanager
-def _build_block(tmp_path, weight_strategy="block", use_w8a8=False):
+def _build_block(tmp_path, weight_strategy="block", use_w8a8=False, shared=0):
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
         destroy_distributed_environment,
@@ -86,7 +86,7 @@ def _build_block(tmp_path, weight_strategy="block", use_w8a8=False):
         moe_intermediate_size=INTER,
         num_experts=EXPERTS,
         num_experts_per_tok=TOP_K,
-        num_shared_experts=0,
+        num_shared_experts=shared,
         score_func="sigmoid",
         route_norm=True,
         route_scale=ROUTE_SCALE,
@@ -249,6 +249,14 @@ def _load_random_nvfp4(block) -> dict[str, torch.Tensor]:
             routed.w2_weight_global_scale.data[:, None, None],
         ),
     }
+    for name in ("gate_up_proj", "down_proj"):
+        linear = getattr(block.shared_experts, name)
+        fill(linear.weight_packed, linear.weight_scale, linear.weight_global_scale)
+        # Checkpoints share one global scale across a fused layer's shards.
+        linear.weight_global_scale.data.fill_(1.5)
+        dense_weights[name] = dense(linear.weight_packed, linear.weight_scale, 1.5)
+        linear.input_global_scale.data.fill_(1.0)
+        linear.quant_method.process_weights_after_loading(linear)
 
     block.gate.weight.data = torch.randn(block.gate.weight.shape, generator=g) * 0.2
     block.expert_bias.data = torch.randn(EXPERTS, generator=g)
@@ -256,16 +264,21 @@ def _load_random_nvfp4(block) -> dict[str, torch.Tensor]:
     return dense_weights
 
 
-def test_nvfp4_experts_match_dequantised_reference(tmp_path, monkeypatch):
-    with _build_block(tmp_path, weight_strategy="nvfp4") as block:
+def test_nvfp4_experts_and_shared_linear_match_dequantised_reference(
+    tmp_path, monkeypatch
+):
+    with _build_block(tmp_path, weight_strategy="nvfp4", shared=1) as block:
         dense_weights = _load_random_nvfp4(block)
         _set_tokens(monkeypatch, 6)
         x = torch.randn(2, 3, HIDDEN, generator=torch.Generator().manual_seed(1))
 
         with torch.inference_mode():
             out = block(x).reshape(-1, HIDDEN)
-            expected = _routed(
-                block, x.reshape(-1, HIDDEN), dense_weights["w13"], dense_weights["w2"]
+            x2d = x.reshape(-1, HIDDEN)
+            gate, up = (x2d @ dense_weights["gate_up_proj"].T).split(INTER, dim=-1)
+            shared = (F.silu(gate) * up) @ dense_weights["down_proj"].T
+            expected = (
+                _routed(block, x2d, dense_weights["w13"], dense_weights["w2"]) + shared
             )
 
         # W4A16: the activations are not quantized, so the match is tight.

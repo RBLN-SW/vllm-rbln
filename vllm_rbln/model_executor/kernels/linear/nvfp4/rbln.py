@@ -48,8 +48,8 @@ class RBLNNvFp4LinearKernel(NvFp4LinearKernel):
             x,
             layer.weight,
             layer.weight_scale,
-            layer.weight_global_scale,
-            bias,
             group_size=in_features // layer.weight_scale.shape[1],
+            weight_scale_2=layer.weight_global_scale,
+            bias=bias,
             weight_dtype=_PACKED_FP4_WEIGHT_DTYPE,
         )
