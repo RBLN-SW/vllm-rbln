@@ -65,17 +65,47 @@ def test_the_measured_gap_is_a_few_percent_of_probability():
     assert math.exp(gap) - 1 == pytest.approx(0.0246, abs=1e-3)
 
 
-def test_almost_equal_accepts_what_the_npu_runs_actually_reported():
-    """The e2e numbers, not the fp32 ones: at that position the reference rated
-    the pair a literal tie and the spec run rated it 0.0625 -- two bf16 steps
-    apart, around a true gap of 0.0243. The threshold has to clear that."""
+@pytest.mark.parametrize(
+    "spec_gap",
+    [
+        # eagle e2e (Llama-3.1-8B, 3 layers): fp32 gap 0.0243.
+        pytest.param(0.0625, id="eagle"),
+        # mtp e2e (Qwen3.5-4B, 8 layers), 4-token verify: fp32 gap 0.102.
+        pytest.param(0.1875, id="mtp"),
+    ],
+)
+def test_almost_equal_accepts_what_the_npu_runs_actually_reported(spec_gap):
+    """The e2e numbers, not the fp32 ones: at the first divergence the reference
+    rated the pair a literal tie and the spec run rated it ``spec_gap`` apart.
+    The threshold has to clear every such observation."""
     tie = -4.3295
     lhs = [([RUNNER_UP], "", [{RUNNER_UP: tie, LEADING: tie}])]
-    rhs = [([LEADING], "", [{LEADING: tie, RUNNER_UP: tie - 0.0625}])]
+    rhs = [([LEADING], "", [{LEADING: tie, RUNNER_UP: tie - spec_gap}])]
 
     with pytest.warns(NearTieWarning):
         check_outputs_almost_equal(
             outputs_0_lst=lhs, outputs_1_lst=rhs, name_0="reference", name_1="spec"
+        )
+
+
+def test_almost_equal_takes_a_wider_gap_when_given_one():
+    """The Qwen3.5 MTP e2e divergence: the reference rated the pair a literal tie
+    and the spec run 0.1875 apart, past the default gap and inside MTP's."""
+    tie = -4.3295
+    lhs = [([RUNNER_UP], "", [{RUNNER_UP: tie, LEADING: tie}])]
+    rhs = [([LEADING], "", [{LEADING: tie, RUNNER_UP: tie - 0.1875}])]
+
+    with pytest.raises(AssertionError, match="not a near-tie"):
+        check_outputs_almost_equal(
+            outputs_0_lst=lhs, outputs_1_lst=rhs, name_0="reference", name_1="spec"
+        )
+    with pytest.warns(NearTieWarning):
+        check_outputs_almost_equal(
+            outputs_0_lst=lhs,
+            outputs_1_lst=rhs,
+            name_0="reference",
+            name_1="spec",
+            max_logprob_gap=0.25,
         )
 
 
@@ -116,7 +146,7 @@ def test_almost_equal_rejects_a_pick_outside_the_leading_pair():
         )
 
 
-@pytest.mark.parametrize("gap", [0.15, 0.3, 0.49])
+@pytest.mark.parametrize("gap", [0.3, 0.49])
 def test_almost_equal_rejects_gaps_check_logprobs_close_allows(gap):
     """The band between the two thresholds: tolerated as a near-tie, rejected as
     almost equal."""

@@ -822,6 +822,24 @@ class TestDetermineAvailableMemory:
             == 250
         )
 
+    def test_modelopt_fp4_counts_packed_weights_and_each_scale(
+        self, make_worker, monkeypatch
+    ):
+        params = {
+            "weight": torch.empty((32, 16), dtype=torch.uint8),
+            "weight_scale": torch.empty((32, 2), dtype=torch.float8_e4m3fn),
+            "weight_scale_2": torch.empty(1, dtype=torch.float32),
+            "shared": torch.empty((32, 32), dtype=torch.bfloat16),
+        }
+        cap = self._capture(
+            make_worker,
+            monkeypatch,
+            quantization="modelopt_fp4",
+            device_name="RBLN-CR13",
+            params=params,
+        )
+        assert cap["n_model_bytes"] == sum(p.nbytes for p in params.values())
+
     def test_mxfp4_atom_and_rebel_differ(self, make_worker, monkeypatch):
         atom = self._capture(
             make_worker, monkeypatch, quantization="mxfp4", device_name="RBLN-CA25"

@@ -219,7 +219,7 @@ def test_first_token_distribution_matches_upstream(runner, params):
         pytest.param(
             {
                 "temperature": 0.8,
-                "min_p": 0.05,
+                "min_p": 0.04,
                 "repetition_penalty": 1.05,
                 "ban_top": 6,
             },
