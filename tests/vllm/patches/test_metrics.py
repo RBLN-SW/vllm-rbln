@@ -597,38 +597,53 @@ class TestSamplerTiming:
 
 
 class TestDraftSync:
-    def test_drafter_waits_for_the_forward_inside_the_graph_sum(self, monkeypatch):
+    @pytest.fixture
+    def calls(self, monkeypatch, clock):
         order: list[str] = []
-        monkeypatch.setattr(
-            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
-        )
+
+        def synchronize():
+            order.append("sync")
+            clock.advance(3 * MS)
 
         def propose(self, *args, **kwargs):
             order.append("draft")
+            clock.advance(5 * MS)
             return "drafts"
 
+        monkeypatch.setattr(pm.torch.rbln, "synchronize", synchronize, raising=False)
         monkeypatch.setattr(pm, "_propose_draft_token_ids", propose)
-        runner = _Runner()
+        return order
+
+    @staticmethod
+    def _runner(use_eagle):
+        spec = types.SimpleNamespace(use_eagle=lambda: use_eagle)
+        return _Runner(speculative_config=spec)
+
+    def test_eagle_counts_the_wait_but_not_the_drafter(self, calls):
+        runner = self._runner(use_eagle=True)
         ctx = wm.get_performance_context(runner)
         ctx.start_pass()
 
         assert pm.propose_draft_token_ids(runner) == "drafts"
-        assert order == ["sync", "draft"]
-        assert ctx._graph_latency is not None
+        assert calls == ["sync", "draft"]
+        assert ctx._graph_latency == pytest.approx(3 * MS)
 
-    def test_outside_a_pass_does_not_sync(self, monkeypatch):
-        order: list[str] = []
-        monkeypatch.setattr(
-            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
-        )
-        monkeypatch.setattr(
-            pm,
-            "_propose_draft_token_ids",
-            lambda self, *a, **k: order.append("draft"),
-        )
+    @pytest.mark.parametrize(
+        "in_pass, use_eagle",
+        [
+            pytest.param(False, True, id="outside-a-pass"),
+            pytest.param(True, False, id="drafts-after-bookkeeping"),
+        ],
+    )
+    def test_no_sync(self, calls, in_pass, use_eagle):
+        runner = self._runner(use_eagle)
+        ctx = wm.get_performance_context(runner)
+        if in_pass:
+            ctx.start_pass()
 
-        pm.propose_draft_token_ids(_Runner())
-        assert order == ["draft"]
+        pm.propose_draft_token_ids(runner)
+        assert calls == ["draft"]
+        assert ctx._graph_latency is None
 
 
 class TestModelExecutable:

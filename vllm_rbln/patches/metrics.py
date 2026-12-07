@@ -101,8 +101,9 @@ def materialize(self, *args, **kwargs):
 @functools.wraps(_propose_draft_token_ids)
 def propose_draft_token_ids(self, *args, **kwargs):
     ctx = get_performance_context(self)
-    if ctx.in_pass:
-        # The drafter's first host read would otherwise absorb the forward's wait.
+    # Only EAGLE/MTP drafts before bookkeeping, where the drafter's first host read
+    # would otherwise absorb the forward's wait.
+    if ctx.in_pass and self.speculative_config.use_eagle():
         start = time.perf_counter()
         torch.rbln.synchronize()
         ctx.add_graph_time(time.perf_counter() - start)
