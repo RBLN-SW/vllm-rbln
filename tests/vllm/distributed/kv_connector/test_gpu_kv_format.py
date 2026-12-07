@@ -22,6 +22,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl import gpu_form
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.gpu_format import (
     glm5,
     kv_format,
+    staging,
 )
 
 
@@ -214,3 +215,10 @@ def test_glm5_indexer_sub_page_carries_keys_then_scales():
     assert torch.equal(
         kv_format._rbln_fp8_values(back_key) * back_scale.float()[:, None], want
     )
+
+
+def test_signed_reencode_matches_the_table_on_every_code():
+    codes = torch.arange(256, dtype=torch.uint8)
+    as_a_graph_reads_them = codes.view(torch.int8).float()
+    got = staging.signed_fp8_reencode(as_a_graph_reads_them).to(torch.int8)
+    assert torch.equal(got.view(torch.uint8), kv_format.E4M3FN_TO_RBLN[codes.long()])

@@ -39,7 +39,14 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.registration im
 from vllm_rbln.logger import init_logger
 
 from . import kv_format
-from .staging import bound_bytes, intercepted, wait_device
+from .staging import (
+    bound,
+    bound_bytes,
+    fp8_keys,
+    intercepted,
+    line_position,
+    wait_device,
+)
 
 logger = init_logger(__name__)
 
@@ -68,10 +75,6 @@ class _Area(NamedTuple):
     #: this area's slice starts inside them.
     segment: int
     slice_offset: int
-
-
-def _line_position(r: int) -> int:
-    return ((r % 16) // 8) * 64 + (r // 16) * 8 + r % 8
 
 
 def _dlf16_pages(layers: int, heads: int, dim: int = kv_format.KDA_DIM):
@@ -121,7 +124,7 @@ def _pow2_scales(pools: int):
     def selector(line, byte):
         m = torch.zeros(_LINE, pools, dtype=torch.float32)
         for j in range(32):
-            m[_line_position(4 * j + byte), line * 32 + j] = 1
+            m[line_position(4 * j + byte), line * 32 + j] = 1
         return m.to("rbln")
 
     low0, high0, low1, high1 = (
@@ -150,35 +153,6 @@ def _pow2_scales(pools: int):
         return r.to(torch.float16)
 
     return values
-
-
-def _fp8_keys(dim: int):
-    """int8 lines of e4m3fn codes -> the same values as a float8 tensor.
-
-    The device stores a float8 output by the CR13 rule, and only a float8
-    output copies into the float8 KV page without leaving the device.
-    """
-    q = torch.zeros(dim, dim, dtype=torch.float32)
-    q[[_line_position(r) for r in range(dim)], list(range(dim))] = 1
-    q = q.to("rbln")
-
-    def keys(lines):
-        c = torch.matmul(lines.to(torch.float32), q)
-        negative = c < 0.0
-        mag = torch.where(negative, c + 128.0, c)
-        pow2 = torch.ones_like(mag)
-        for k in (3, 2, 1, 0):
-            bit = mag >= 8.0 * 2**k
-            pow2 = torch.where(bit, pow2 * 2.0 ** (2**k), pow2)
-            mag = torch.where(bit, mag - 8.0 * 2**k, mag)
-        v = torch.where(pow2 > 1.0, (8.0 + mag) * pow2 * 2.0**-10, mag * 2.0**-9)
-        # The device stores an exact -0.0 as 0x00 and a tiny negative as 0x80.
-        v = torch.where(
-            negative, torch.where(v > 0.0, -v, torch.full_like(v, -(2.0**-12))), v
-        )
-        return v.to(torch.float8_e4m3fn)
-
-    return keys
 
 
 def _fp8_codes(x):
@@ -277,22 +251,17 @@ class Glm5GpuConsumer(_Glm5Regions):
         geoms, area_descs = super()._region_geometries(regions)
         geoms = list(geoms)
         latent = self._latent_regions(regions, geoms)
-        entries: dict[int, _Entry] = {}
+        entries: dict[int, torch.Tensor] = {}
         rings: set[int] = set()
+        cache_areas: dict[int, tuple[int, int, int, int]] = {}
         areas: dict[int, _Area] = {}
-        plain_size = 0
         for (entry, _, offset, _), geom in zip(regions, geoms, strict=True):
             ptr = entry.data_ptr()
-            nblocks = entry.shape[0]
-            block_bytes = entry.numel() * entry.element_size() // nblocks
-            if ptr not in entries:
-                if entry.dim() == 5 and geom.slices > 1:
-                    rings.add(ptr)
-                    entries[ptr] = _Entry(entry, 0, block_bytes)
-                else:
-                    entries[ptr] = _Entry(entry, plain_size, block_bytes)
-                    plain_size += block_bytes
-            block_len = block_bytes // geom.slices
+            entries[ptr] = entry
+            if entry.dim() == 5 and geom.slices > 1:
+                rings.add(ptr)
+            block_len = entry.numel() * entry.element_size() // entry.shape[0]
+            block_len //= geom.slices
             for place in geom.areas:
                 if place.block_len != block_len:
                     raise RuntimeError(
@@ -300,21 +269,13 @@ class Glm5GpuConsumer(_Glm5Regions):
                         f"area block of {block_len}B"
                     )
                 base = place.device_addr - offset // geom.slices
-                areas[base] = _Area(
-                    base,
-                    nblocks * block_len,
-                    block_len,
-                    ptr,
-                    "ring" if ptr in rings else "plain",
-                    entries[ptr].offset,
-                    place.slice_id * block_len,
-                )
-        if set(areas) != {addr for addr, _ in area_descs}:
+                cache_areas[base] = (ptr, block_len, place.slice_id * block_len)
+        if set(cache_areas) != {addr for addr, _ in area_descs}:
             raise RuntimeError(
                 "RBLN NIXL: the areas derived from the region geometries are not "
                 "the registered ones"
             )
-        block_counts = {e.tensor.shape[0] for e in entries.values()}
+        block_counts = {entry.shape[0] for entry in entries.values()}
         if len(block_counts) != 1:
             raise RuntimeError(
                 f"RBLN NIXL: KV entries hold {sorted(block_counts)} blocks"
@@ -356,7 +317,7 @@ class Glm5GpuConsumer(_Glm5Regions):
                 )
             block_len = like.areas[0].block_len
             restage(i, "state", j, block_len, j * like.slices * block_len)
-        indexers, indexer_size, converted = [], 0, set()
+        indexers, indexer_size = [], 0
         for j, (i, k) in enumerate(self._indexer_regions(geoms)):
             entry, slices = regions[i][0], geoms[i].slices
             pools = geoms[i].areas[0].block_len // entry.shape[-1]
@@ -369,7 +330,6 @@ class Glm5GpuConsumer(_Glm5Regions):
             restage(i, "indexer", j, block_len, indexer_size)
             indexers.append((entry, regions[k][0], slices, pools))
             indexer_size += slices * block_len
-            converted.update((entry.data_ptr(), regions[k][0].data_ptr()))
         conv_regions, convs = self._conv_regions(regions, geoms)
         if {e.data_ptr() for e in convs} != rings:
             raise RuntimeError(
@@ -381,55 +341,76 @@ class Glm5GpuConsumer(_Glm5Regions):
             taps, kinds, rows, lanes = regions[i][0].shape[1:]
             conv_page = (taps - 1) * kinds * rows * lanes * regions[i][0].element_size()
             restage(i, "conv", j, conv_page // geoms[i].slices, j * conv_page)
+        # What stays in its own format keeps its cache's areas as the address
+        # space, on staging that holds nothing else: a scale cache arrives again
+        # inside the indexer sub-page, so its own copy is received and dropped.
+        restaged = rings | {t.data_ptr() for t in latent_entries}
+        restaged |= {key.data_ptr() for key, _, _, _ in indexers}
+        dropped = {scale.data_ptr() for _, scale, _, _ in indexers}
+        offsets = {"plain": 0, "sink": 0}
+        placed: dict[int, tuple[str, int]] = {}
+        self._plain_entries: dict[int, _Entry] = {}
+        for ptr, entry in entries.items():
+            if ptr in restaged:
+                continue
+            kind = "sink" if ptr in dropped else "plain"
+            block_bytes = entry.numel() * entry.element_size() // nblocks
+            placed[ptr] = (kind, offsets[kind])
+            if kind == "plain":
+                if entry.dtype != torch.bfloat16:
+                    raise RuntimeError(
+                        "RBLN NIXL: a KV entry the GLM-5.3 GPU format leaves as "
+                        f"it is holds {entry.dtype}, and its staging is bfloat16"
+                    )
+                self._plain_entries[ptr] = _Entry(entry, offsets[kind], block_bytes)
+            offsets[kind] += block_bytes
+        for base, (ptr, block_len, slice_offset) in cache_areas.items():
+            if ptr in placed:
+                kind, segment = placed[ptr]
+                areas[base] = _Area(
+                    base,
+                    nblocks * block_len,
+                    block_len,
+                    ptr,
+                    kind,
+                    segment,
+                    slice_offset,
+                )
         sizes = {
-            "plain": plain_size,
+            "plain": offsets["plain"],
+            "sink": offsets["sink"],
             "latent": latent_size,
             "state": latent_size if states else 0,
             "indexer": indexer_size,
             "conv": conv_page * len(convs),
         }
-        if plain_size % _LINE:
-            raise RuntimeError(
-                f"RBLN NIXL: the unconverted staging of {plain_size}B is not whole "
-                f"{_LINE}B lines"
-            )
         blocks: dict[str, list[torch.Tensor]] = {kind: [] for kind in sizes}
         devs: dict[str, list[int]] = {kind: [] for kind in sizes}
         for _ in range(nblocks):
             for kind, size in sizes.items():
                 if size:
-                    tensor, dev = bound_bytes(size)
+                    # A copy between allocations of different dtypes leaves
+                    # the device, and the pass-through pages are bfloat16.
+                    tensor, dev = (
+                        bound((size // 2,), torch.bfloat16)
+                        if kind == "plain"
+                        else bound_bytes(size)
+                    )
                     blocks[kind].append(tensor)
                     devs[kind].append(dev)
 
-        table = sorted(a for a in areas.values() if a.kind != "ring")
+        table = sorted(areas.values())
         self._staged_areas = table
         self._staged_bases = [a.base for a in table]
         self._staged_devs = devs
-        self._staged_entries = entries
+        self._kv_entries = list(entries.values())
+        self._plain_blocks = blocks["plain"]
         self._staged_rows: list[tuple[Any, Any]] = []
         self._staged_pending: dict[str, dict] = {}
         self._staged_tokens: dict[str, int] = {}
         self._latents = latent_entries
         self._indexers = indexers
-        self._indexer_storages = converted
         self._convs = convs
-
-        passed_through = [
-            e.tensor
-            for ptr, e in entries.items()
-            if ptr not in rings
-            and ptr not in converted
-            and not (states and ptr in {t.data_ptr() for t in latent_entries})
-        ]
-        if not all(t.dtype == torch.bfloat16 for t in passed_through):
-            raise RuntimeError(
-                "RBLN NIXL: a KV entry the GLM-5.3 GPU format leaves as it is "
-                f"holds {sorted({str(t.dtype) for t in passed_through})}, and the "
-                "pass-through graph reads bfloat16"
-            )
-        self._plain_in = [t.view(torch.bfloat16).view(-1, 64) for t in blocks["plain"]]
-        self._plain_graph = _compiled(lambda x: x * 1.0, self._plain_in)
 
         if convs:
             taps, kinds, rows, lanes = convs[0].shape[1:]
@@ -472,7 +453,7 @@ class Glm5GpuConsumer(_Glm5Regions):
                 t.view(torch.int8).view(num_indexers, sub, -1, dim)
                 for t in blocks["indexer"]
             ]
-            keys_of, scales_of = _fp8_keys(dim), _pow2_scales(pools)
+            keys_of, scales_of = fp8_keys(dim), _pow2_scales(pools)
 
             def keys_and_scales(x):
                 keys = keys_of(x[:, :, :pools, :].reshape(-1, dim))
@@ -647,12 +628,10 @@ class Glm5GpuConsumer(_Glm5Regions):
             if isinstance(key, tuple):
                 by_kind[key[0]].setdefault(block, []).append(key[1])
                 continue
-            # A scale cache is still read as its own region, and arrives again
-            # inside the indexer sub-page, which is the copy that is converted.
-            if key in self._indexer_storages:
+            if key not in self._plain_entries:
                 continue
             covered = sorted(spans)
-            whole = self._staged_entries[key].block_bytes
+            whole = self._plain_entries[key].block_bytes
             end = 0
             for lo, hi in covered:
                 if lo > end:
@@ -668,9 +647,9 @@ class Glm5GpuConsumer(_Glm5Regions):
         dst: list[torch.Tensor] = []
         src: list[torch.Tensor] = []
         for block, keys in by_kind["plain"].items():
-            flat = self._plain_graph(self._plain_in[block]).reshape(-1)
+            flat = self._plain_blocks[block]
             for key in keys:
-                entry = self._staged_entries[key]
+                entry = self._plain_entries[key]
                 page = entry.tensor.select(0, block)
                 dst.append(page)
                 lo = entry.offset // 2
@@ -702,9 +681,7 @@ class Glm5GpuConsumer(_Glm5Regions):
                 src.append(out[j])
         if dst:
             torch._foreach_copy_(dst, src)
-            wait_device(
-                *(e.tensor for e in self._staged_entries.values()), *self._latents
-            )
+            wait_device(*self._kv_entries)
         if scales:
             gather, like_cache = self._scale_gather, self._scale_like_cache
             n = len(scales)

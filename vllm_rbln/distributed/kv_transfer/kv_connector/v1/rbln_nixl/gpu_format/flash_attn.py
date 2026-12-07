@@ -38,6 +38,7 @@ from .staging import (
     bound,
     publish_as_upstream,
     query_upstream_peer,
+    signed_fp8_reencode,
 )
 
 logger = init_logger(__name__)
@@ -71,13 +72,7 @@ def _fp8_pages(head_dim: int) -> Callable[[torch.Tensor], torch.Tensor]:
     def convert(v):
         layers, heads, tokens, _, _ = v.shape
         f = torch.matmul(v.reshape(-1, head_dim).to(torch.bfloat16), interleave)
-        s = torch.clamp(-f, 0, 1)
-        em = f + 128 * s
-        out = (
-            f
-            - torch.clamp(torch.minimum(em, 8 - em), min=0)
-            + 128 * (torch.clamp(f + 2, 0, 1) * s)
-        )
+        out = signed_fp8_reencode(f)
         out = out.to(torch.uint8).view(layers, heads, tokens, 2, head_dim)
         return out.permute(0, 3, 1, 2, 4).contiguous()
 
@@ -95,7 +90,6 @@ class FlashAttnGpuConsumer(HbmStagedHostPath):
             for name, cache in kv_caches.items()
         }
         self.nixl_memory_type = "VRAM"
-        self._conversion: dict = {}
 
     def _query_agent_meta(
         self, sock, remote_pp_rank, remote_tp_rank, expected_engine_id
@@ -148,63 +142,90 @@ class FlashAttnGpuConsumer(HbmStagedHostPath):
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp) -> None:
         runner = copy_operation.__self__
+        self._prepare_conversion(runner.kv_cache_block_axes)
 
         def copy_blocks(src, dst, src_ids, dst_ids, direction):
             if direction != "h2d":
                 return copy_operation(src, dst, src_ids, dst_ids, direction)
             self._gpu_pages_to_kv_cache(
-                src, dst, src_ids, dst_ids, runner.kv_cache_block_axes
+                dst, src_ids, dst_ids, runner.kv_cache_block_axes
             )
 
         self.copy_blocks = copy_blocks
 
-    def _gpu_pages_to_kv_cache(self, src, dst, src_ids, dst_ids, block_axes) -> None:
-        start = time.perf_counter()
-        names = list(src)
-        first = src[names[0]].select(block_axes[names[0]], src_ids[0])
+    def _prepare_conversion(self, block_axes: dict[str, int]) -> None:
+        """Bound buffers and the fp8 graph, built at engine start: a compile
+        inside the first request's step can outlast the step timeout."""
+        staging = self.host_xfer_buffers
+        names = list(staging)
+        first = staging[names[0]].select(block_axes[names[0]], 0)
         geom = kv_format.geom_of_page(first)
-        layers = len(names)
         heads, tokens, dim = geom.num_kv_heads, geom.block_tokens, geom.head_dim
         fp8 = first.element_size() == 1
-        state = self._conversion
-        if not state:
-            # Copies between bound buffers keep their speed in a worker that
-            # holds many unbound device tensors; copies through those do not.
-            dtype = torch.uint8 if fp8 else first.dtype
-            state["gpu"] = bound((layers, heads, tokens, 2, dim), dtype)[0]
-            if fp8:
-                state["convert"] = _fp8_pages(dim)
-            else:
-                state["cr13"] = bound((layers, 2, heads, tokens, dim), dtype)[0]
-        gathered = state["gpu"]
+        # Copies between bound buffers keep their speed in a worker that holds
+        # many unbound device tensors; copies through those do not.
+        dtype = torch.uint8 if fp8 else first.dtype
+        gathered = bound((len(names), heads, tokens, 2, dim), dtype)[0]
         # A copy moves 2 B units either way; uint8 pages are gathered as bf16.
         as_units = (lambda t: t.view(torch.bfloat16)) if fp8 else (lambda t: t)
+        self._gathered = gathered
+        self._gather_dst = [as_units(gathered[i]) for i in range(len(names))]
+        self._gather_src: dict[int, list[torch.Tensor]] = {}
+        self._targets: dict[tuple[int, int], list[torch.Tensor]] = {}
+        self._as_units = as_units
+        self._cr13 = None
+        self._convert = None
+        # Run once here as well: the first use of these buffers is slow.
+        if fp8:
+            self._convert = _fp8_pages(dim)
+            with torch.inference_mode():
+                self._convert(gathered).reshape(-1)[-8:].cpu()
+        else:
+            self._cr13 = bound((len(names), 2, heads, tokens, dim), dtype)[0]
+            self._cr13.copy_(gathered.permute(0, 3, 1, 2, 4))
+            self._cr13.reshape(-1)[-8:].cpu()
+        self._graph_threads = torch.get_num_threads()
+
+    def _gpu_pages_to_kv_cache(self, dst, src_ids, dst_ids, block_axes) -> None:
+        start = time.perf_counter()
+        staging, gathered = self.host_xfer_buffers, self._gathered
+        names = list(staging)
+        # The graph guards on torch's thread count, which the worker changes
+        # after start.
+        threads = torch.get_num_threads()
+        torch.set_num_threads(self._graph_threads)
         last = None
         for bs, bd in zip(src_ids, dst_ids):
-            torch._foreach_copy_(
-                [as_units(gathered[i]) for i in range(layers)],
-                [
-                    as_units(
-                        src[n]
+            sources = self._gather_src.get(bs)
+            if sources is None:
+                sources = self._gather_src[bs] = [
+                    self._as_units(
+                        staging[n]
                         .select(block_axes[n], bs)
                         .view(gathered.dtype)
                         .reshape(gathered[i].shape)
                     )
                     for i, n in enumerate(names)
-                ],
-            )
-            if fp8:
-                pages = state["convert"](gathered)
+                ]
+            torch._foreach_copy_(self._gather_dst, sources)
+            if self._convert is not None:
+                pages = self._convert(gathered)
             else:
-                pages = state["cr13"]
+                pages = self._cr13
                 pages.copy_(gathered.permute(0, 3, 1, 2, 4))
-            targets = [
-                dst[n].select(block_axes[n], bd).view(gathered.dtype) for n in names
-            ]
+            # Keyed on the cache's address as well: a dynamic-KV resize
+            # replaces the tensors these views are of.
+            key = (bd, dst[names[0]].data_ptr())
+            targets = self._targets.get(key)
+            if targets is None:
+                targets = self._targets[key] = [
+                    dst[n].select(block_axes[n], bd).view(gathered.dtype) for n in names
+                ]
             torch._foreach_copy_(
                 targets, [pages[i].reshape(t.shape) for i, t in enumerate(targets)]
             )
             last = targets[-1]
+        torch.set_num_threads(threads)
         # synchronize() returns before the device is done; a readback does not.
         last.reshape(-1)[-8:].cpu()
         logger.debug(
