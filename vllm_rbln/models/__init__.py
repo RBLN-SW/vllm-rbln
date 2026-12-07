@@ -56,6 +56,10 @@ SUPPORTED_MODELS: dict[str, str] = {
     # Upstream serves Muse-Glimmer's DFlash assistant with the generic draft.
     "MuseGlimmerAssistantModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
     "DFlashMuseGlimmerAssistantModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
+    "NemotronHForCausalLM": "vllm_rbln.models.nemotron_h.model:NemotronHForCausalLM",
+    "NemotronHMTPModel": "vllm_rbln.models.nemotron_h.model:NemotronHMTP",
+    "Nemotron3_5TranscribeForConditionalGeneration": "vllm_rbln.models.nemotron_h.model:Nemotron3_5TranscribeForConditionalGeneration",
+    "Nemotron3_5TranscribeMTPModel": "vllm_rbln.models.nemotron_h.model:Nemotron3_5TranscribeMTP",
     "OPTForCausalLM": "vllm_rbln.models.opt.model:OPTForCausalLM",
     "Qwen2ForCausalLM": "vllm_rbln.models.qwen2.model:Qwen2ForCausalLM",
     "Qwen2MoeForCausalLM": "vllm_rbln.models.qwen2_moe.model:Qwen2MoeForCausalLM",

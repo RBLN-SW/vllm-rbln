@@ -19,7 +19,7 @@ from vllm_rbln.patches.registry import add_registration
 @add_registration(
     reason=(
         "Upstream resolves an attention backend through its enum's path, so the "
-        "RBLN backends take over FLASH_ATTN, FLASH_ATTN_MLA and GDN_ATTN by "
+        "RBLN backends take over FLASH_ATTN, FLASH_ATTN_MLA, GDN_ATTN and MAMBA2 by "
         "path; each module loads only when a layer selects it."
     ),
 )
@@ -42,5 +42,10 @@ def register_rbln_attention_backends() -> None:
     register_backend(
         MambaAttentionBackendEnum.GDN_ATTN,
         f"{backends}.gdn_attn.RBLNGDNAttentionBackend",
+        is_mamba=True,
+    )
+    register_backend(
+        MambaAttentionBackendEnum.MAMBA2,
+        f"{backends}.mamba2_attn.RBLNMamba2AttentionBackend",
         is_mamba=True,
     )
