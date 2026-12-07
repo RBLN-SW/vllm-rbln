@@ -92,10 +92,10 @@ FusedGraphKind = Literal["penalize", "greedy", "top_k_top_p"]
 
 
 def _fused_graph_fn(
-    kind: FusedGraphKind, rows: int, row_vocab: int, k: int
+    kind: FusedGraphKind, rows: int, vocab_size: int, k: int
 ) -> Callable[..., torch.Tensor]:
     def penalize(logits, cidx, lanes):
-        return apply_fused_penalty(logits, cidx, lanes, rows, row_vocab, k)
+        return apply_fused_penalty(logits, cidx, lanes)
 
     def greedy(logits, cidx, lanes):
         return rbln_greedy_sample(penalize(logits, cidx, lanes))
@@ -111,7 +111,7 @@ def _fused_graph_fn(
     }
     fn = graphs[kind]
     # Dynamo caps compiled entries per code object, so each key gets its own.
-    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{row_vocab}_k{k}")
+    code = fn.__code__.replace(co_name=f"fused_{kind}_{rows}x{vocab_size}_k{k}")
     return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
 
 
@@ -227,9 +227,9 @@ class RBLNSampler(VLLMSampler):
         return k, p
 
     def _fused_graph(
-        self, kind: FusedGraphKind, plan: FusedPenaltyPlan
+        self, kind: FusedGraphKind, logits: torch.Tensor, plan: FusedPenaltyPlan
     ) -> Callable[..., torch.Tensor]:
-        key = (kind, plan.rows, plan.row_vocab, plan.k)
+        key = (kind, *logits.shape, plan.cidx.shape[1])
         fn = self._fused_graphs.get(key)
         if fn is None:
             fn = self._fused_graphs[key] = compile_sampler(_fused_graph_fn(*key))
@@ -250,13 +250,13 @@ class RBLNSampler(VLLMSampler):
             return
         min_p_sample = self._compiled_min_p_sample
         temperature = sampling_metadata.temperature
+        rows, vocab = logits.shape
         if (
             min_p_sample is not None
             and temperature is not None
             and not sampling_metadata.all_greedy
-            and supports_vocab(logits.shape[-1])
+            and supports_vocab(vocab)
         ):
-            rows, vocab = logits.shape
             top_k, top_p = self._filled_top_k_top_p(
                 None, None, rows, vocab, logits.device
             )
@@ -267,15 +267,15 @@ class RBLNSampler(VLLMSampler):
                 top_p,
                 torch.full((rows,), float("-inf"), device=logits.device),
             )
-        if not supports_vocab(logits.shape[-1]):
+        if not supports_vocab(vocab):
             return
-        for k in reversed(state.k_buckets(logits.shape)):
-            plan = state.identity_plan(logits.shape, logits.device, k)
+        for k in reversed(state.k_buckets(vocab)):
+            plan = state.identity_plan(rows, logits.device, k)
             self.sample(logits.clone(), sampling_metadata, penalty=plan)
             if not sampling_metadata.all_greedy:
                 # Steps with min_p or other argmax-invariant processors
                 # penalize first.
-                self._fused_graph("penalize", plan)(
+                self._fused_graph("penalize", logits, plan)(
                     logits.clone(), plan.cidx, plan.lanes
                 )
 
@@ -312,7 +312,7 @@ class RBLNSampler(VLLMSampler):
                 elif logprobs_mode == "processed_logprobs":
                     processed_logprobs = self.compute_logprobs(logits)
             if penalty is not None:
-                out = self._fused_graph("greedy", penalty)(
+                out = self._fused_graph("greedy", logits, penalty)(
                     logits, penalty.cidx, penalty.lanes
                 )
                 return out, processed_logprobs
@@ -337,7 +337,7 @@ class RBLNSampler(VLLMSampler):
         if active:
             if penalty is not None:
                 # min_p and friends read the penalized logits.
-                logits = self._fused_graph("penalize", penalty)(
+                logits = self._fused_graph("penalize", logits, penalty)(
                     logits, penalty.cidx, penalty.lanes
                 )
                 penalty = None
@@ -362,7 +362,7 @@ class RBLNSampler(VLLMSampler):
         elif penalty is not None:
             # Keep-everything: one graph for every filter combination.
             k, p = self._filled_top_k_top_p(k, p, rows, vocab, logits.device)
-            out = self._fused_graph("top_k_top_p", penalty)(
+            out = self._fused_graph("top_k_top_p", logits, penalty)(
                 logits,
                 penalty.cidx,
                 penalty.lanes,

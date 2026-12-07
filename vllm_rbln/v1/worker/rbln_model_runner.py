@@ -4235,11 +4235,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         variants.append(({"bonus_token_ids": bonus_token_ids}, dummy_sampling_metadata))
         # One identity plan per k.
         state = self.rejection_sampler.penalty_state
-        fused_shape = torch.Size((batch_size * (num_spec + 1), vocab_size))
         fused_plans = (
             [
-                state.identity_plan(fused_shape, self.device, k)
-                for k in reversed(state.k_buckets(fused_shape))
+                state.identity_plan(batch_size * (num_spec + 1), self.device, k)
+                for k in reversed(state.k_buckets(vocab_size))
             ]
             if state is not None and supports_vocab(vocab_size)
             else []
