@@ -260,6 +260,7 @@ class RBLNWorker(WorkerBase):
                 "compressed-tensors",
                 "modelopt_mixed",
                 "modelopt_fp4",
+                "inkling2",
             )
 
             if quantization == "compressed-tensors":
@@ -307,7 +308,12 @@ class RBLNWorker(WorkerBase):
             if quantization == "fp8":
                 nbits_per_param = 8
                 packed_num_elems = 1
-            elif quantization in ("modelopt_mixed", "modelopt_fp4", "nvfp4"):
+            elif quantization in (
+                "modelopt_mixed",
+                "modelopt_fp4",
+                "nvfp4",
+                "inkling2",
+            ):
                 # The fp8 weights and both NVFP4 scales are float dtypes and are
                 # counted by element_size() below
                 nbits_per_param = 4

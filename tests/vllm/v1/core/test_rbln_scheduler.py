@@ -2756,6 +2756,37 @@ def test_eagle_steps_through_adjacent_images_with_a_one_image_encoder_cache():
         sched.update_from_output(out, make_model_runner_output(out))
 
 
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
+def test_short_conv_ring_steps_end_on_every_block_boundary(
+    monkeypatch, enable_prefix_caching
+):
+    # The second image does not fit the one-image encoder cache beside the
+    # first, so the first step stops at 6; with prefix caching on, the next one
+    # stops at the block end, where a hit resumes the ring it stores.
+    monkeypatch.setattr(rbln_scheduler, "has_short_conv_ring", lambda config: True)
+    sched = create_rbln_scheduler(
+        max_num_seqs=4,
+        enable_prefix_caching=enable_prefix_caching,
+        block_size=8,
+        max_num_batched_tokens=8,
+        max_model_len=64,
+    )
+    sched.max_num_encoder_input_tokens = 4
+    sched.encoder_cache_manager = EncoderCacheManager(cache_size=4)
+    request = make_request(
+        "0", list(range(32)), 8, mm_features=[image_at(2, 4), image_at(6, 4)]
+    )
+    sched.add_request(request)
+
+    steps = []
+    while request.num_computed_tokens < 32:
+        out = sched.schedule()
+        steps.append(out.num_scheduled_tokens["0"])
+        sched.update_from_output(out, make_model_runner_output(out))
+
+    assert steps == ([6, 2, 8, 8, 8] if enable_prefix_caching else [6, 8, 8, 8, 2])
+
+
 class TestStateBoundaryAdmission:
     """An align-mode hybrid admits a pulled request whose producer names the
     prompt's last block boundary: block 16, a 40-token prompt, 39 received."""
