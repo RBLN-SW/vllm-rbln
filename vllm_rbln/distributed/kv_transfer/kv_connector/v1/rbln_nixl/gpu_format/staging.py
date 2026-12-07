@@ -66,6 +66,54 @@ def wait_device(*written: torch.Tensor) -> None:
     event.synchronize()
 
 
+def line_position(r: int) -> int:
+    """Where a graph sees byte `r` of a 128 B line it reads as int8: the line
+    arrives with its 8 B groups interleaved."""
+    return ((r % 16) // 8) * 64 + (r // 16) * 8 + r % 8
+
+
+def fp8_keys(dim: int):
+    """int8 lines of e4m3fn codes -> the same values as a float8 tensor.
+
+    The device stores a float8 output by the CR13 rule, and only a float8
+    output copies into the float8 KV page without leaving the device.
+    """
+    q = torch.zeros(dim, dim, dtype=torch.float32)
+    q[[line_position(r) for r in range(dim)], list(range(dim))] = 1
+    q = q.to("rbln")
+
+    def keys(lines):
+        c = torch.matmul(lines.to(torch.float32), q)
+        negative = c < 0.0
+        mag = torch.where(negative, c + 128.0, c)
+        pow2 = torch.ones_like(mag)
+        for k in (3, 2, 1, 0):
+            bit = mag >= 8.0 * 2**k
+            pow2 = torch.where(bit, pow2 * 2.0 ** (2**k), pow2)
+            mag = torch.where(bit, mag - 8.0 * 2**k, mag)
+        v = torch.where(pow2 > 1.0, (8.0 + mag) * pow2 * 2.0**-10, mag * 2.0**-9)
+        # The device stores an exact -0.0 as 0x00 and a tiny negative as 0x80.
+        v = torch.where(
+            negative, torch.where(v > 0.0, -v, torch.full_like(v, -(2.0**-12))), v
+        )
+        return v.to(torch.float8_e4m3fn)
+
+    return keys
+
+
+def signed_fp8_reencode(f):
+    """OCP e4m3fn code -> CR13 fp8 code, on codes a graph read as int8.
+
+    CR13 has a normal binade where e4m3fn has subnormals, and one NaN code.
+    """
+    u = -f
+    negative = torch.clamp(u, 0, 1)
+    below_nan = torch.clamp(u - 1, 0, 1)
+    code = f + 128 * negative
+    subnormal = torch.clamp(torch.minimum(code, 8 - code), min=0)
+    return code - subnormal - 128 * below_nan
+
+
 class _Intercepted:
     def __init__(self, agent, overrides):
         self._agent = agent
@@ -118,22 +166,22 @@ class HbmStagedHostPath:
         )
 
     def _registered_ranges(self, ranges):
+        """The ranges to register in place of the `data_ptr()` ones, with the
+        region bases moved to the address space they are in."""
+        bases = self.kv_caches_base_addr[self.engine_id]
+        bases[self.tp_rank] = [self._hbm_addr(a) for a in bases[self.tp_rank]]
         return [(self._hbm_addr(a), n, d, s) for a, n, d, s in ranges]
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         agent = self.nixl_wrapper
-        remapped = False
+        registered = None
 
         def get_reg_descs(ranges, mem_type):
-            nonlocal remapped
+            nonlocal registered
             if mem_type == "VRAM":
-                if not remapped:
-                    bases = self.kv_caches_base_addr[self.engine_id]
-                    bases[self.tp_rank] = [
-                        self._hbm_addr(a) for a in bases[self.tp_rank]
-                    ]
-                    remapped = True
-                ranges = self._registered_ranges(ranges)
+                if registered is None:
+                    registered = self._registered_ranges(ranges)
+                ranges = registered
             return agent.get_reg_descs(ranges, mem_type)
 
         with intercepted(self, get_reg_descs=get_reg_descs):

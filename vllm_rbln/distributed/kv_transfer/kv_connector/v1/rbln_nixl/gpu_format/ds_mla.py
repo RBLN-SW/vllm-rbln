@@ -29,7 +29,6 @@ import dataclasses
 import time
 
 import torch
-from rebel._C import vmem
 from rebel.kv_cache import aligned_tensor
 from vllm.distributed.kv_transfer.kv_connector.v1.base import CopyBlocksOp
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlAgentMetadata
@@ -44,11 +43,12 @@ from . import kv_format
 from .staging import (
     HbmStagedHostPath,
     as_rbln_metadata,
-    bound,
     bound_bytes,
+    fp8_keys,
     intercepted,
     publish_as_upstream,
     query_upstream_peer,
+    signed_fp8_reencode,
     wait_device,
 )
 
@@ -75,17 +75,6 @@ def _gpu_backend(worker) -> str:
     return connector_option(worker.vllm_config, "gpu_attn_backend", "FLASHMLA_SPARSE")
 
 
-def _signed_reencode(f):
-    """OCP e4m3fn code -> CR13 fp8 code, on codes a graph read as int8."""
-    s = torch.clamp(-f, 0, 1)
-    em = f + 128 * s
-    return (
-        f
-        - torch.clamp(torch.minimum(em, 8 - em), min=0)
-        + 128 * (torch.clamp(f + 2, 0, 1) * s)
-    )
-
-
 def _line_shuffle(i: int) -> int:
     """Memory byte of a line that a graph sees as int8 element `i`."""
     q, r = divmod(i % _LINE, 8)
@@ -103,9 +92,6 @@ def _conversion_graphs(latents: int, indexers: int, tokens: int):
     """(latent graph, indexer graph) over one block-major staging block."""
     kernel_blocks = tokens // _KERNEL_BLOCK
     rows = latents * tokens
-    interleave = torch.zeros(_LINE, _LINE, dtype=torch.bfloat16)
-    interleave[_INTERLEAVE, list(range(_LINE))] = 1
-    interleave = interleave.to("rbln")
 
     # Eight 656 B rows are 41 whole lines, and row j of a group starts
     # 656 * j mod 128 bytes into a 768 B window of them; one 0/1 matrix per
@@ -139,7 +125,7 @@ def _conversion_graphs(latents: int, indexers: int, tokens: int):
             w = ln[:, first : first + window, :].reshape(rows // group, _OUT)
             w = w.to(torch.bfloat16)
             outs.append(
-                _signed_reencode(torch.matmul(w, nope_moves[j])).to(torch.uint8)
+                signed_fp8_reencode(torch.matmul(w, nope_moves[j])).to(torch.uint8)
             )
             outs.append(torch.matmul(w, tail_moves[j]).to(torch.uint8))
         return torch.cat(outs, dim=1).reshape(rows, _OUT)
@@ -160,11 +146,11 @@ def _conversion_graphs(latents: int, indexers: int, tokens: int):
     pow2 = pow2.to(torch.bfloat16).view(256, 1).to("rbln")
     exponents = torch.arange(256, dtype=torch.bfloat16).to("rbln")
     key_lines = _KERNEL_BLOCK * _KEY // _LINE
+    keys_of = fp8_keys(_KEY)
 
     def keys_and_scales(x):
         ln = x.view(indexers * kernel_blocks, _INDEXER_ROW // _LINE, _LINE)
-        keys = ln[:, :key_lines, :].reshape(-1, _LINE).to(torch.bfloat16)
-        keys = _signed_reencode(torch.matmul(keys, interleave)).to(torch.uint8)
+        keys = keys_of(ln[:, :key_lines, :].reshape(-1, _LINE))
         sl = ln[:, key_lines:, :].reshape(-1, 256).to(torch.bfloat16)
         e = 2 * torch.matmul(sl, high) + torch.clamp(-torch.matmul(sl, low), 0, 1)
         scales = torch.matmul((e.unsqueeze(-1) == exponents).to(torch.bfloat16), pow2)
@@ -247,12 +233,11 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
     staging and converts them on device."""
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        self._hbm_spans = []
-        # vLLM computes descriptors against these per-layer buffers; no
-        # transfer lands in them. `_block_addr` maps their addresses to the
-        # block-major allocations.
+        # vLLM computes descriptors against these per-layer buffers, so they
+        # are an address space only: never bound, they take no HBM.
+        # `_block_addr` maps their addresses to the block-major allocations.
         layers = {
-            name: self._bind_staging(shape)
+            name: torch.empty(shape, dtype=torch.uint8, device="rbln")
             for name, shape in self._gpu_page_shapes(kv_caches).items()
         }
         self.host_xfer_buffers = layers
@@ -266,13 +251,7 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
             for n in names:
                 page = layers[n][0].numel()
                 self._block_spans.append(
-                    (
-                        self._hbm_addr(layers[n].data_ptr()),
-                        page,
-                        num_blocks,
-                        group,
-                        sizes[group],
-                    )
+                    (layers[n].data_ptr(), page, num_blocks, group, sizes[group])
                 )
                 sizes[group] += page
         blocks: tuple[list, list] = ([], [])
@@ -298,7 +277,6 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
                 self._latent_graph(self._latent_in[b]).reshape(-1)[-8:].cpu()
                 self._indexer_graph(self._indexer_in[b])[0].reshape(-1)[-8:].cpu()
         self._graph_threads = torch.get_num_threads()
-        self._key_bridge: torch.Tensor | None = None
         logger.info(
             "RBLN NIXL: ds_mla GPU-format staging, %d block(s) of %d + %d KiB for "
             "%d latent and %d indexer layer(s).",
@@ -416,16 +394,6 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
             ]
             key_pages = [dst[n].select(block_axes[n], bd) for n in indexers]
             scale_pages = [cache.select(0, bd) for cache in scale_caches]
-            # The compiler emits no fp8, and a uint8 allocation copied into the
-            # fp8 key cache pulls the whole cache to the host first. Pay the
-            # host path on a block-sized fp8 buffer, then copy fp8 to fp8.
-            if self._key_bridge is None:
-                self._key_bridge = bound(
-                    (len(indexers), tokens, _KEY), key_pages[0].dtype
-                )[0]
-            bridge = self._key_bridge
-            bridge.view(torch.uint8).copy_(keys.reshape(bridge.shape))
-            vmem.ensure_synced_on_device(bridge.data_ptr())
             # One foreach per destination kind: mixed into one, the pages came
             # out wrong.
             torch._foreach_copy_(
@@ -436,13 +404,16 @@ class DsMlaGpuConsumer(_DsMlaRegions, HbmStagedHostPath):
                 ],
             )
             torch._foreach_copy_(
-                key_pages, [bridge[i].reshape(p.shape) for i, p in enumerate(key_pages)]
+                key_pages,
+                [
+                    keys[i * tokens : (i + 1) * tokens].reshape(p.shape)
+                    for i, p in enumerate(key_pages)
+                ],
             )
             torch._foreach_copy_(
                 scale_pages,
                 [scales[i].reshape(p.shape) for i, p in enumerate(scale_pages)],
             )
-            wait_device()
         torch.set_num_threads(threads)
         wait_device(*dst.values(), *self._scale_caches.values())
         logger.debug(
