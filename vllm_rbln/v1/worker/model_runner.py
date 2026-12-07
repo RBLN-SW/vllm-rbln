@@ -1242,6 +1242,15 @@ class RBLNModelRunner:
             self._sample_hidden_states(input_batch, hidden_states)
         )
         if offsets is not None:
+            # A grammar bitmask is laid out for the gathered rows.
+            if grammar_output is None and isinstance(
+                self.rejection_sampler, RBLNRejectionSampler
+            ):
+                sampler_output = self.rejection_sampler.verify_windows(
+                    logits, input_batch
+                )
+                if sampler_output is not None:
+                    return sampler_output, None, None
             # Each request's logical rows of its window, in request order.
             window = input_batch.input_ids.shape[1]
             rows = np.concatenate(

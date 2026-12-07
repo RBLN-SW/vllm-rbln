@@ -453,6 +453,41 @@ def test_a_verification_reads_each_request_s_own_rows_of_its_window():
     assert verified == [[2.0, 3.0, 4.0, 5.0]]
 
 
+@pytest.mark.parametrize(
+    ("structured", "expressed", "windowed"),
+    [(False, True, True), (False, False, False), (True, True, False)],
+    ids=["windows", "not-expressed", "structured"],
+)
+def test_a_windowed_verification_takes_the_logits_as_the_model_wrote_them(
+    structured, expressed, windowed
+):
+    from vllm_rbln.v1.worker.spec_decode.rbln_rejection_sampler import (
+        RBLNRejectionSampler,
+    )
+
+    runner, batch = _verifying_step(16, [5, 6], [[1, 2, 3], [4]])
+    runner.compute_logits = lambda hidden_states: hidden_states
+    runner.structured_outputs_worker = MagicMock()
+    sampler = runner.rejection_sampler = MagicMock(spec=RBLNRejectionSampler)
+    if not expressed:
+        sampler.verify_windows.return_value = None
+    logits = torch.arange(8.0).view(8, 1)
+
+    output, num_sampled, _ = runner.sample(
+        logits, batch, MagicMock() if structured else None
+    )
+
+    assert sampler.verify_windows.called is not structured
+    if windowed:
+        assert sampler.verify_windows.call_args.args[0] is logits
+        assert output is sampler.verify_windows.return_value and num_sampled is None
+        sampler.assert_not_called()
+    else:
+        # The second request's rows are gathered next to the first's.
+        ((gathered, _), _) = sampler.call_args
+        assert gathered.view(-1).tolist() == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+
 @pytest.mark.parametrize(("prefill_len", "samples"), [(10, False), (4, True)])
 def test_a_step_inside_its_prefill_runs_neither_the_logits_nor_the_sampler(
     prefill_len, samples
