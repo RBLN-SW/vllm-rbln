@@ -17,10 +17,6 @@ from typing import Any
 
 import torch
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
-from vllm.v1.attention.backends.registry import (
-    MambaAttentionBackendEnum,
-    register_backend,
-)
 
 from vllm_rbln.v1.attention.backends.mamba_attn import (
     RBLNBaseMambaAttentionMetadata,
@@ -28,7 +24,6 @@ from vllm_rbln.v1.attention.backends.mamba_attn import (
 )
 
 
-@register_backend(MambaAttentionBackendEnum.MAMBA2, is_mamba=True)
 class RBLNMamba2AttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -51,32 +46,27 @@ class RBLNMamba2AttentionMetadata(RBLNBaseMambaAttentionMetadata):
 class RBLNMamba2AttentionMetadataBuilder(RBLNBaseMambaAttentionMetadataBuilder):
     metadata_cls = RBLNMamba2AttentionMetadata
 
-    def stage(  # type: ignore[override]
-        self,
-        metadata: Any,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
-        super().stage(metadata, group_shared)
+    def stage(self, metadata: Any) -> None:  # type: ignore[override]
+        super().stage(metadata)
         metadata.valid_mask = self._stage(metadata.valid_mask, "valid_mask")
 
     def build(  # type: ignore[override]
         self,
+        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
+        fast_build: bool = False,
+        *,
         batch_pad: int,
         is_prefill: bool,
         skip_attn_masks: bool = False,
         back_pad: torch.Tensor | None = None,
-        is_prompt_sorted: bool = False,
         num_accepted: torch.Tensor | None = None,
         state_load_pos: torch.Tensor | None = None,
         mm_prefix_row_ends: torch.Tensor | None = None,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
         defer_staging: bool = False,
     ) -> RBLNMamba2AttentionMetadata:
         common = self._compute_common_metadata(
             common_attn_metadata,
-            positions,
             batch_pad,
             is_prefill,
             back_pad=back_pad,
@@ -90,5 +80,5 @@ class RBLNMamba2AttentionMetadataBuilder(RBLNBaseMambaAttentionMetadataBuilder):
             valid_mask = valid_mask.to(torch.float32).view(1, 1, max_chunk)
         metadata = replace(common, valid_mask=valid_mask)
         if not defer_staging:
-            self.stage(metadata, group_shared)
+            self.stage(metadata)
         return metadata
