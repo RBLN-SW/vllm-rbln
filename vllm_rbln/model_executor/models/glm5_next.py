@@ -803,12 +803,14 @@ class RBLNGlm5NextDSA(nn.Module):
         )
         q_mla = torch.matmul(q.transpose(1, 2), w_uk)  # [B, H, T, L]
         latent_cache, block_table, metadata = self.latent_cache.inputs()
-        o = torch.ops.rbln_custom_ops.sparse_attn_glm5_mla(
+        # No k_pe (GLM-5.3 has no rope channels): sparse_mla runs the pool-pick kernel.
+        o = torch.ops.rbln_custom_ops.sparse_mla(
             q_mla,
             kv_c,
+            None,
             latent_cache,
-            self.scale,
             metadata.seq_lens.to(torch.int32),
+            self.scale,
             block_table,
             topk,
             k_scale=self._k_scale,
