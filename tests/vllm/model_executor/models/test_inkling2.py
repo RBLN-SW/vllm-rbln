@@ -13,20 +13,41 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.nn.functional as F
+from PIL import Image
+from transformers import BatchFeature
+from vllm.config import MultiModalConfig
+from vllm.multimodal.processing import ProcessorInputs
+from vllm.multimodal.processing.context import (
+    InputProcessingContext,
+    TimingContext,
+)
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_rbln.config import RBLNConfig
 from vllm_rbln.model_executor.layers.quantization import inkling2 as quant
 from vllm_rbln.model_executor.layers.quantization.inkling2 import (
     RBLNInkling2QuantConfig,
 )
+from vllm_rbln.model_executor.models import inkling2
 from vllm_rbln.model_executor.models.inkling2 import (
     RBLNInkling2Attention,
     RBLNInkling2ForConditionalGeneration,
     RBLNInkling2MoE,
+    RBLNInkling2MultiModalProcessor,
+    RBLNInkling2ProcessingInfo,
+    RBLNInkling2VisionEncoder,
+)
+from vllm_rbln.patches.inkling2.processing import (
+    IMAGE_MARKER_ID,
+    IMAGE_PAD_ID,
+    Inkling2DummyInputsBuilder,
+    Inkling2MultiModalProcessor,
 )
 
 EXPERTS, HIDDEN, INTER = 2, 64, 64
@@ -224,3 +245,291 @@ def test_kv_cache_dtype_reaches_the_attention_kernel(
         op.return_value = torch.zeros(batch, kv_heads, heads // kv_heads, tokens, dim)
         attn(torch.arange(tokens)[None], x, x, x, 0)
     assert op.call_args.kwargs["cache_dtype"] == cache_dtype
+
+
+# 40-pixel cells of 2 x 2 native patches, as the checkpoint.
+VISION: dict[str, Any] = {
+    "native_patch_size": 20,
+    "adapter_merge_size": 2,
+    "hidden_size": 32,
+    "num_attention_heads": 2,
+    "num_hidden_layers": 2,
+    "mlp_ratio": 2.0,
+    "posemb_grid_size": 4,
+    "projection_hidden_dim": 48,
+    "projector_bias": False,
+    "layer_norm_eps": 1e-5,
+}
+TEXT_HIDDEN = 24
+
+
+def _vision_checkpoint() -> dict[str, torch.Tensor]:
+    """Random `model.visual.*` tensors, q, k and v apart as in the checkpoint."""
+    generator = torch.Generator().manual_seed(0)
+    shapes = {}
+    encoder = RBLNInkling2VisionEncoder(VISION, TEXT_HIDDEN)
+    for name, param in encoder.named_parameters():
+        if "qkv_proj" not in name:
+            shapes[name] = param.shape
+            continue
+        for proj in ("q_proj", "k_proj", "v_proj"):
+            shapes[name.replace("qkv_proj", proj)] = (param.shape[0] // 3,) + tuple(
+                param.shape[1:]
+            )
+    return {
+        f"model.visual.{name}": 0.2 * torch.randn(shape, generator=generator)
+        for name, shape in shapes.items()
+    }
+
+
+def _upstream_vision(
+    checkpoint: dict[str, torch.Tensor], pixels: torch.Tensor, rows: int, cols: int
+) -> torch.Tensor:
+    """transformers' Inkling2VisionModel on one image: its CLS row first, then
+    the native patches in raster order, rotary pairs interleaved."""
+    w = {name.removeprefix("model.visual."): t for name, t in checkpoint.items()}
+    side, heads, grid = 20, VISION["num_attention_heads"], VISION["posemb_grid_size"]
+    height, width = rows * 2, cols * 2
+    image = pixels.float().view(rows, cols, 40, 40, 3).transpose(1, 2)
+    image = image.reshape(height, side, width, side, 3).transpose(1, 2)
+    patches = image.reshape(height * width, -1) / 127.5 - 1
+    table = w["backbone.embeddings.position_embedding"].view(grid, grid, -1)
+    pos = F.interpolate(
+        table.permute(2, 0, 1)[None],
+        (height, width),
+        mode="bilinear",
+        align_corners=False,
+    )
+    cls = (
+        w["backbone.embeddings.class_embedding"]
+        + w["backbone.embeddings.cls_position_embedding"]
+    )
+    x = patches @ w["backbone.embeddings.patch_embedding.weight"].t()
+    x = torch.cat((cls[None], x + pos[0].flatten(1).t()))
+    # Patches at 1-based (row, col), the CLS row at (0, 0); the pairs rotate by
+    # width, then height, angles.
+    row = F.pad(torch.arange(height).repeat_interleave(width) + 1, (1, 0))
+    col = F.pad(torch.arange(width).repeat(height) + 1, (1, 0))
+    half = VISION["hidden_size"] // heads // 2
+    inv_freq = 10000.0 ** -(torch.arange(0, half, 2).float() / half)
+    angles = torch.cat((col[:, None] * inv_freq, row[:, None] * inv_freq), dim=-1)
+    angles = angles.repeat_interleave(2, dim=-1)[:, None]
+
+    def rope(t: torch.Tensor) -> torch.Tensor:
+        pairs = t.unflatten(-1, (-1, 2))
+        rotated = torch.stack((-pairs[..., 1], pairs[..., 0]), dim=-1).flatten(-2)
+        return (t * angles.cos() + rotated * angles.sin()).transpose(0, 1)
+
+    def linear(name: str, t: torch.Tensor) -> torch.Tensor:
+        return F.linear(t, w[f"{name}.weight"], w.get(f"{name}.bias"))
+
+    def norm(name: str, t: torch.Tensor) -> torch.Tensor:
+        weight, bias = w[f"{name}.weight"], w[f"{name}.bias"]
+        return F.layer_norm(t, weight.shape, weight, bias, VISION["layer_norm_eps"])
+
+    x = norm("backbone.ln_pre", x)
+    for i in range(VISION["num_hidden_layers"]):
+        layer = f"backbone.layers.{i}"
+        h = norm(f"{layer}.ln_1", x)
+        q, k, v = (
+            linear(f"{layer}.self_attn.{p}_proj", h).unflatten(-1, (heads, -1))
+            for p in "qkv"
+        )
+        out = F.scaled_dot_product_attention(rope(q), rope(k), v.transpose(0, 1))
+        out = linear(f"{layer}.self_attn.out_proj", out.transpose(0, 1).flatten(1))
+        x = x + w[f"{layer}.ls_1.gamma"] * out
+        h = F.gelu(linear(f"{layer}.mlp.c_fc", norm(f"{layer}.ln_2", x)))
+        x = x + w[f"{layer}.ls_2.gamma"] * linear(f"{layer}.mlp.c_proj", h)
+    tokens = x[1:].view(rows, 2, cols, 2, -1).transpose(1, 2).reshape(rows * cols, -1)
+    return linear("proj_out", F.gelu(linear("proj_in", tokens)))
+
+
+@pytest.fixture
+def vision_model():
+    model = RBLNInkling2ForConditionalGeneration.__new__(
+        RBLNInkling2ForConditionalGeneration
+    )
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(num_layers=0, core=[])
+    model.visual = RBLNInkling2VisionEncoder(VISION, TEXT_HIDDEN)
+    model.mm_encoder_patch_buckets = [16, 64]
+    checkpoint = _vision_checkpoint()
+    model.load_weights(checkpoint.items())
+    return model, checkpoint
+
+
+def test_images_match_upstream_in_any_bucket(vision_model):
+    model, checkpoint = vision_model
+    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
+    encoder = model._mm_encoder.encoder
+    # The 3 x 2 image lands on the 3 x 4 one's stale rows in the 64-patch
+    # bucket; the 2 x 2 one fills the 16-patch bucket.
+    grids = [(3, 4), (3, 2), (2, 2)]
+    generator = torch.Generator().manual_seed(1)
+    images = [
+        torch.randint(0, 256, (rows * cols, 40, 40, 3), generator=generator)
+        for rows, cols in grids
+    ]
+    images[1][-1, 30:] = -1
+    images = [image.to(torch.bfloat16) for image in images]
+
+    embeds = model.embed_multimodal(
+        vision_pixels=torch.cat(images),
+        vision_grid_thw=torch.tensor([[1, rows, cols] for rows, cols in grids]),
+    )
+
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [64, 64, 16]
+    for got, image, (rows, cols) in zip(embeds, images, grids, strict=True):
+        want = _upstream_vision(checkpoint, image, rows, cols)
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+
+
+def test_warmup_runs_the_encoder_once_over_each_bucket(vision_model):
+    model, _ = vision_model
+    model.compile_mm_encoder(lambda encoder: Mock(wraps=encoder))
+    encoder = model._mm_encoder.encoder
+
+    model.warmup_mm_encoder()
+
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [64, 16]
+    # Warm-up compiles the shapes a request's image arrives in.
+    request, _ = model._encoder_inputs(torch.zeros(4, 40, 40, 3), 2, 2)
+    assert [(x.shape, x.dtype) for x in encoder.call_args_list[-1].args] == [
+        (x.shape, x.dtype) for x in request
+    ]
+
+
+def test_vision_layers_trace_as_regions(vision_model):
+    from vllm_rbln.compilation.compiler import compile
+
+    model, _ = vision_model
+    graphs = []
+
+    def capture(graph, inputs, **kwargs):
+        graphs.append(graph)
+        return graph.forward
+
+    model.compile_mm_encoder(
+        lambda encoder: compile(
+            encoder, backend=capture, fullgraph=True, use_cache=False
+        )
+    )
+    model.warmup_mm_encoder()
+
+    assert len(graphs) == 2
+    for graph in graphs:
+        calls = [
+            node
+            for node in graph.graph.nodes
+            if node.target is torch.ops.higher_order.invoke_subgraph
+        ]
+        assert len(calls) == VISION["num_hidden_layers"]
+
+
+def _build_with_token_budgets(monkeypatch, budgets, *, max_model_len):
+    """The model with its text half stubbed out."""
+    for name in ("RBLNInkling2Model", "ParallelLMHead", "LogitsProcessor"):
+        monkeypatch.setattr(inkling2, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        inkling2.MULTIMODAL_REGISTRY,
+        "get_processing_info",
+        lambda config: RBLNInkling2ProcessingInfo(SimpleNamespace(model_config=config)),
+    )
+    text_config = SimpleNamespace(
+        loop_config=None,
+        hidden_size=TEXT_HIDDEN,
+        padded_vocab_size=8,
+        vocab_size=8,
+        final_logit_softcapping=None,
+    )
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda modality: 1)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=text_config,
+            hf_config=SimpleNamespace(vision_config=VISION),
+            max_model_len=max_model_len,
+            get_multimodal_config=lambda: mm_config,
+        ),
+        parallel_config=SimpleNamespace(world_size_across_dp=1),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        speculative_config=None,
+        additional_config=RBLNConfig(
+            encoder_token_budgets=budgets, prefill_chunk_size=512
+        ),
+    )
+    return RBLNInkling2ForConditionalGeneration(vllm_config=vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("budgets", "max_model_len", "buckets"),
+    [
+        ([256, 64], 256, [256, 1024]),
+        # Unset: 128, 256 and 512 output tokens, then the largest image, 52 x 52
+        # cells from upstream's 2048-pixel dummy image.
+        ([], 4096, [512, 1024, 2048, 10816]),
+        ([], 144, [512, 576]),
+    ],
+)
+def test_token_budgets_resolve_to_patch_buckets(
+    monkeypatch, budgets, max_model_len, buckets
+):
+    model = _build_with_token_budgets(monkeypatch, budgets, max_model_len=max_model_len)
+
+    assert model.mm_encoder_patch_buckets == buckets
+
+
+def test_token_budgets_below_the_largest_image_are_refused(monkeypatch):
+    with pytest.raises(ValueError, match="must reach 256 output tokens"):
+        _build_with_token_budgets(monkeypatch, [64], max_model_len=256)
+
+
+def _processor(monkeypatch, max_model_len):
+    """The RBLN processor on upstream's image preprocessing, no tokenizer."""
+    monkeypatch.setattr(
+        Inkling2MultiModalProcessor,
+        "_apply_hf_processor_main",
+        lambda self, items, kwargs: BatchFeature(
+            self.info.image_processor.preprocess(items.get("image").data)
+        ),
+    )
+    mm_config = MultiModalConfig()
+    model_config = SimpleNamespace(
+        model="thinkingmachines/Inkling-2-Mini",
+        max_model_len=max_model_len,
+        multimodal_config=mm_config,
+        get_multimodal_config=lambda: mm_config,
+    )
+    info = RBLNInkling2ProcessingInfo(InputProcessingContext(model_config, None))
+    return RBLNInkling2MultiModalProcessor(info, Inkling2DummyInputsBuilder(info))
+
+
+def test_images_above_the_largest_bucket_are_refused(monkeypatch):
+    # max_model_len 144: upstream's dummy image is 480 pixels a side.
+    processor = _processor(monkeypatch, 144)
+    dummy = processor.dummy_inputs.get_dummy_mm_data(144, {"image": 1}, {})
+    parse = processor.data_parser.parse_mm_data
+
+    processor._apply_hf_processor_main(parse(dummy), {})
+    with pytest.raises(
+        ValueError, match="13x12 cells .* 156 tokens, more than the 144"
+    ):
+        processor._apply_hf_processor_main(
+            parse({"image": [Image.new("RGB", (480, 481))]}), {}
+        )
+
+
+def test_the_chat_templates_seed_becomes_one_pad_per_image_token(monkeypatch):
+    # The checkpoint's template renders an image as the marker and one seed.
+    processor = _processor(monkeypatch, 144)
+    items = processor.data_parser.parse_mm_data(
+        {"image": [Image.new("RGB", (80, 120))]}
+    )
+
+    out = processor.apply(
+        ProcessorInputs([1, IMAGE_MARKER_ID, IMAGE_PAD_ID, 7], items),
+        TimingContext(enabled=False),
+    )
+
+    assert out["prompt_token_ids"] == [1, IMAGE_MARKER_ID, *[IMAGE_PAD_ID] * 6, 7]
+    dummy = processor.get_dummy_inputs(144, {"image": 2}, {})
+    assert dummy.prompt == [IMAGE_MARKER_ID, IMAGE_PAD_ID] * 2
