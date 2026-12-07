@@ -14,17 +14,39 @@
 
 """Model capabilities the RBLN vLLM path needs beyond upstream's interfaces."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
+from math import prod
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    NamedTuple,
+    Protocol,
+    runtime_checkable,
+)
 
 import torch
 from torch import nn
 from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-from vllm_rbln.utils import EncoderInput
-
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+class EncoderInput(NamedTuple):
+    """Shape and staging policy for one vision encoder input."""
+
+    name: str
+    shape: tuple[int, ...]
+    axis: int
+    pad: float
+    dtype: torch.dtype | None = None
+    allow_prefix_copy: bool = True
+    use_registered_host_buffer: bool = False
+
+    def nbytes(self, default_dtype: torch.dtype) -> int:
+        return prod(self.shape) * (self.dtype or default_dtype).itemsize
 
 
 def supports_rbln_multimodal_embeddings(model: object) -> bool:

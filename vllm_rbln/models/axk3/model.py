@@ -50,8 +50,8 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_rbln.forward_context import is_prefill_step
 from vllm_rbln.models.axk2.model import _k2, use_rbln_layers
-from vllm_rbln.utils import is_prefill_step
 
 # Loaded at import time from the frozen copy, so mypy cannot see its classes
 # (nor `Indexer`, which `_without_indexer` swaps on the module).
