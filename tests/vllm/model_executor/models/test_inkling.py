@@ -155,7 +155,7 @@ def test_stream_conv_adds_the_conv_rounded_once(monkeypatch):
 
     tokens, channels = 16, 128
     with set_current_vllm_config(make_vllm_config(block_size=128)):
-        ring = inkling.RBLNInklingConvRing("ring", "owner", 2, channels, 4)
+        ring = inkling.RBLNInklingConvRing("ring", "owner", channels, 4, None)
     metadata = RBLNInklingAttentionMetadata.__new__(RBLNInklingAttentionMetadata)
     index = torch.tensor([1], dtype=torch.int32)
     metadata.kv_caches = [torch.zeros(2, *ring.block_shape, dtype=torch.bfloat16)]
@@ -165,7 +165,7 @@ def test_stream_conv_adds_the_conv_rounded_once(monkeypatch):
     metadata.conv_start_positions = torch.tensor([0], dtype=torch.int32)
     metadata.conv_query_lens = torch.tensor([tokens], dtype=torch.int32)
     metadata.has_initial_state = torch.tensor([0], dtype=torch.int32)
-    context = SimpleNamespace(attn_metadata={"owner": metadata}, additional_kwargs={})
+    context = SimpleNamespace(attn_metadata={"ring": metadata}, additional_kwargs={})
     for module in (inkling, kv_cache_bindings):
         monkeypatch.setattr(module, "get_forward_context", lambda: context)
 

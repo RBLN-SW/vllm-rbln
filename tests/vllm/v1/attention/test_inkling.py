@@ -124,9 +124,9 @@ def test_prefill_chunk_entering_a_block_loads_the_previous_one(builder):
     assert rows["has_initial_state"] == [1]
 
 
-def test_sliding_window_rings_sit_in_kv_cache_blocks():
+def test_sliding_window_rings_sit_in_kernel_blocks():
     # A sliding-window group reads its table in window-sized kernel blocks,
-    # two a KV cache block here, but a ring is one per KV cache block.
+    # two a KV cache block here, and holds a ring a kernel block.
     window = BLOCK // 2
     vllm_config = make_vllm_config(
         block_size=BLOCK,
@@ -147,7 +147,7 @@ def test_sliding_window_rings_sit_in_kv_cache_blocks():
             spec, ["model.layers.0.attn"], vllm_config, torch.device("cpu")
         )
     # KV cache blocks 3 and 7 are kernel blocks 6, 7 and 14, 15. Row 0's token
-    # starts the second half of block 7; row 1's starts block 7.
+    # starts kernel block 15; row 1's starts kernel block 14.
     md = swa.build(
         _common([1, 1], [BLOCK + window + 1, BLOCK + 1], [[6, 7, 14, 15]] * 2),
         torch.tensor([BLOCK + window, BLOCK]),
@@ -155,5 +155,5 @@ def test_sliding_window_rings_sit_in_kv_cache_blocks():
         is_prefill=False,
     )
     rows = _conv_rows(md)
-    assert rows["conv_load_blocks"] == [7, 3]
-    assert rows["conv_store_blocks"] == [7, 7]
+    assert rows["conv_load_blocks"] == [14, 7]
+    assert rows["conv_store_blocks"] == [15, 14]

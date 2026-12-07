@@ -31,7 +31,6 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     RblnTransferTopology,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
 logger = init_logger(__name__)
 
@@ -443,7 +442,6 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     local_seen_layer_names: list[str]
     _block_state_layers: frozenset[str] | set[str] = frozenset()
     _block_state_groups: set[int]
-    _block_aux_specs: dict[str, RBLNBlockAuxSpec]
     compat_hash: str | None
 
     _remote_shard_layer_names: defaultdict[str, dict[int, tuple[str, ...]]]

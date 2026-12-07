@@ -112,7 +112,9 @@ def _build_pp_balanced_mamba_group_count():
     reason=(
         "Upstream exposes no group-placement hook. Its KDA groups make "
         "whole-pool graph inputs cross attention periods inconsistently. "
-        "Groups aligned with attention phases while retaining scheduler's group count."
+        "Groups aligned with attention phases while retaining scheduler's group "
+        "count. Upstream also takes one indexer page; the indexer's scale and "
+        "tail rows (RBLNSideMLASpec) join the attention group after it."
     ),
     build=True,
 )
@@ -120,13 +122,37 @@ def _build_glm5_next_phase_groups():
     from vllm.distributed.utils import get_pp_indices
     from vllm.model_executor.models.utils import extract_layer_index
     from vllm.v1.core.kv_cache_utils import _get_kv_cache_groups_glm5_next
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import (
+        MambaSpec,
+        MLAAttentionSpec,
+        UniformTypeKVCacheSpecs,
+    )
+
+    from vllm_rbln.v1.kv_cache import RBLNSideMLASpec
 
     @functools.wraps(_get_kv_cache_groups_glm5_next)
     def phase_groups(vllm_config, kv_cache_spec):
-        groups = _get_kv_cache_groups_glm5_next(vllm_config, kv_cache_spec)
+        side = {
+            name: spec
+            for name, spec in kv_cache_spec.items()
+            if isinstance(spec, RBLNSideMLASpec)
+        }
+        groups = _get_kv_cache_groups_glm5_next(
+            vllm_config,
+            {n: s for n, s in kv_cache_spec.items() if n not in side},
+        )
         if groups is None:
             return groups
+        if side:
+            attn = next(
+                g
+                for g in groups
+                if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs)
+            )
+            specs = {**attn.kv_cache_spec.kv_cache_specs, **side}
+            attn.layer_names = list(specs)
+            attn.kv_cache_spec = UniformTypeKVCacheSpecs.from_specs(specs)
+            assert attn.kv_cache_spec is not None, specs
         config = vllm_config.model_config.hf_text_config
         if config.model_type not in ("glm5_next", "glm5_next_text"):
             return groups

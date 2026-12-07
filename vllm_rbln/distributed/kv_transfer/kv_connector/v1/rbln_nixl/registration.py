@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from collections import Counter
 from collections.abc import Iterable
 from typing import Any
@@ -54,8 +53,6 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     is_latent,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.attention.backends.glm5_next import kda_rank_groups
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.utils import canonical_kv_layers
 
 logger = init_logger(__name__)
@@ -394,7 +391,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         if len({count for _, count in layer_regions}) > 1:
             raise RuntimeError(
                 "RBLN NIXL requires the same number of regions per layer; "
-                "block state and auxiliary caches cannot accompany separate "
+                "block states cannot accompany separate "
                 "K/V regions."
             )
 
@@ -454,12 +451,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         # machinery indexes `transfer_groups`, and the two lists diverge as soon
         # as a group opts out of KV transfer.
         group_of = self.kv_cache_config.transfer_group_index_by_layer
-        self.region_group_ids = [
-            group_of[self._block_aux_specs[name].owner]
-            if name in self._block_aux_specs
-            else group_of[name]
-            for name in self.region_names
-        ]
+        self.region_group_ids = [group_of[name] for name in self.region_names]
 
         self._logical_region_kv_heads = self._logical_head_bands(layer_regions)
         self._logical_region_local_heads = list(logical_kv_heads)
@@ -901,21 +893,20 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             self.kv_cache_config,
             {name: self._unwrapped_layer_spec(name) for name in self._layer_specs},
         )
-        if self._block_state_layers or self._block_aux_specs:
+        if self._block_state_layers:
             if self.use_host_buffer:
                 raise NotImplementedError(
-                    "RBLN NIXL block state and auxiliary caches require "
+                    "RBLN NIXL block states require "
                     "kv_buffer_device='rbln'; host staging copies every group "
                     "through every layer's buffer."
                 )
             if self._shape.writes_part_of_a_request or self._shape.has_swa:
                 raise NotImplementedError(
-                    "RBLN NIXL block state and auxiliary caches transfer whole "
+                    "RBLN NIXL block states transfer whole "
                     "blocks; chunk, streaming and sliding-window transfers "
                     "are not supported."
                 )
             canonical.update(self.kv_cache_config.transfer_group_index_by_layer)
-            canonical.update(self._block_aux_specs)
         # The runner allocates from its own copy of the connector's config.
         missing = canonical - kv_caches.keys()
         assert not missing, f"Canonical layers missing from kv_caches: {missing}"
@@ -1005,38 +996,3 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 self.xfer_handshake_metadata.agent_metadata_bytes
             )
             self._publish_handshake_metadata(base_agent_metadata)
-
-    def register_block_aux_kv_caches(self, specs: dict[str, RBLNBlockAuxSpec]) -> None:
-        group_of = self.kv_cache_config.transfer_group_index_by_layer
-        for name, spec in specs.items():
-            if spec.owner not in group_of:
-                raise ValueError(
-                    f"Block-aux cache {name} has no transfer owner: {spec.owner}"
-                )
-            if name in self._layer_specs and name not in self._block_aux_specs:
-                raise ValueError(f"Block-aux cache {name} shadows a scheduled cache")
-            owner_spec = self._unwrapped_layer_spec(spec.owner)
-            band_heads = getattr(owner_spec, "band_heads", 0)
-            if spec.head_axis is None or not band_heads:
-                self._layer_specs[name] = RblnBlockTransferSpec(
-                    owner_spec.block_size, spec.page_size_bytes
-                )
-                continue
-            runs = math.prod(spec.block_shape[: spec.head_axis])
-            # The owner is one KDA state cache of the rank's, so the cache it
-            # owns cuts that one group's heads -- as many as the backend names
-            # the caches by.
-            tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-            entry_heads = (
-                band_heads // tp_size // kda_rank_groups(self.vllm_config, tp_size)
-            )
-            head_bytes, rem = divmod(spec.page_size_bytes // runs, entry_heads)
-            assert not rem, (name, spec, entry_heads)
-            self._layer_specs[name] = RblnBlockTransferSpec(
-                owner_spec.block_size,
-                spec.page_size_bytes,
-                band_heads,
-                head_bytes,
-                runs,
-            )
-        self._block_aux_specs = dict(specs)

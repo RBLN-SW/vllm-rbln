@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from collections import defaultdict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -49,8 +50,11 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     RblnBlockTransferSpec,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.attention.backends.glm5_next import kda_state_band
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.attention.backends.glm5_next import (
+    kda_rank_groups,
+    kda_state_band,
+)
+from vllm_rbln.v1.kv_cache import RBLNMambaSpec
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -81,9 +85,9 @@ class RblnNixlWorkerBase(
             writes_into_peer=self._writes_into_peer,
         )
 
-        self._block_aux_specs: dict[str, RBLNBlockAuxSpec] = {}
         self._block_state_layers: set[str] = set()
         band_heads, head_bytes = kda_state_band(vllm_config) or (0, 0)
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
         groups = []
         for group in kv_cache_config.kv_cache_groups:
             specs = (
@@ -94,11 +98,38 @@ class RblnNixlWorkerBase(
             transferred = {}
             changed = False
             for name, spec in specs.items():
-                if isinstance(spec, MambaSpec) and len(spec.shapes) == 1:
+                if (
+                    group.enable_kv_transfer
+                    and isinstance(spec, MambaSpec)
+                    and len(spec.shapes) == 1
+                ):
                     self._block_state_layers.add(name)
-                    spec = RblnBlockTransferSpec(
-                        spec.block_size, spec.page_size_bytes, band_heads, head_bytes
-                    )
+                    if isinstance(spec, RBLNMambaSpec) and spec.head_axis is not None:
+                        # One state group's heads a run, as a KDA state cache holds.
+                        runs = math.prod(spec.shapes[0][: spec.head_axis])
+                        group_heads = (
+                            band_heads
+                            // tp_size
+                            // kda_rank_groups(vllm_config, tp_size)
+                        )
+                        run_head_bytes, rem = divmod(
+                            spec.page_size_bytes // runs, group_heads
+                        )
+                        assert not rem, (name, spec, group_heads)
+                        spec = RblnBlockTransferSpec(
+                            spec.block_size,
+                            spec.page_size_bytes,
+                            band_heads,
+                            run_head_bytes,
+                            runs,
+                        )
+                    else:
+                        spec = RblnBlockTransferSpec(
+                            spec.block_size,
+                            spec.page_size_bytes,
+                            band_heads,
+                            head_bytes,
+                        )
                     changed = True
                 transferred[name] = spec
             group_spec = group.kv_cache_spec
@@ -112,7 +143,7 @@ class RblnNixlWorkerBase(
                 replace(group, kv_cache_spec=group_spec) if changed else group
             )
         # Upstream's Mamba worker requires a (conv, SSM) pair. Single-state
-        # layers instead register one indivisible payload, as do block auxiliaries.
+        # layers instead register one indivisible payload.
         transfer_config = (
             replace(kv_cache_config, kv_cache_groups=groups)
             if self._block_state_layers

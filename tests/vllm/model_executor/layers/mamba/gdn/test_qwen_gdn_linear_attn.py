@@ -29,6 +29,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     torch_recurrent_gated_delta_rule,
 )
 from vllm.config import CompilationConfig, set_current_vllm_config
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -49,6 +50,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     attach_kv_cache_bindings,
     build_kv_cache_forward_context_kwargs,
 )
+from vllm_rbln.v1.kv_cache import RBLNScratchMambaSpec
 from vllm_rbln.v1.worker.utils import get_kv_cache_names
 
 HIDDEN, HEADS_K, HEADS_V, HEAD_DIM, KERNEL = 64, 4, 4, 128, 4
@@ -100,7 +102,10 @@ def _grouped(layer, ring, monkeypatch):
     grouped.in_proj_qkvz = _Proj(HIDDEN, CONV_DIM + VALUE_DIM, bias=False)
     grouped.in_proj_qkvz.weight.data = layer.in_proj_qkvz.weight.data.clone()
     grouped.conv1d = SimpleNamespace(weight=layer.conv1d.weight.clone())
-    grouped.conv_ring = SimpleNamespace(inputs=lambda: ring)
+    # Its own group's block table is the state's here.
+    grouped.conv_ring = SimpleNamespace(
+        inputs=lambda: (ring, get_forward_context().attn_metadata[PREFIX])
+    )
     # The model's own regrouping, over a checkpoint its parent has loaded. The
     # second decoder layer is a full-attention one, which it passes over.
     monkeypatch.setattr(
@@ -290,7 +295,7 @@ def test_padded_prefill_then_decode_tracks_hf(
 
 
 @pytest.mark.use_device
-def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
+def test_mtp_adds_a_draft_buffer_out_of_prefix_caching(monkeypatch):
     # The layer as the model builds it; upstream's constructor puts parameters
     # on the device.
     import vllm.distributed.parallel_state as parallel_state
@@ -310,19 +315,17 @@ def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
     )
     with set_current_vllm_config(config):
         RBLNQwenGatedDeltaNetAttention(text, config, PREFIX)
-    specs = {
-        name.removeprefix(PREFIX): module.get_aux_cache_spec(config)
-        for name, module in config.compilation_config.static_forward_context.items()
-        if hasattr(module, "get_aux_cache_spec")
-    }
-    ring, drafts = specs[".conv_ring"], specs[".drafts"]
+    context = config.compilation_config.static_forward_context
+    ring, drafts = (
+        context[f"{PREFIX}.{name}"].get_kv_cache_spec(config)
+        for name in ("conv_ring", "drafts")
+    )
     # The ring holds the two drafts beside the taps.
-    assert ring.block_shape == (KERNEL - 1 + 2, 1, CONV_DIM // 64, 64)
-    assert (ring.prefix_cacheable, ring.verify_only) == (True, False)
-    # Only a verify step reads the drafts, and a prefix resuming at a block
-    # boundary replays none.
-    assert drafts.block_shape == (HEADS_K, 2 * (HEADS_V // HEADS_K) + 1, 2, HEAD_DIM)
-    assert (drafts.prefix_cacheable, drafts.verify_only) == (False, True)
+    assert type(ring) is MambaSpec and ring.prefix_cacheable
+    assert ring.shapes == ((KERNEL - 1 + 2, 1, CONV_DIM // 64, 64),)
+    # A prefix resuming at a block boundary replays no drafts.
+    assert type(drafts) is RBLNScratchMambaSpec and not drafts.prefix_cacheable
+    assert drafts.shapes == ((HEADS_K, 2 * (HEADS_V // HEADS_K) + 1, 2, HEAD_DIM),)
 
 
 def _decoded(vllm_config, num_drafts: int, windows, monkeypatch, shared_binding):
@@ -350,7 +353,9 @@ def _decoded(vllm_config, num_drafts: int, windows, monkeypatch, shared_binding)
         drafts = torch.zeros(
             NUM_BLOCKS, HEADS_K, 2 * ratio + 1, num_drafts, HEAD_DIM, dtype=dtype
         )
-        device_layer.drafts = SimpleNamespace(inputs=lambda: drafts)
+        device_layer.drafts = SimpleNamespace(
+            inputs=lambda: (drafts, get_forward_context().attn_metadata[PREFIX])
+        )
     vllm_config.compilation_config.static_forward_context[PREFIX] = device_layer
     # The builder holds a decode step to one token and the drafts.
     vllm_config.speculative_config = (
@@ -538,7 +543,7 @@ class TestStateSpec:
     "architecture",
     ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"],
 )
-def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
+def test_gdn_side_caches_sort_after_their_state(monkeypatch, architecture):
     def init_upstream(layer, _text_config, config, prefix):
         torch.nn.Module.__init__(layer)
         layer.head_k_dim = layer.head_v_dim = HEAD_DIM
