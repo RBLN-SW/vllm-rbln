@@ -107,9 +107,7 @@ def add_deepstack_level(
     deepstack: torch.Tensor | None,
     deepstack_row: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Add the layer's deepstack level, `deepstack_row` of the stacked levels.
-    The row is a tensor, not an index baked into the layer's graph, so every
-    layer runs one body."""
+    """The layer's add of `deepstack_forward`."""
     if deepstack is None:
         return hidden_states
     assert deepstack_row is not None
@@ -122,9 +120,11 @@ def deepstack_forward(
     inputs_embeds: torch.Tensor | None,
     deepstack_input_embeds: torch.Tensor,
 ) -> torch.Tensor | IntermediateTensors:
-    """Upstream's language model forward with the deepstack levels stacked as
-    one [levels + 1, B, S, H] tensor, each layer taking the row of its number,
-    the zero row last past the levels."""
+    """Upstream's language model forward, the deepstack levels stacked as one
+    [levels + 1, B, S, H] tensor. The compiler rolls the decoder layers into one
+    loop only when every call runs the same body, so each layer adds a row of
+    the stack inside its own region, the row chosen by a tensor rather than an
+    index baked into the graph: its level, or the zero row last past them."""
     # The runner stages images on the first rank only.
     assert inputs_embeds is not None and get_pp_group().is_first_rank
     hidden_states, residual = inputs_embeds, None
@@ -155,12 +155,7 @@ def deepstack_forward(
 
 
 class _RBLNQwen3VLDecoderLayer(qwen3_vl.Qwen3VLDecoderLayer):
-    """Upstream's layer, adding its deepstack level inside its own region.
-
-    The compiler rolls the decoder layers into one loop only when every call
-    runs the same body, so each layer takes all the levels and its row, a zero
-    row past the last level, rather than an add between two calls.
-    """
+    """Upstream's layer, with the add of `deepstack_forward`."""
 
     def forward(
         self,
@@ -175,9 +170,9 @@ class _RBLNQwen3VLDecoderLayer(qwen3_vl.Qwen3VLDecoderLayer):
 
 
 class _RBLNQwen3LLMModel(qwen3_vl.Qwen3LLMModel):
-    """Upstream's language model, taking the deepstack levels for its
-    _RBLNQwen3VLDecoderLayer layers stacked as one [levels + 1, B, S, H]
-    tensor; upstream's own per-level buffers pass through as they are."""
+    """Upstream's language model over _RBLNQwen3VLDecoderLayer layers: the
+    stacked levels take `deepstack_forward`, upstream's own per-level buffers
+    pass through as they are."""
 
     def forward(
         self,

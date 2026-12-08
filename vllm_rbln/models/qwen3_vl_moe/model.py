@@ -36,8 +36,7 @@ from vllm_rbln.models.qwen3_vl.model import (
 
 
 class _RBLNQwen3VLMoeDecoderLayer(qwen3_vl_moe.Qwen3VLMoeDecoderLayer):
-    """Upstream's MoE layer, adding its deepstack level inside its own region
-    (see the dense _RBLNQwen3VLDecoderLayer)."""
+    """Upstream's MoE layer, with the add of `deepstack_forward`."""
 
     def forward(
         self,
@@ -52,8 +51,8 @@ class _RBLNQwen3VLMoeDecoderLayer(qwen3_vl_moe.Qwen3VLMoeDecoderLayer):
 
 
 class _RBLNQwen3MoeLLMModel(qwen3_vl_moe.Qwen3MoeLLMModel):
-    """Upstream's MoE language model, taking the stacked deepstack levels for
-    its _RBLNQwen3VLMoeDecoderLayer layers (see the dense _RBLNQwen3LLMModel)."""
+    """Upstream's MoE language model over _RBLNQwen3VLMoeDecoderLayer layers,
+    as the dense _RBLNQwen3LLMModel."""
 
     def forward(
         self,
