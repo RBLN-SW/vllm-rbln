@@ -35,6 +35,7 @@ from . import (
     gemma4,
     glm5_next,
     kv_connector,
+    mamba_manager,
     metrics,
     model_arch_config,
     models,
