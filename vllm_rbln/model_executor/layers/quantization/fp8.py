@@ -26,6 +26,9 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+    CompressedTensorsMoEMethod,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (  # noqa: E501
     CompressedTensorsW8A8Fp8MoEMethod,
 )
@@ -393,6 +396,150 @@ class RBLNCompressedTensorsW8A8Fp8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
             int(self.weight_block_size[1]),
             self.use_w8a8,
         )
+
+    def apply_monolithic(self, layer, x, router_logits, input_ids=None):
+        raise RuntimeError("RBLNMoERunner calls apply(), not apply_monolithic()")
+
+
+class RBLNCompressedTensorsW8A16Fp8MoEMethod(CompressedTensorsMoEMethod):
+    """Weight-only fp8 compressed-tensors MoE on the RBLN fp8 custom_moe path.
+
+    Upstream has no method for experts whose scheme has fp8 weights and no
+    input activations (a.x-k1), so the weights are created here under the
+    checkpoint's names: per-channel scales or block scales, kept as loaded.
+    """
+
+    def __init__(self, weight_quant: QuantizationArgs, moe: FusedMoEConfig) -> None:
+        super().__init__(moe)
+        if weight_quant.strategy not in (
+            QuantizationStrategy.CHANNEL,
+            QuantizationStrategy.BLOCK,
+        ):
+            raise NotImplementedError(
+                "RBLN weight-only fp8 MoE takes per-channel or block scales, "
+                f"got {weight_quant.strategy}"
+            )
+        self.weight_quant = weight_quant
+        self.weight_block_size = weight_quant.block_structure
+
+    @property
+    def is_monolithic(self) -> bool:
+        # RBLNMoERunner calls apply() directly; no modular kernel to build.
+        return True
+
+    def get_fused_moe_quant_config(self, layer: torch.nn.Module):
+        return None
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        layer.num_experts = num_experts
+        layer.orig_dtype = params_dtype
+        layer.weight_block_size = self.weight_block_size
+        w13_rows = self.moe.w13_num_shards * intermediate_size_per_partition
+
+        if self.weight_block_size is None:
+            w13_scale_shape = (num_experts, w13_rows, 1)
+            w2_scale_shape = (num_experts, hidden_size, 1)
+            scale_quant_method = FusedMoeWeightScaleSupported.CHANNEL.value
+        else:
+            block_n, block_k = self.weight_block_size
+            # Gate and up share w13, and TP splits down's input: a block may
+            # straddle neither boundary.
+            if intermediate_size_per_partition % block_n != 0:
+                raise ValueError(
+                    f"The output_size of gate's and up's weight = "
+                    f"{intermediate_size_per_partition} is not divisible by "
+                    f"weight quantization block_n = {block_n}."
+                )
+            if (
+                get_tensor_model_parallel_world_size() > 1
+                and intermediate_size_per_partition % block_k != 0
+            ):
+                raise ValueError(
+                    f"The input_size of down's weight = "
+                    f"{intermediate_size_per_partition} is not divisible by "
+                    f"weight quantization block_k = {block_k}."
+                )
+            w13_scale_shape = (
+                num_experts,
+                w13_rows // block_n,
+                (hidden_size + block_k - 1) // block_k,
+            )
+            w2_scale_shape = (
+                num_experts,
+                (hidden_size + block_n - 1) // block_n,
+                (intermediate_size_per_partition + block_k - 1) // block_k,
+            )
+            scale_quant_method = FusedMoeWeightScaleSupported.BLOCK.value
+
+        for name, shape in (
+            ("w13_weight", (num_experts, w13_rows, hidden_size)),
+            ("w2_weight", (num_experts, hidden_size, intermediate_size_per_partition)),
+        ):
+            weight = torch.nn.Parameter(
+                torch.empty(shape, dtype=torch.float8_e4m3fn), requires_grad=False
+            )
+            layer.register_parameter(name, weight)
+            set_weight_attrs(weight, extra_weight_attrs)
+
+        # The scale loader reads how the scales are grouped off quant_method.
+        extra_weight_attrs.update({"quant_method": scale_quant_method})
+        for name, shape in (
+            ("w13_weight_scale", w13_scale_shape),
+            ("w2_weight_scale", w2_scale_shape),
+        ):
+            scale = torch.nn.Parameter(
+                torch.ones(shape, dtype=torch.float32), requires_grad=False
+            )
+            layer.register_parameter(name, scale)
+            set_weight_attrs(scale, extra_weight_attrs)
+
+        layer.w13_input_scale = None
+        layer.w2_input_scale = None
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        # torch.compile() cannot use Parameter subclasses.
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            setattr(
+                layer, name, Parameter(getattr(layer, name).data, requires_grad=False)
+            )
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        # router_logits is the masked routing weights RBLNMoERunner computed.
+        orig_shape = x.shape
+        act = layer.activation
+        gate_proj_weight, up_proj_weight = split_gate_up(layer.w13_weight, act)
+        gate_proj_scale, up_proj_scale = split_gate_up(layer.w13_weight_scale, act)
+        final_hidden_states = torch.ops.rbln_custom_ops.custom_moe(
+            x.reshape(orig_shape[:-1].numel(), -1),
+            gate_proj_weight,
+            up_proj_weight,
+            layer.w2_weight,
+            router_logits,
+            custom_moe_act(act),
+            gate_proj_scale=gate_proj_scale,
+            up_proj_scale=up_proj_scale,
+            down_proj_scale=layer.w2_weight_scale,
+            # None for per-channel scales: each projection's own input width.
+            group_size=None
+            if self.weight_block_size is None
+            else int(self.weight_block_size[1]),
+            expert_map=layer.expert_map,
+        )
+        return final_hidden_states.reshape(orig_shape)
 
     def apply_monolithic(self, layer, x, router_logits, input_ids=None):
         raise RuntimeError("RBLNMoERunner calls apply(), not apply_monolithic()")

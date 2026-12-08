@@ -15,7 +15,8 @@
 """Upstream's quantization hooks, pointed at the RBLN methods in
 model_executor/layers/quantization: register_quantization_config replaces a
 whole config, LINEAR_METHOD_BUILDERS a ModelOpt linear algo, and the OOT
-entries of the linear kernel lists an FP8 block, NVFP4 or wNa16 kernel."""
+entries of the linear kernel lists an FP8 block, weight-only FP8, NVFP4 or
+wNa16 kernel."""
 
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -36,6 +37,7 @@ from vllm_rbln.model_executor.layers.quantization.deepseek_v4 import (
 )
 from vllm_rbln.model_executor.layers.quantization.fp8 import (
     RBLNCompressedTensorsW8A8Fp8MoEMethod,
+    RBLNCompressedTensorsW8A16Fp8MoEMethod,
     RBLNFp8Config,
 )
 from vllm_rbln.model_executor.layers.quantization.inkling2 import (
@@ -142,6 +144,17 @@ class RBLNCompressedTensorsConfig(CompressedTensorsConfig):
                     return RBLNCompressedTensorsW4A4Nvfp4MoEMethod(
                         layer.moe_config, use_a16=input_quant is None
                     )
+            if scheme is not None and scheme.get("input_activations") is None:
+                weight_quant = scheme.get("weights")
+                # Upstream reads weight-only fp8 experts as wNa16 and rejects
+                # their float-quantized format.
+                if (
+                    self._is_fp8_w8a16(weight_quant, None)
+                    and weight_quant.num_bits == 8
+                ):
+                    return RBLNCompressedTensorsW8A16Fp8MoEMethod(
+                        weight_quant, layer.moe_config
+                    )
         method = super().get_quant_method(layer, prefix)
         if isinstance(method, CompressedTensorsW8A8Fp8MoEMethod) and method.block_quant:
             return RBLNCompressedTensorsW8A8Fp8MoEMethod(
@@ -153,9 +166,10 @@ class RBLNCompressedTensorsConfig(CompressedTensorsConfig):
 @add_registration(
     reason=(
         "Upstream's compressed-tensors fp8 and NVFP4 MoE methods pick among "
-        "CUDA/ROCm kernels and have no RBLN backend, so block-fp8 and NVFP4 experts "
-        "fail at load. Override the built-in compressed-tensors config so they run "
-        "through the RBLN custom_moe op; every other scheme keeps upstream's method."
+        "CUDA/ROCm kernels and have no RBLN backend, and it has no weight-only fp8 "
+        "MoE method, so those experts fail at load. Override the built-in "
+        "compressed-tensors config so they run through the RBLN custom_moe op; "
+        "every other scheme keeps upstream's method."
     )
 )
 def register_rbln_compressed_tensors_config() -> None:
@@ -229,6 +243,19 @@ def _register_fp8_block_kernel() -> None:
             block_kernels.insert(0, kernel_cls)
 
 
+def _register_wfp8a16_linear_kernel() -> None:
+    from vllm.model_executor.kernels import linear
+    from vllm.platforms import PlatformEnum
+
+    from vllm_rbln.model_executor.kernels.linear.w8a16_fp8 import (
+        RBLNW8A16Fp8LinearKernel,
+    )
+
+    kernels = linear._POSSIBLE_WFP8A16_KERNELS.setdefault(PlatformEnum.OOT, [])
+    if RBLNW8A16Fp8LinearKernel not in kernels:
+        kernels.insert(0, RBLNW8A16Fp8LinearKernel)
+
+
 def _register_nvfp4_linear_kernel() -> None:
     from vllm.model_executor.kernels import linear
     from vllm.platforms import PlatformEnum
@@ -263,12 +290,13 @@ def _register_unpacked_wna16_linear_kernel() -> None:
 @add_registration(
     reason=(
         "vLLM picks a linear kernel from a per-platform list, "
-        "_POSSIBLE_FP8_BLOCK_KERNELS for block FP8, _POSSIBLE_NVFP4_KERNELS for "
-        "NVFP4 and _POSSIBLE_KERNELS for mixed precision; the RBLN kernels go "
-        "first under PlatformEnum.OOT."
+        "_POSSIBLE_FP8_BLOCK_KERNELS for block FP8, _POSSIBLE_WFP8A16_KERNELS for "
+        "weight-only FP8, _POSSIBLE_NVFP4_KERNELS for NVFP4 and _POSSIBLE_KERNELS "
+        "for mixed precision; the RBLN kernels go first under PlatformEnum.OOT."
     )
 )
 def register_rbln_linear_kernels() -> None:
     _register_fp8_block_kernel()
+    _register_wfp8a16_linear_kernel()
     _register_unpacked_wna16_linear_kernel()
     _register_nvfp4_linear_kernel()

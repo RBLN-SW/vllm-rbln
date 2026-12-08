@@ -41,7 +41,7 @@ HIDDEN, INTER, EXPERTS, TOP_K, ROUTE_SCALE, BLOCK = 128, 128, 8, 2, 2.448, 128
 FP4_GROUP = 16
 
 
-def _quant_config(weight_strategy: str = "block") -> dict:
+def _quant_config(weight_strategy: str = "block", weight_only: bool = False) -> dict:
     fmt = "float-quantized"
     if weight_strategy == "nvfp4":
         fmt = "nvfp4-pack-quantized"
@@ -61,6 +61,9 @@ def _quant_config(weight_strategy: str = "block") -> dict:
     weights |= {"type": "float", "symmetric": True, "dynamic": False}
     activations |= {"type": "float", "symmetric": True}
     activations.setdefault("dynamic", True)
+    if weight_only:
+        # skt/A.X-K1-FP8's scheme: fp8 weights, activations left as they are.
+        fmt = "naive-quantized"
     return {
         "quant_method": "compressed-tensors",
         "format": fmt,
@@ -68,7 +71,7 @@ def _quant_config(weight_strategy: str = "block") -> dict:
             "group_0": {
                 "targets": ["Linear"],
                 "weights": weights,
-                "input_activations": activations,
+                "input_activations": None if weight_only else activations,
                 "format": fmt,
             }
         },
@@ -77,7 +80,9 @@ def _quant_config(weight_strategy: str = "block") -> dict:
 
 
 @contextmanager
-def _build_block(tmp_path, weight_strategy="block", use_w8a8=False, shared=0):
+def _build_block(
+    tmp_path, weight_strategy="block", use_w8a8=False, shared=0, weight_only=False
+):
     from transformers import AfmoeConfig
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
@@ -105,7 +110,7 @@ def _build_block(tmp_path, weight_strategy="block", use_w8a8=False, shared=0):
         topk_group=1,
     )
     quant_config = get_quantization_config("compressed-tensors").from_config(
-        _quant_config(weight_strategy)
+        _quant_config(weight_strategy, weight_only)
     )
     vllm_config = make_vllm_config(
         model="Qwen/Qwen3-30B-A3B",
@@ -176,11 +181,13 @@ def _routed(block, x: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor):
 
 
 def _reference(block, x: torch.Tensor) -> torch.Tensor:
-    """HF AfmoeMoE on [T, H] with the block-dequantised experts."""
+    """HF AfmoeMoE on [T, H] with the experts dequantised by their scales, one
+    a block or one a row."""
     routed = block.experts.routed_experts
 
     def dequant(w, s):
-        return w.float() * s.repeat_interleave(BLOCK, 1).repeat_interleave(BLOCK, 2)
+        rows, cols = w.shape[1] // s.shape[1], w.shape[2] // s.shape[2]
+        return w.float() * s.repeat_interleave(rows, 1).repeat_interleave(cols, 2)
 
     w13 = dequant(routed.w13_weight, routed.w13_weight_scale)
     w2 = dequant(routed.w2_weight, routed.w2_weight_scale)
@@ -215,6 +222,57 @@ def test_non_block_fp8_experts_keep_upstream_method(tmp_path):
     with _build_block(tmp_path, weight_strategy="channel") as block:
         assert type(block.experts.routed_experts.quant_method) is (
             CompressedTensorsW8A8Fp8MoEMethod
+        )
+
+
+@pytest.mark.parametrize("weight_strategy", ["channel", "block"])
+def test_weight_only_fp8_experts_match_dequantised_reference(
+    tmp_path, monkeypatch, weight_strategy
+):
+    from vllm_rbln.model_executor.layers.quantization.fp8 import (
+        RBLNCompressedTensorsW8A16Fp8MoEMethod,
+    )
+
+    with _build_block(tmp_path, weight_strategy, weight_only=True) as block:
+        routed = block.experts.routed_experts
+        assert type(routed.quant_method) is RBLNCompressedTensorsW8A16Fp8MoEMethod
+        assert routed.w13_weight.dtype == torch.float8_e4m3fn
+        _load_random_weights(block)
+        _set_tokens(monkeypatch, 6)
+        x = torch.randn(2, 3, HIDDEN, generator=torch.Generator().manual_seed(1))
+
+        with torch.inference_mode():
+            out = block(x).reshape(-1, HIDDEN)
+            expected = _reference(block, x.reshape(-1, HIDDEN))
+
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+
+def test_weight_only_fp8_linear_dequantises_its_rows(tmp_path):
+    from vllm_rbln.model_executor.kernels.linear.w8a16_fp8 import (
+        RBLNW8A16Fp8LinearKernel,
+    )
+
+    with _build_block(tmp_path, "channel", shared=1, weight_only=True) as block:
+        linear = block.shared_experts.down_proj
+        g = torch.Generator().manual_seed(0)
+        weight = (torch.randn(linear.weight.shape, generator=g) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        scale = torch.rand(linear.weight_scale.shape, generator=g) * 0.2 + 0.1
+        linear.weight.data, linear.weight_scale.data = weight, scale
+        linear.quant_method.process_weights_after_loading(linear)
+
+        assert type(linear.scheme.linear_kernel) is RBLNW8A16Fp8LinearKernel
+        # Back in F.linear's layout, not the (in, out) view upstream leaves.
+        assert linear.weight.shape == weight.shape
+        assert linear.weight.is_contiguous()
+
+        x = torch.randn(3, INTER, generator=g)
+        with torch.inference_mode():
+            out, _ = linear(x)
+        torch.testing.assert_close(
+            out, x @ (weight.float() * scale).T, atol=1e-4, rtol=1e-4
         )
 
 
