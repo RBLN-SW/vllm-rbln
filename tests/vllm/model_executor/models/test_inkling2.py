@@ -464,9 +464,11 @@ def _build_with_token_budgets(monkeypatch, budgets, *, max_model_len):
     ("budgets", "max_model_len", "buckets"),
     [
         ([256, 64], 256, [256, 1024]),
-        # Unset: 128, 256 and 512 output tokens, then the largest image, 52 x 52
-        # cells from upstream's 2048-pixel dummy image.
-        ([], 4096, [512, 1024, 2048, 10816]),
+        # Unset: 128, 256 and 512 output tokens, then the largest image, 103 x
+        # 103 cells from the model card's 4096 pixels a side.
+        ([], 131072, [512, 1024, 2048, 42436]),
+        # The largest image is the square whose tokens fit: 64 x 64 cells.
+        ([], 4096, [512, 1024, 2048, 16384]),
         ([], 144, [512, 576]),
     ],
 )
@@ -515,6 +517,21 @@ def test_images_above_the_largest_bucket_are_refused(monkeypatch):
     ):
         processor._apply_hf_processor_main(
             parse({"image": [Image.new("RGB", (480, 481))]}), {}
+        )
+
+
+def test_images_up_to_the_model_cards_4096_pixels_are_taken(monkeypatch):
+    processor = _processor(monkeypatch, 131072)
+    parse = processor.data_parser.parse_mm_data
+
+    processor._apply_hf_processor_main(
+        parse({"image": [Image.new("RGB", (4096, 4096))]}), {}
+    )
+    with pytest.raises(
+        ValueError, match="104x103 cells .* 10712 tokens, more than the 10609"
+    ):
+        processor._apply_hf_processor_main(
+            parse({"image": [Image.new("RGB", (4096, 4121))]}), {}
         )
 
 

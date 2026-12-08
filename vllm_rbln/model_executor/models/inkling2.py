@@ -58,7 +58,6 @@ from vllm_rbln.patches.inkling2.processing import (
     IMAGE_MARKER_ID,
     IMAGE_PAD_ID,
     IMAGE_PLACEHOLDER,
-    MAX_DUMMY_IMAGE_SIDE,
     PATCH_SIZE,
     Inkling2DummyInputsBuilder,
     Inkling2MultiModalProcessor,
@@ -617,11 +616,16 @@ class RBLNInkling2Model(nn.Module):
         return self.norm(hidden).to(self.embed_tokens.weight.dtype)
 
 
+# The model card's largest image side. Upstream never resizes and bounds an
+# image only by its encoder cache; the compiled buckets need a fixed bound.
+MAX_IMAGE_SIDE = 4096
+
+
 class RBLNInkling2ProcessingInfo(Inkling2ProcessingInfo):
     def get_mm_max_tokens_per_item(
         self, seq_len: int, mm_counts: Mapping[str, int]
     ) -> Mapping[str, int]:
-        side = min(MAX_DUMMY_IMAGE_SIDE, PATCH_SIZE * max(1, math.isqrt(seq_len)))
+        side = min(MAX_IMAGE_SIDE, PATCH_SIZE * max(1, math.isqrt(seq_len)))
         return {"image": math.ceil(side / PATCH_SIZE) ** 2}
 
 
