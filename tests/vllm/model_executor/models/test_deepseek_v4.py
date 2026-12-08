@@ -138,16 +138,16 @@ def test_compressor_preserves_state_across_prefill_chunks(monkeypatch, chunked):
             "model.layers.0.attn.compressor",
         )
     rng = torch.Generator().manual_seed(17)
+    # The checkpoint's order: [kv | score] rows, plane-major channels.
+    weight = torch.randn(256, 4, generator=rng)
+    ape = torch.randn(4, 128, generator=rng)
     with torch.no_grad():
-        compressor.fused_wkv_wgate.weight.copy_(torch.randn(256, 4, generator=rng))
-        compressor.ape.copy_(torch.randn(4, 128, generator=rng))
+        compressor.fused_wkv_wgate.weight.copy_(weight)
+        compressor.ape.copy_(ape)
+    compressor.finalize_channel_order()
     x = torch.randn(1, 4, 4, generator=rng).bfloat16()
-    kv, score = torch.nn.functional.linear(
-        x.float(), compressor.fused_wkv_wgate.weight
-    ).chunk(2, dim=-1)
-    pooled = (kv[..., 64:] * (score + compressor.ape)[..., 64:].softmax(1)).sum(
-        1, keepdim=True
-    )
+    kv, score = torch.nn.functional.linear(x.float(), weight).chunk(2, dim=-1)
+    pooled = (kv[..., 64:] * (score + ape)[..., 64:].softmax(1)).sum(1, keepdim=True)
     expected = compressor.norm(pooled.to(x.dtype))
     state = torch.empty(2, 64, 256, dtype=compressor.state_cache.dtype)
     slot = torch.ones(1, 1, dtype=torch.int32)
