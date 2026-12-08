@@ -78,6 +78,53 @@ def _config_and_specs(*, pp=1, shards=1, layers=45, mtp=False, mode="none"):
     return config, specs
 
 
+@pytest.mark.parametrize(
+    "layers, pp, shards", [(4, 1, 1), (45, 1, 1), (45, 4, 2), (45, 8, 1)]
+)
+@pytest.mark.parametrize("with_transfer", [False, True])
+def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
+    layers, pp, shards, with_transfer
+):
+    config, original = _config_and_specs(pp=pp, layers=layers, shards=shards)
+    config.kv_transfer_config = object() if with_transfer else None
+    specs = {}
+    pairs = {}
+    for name, spec in original.items():
+        specs[name] = spec
+        if isinstance(spec, MambaSpec) and name.endswith(f".{shards - 1}"):
+            prefix = name.rsplit(".", 1)[0]
+            for shard in range(shards):
+                high = f"{prefix}.{shard}"
+                low = f"{prefix}.{2 * shards + 1 + shard}"
+                specs[low] = specs[high]
+                pairs[high] = low
+
+    # PP workers may contribute specs in a different registration order.
+    low_names = set(pairs.values())
+    reordered = dict(sorted(specs.items(), key=lambda item: item[0] in low_names))
+    reordered_groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, reordered)
+    groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
+    assert [g.layer_names for g in groups] == [g.layer_names for g in reordered_groups]
+    group_of = {n: i for i, group in enumerate(groups) for n in group.layer_names}
+    for high, low in pairs.items():
+        assert group_of[high] != group_of[low]
+    for rank in range(pp):
+        start, end = get_pp_indices(layers, rank, pp)
+        local = {n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end}
+        projected = kv_cache_utils._project_kv_cache_groups_to_worker(groups, local)
+        extents = kv_cache_extents(
+            kv_cache_utils.get_kv_cache_config_from_groups(config, projected, 1 << 30)
+        )
+        mla = {
+            extents[n]
+            for n, s in local.items()
+            if type(s) is MLAAttentionSpec and s.tokens_per_state == 1
+        }
+        for high, low in pairs.items():
+            if high in local:
+                assert {extents[high], extents[low]} <= mla
+
+
 def test_groups_align_the_three_kda_phases_and_keep_the_tail_separate():
     config, specs = _config_and_specs()
     groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)

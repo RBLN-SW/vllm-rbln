@@ -8134,10 +8134,9 @@ class TestKdaPairsByHeadGroupEndToEnd:
         w._kv_areas = 4
         w.num_regions = 4 * len(names)
         w.region_names = [name for name in names for _ in range(4)]
-        w._block_state_layers = set(names[:groups])
+        w._block_state_layers = set(names[:groups] + names[2 * groups + 1 :])
         w._block_aux_specs = {names[groups]: SimpleNamespace(owner=names[0])} | {
-            names[start + j]: SimpleNamespace(owner=names[j])
-            for start in (groups + 1, 2 * groups + 1)
+            names[groups + 1 + j]: SimpleNamespace(owner=names[j])
             for j in range(groups)
         }
         w._logical_region_block_spec = specs

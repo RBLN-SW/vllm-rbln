@@ -429,17 +429,11 @@ class RBLNGlm5NextKDA(nn.Module):
             )
             for j in range(self.num_groups)
         )
-        # Persistent low bits of each recurrent state, transferred with its owner
-        # on both prefill and decode sides. The draft buffer has a different lifetime.
         self.residuals = nn.ModuleList(
-            RBLNGlm5NextAuxCache(
-                kda_cache_name(prefix, KDA_RESIDUAL, j, self.num_groups),
-                state.prefix,
-                (self.group_heads, block_size // self.group_heads, config.kv_lora_rank),
-                torch.uint8,
-                head_axis=0,
+            RBLNGlm5NextStateCache(
+                kda_cache_name(prefix, KDA_RESIDUAL, j, self.num_groups)
             )
-            for j, state in enumerate(self.states)
+            for j in range(self.num_groups)
         )
         self.positions_from = self.states[0].prefix
         spec = vllm_config.speculative_config
@@ -581,7 +575,8 @@ class RBLNGlm5NextKDA(nn.Module):
             if pad:
                 qj, kj, vj, gj = (F.pad(x, (0, 0, 0, pad)) for x in (qj, kj, vj, gj))
                 bj = F.pad(bj, (0, pad))
-            residual = self.residuals[j].inputs()
+            residual, low_load, low_store, _ = self.residuals[j].inputs()
+            residual = residual.view_as(state)
             if metadata.is_prefill:
                 o = torch.ops.rbln_custom_ops.kda_prefill(
                     qj,
@@ -595,10 +590,23 @@ class RBLNGlm5NextKDA(nn.Module):
                     None,
                     store,
                     residual,
+                    low_load,
+                    low_store,
                 )[:, :, :tokens]
             elif self.drafts is None:
                 o = torch.ops.rbln_custom_ops.kda_decode(
-                    qj, kj, vj, gj, bj, state, load, None, store, residual
+                    qj,
+                    kj,
+                    vj,
+                    gj,
+                    bj,
+                    state,
+                    load,
+                    None,
+                    store,
+                    residual,
+                    low_load,
+                    low_store,
                 )
             else:
                 assert tokens == self.num_drafts + 1, tokens
@@ -617,6 +625,8 @@ class RBLNGlm5NextKDA(nn.Module):
                     store,
                     store,
                     residual,
+                    low_load,
+                    low_store,
                 )
             o = o.transpose(1, 2)  # [B, T, h, D]
             o = self.o_norm(o) * torch.sigmoid(gate[:, :, heads].float()).to(o.dtype)

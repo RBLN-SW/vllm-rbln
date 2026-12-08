@@ -130,15 +130,6 @@ def _build_glm5_next_phase_groups():
         config = vllm_config.model_config.hf_text_config
         if config.model_type not in ("glm5_next", "glm5_next_text"):
             return groups
-        if vllm_config.kv_transfer_config is not None:
-            return groups
-
-        layer_types = config.layer_types
-        period = next(
-            p
-            for p in range(1, len(layer_types) + 1)
-            if all(kind == layer_types[i % p] for i, kind in enumerate(layer_types))
-        )
         states = sorted(
             (
                 extract_layer_index(name.rsplit(".", 1)[0]),
@@ -148,9 +139,26 @@ def _build_glm5_next_phase_groups():
             for name, spec in kv_cache_spec.items()
             if isinstance(spec, MambaSpec)
         )
-        phases = sorted({(layer % period, shard) for layer, shard, _ in states})
         state_groups = [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
+        # Residual slots follow the conv and draft slots. Distribute the high
+        # and low shards of each layer across consecutive scheduler groups.
+        # Use the same order even if PP workers report their caches differently.
+        slots = {slot for _, slot, _ in states}
+        if slots != set(range(len(slots))):
+            ordered = [name for _, _, name in states]
+            for i, group in enumerate(state_groups):
+                group.layer_names = ordered[i :: len(state_groups)]
+            return groups
+        if vllm_config.kv_transfer_config is not None:
+            return groups
 
+        layer_types = config.layer_types
+        period = next(
+            p
+            for p in range(1, len(layer_types) + 1)
+            if all(kind == layer_types[i % p] for i, kind in enumerate(layer_types))
+        )
+        phases = sorted({(layer % period, shard) for layer, shard, _ in states})
         if len(phases) > len(state_groups):
             return groups
 
