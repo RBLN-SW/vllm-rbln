@@ -11,9 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen3-VL for the RBLN model runner: Qwen2.5-VL's RBLN vision path over
-upstream's model, with RBLN attention in the language model, and the vision
-tower Qwen3.5 shares with it.
+"""Qwen3-VL for the RBLN model runner: upstream's model with RBLN attention in
+the language model and a compiled vision encoder; Qwen3.5 builds on it.
 
 Upstream builds the language model itself, not through the registry, so its
 attention is made RBLN's here. The encoder emits the deepstack levels in the
@@ -24,25 +23,29 @@ region, so the prefill graph rolls the layers as the decode graph does.
 """
 
 import math
+from collections.abc import Mapping
 from itertools import islice
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import BatchFeature
+from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.models import qwen3_vl
 from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.model_executor.models.qwen3_vl import pos_embed_interpolate_native
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.parse import MultiModalDataItems
 from vllm.sequence import IntermediateTensors
 
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
 from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
-from vllm_rbln.models.qwen2_5_vl.model import (
-    RBLNQwenVLMixin,
-    RBLNQwenVLProcessorMixin,
-    vision_blocks,
+from vllm_rbln.models.vision import (
+    qwen_vision_blocks,
+    qwen_vl_encoder_token_budgets,
+    refuse_frames_above_budget,
 )
 
 
@@ -61,7 +64,7 @@ class _RBLNQwen3VisionEncoder(nn.Module):
     def __init__(self, visual: nn.Module):
         super().__init__()
         self.visual = visual
-        self.blocks = vision_blocks(visual)
+        self.blocks = qwen_vision_blocks(visual)
         self.deepstack_mergers = dict(
             zip(visual.deepstack_visual_indexes, visual.deepstack_merger_list)
         )
@@ -172,10 +175,15 @@ class _RBLNQwen3LLMModel(qwen3_vl.Qwen3LLMModel):
         return hidden_states
 
 
-class RBLNQwen3VLMultiModalProcessor(
-    RBLNQwenVLProcessorMixin, qwen3_vl.Qwen3VLMultiModalProcessor
-):
-    _max_frame_tokens = staticmethod(qwen3_frame_tokens)
+class RBLNQwen3VLMultiModalProcessor(qwen3_vl.Qwen3VLMultiModalProcessor):
+    def _apply_hf_processor_main(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        outputs = super()._apply_hf_processor_main(mm_items, hf_kwargs)
+        refuse_frames_above_budget(self.info, outputs, qwen3_frame_tokens)
+        return outputs
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -184,11 +192,27 @@ class RBLNQwen3VLMultiModalProcessor(
     dummy_inputs=qwen3_vl.Qwen3VLDummyInputsBuilder,
 )
 class Qwen3VLForConditionalGeneration(
-    RBLNQwenVLMixin, qwen3_vl.Qwen3VLForConditionalGeneration, SupportsRBLNEncoderGraph
+    qwen3_vl.Qwen3VLForConditionalGeneration, SupportsRBLNEncoderGraph
 ):
-    _max_frame_tokens = staticmethod(qwen3_frame_tokens)
+    # The compiled vision encoder takes the patches normalized, as the
+    # processor emits them when the device does not normalize.
+    supports_mm_device_do_normalize = False
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+        # Pruning changes the embeddings' width and a video's token count and
+        # positions after the encoder, none of which the RBLN runner follows.
+        mm_config = vllm_config.model_config.get_multimodal_config()
+        if mm_config.is_multimodal_pruning_enabled():
+            raise NotImplementedError(
+                "Video pruning is not supported on RBLN. Leave "
+                "--video-pruning-rate unset."
+            )
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.use_rbln_layers()
 
     def use_rbln_layers(self) -> None:
+        """Make the language model's layers RBLN's: upstream builds it itself,
+        not through the registry."""
         model = self.language_model.model
         layers = model.layers[model.start_layer : model.end_layer]
         for layer in layers:
@@ -205,6 +229,10 @@ class Qwen3VLForConditionalGeneration(
         return Qwen3VLModelState
 
     # The encoder graph manager's: item specs and selection are upstream's.
+    @classmethod
+    def get_rbln_encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:
+        return qwen_vl_encoder_token_budgets(vllm_config, qwen3_frame_tokens)
+
     def get_rbln_encoder_module(self) -> nn.Module:
         return _RBLNQwen3VisionEncoder(self.visual)
 
