@@ -474,6 +474,8 @@ class Nemotron3_5TranscribeMTP(
 ):
     """Nemotron-3.5-Transcribe's drafter, numbered past the target's layers."""
 
+    supports_rbln_multimodal_embeddings: ClassVar[bool] = True
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = nemotron_h_mtp.NemotronHMTP.compute_logits(self, hidden_states)
         return mask_unused_vocab(logits, self.config.speechlm_output_vocab_size)
