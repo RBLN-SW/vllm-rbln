@@ -1531,6 +1531,26 @@ class TestDataParallel:
         # The idle rank reported its single token, not the window it runs.
         assert kwargs["num_tokens_across_dp"].tolist() == [1, 6]
 
+    @pytest.mark.parametrize("peer_prefill", [False, True])
+    def test_an_idle_rank_uses_its_only_decode_window(self, make_runner, peer_prefill):
+        peer = (1, 100, True, False) if peer_prefill else (1, 2, False, False)
+        runner = make_runner(peer)
+        runner.decode_query_lens = [2]  # MTP with one speculative token.
+
+        runner._dummy_run(1, uniform_decode=True, dp_idle=True)
+
+        ((batch, kwargs),) = runner.forwards
+        assert batch.decode_graph_eligible
+        assert batch.input_ids.shape == (1, 2)
+        buckets = runner.bucketing_manager.decode_batch_buckets
+        if peer_prefill:
+            assert batch.num_reqs_after_padding == buckets[-1]
+            assert batch.num_tokens_padded == runner.max_num_tokens
+        else:
+            assert batch.num_reqs_after_padding == buckets[0]
+            assert batch.num_tokens_padded == buckets[0] * 2
+        assert kwargs["num_tokens_across_dp"].tolist() == [1, peer[1]]
+
     def test_a_group_with_every_rank_idle_runs_nothing(self, make_runner):
         runner = make_runner((1, 1, False, True))
 

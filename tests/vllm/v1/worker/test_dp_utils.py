@@ -382,6 +382,22 @@ class TestQlenAsymRoute:
 class TestAgreedRoute:
     # The normal path: busy ranks share a query_len, so the shape is the bucket that
     # fits the busiest rank and the token dimension is that bucket x query_len.
+    def test_idle_prefill_flag_does_not_force_padded_decode(self):
+        desc, route = _determine(
+            _cfg(LADDER),
+            num_reqs=1,
+            num_tokens=2,
+            status=_status(
+                num_tokens=[2, 1],
+                num_reqs=[1, 1],
+                is_prefill=[False, True],
+                is_idle=[False, True],
+            ),
+        )
+        assert route is BatchRoute.AGREED
+        assert desc.num_reqs_padded == 1
+        assert desc.query_len == desc.num_tokens_padded == 2
+
     def test_bucket_from_the_busiest_rank(self):
         desc, route = _determine(
             _cfg(),
@@ -717,6 +733,21 @@ class TestDetermineDraftBatch:
             32,
         )
         assert across.tolist() == [16, 16]
+
+    def test_idle_prefill_flag_does_not_pad_the_first_draft_pass(self):
+        desc, across = self._determine(
+            _status(
+                num_tokens=[2, 1],
+                num_reqs=[1, 1],
+                is_prefill=[False, True],
+                is_idle=[False, True],
+            ),
+            num_reqs=1,
+            num_tokens=2,
+        )
+        assert desc.num_reqs_padded == 1
+        assert desc.num_tokens_padded == 2
+        assert across.tolist() == [2, 1]
 
     def test_a_prefilling_rank_forces_the_top_bucket(self):
         # A peer prefilling makes the per-rank request counts unusable, so the
