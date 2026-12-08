@@ -1356,7 +1356,11 @@ class RBLNModelRunner:
         else:
             num_reqs = len(scheduler_output.num_scheduled_tokens)
             query_len = scheduler_output.total_num_scheduled_tokens // num_reqs
-            decode = query_len in self.decode_query_lens
+            decode = (
+                bool(self.decode_query_lens)
+                if dp_idle
+                else (query_len in self.decode_query_lens)
+            )
             batch_desc, num_tokens_across_dp, _ = (
                 self._determine_batch_execution_and_padding(
                     num_reqs,
@@ -1368,8 +1372,11 @@ class RBLNModelRunner:
             )
             if batch_desc is None:
                 return None
-            # An idle DP rank runs the query length the busy ranks agreed on.
-            num_tokens = num_reqs * batch_desc.query_len
+            query_len = batch_desc.query_len
+            # An idle rank reports one token. Its decode graph may need more.
+            if dp_idle and decode and query_len not in self.decode_query_lens:
+                query_len = self.decode_query_lens[0]
+            num_tokens = num_reqs * query_len
             input_batch = self._pad(
                 InputBatch.make_dummy(num_reqs, num_tokens, decode), batch_desc
             )

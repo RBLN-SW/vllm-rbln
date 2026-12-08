@@ -86,6 +86,13 @@ class DPStatus:
     num_tokens_across_dp: torch.Tensor
     """``num_tokens`` as the tensor ``set_forward_context`` consumes."""
 
+    @property
+    def has_active_prefill(self) -> bool:
+        return any(
+            prefill and not idle
+            for prefill, idle in zip(self.is_prefill, self.is_idle, strict=True)
+        )
+
 
 @dataclass(frozen=True)
 class ShapeConfig:
@@ -203,7 +210,7 @@ def determine_batch_execution_and_padding(
             BatchRoute.UNSPECIALIZED,
         )
 
-    if any(status.is_prefill):
+    if status.has_active_prefill:
         # A rank that prefills forces the token dimension to the prefill target,
         # which the small decode buckets cannot satisfy -- the decoding ranks run
         # the top bucket's padded-decode graph instead.
@@ -307,7 +314,7 @@ def determine_draft_batch_execution_and_padding(
 
     if first_pass:
         tokens_per_rank = status.num_tokens
-        any_prefill = any(status.is_prefill)
+        any_prefill = status.has_active_prefill
         tokens_across_dp = status.num_tokens_across_dp
         # An idle rank reported the minimal entry so that it would not drive the
         # decision, then staged the length that decision handed back, so its
