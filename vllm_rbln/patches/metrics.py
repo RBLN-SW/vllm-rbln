@@ -26,6 +26,8 @@ on the calling thread during the forward call. Each vision encoder run is
 reported per staged input shape as ENCODER, through the device wait its CPU copy
 would make. Warm-up and the dynamic-KV materialize end with a device
 synchronize, so the first measured pass does not wait behind their graph runs.
+A pass that compiles or loads a graph is reported only as COLD START. Decode is
+also split by batch bucket when more than one bucket ran.
 """
 
 import functools
@@ -186,14 +188,16 @@ def determine_batch_execution_and_padding(
     if batch_desc is None:
         # A drained group runs nothing, so no pass opens.
         return result
+    bucket = None
     if is_prefill:
         phase = Phase.PREFILL
     elif route is BatchRoute.ANY_PREFILL:
         phase = Phase.PADDED_DECODE
     else:
         phase = Phase.DECODE
+        bucket = batch_desc.num_reqs_padded
     # A no-op on the dummy run, which reaches this with no pass open.
-    get_performance_context(self).mark_phase(phase)
+    get_performance_context(self).mark_phase(phase, bucket)
     return result
 
 

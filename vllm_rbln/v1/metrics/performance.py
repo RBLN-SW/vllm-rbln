@@ -23,6 +23,7 @@ from enum import Enum
 import numpy as np
 
 from vllm_rbln import envs
+from vllm_rbln.compilation.backends import num_compiles
 from vllm_rbln.logger import init_logger
 
 logger = init_logger(__name__)
@@ -96,8 +97,15 @@ class PerformanceContext:
         self._graph: dict[Phase, _Metrics] = defaultdict(_Metrics)
         self._e2e: dict[Phase, _Metrics] = defaultdict(_Metrics)
         self._host_op: dict[Phase, _Metrics] = defaultdict(_Metrics)
+        # Decode split by the compiled batch bucket the step ran.
+        self._bucket_graph: dict[int, _Metrics] = defaultdict(_Metrics)
+        self._bucket_e2e: dict[int, _Metrics] = defaultdict(_Metrics)
+        # E2E of passes that compiled or loaded a graph, kept out of every other table.
+        self._cold_start: dict[Phase, _Metrics] = defaultdict(_Metrics)
         self._start: float | None = None
+        self._start_compiles = 0
         self._phase: Phase | None = None
+        self._bucket: int | None = None
         self._graph_latency: float | None = None
         self._host_op_latency: float | None = None
         # Multimodal encoder graph calls
@@ -112,7 +120,9 @@ class PerformanceContext:
 
     def start_pass(self) -> None:
         self._start = time.perf_counter()
+        self._start_compiles = num_compiles()
         self._phase = None
+        self._bucket = None
         self._graph_latency = None
         self._host_op_latency = None
 
@@ -120,20 +130,29 @@ class PerformanceContext:
         end = time.perf_counter()
         start, self._start = self._start, None
         phase, self._phase = self._phase, None
+        bucket, self._bucket = self._bucket, None
         graph, self._graph_latency = self._graph_latency, None
         host_op, self._host_op_latency = self._host_op_latency, None
         if start is None or phase is None or graph is None:
             # No pass was open, or it never reached the forward: an empty batch, KV
             # send/recv with no forward work, or a pass that raised.
             return
+        if num_compiles() != self._start_compiles:
+            self._cold_start[phase].record(end - start)
+            return
         self._e2e[phase].record(end - start)
         self._graph[phase].record(graph)
         if host_op is not None:
             self._host_op[phase].record(host_op)
+        if bucket is not None:
+            self._bucket_e2e[bucket].record(end - start)
+            self._bucket_graph[bucket].record(graph)
 
-    def mark_phase(self, phase: Phase) -> None:
+    def mark_phase(self, phase: Phase, bucket: int | None = None) -> None:
+        """``bucket`` is the decode batch bucket, given only for a DECODE pass."""
         if self._start is not None:
             self._phase = phase
+            self._bucket = bucket
 
     def add_graph_time(self, latency: float) -> None:
         if self._start is not None:
@@ -145,14 +164,22 @@ class PerformanceContext:
 
     def print_stats(self) -> None:
         sections: dict[str, _Metrics] = {}
-        for label, table in (
-            ("MODEL + SAMPLE", self._graph),
-            ("HOST OP", self._host_op),
-            ("E2E", self._e2e),
+        # One bucket's split would only repeat its DECODE table.
+        split_buckets = len(self._bucket_e2e) > 1
+        for label, table, bucket_table in (
+            ("MODEL + SAMPLE", self._graph, self._bucket_graph),
+            ("HOST OP", self._host_op, None),
+            ("E2E", self._e2e, self._bucket_e2e),
+            ("COLD START", self._cold_start, None),
         ):
             for phase in Phase:
                 if phase in table:
                     sections[f"{label} ({phase.value})"] = table[phase]
+                if phase is Phase.DECODE and bucket_table and split_buckets:
+                    for bucket in sorted(bucket_table):
+                        sections[f"{label} ({phase.value}, bucket {bucket})"] = (
+                            bucket_table[bucket]
+                        )
         for shape in sorted(self._encoder, key=lambda s: tuple(map(int, s.split("x")))):
             sections[f"ENCODER ({shape})"] = self._encoder[shape]
         name = f"{self.name} | {self.rank_tag}" if self.rank_tag else self.name

@@ -77,3 +77,15 @@ class TestBackendConformance:
         finally:
             backends.program_input_bindings.reset(token)
         assert bindings == ({id(runtime): ()} if capture else {})
+
+    def test_counts_each_compile_but_not_a_cached_call(self, monkeypatch):
+        monkeypatch.setattr(
+            backends, "rbln_torch_compile_backend", lambda graph, inputs, **_: graph
+        )
+        compiled = torch.compile(lambda x: x * 2, backend=rbln_backend, dynamic=False)
+        before = backends.num_compiles()
+        compiled(torch.ones(4))
+        compiled(torch.ones(4))
+        assert backends.num_compiles() == before + 1
+        compiled(torch.ones(8))  # a new static shape compiles again
+        assert backends.num_compiles() == before + 2

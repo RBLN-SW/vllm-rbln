@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import itertools
 import traceback
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -27,7 +26,7 @@ from vllm_rbln.logger import init_logger
 
 logger = init_logger(__name__)
 
-_compile_counter = itertools.count(1)
+_num_compiles = 0
 _current_stage = ContextVar("rbln_backend_current_stage", default="runtime")
 program_input_bindings: ContextVar[dict[int, tuple[tuple, ...]] | None] = ContextVar(
     "rbln_program_input_bindings", default=None
@@ -85,6 +84,11 @@ def current_stage() -> str:
     return _current_stage.get()
 
 
+def num_compiles() -> int:
+    """Backend calls so far in this process, each a compile or a cache load."""
+    return _num_compiles
+
+
 def _format_callsite(frame: traceback.FrameSummary) -> str:
     path = Path(frame.filename).resolve()
     parts = path.parts
@@ -120,7 +124,9 @@ def _find_rbln_callsite() -> str:
 def _rbln_backend(
     graph: fx.GraphModule, example_inputs: Sequence[Any], **kwargs: Any
 ) -> Any:
-    compile_id = next(_compile_counter)
+    global _num_compiles
+    _num_compiles += 1
+    compile_id = _num_compiles
     names = placeholder_names(graph)
     parts = []
     for i, x in enumerate(example_inputs):
