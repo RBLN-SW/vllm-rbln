@@ -1373,8 +1373,7 @@ class RBLNModelRunner:
             if batch_desc is None:
                 return None
             query_len = batch_desc.query_len
-            # Without agreement the descriptor can retain the one-token idle
-            # report, even when MTP or EAGLE only compiles a verification window.
+            # An idle rank reports one token. Its decode graph may need more.
             if dp_idle and decode and query_len not in self.decode_query_lens:
                 query_len = self.decode_query_lens[0]
             num_tokens = num_reqs * query_len
