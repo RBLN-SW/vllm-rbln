@@ -72,7 +72,6 @@ from vllm_rbln.utils import is_prefill_step
 from vllm_rbln.v1.attention.backends.deepseek_v4 import (
     DSV4_INDEX_HEAD_DIM,
     DSV4_KV8_ROW_BYTES,
-    RBLNDeepseekV4StateBackend,
     RBLNDeepseekV4WindowBackend,
     RBLNDeepseekV4WindowSpec,
     dsv4_paged_backend,
@@ -120,15 +119,11 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
         width: int,
         dtype: torch.dtype,
         block_size: int,
-        planes: int = 1,
     ) -> None:
         super().__init__(prefix)
         assert block_size % segment == 0 and block_size % 64 == 0
-        assert width % planes == 0
         self.segment = segment
         self.width = width
-        # Planes of a row: the cache is [NB, bs, planes, width / planes] when > 1.
-        self.planes = planes
         self.dtype = dtype
         self.block_size = block_size
 
@@ -156,8 +151,8 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
             num_state_slots=pool + 1,
             blocks_per_request=decode,
             block_size=self.block_size,
-            num_kv_heads=self.planes,
-            head_size=self.width // self.planes,
+            num_kv_heads=1,
+            head_size=self.width,
             dtype=self.dtype,
             # Retain both segments the kernels gather, including masked rows.
             sliding_window=2 * self.segment,
@@ -165,8 +160,6 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
         )
 
     def get_attn_backend(self) -> type[RBLNDeepseekV4WindowBackend]:
-        if self.planes > 1:
-            return RBLNDeepseekV4StateBackend
         return RBLNDeepseekV4WindowBackend
 
     def inputs(
@@ -293,9 +286,6 @@ class RBLNDeepseekV4Compressor(nn.Module):
             prefix=f"{prefix}.state.{state_slot}",
             segment=self.coff * compress_ratio,
             width=2 * width,
-            # [kv | score] planes of head_dim channels: the compiler cuts the
-            # state over the chiplets on head_dim.
-            planes=2 * self.coff,
             # Preserve projection values across partial compression groups.
             dtype=torch.float32,
             block_size=max(64, self.coff * compress_ratio),
