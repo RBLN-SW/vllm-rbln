@@ -25,8 +25,8 @@ from vllm.model_executor.models import exaone4_5
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.parse import MultiModalDataItems
 
-from vllm_rbln.models.qwen2_5_vl.model import (
-    Qwen2_5_VLForConditionalGeneration,
+from vllm_rbln.models.qwen2_5_vl.model import Qwen2_5_VLForConditionalGeneration
+from vllm_rbln.models.qwen2_vl.model import (
     image_frame_tokens,
     refuse_frames_above_budget,
 )

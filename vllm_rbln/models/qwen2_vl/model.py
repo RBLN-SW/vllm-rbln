@@ -14,12 +14,15 @@
 """Qwen2-VL for the RBLN model runner: upstream's model over the RBLN language
 model it builds through the registry, with a compiled vision encoder.
 
-The vision tower runs as Qwen2.5-VL's does, one image or video temporal patch
-a run at fixed token budgets, with full attention in every block.
+The vision tower runs as its own compiled graph at fixed token budgets, one
+image or video temporal patch a run, its rotary embedding built on the host
+and a key mask hiding the padding. The block, the budgets and the frame check
+are what Qwen2.5-VL, Qwen3-VL and EXAONE-4.5 import, as upstream's do from
+qwen2_vl.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -28,17 +31,163 @@ from torch import nn
 from transformers import BatchFeature
 from vllm.config import VllmConfig
 from vllm.model_executor.models import qwen2_vl
+from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.parse import MultiModalDataItems
 
 from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
-from vllm_rbln.models.qwen2_5_vl.model import (
-    image_frame_tokens,
-    qwen_vision_blocks,
-    qwen_vl_encoder_token_budgets,
-    refuse_frames_above_budget,
-    rotary_rows,
-)
+from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
+
+
+def image_frame_tokens(info: Qwen2VLProcessingInfo, modality: str, seq_len: int) -> int:
+    # Upstream's video bound covers a whole clip; a frame is held to an image's.
+    return info.get_max_image_tokens()
+
+
+# The most output tokens one frame of a modality can have, from the processor.
+FrameTokens = Callable[[Qwen2VLProcessingInfo, str, int], int]
+
+
+class QwenVisionBlock(nn.Module):
+    """A Qwen2-VL, Qwen2.5-VL, Qwen3-VL or EXAONE-4.5 vision block with dense,
+    masked attention; EXAONE's is grouped-query."""
+
+    def __init__(
+        self, block: nn.Module, num_heads: int, num_kv_heads: int, head_dim: int
+    ):
+        super().__init__()
+        self.block = block
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+
+    def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        x1, x2 = x.chunk(2, dim=-1)
+        return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+
+    @torch.compiler.nested_compile_region
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        key_bias: torch.Tensor,
+    ) -> torch.Tensor:
+        n = x.shape[0]
+        block = self.block
+        qkv, _ = block.attn.qkv(block.norm1(x))
+        heads, kv_heads = self.num_heads, self.num_kv_heads
+        q, k, v = qkv.view(n, heads + 2 * kv_heads, self.head_dim).split(
+            [heads, kv_heads, kv_heads], dim=1
+        )
+        q = self._rotate(q, cos, sin).transpose(0, 1)
+        k = self._rotate(k, cos, sin).transpose(0, 1)
+        v = v.transpose(0, 1)
+        if kv_heads != heads:
+            k = k.repeat_interleave(heads // kv_heads, dim=0)
+            v = v.repeat_interleave(heads // kv_heads, dim=0)
+        scores = torch.matmul(q, k.transpose(1, 2)) * self.head_dim**-0.5 + key_bias
+        out = torch.matmul(torch.softmax(scores, dim=-1), v)
+        out, _ = block.attn.proj(out.transpose(0, 1).reshape(n, -1))
+        x = x + out
+        return x + block.mlp(block.norm2(x))
+
+
+def qwen_vision_blocks(visual: nn.Module) -> nn.ModuleList:
+    attn = visual.blocks[0].attn
+    num_heads = attn.num_attention_heads_per_partition
+    head_dim = attn.hidden_size_per_attention_head
+    # The fused projection is [q | k | v] rows: the key heads are what is left
+    # past the query heads, halved.
+    num_kv_heads = (attn.qkv.output_size_per_partition // head_dim - num_heads) // 2
+    return nn.ModuleList(
+        QwenVisionBlock(block, num_heads, num_kv_heads, head_dim)
+        for block in visual.blocks
+    )
+
+
+def qwen_vl_encoder_token_budgets(
+    vllm_config: VllmConfig, frame_tokens: FrameTokens
+) -> list[int]:
+    """The output tokens of a frame a Qwen-VL encoder compiles one graph each
+    for, which must reach the largest frame the processor emits. Unset, powers
+    of two from the default prefill chunk counted in patches up to the longest
+    prefill chunk, none above that largest frame, the last."""
+    model_config = vllm_config.model_config
+    mm_config = model_config.get_multimodal_config()
+    modalities = [
+        m for m in ("image", "video") if mm_config.get_limit_per_prompt(m) > 0
+    ]
+    if not modalities:
+        return []
+    info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+    seq_len = model_config.max_model_len
+    max_tokens = max(frame_tokens(info, m, seq_len) for m in modalities)
+    rbln_config = vllm_config.additional_config
+    budgets = sorted(rbln_config.encoder_token_budgets)
+    if not budgets:
+        merge = model_config.hf_config.vision_config.spatial_merge_size
+        top = max(
+            RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS, rbln_config.max_prefill_chunk_size
+        )
+        budgets = [RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS // merge**2]
+        while budgets[-1] * 2 < top:
+            budgets.append(budgets[-1] * 2)
+        budgets.append(top)
+        budgets = [b for b in budgets if b < max_tokens] + [max_tokens]
+    if budgets[-1] < max_tokens:
+        raise ValueError(
+            f"encoder_token_budgets {budgets} must reach {max_tokens} output "
+            "tokens, the processor's upper bound for an image or a video "
+            "frame. Add a budget that large, or lower max_pixels in "
+            "--mm-processor-kwargs."
+        )
+    return budgets
+
+
+def refuse_frames_above_budget(
+    info: Qwen2VLProcessingInfo, outputs: BatchFeature, frame_tokens: FrameTokens
+) -> None:
+    """Refuse a request's image or video frame above the engine's start-up
+    limit, which the vision encoder budgets are sized to hold."""
+    merge = info.get_hf_config().vision_config.spatial_merge_size
+    seq_len = info.ctx.model_config.max_model_len
+    for modality, pixels in (
+        ("image", "pixel_values"),
+        ("video", "pixel_values_videos"),
+    ):
+        # An input sent as embeddings has a grid too, but skips the encoder.
+        if pixels not in outputs:
+            continue
+        limit = frame_tokens(info, modality, seq_len) * merge**2
+        for grid in outputs[f"{modality}_grid_thw"].tolist():
+            if grid[1] * grid[2] > limit:
+                raise ValueError(
+                    f"The {modality} grid {grid} has {grid[1] * grid[2]} patches "
+                    f"per frame, more than the {limit} the RBLN vision encoder "
+                    "is compiled for. Lower the request's max_pixels, or raise "
+                    "it at start-up in --mm-processor-kwargs (and add a budget "
+                    "that reaches it if encoder_token_budgets is set)."
+                )
+
+
+def rotary_rows(visual: nn.Module, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The 2-D rotary cos and sin of one frame's patches in the processor's
+    order: each merge unit's patches together, row and column interleaved."""
+    merge = visual.spatial_merge_size
+    rows = torch.arange(h).unsqueeze(1).expand(-1, w)
+    cols = torch.arange(w).unsqueeze(0).expand(h, -1)
+    pos_ids = torch.stack(
+        [
+            x.reshape(h // merge, merge, w // merge, merge)
+            .permute(0, 2, 1, 3)
+            .flatten()
+            for x in (rows, cols)
+        ],
+        dim=-1,
+    )
+    cos_table, sin_table = visual.rotary_pos_emb.get_cos_sin(max(h, w))
+    return cos_table.cpu()[pos_ids].flatten(1), sin_table.cpu()[pos_ids].flatten(1)
 
 
 class _RBLNQwen2VisionEncoder(nn.Module):

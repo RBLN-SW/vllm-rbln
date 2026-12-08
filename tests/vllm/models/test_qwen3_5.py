@@ -36,7 +36,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.models.qwen2_5_vl import model as qwen2_5_vl
+from vllm_rbln.models.qwen2_vl import model as qwen2_vl
 from vllm_rbln.models.qwen3_5 import model as qwen3_5
 from vllm_rbln.models.qwen3_5.model import Qwen3_5ForConditionalGeneration as RBLNModel
 from vllm_rbln.models.qwen3_5.model import Qwen3NextAttention, Qwen3NextSparseMoeBlock
@@ -164,7 +164,7 @@ def _token_budgets(monkeypatch, budgets, *, max_tokens=256, prefill_chunk_size=5
     bounds = max_tokens if isinstance(max_tokens, dict) else {"image": max_tokens}
     info = SimpleNamespace(get_mm_max_tokens_per_item=lambda **kwargs: bounds)
     monkeypatch.setattr(
-        qwen2_5_vl.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
+        qwen2_vl.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
     )
     mm_config = SimpleNamespace(
         get_limit_per_prompt=lambda modality: int(modality in bounds)
