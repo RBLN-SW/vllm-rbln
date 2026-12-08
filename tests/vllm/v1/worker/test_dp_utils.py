@@ -1010,6 +1010,21 @@ class TestCoordinateBatchAcrossDp:
         assert status.is_prefill == (True, False)
         assert status.num_tokens_across_dp.tolist() == [512, 1]
 
+    def test_idle_rank_reports_no_prefill_and_keeps_its_local_shape(self, monkeypatch):
+        desc, route, status = self._coordinate(
+            monkeypatch,
+            peer=self._peer(512, 1, prefill=True),
+            num_reqs=1,
+            num_tokens=1,
+            is_prefill=True,
+            is_idle=True,
+        )
+        assert status.is_prefill == (False, True)
+        assert status.is_idle == (True, False)
+        assert status.num_tokens_across_dp.tolist() == [1, 512]
+        assert route is BatchRoute.ANY_PREFILL
+        assert desc.num_reqs_padded == 1
+
     def test_an_idle_rank_adopts_the_busy_shape(self, monkeypatch):
         # The idle bit reaching the decision is what keeps this rank's minimal
         # (1 req, 1 token) from shrinking the graph the busy peer runs.

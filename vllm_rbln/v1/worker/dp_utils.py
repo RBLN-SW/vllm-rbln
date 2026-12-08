@@ -457,8 +457,10 @@ def coordinate_batch_across_dp(
     prefilling -- so anything that would otherwise repeat the collective reads
     those numbers instead.
     """
+    # An idle rank can run a prefill graph without scheduled prefill work.
+    reported_prefill = is_prefill and not is_idle
     status = _synchronize_dp_ranks(
-        num_tokens, num_reqs, dp_size, dp_rank, is_prefill, is_idle
+        num_tokens, num_reqs, dp_size, dp_rank, reported_prefill, is_idle
     )
     batch_desc, route = determine_batch_execution_and_padding(
         cfg=cfg,
