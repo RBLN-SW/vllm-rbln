@@ -64,6 +64,16 @@ def _gated_norm(weight):
 
 def _layer(ring_x, ring_bc):
     torch.manual_seed(0)
+    # The states' rounding residual, a state cache row a block beside the rings.
+    residual = torch.zeros(
+        ring_x.shape[0],
+        GROUPS,
+        HEADS // GROUPS,
+        HEAD_DIM // 64,
+        STATE,
+        64,
+        dtype=ring_x.dtype,
+    )
     layer = SimpleNamespace(
         prefix=PREFIX,
         tp_size=1,
@@ -83,6 +93,7 @@ def _layer(ring_x, ring_bc):
         drafts=None,
         conv_ring_x=SimpleNamespace(inputs=lambda: ring_x),
         conv_ring_bc=SimpleNamespace(inputs=lambda: ring_bc),
+        residual=SimpleNamespace(inputs=lambda: residual),
     )
     layer.in_proj = _Proj(HIDDEN, 2 * INNER + 2 * GROUP_CHANNELS + HEADS, bias=False)
     layer.conv1d = SimpleNamespace(

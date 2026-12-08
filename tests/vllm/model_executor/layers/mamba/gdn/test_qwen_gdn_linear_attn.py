@@ -106,6 +106,17 @@ def _grouped(layer, ring, monkeypatch):
     grouped.in_proj_qkvz.weight.data = layer.in_proj_qkvz.weight.data.clone()
     grouped.conv1d = SimpleNamespace(weight=layer.conv1d.weight.clone())
     grouped.conv_ring = SimpleNamespace(inputs=lambda: ring)
+    # The states' rounding residual, a state cache row a block beside the ring.
+    residual = torch.zeros(
+        ring.shape[0],
+        HEADS_K,
+        HEADS_V // HEADS_K,
+        HEAD_DIM // 64,
+        HEAD_DIM,
+        64,
+        dtype=ring.dtype,
+    )
+    grouped.residual = SimpleNamespace(inputs=lambda: residual)
     # The model's own regrouping, over a checkpoint its parent has loaded. The
     # second decoder layer is a full-attention one, which it passes over.
     monkeypatch.setattr(
@@ -321,6 +332,17 @@ def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
         if hasattr(module, "get_aux_cache_spec")
     }
     ring, drafts = specs[".conv_ring"], specs[".drafts"]
+    # The states' rounding residual: a state cache row a block, which a prefix
+    # resuming at a block boundary reads with the state.
+    residual = specs[".residual"]
+    assert residual.block_shape == (
+        HEADS_K,
+        HEADS_V // HEADS_K,
+        HEAD_DIM // 64,
+        HEAD_DIM,
+        64,
+    )
+    assert (residual.prefix_cacheable, residual.verify_only) == (True, False)
     # The ring holds the two drafts beside the taps.
     assert ring.block_shape == (KERNEL - 1 + 2, 1, CONV_DIM // 64, 64)
     assert (ring.prefix_cacheable, ring.verify_only) == (True, False)
@@ -602,6 +624,7 @@ def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
         PREFIX,
         f"{PREFIX}.conv_ring",
         f"{PREFIX}.drafts",
+        f"{PREFIX}.residual",
     ]
 
 

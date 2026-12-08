@@ -137,13 +137,29 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             ),
             dtype=model_config.dtype,
         )
+        heads_k = self.num_k_heads // self.tp_size
+        ratio = self.num_v_heads // self.num_k_heads
+        # What a state's 16-bit cells round away, a state cache row a state block
+        # ([Hk, R, Dv / 64, Dk, 64], the kernels' own form). The kernels read a
+        # state as cell + residual and store both, so a decay or an update below
+        # a cell's last bit is not dropped at every step of a long sequence.
+        self.residual = RBLNGDNBlockAuxCache(
+            f"{prefix}.residual",
+            owner=prefix,
+            block_shape=(
+                heads_k,
+                ratio,
+                self.head_v_dim // STATE_LANES,
+                self.head_k_dim,
+                STATE_LANES,
+            ),
+            dtype=model_config.dtype,
+        )
         # gdn_verify's draft buffer, [Hk, 2R + 1, K, D] a state block: a step's
         # drafts as (k, v, g, beta) records, which the next step replays. A
         # prefix resuming at a block boundary has none to replay.
         self.drafts = None
         if self.num_spec:
-            heads_k = self.num_k_heads // self.tp_size
-            ratio = self.num_v_heads // self.num_k_heads
             self.drafts = RBLNGDNBlockAuxCache(
                 f"{prefix}.drafts",
                 owner=prefix,
@@ -237,6 +253,12 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         g = g.reshape(batch, seq_len, num_k_heads, ratio)
         beta, g = (x.permute(0, 2, 3, 1) for x in (beta, g))
+        # The residual moves with its state: the same blocks read and written.
+        residual = {
+            "residual": self.residual.inputs(),
+            "residual_index": metadata.load_blocks,
+            "residual_store_index": metadata.store_blocks,
+        }
         if metadata.is_prefill:
             # Padded tokens must neither decay the state nor write to it.
             assert metadata.valid_mask is not None
@@ -254,6 +276,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 metadata.has_initial_state,
                 store_index=metadata.store_blocks,
                 state_dtype=state_dtype,
+                **residual,
             )
         elif self.drafts is None:
             core = torch.ops.rbln_custom_ops.recurrent_gated_delta_rule(
@@ -266,6 +289,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 metadata.load_blocks,
                 store_index=metadata.store_blocks,
                 state_dtype=state_dtype,
+                **residual,
             )
         else:
             # The state cannot roll back: the verify stores it after token 0 and
@@ -287,6 +311,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 store_index=metadata.store_blocks,
                 draft_store_index=metadata.store_blocks,
                 state_dtype=state_dtype,
+                **residual,
             )
         # [batch, num_k_heads, ratio, seq, 128] -> [batch, seq, num_v_heads, 128]
         core = core.permute(0, 3, 1, 2, 4).reshape(
