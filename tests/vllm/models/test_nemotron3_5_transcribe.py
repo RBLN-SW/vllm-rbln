@@ -39,6 +39,9 @@ from vllm_rbln.config import RBLNConfig
 from vllm_rbln.models.nemotron_h.model import (
     Nemotron3_5TranscribeForConditionalGeneration as RBLNModel,
 )
+from vllm_rbln.models.nemotron_h.nemotron3_5_transcribe_audio import (
+    compress_spkcache,
+)
 from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
 SAMPLE_RATE = 16000
@@ -209,6 +212,24 @@ def test_each_window_hands_the_next_upstream_s_speaker_state(tower):
         torch.testing.assert_close(
             spkcache_preds, state.spkcache_preds, rtol=1e-12, atol=1e-12
         )
+
+
+def test_the_compression_picks_upstream_s_frames(tower):
+    modules = tower.encoder.diarization_model.sortformer_modules
+    torch.manual_seed(0)
+    num_frames = ONLINE["spkcache_len"] + ONLINE["window_frames"]
+    emb = torch.randn(1, num_frames, 32, dtype=torch.float64)
+    preds = torch.rand(1, num_frames, 8, dtype=torch.float64)
+    # A cache holds a frame twice once two speakers picked it: tied scores.
+    emb[:, 1::2], preds[:, 1::2] = emb[:, ::2], preds[:, ::2]
+    # Speakers without positive scores, and one silent throughout.
+    preds[..., :3] *= 0.6
+    preds[..., 7] = 0.1
+    for got, want in zip(
+        compress_spkcache(modules, emb, preds),
+        modules._compress_spkcache(emb.clone(), preds.clone()),
+    ):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 def test_the_window_module_traces_as_one_graph(tower):
