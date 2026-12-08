@@ -1096,21 +1096,20 @@ class TestRejectedConfigs:
         "model_type",
         ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5"],
     )
-    @pytest.mark.parametrize(
-        "ranks",
-        [
-            {"tensor_parallel_size": 2},
-            {"pipeline_parallel_size": 2, "max_num_seqs": 2},
-            {"data_parallel_size": 2},
-        ],
-    )
-    def test_the_qwen_vl_models_run_on_one_rank(self, reconfigure, model_type, ranks):
-        def qwen_vl(config):
-            config.model_config.hf_config.model_type = model_type
-            _ranks(**ranks)(config)
+    def test_the_qwen_vl_models_take_tp_and_dp_but_not_pp(
+        self, reconfigure, model_type
+    ):
+        def qwen_vl(ranks):
+            def mutate(config):
+                config.model_config.hf_config.model_type = model_type
+                _ranks(**ranks)(config)
 
-        with pytest.raises(ValueError, match="single rank"):
-            reconfigure(qwen_vl)
+            return mutate
+
+        reconfigure(qwen_vl({"tensor_parallel_size": 2}))
+        reconfigure(qwen_vl({"data_parallel_size": 2}))
+        with pytest.raises(ValueError, match="pipeline parallelism"):
+            reconfigure(qwen_vl({"pipeline_parallel_size": 2, "max_num_seqs": 2}))
 
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
