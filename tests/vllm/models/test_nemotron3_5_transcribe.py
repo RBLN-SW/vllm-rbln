@@ -140,7 +140,8 @@ def tower(tmp_path):
 
 def _manager(tower):
     """The RBLN model over `tower` under its encoder graph manager, running the
-    window module eagerly and recording each run's outputs."""
+    window module eagerly and recording each run's embeddings and the speaker
+    state it leaves in the aux caches."""
     model = RBLNModel.__new__(RBLNModel)
     nn.Module.__init__(model)
     model.audio_tower = tower
@@ -149,8 +150,9 @@ def _manager(tower):
 
     def record(module):
         def run(*inputs):
-            runs.append(module(*inputs))
-            return runs[-1]
+            embeds = module(*inputs)
+            runs.append((embeds, [cache.clone() for cache in inputs[-3:]]))
+            return embeds
 
         return run
 
@@ -200,14 +202,16 @@ def test_each_window_hands_the_next_upstream_s_speaker_state(tower):
         tower.encode(clip["audio_signal"], clip["audio_signal_length"])
         manager.execute(clip)
 
-    # A last window's state is never read.
     assert len(runs) == len(states) == 3
-    for state, (_, spkcache, fifo, spkcache_preds) in zip(states[:-1], runs[:-1]):
-        assert state.spkcache_compressed
-        torch.testing.assert_close(spkcache, state.spkcache, rtol=1e-12, atol=1e-12)
-        torch.testing.assert_close(fifo, state.fifo, rtol=1e-12, atol=1e-12)
+    for state, (_, (spkcache, fifo, spkcache_preds)) in zip(states, runs):
+        # The aux caches hold upstream's state, its valid frames first.
+        cache, queue = state.spkcache.shape[1], state.fifo.shape[1]
         torch.testing.assert_close(
-            spkcache_preds, state.spkcache_preds, rtol=1e-12, atol=1e-12
+            spkcache[:, :cache], state.spkcache, rtol=1e-12, atol=1e-12
+        )
+        torch.testing.assert_close(fifo[:, :queue], state.fifo, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(
+            spkcache_preds[:, :cache], state.spkcache_preds, rtol=1e-12, atol=1e-12
         )
 
 
@@ -218,7 +222,11 @@ def test_the_window_module_traces_as_one_graph(tower):
     module = model.get_rbln_encoder_module().eval()
     specs = model.get_rbln_encoder_input_specs(ONLINE["window_frames"])
     first, second = model.prepare_rbln_encoder_replay_buffers(_clip(43.37))
-    state = [torch.zeros(spec.shape, dtype=torch.float64) for spec in specs[-3:]]
+    # The compiled and the eager module each update their own aux caches.
+    states = [
+        [torch.zeros(spec.shape, dtype=torch.float64) for spec in specs[-3:]]
+        for _ in range(2)
+    ]
     graphs = []
 
     def capture(graph, inputs, **kwargs):
@@ -233,8 +241,14 @@ def test_the_window_module_traces_as_one_graph(tower):
             core[: run[0].shape[0]] = run[0]
             speaker_core = core.clone()
             speaker_core[: run[2].shape[0]] = run[2]
-            inputs = [core, run[1], speaker_core, *run[3:], *state]
-            for got, want in zip(compiled(*inputs), module(*inputs)):
+            inputs = [core, run[1], speaker_core, *run[3:]]
+            torch.testing.assert_close(
+                compiled(*inputs, *states[0]),
+                module(*inputs, *states[1]),
+                rtol=0,
+                atol=0,
+            )
+            for got, want in zip(*states):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
     assert len(graphs) == 1
 
@@ -258,19 +272,3 @@ def test_the_encoder_compiles_one_window():
     assert _token_budgets(audio=0) == []
     with pytest.raises(ValueError, match="compiles one window of 500"):
         _token_budgets([256, 500])
-
-
-@pytest.mark.parametrize(
-    "online",
-    [
-        # The first window's pops do not overflow the cache.
-        dict(window_frames=228),
-        # The first window pops more than window_frames - fifo_len.
-        dict(spkcache_update_period=461),
-        # The second window's left context runs past the clip's start.
-        dict(window_frames=300, left_context_frames=301),
-    ],
-)
-def test_a_speaker_cache_the_window_graph_cannot_hold_is_refused(online):
-    with pytest.raises(ValueError, match="window_frames > spkcache_len"):
-        _token_budgets(**online)

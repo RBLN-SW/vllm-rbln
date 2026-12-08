@@ -2380,53 +2380,6 @@ def test_the_compiled_forward_merges_the_image_embeddings(
     assert model.seen["inputs_embeds"] is None
 
 
-@pytest.mark.parametrize("carries_state", [False, True])
-def test_an_encoder_that_carries_state_gets_its_own_output_buffers(
-    make_model_runner, monkeypatch, carries_state
-):
-    # A carried output is the next run's input, so a static output buffer the
-    # next run writes into would overwrite the input it is reading.
-    import vllm_rbln.v1.worker.model_runner as module
-    from vllm_rbln.v1.worker.model_states.default import DefaultModelState
-
-    model = _MultimodalModel()
-    encoder = nn.Identity()
-    static_output = {}
-
-    def compile(target, **kwargs):
-        static_output[target] = kwargs["use_static_output"]
-        return target
-
-    monkeypatch.setattr(
-        module,
-        "get_model_loader",
-        lambda load_config: SimpleNamespace(load_model=lambda **kwargs: model),
-    )
-    monkeypatch.setattr(module, "compile", compile)
-    monkeypatch.setattr(module, "mark_decoder_regions", lambda model: None)
-    monkeypatch.setattr(module, "build_process_group_dict", lambda: {})
-    monkeypatch.setattr(module, "check_rbln_multimodal", lambda config, model: None)
-    monkeypatch.setattr(
-        module,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
-    state = object.__new__(DefaultModelState)
-    state.model = model
-    state.encoder_graph_manager = SimpleNamespace(
-        carries_state=carries_state,
-        compile=lambda compile_encoder: compile_encoder(encoder),
-    )
-    state.language_model_path = ["language_model"]
-    monkeypatch.setattr(module, "init_model_state", lambda *args: state)
-    runner = make_model_runner()
-    runner.encoder_cache = object()
-
-    runner.load_model()
-
-    assert static_output[encoder] is not carries_state
-
-
 class _FrameModel:
     """Items of `rows` patches a run, two rows a token, whose encoder input is
     the item's rows; precomputed embeddings carry no pixels."""
@@ -2476,14 +2429,14 @@ def test_each_encoder_run_takes_the_smallest_budget_holding_its_rows():
     assert [output.shape[0] for output in outputs] == [4, 18]
 
 
-def test_a_carried_input_starts_each_item_at_its_pad_and_takes_the_last_output():
+def test_an_aux_cache_is_one_buffer_every_run_updates_in_place():
     from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
     class CountingModel(_FrameModel):
         def get_rbln_encoder_input_specs(self, token_budget):
             return [
                 *super().get_rbln_encoder_input_specs(token_budget),
-                EncoderInput("runs_before", (1,), axis=0, pad=0.0, carried=True),
+                EncoderInput("runs", (1,), axis=0, pad=5.0, aux_cache=True),
             ]
 
     manager = RBLNEncoderGraphManager(
@@ -2491,16 +2444,19 @@ def test_a_carried_input_starts_each_item_at_its_pad_and_takes_the_last_output()
     )
     seen = []
 
-    def encoder(pixels, runs_before):
-        seen.append(int(runs_before))
-        return pixels[::2, 0], runs_before + 1
+    def encoder(pixels, runs):
+        seen.append((id(runs), int(runs)))
+        runs += 1
+        return pixels[::2, 0]
 
     manager.encoder = encoder
 
     outputs = manager.execute({"pixel_values": None})
 
-    assert manager.carries_state
-    assert seen == [0, 1, 2, 0]
+    # Allocated once at its pad, never staged, and every run sees the last
+    # run's update.
+    assert [count for _, count in seen] == [5, 6, 7, 8]
+    assert len({buffer for buffer, _ in seen}) == 1
     assert [output.shape[0] for output in outputs] == [10, 4]
 
 

@@ -87,11 +87,12 @@ class RBLNAudioWindowEncoder(nn.Module):
     projection, on the window's core frames.
 
     The ASR encoder takes `[left | core | right]` and the speaker encoder
-    `[spkcache | fifo | left | core | right]`, both at full length, their valid
-    frames contiguous. The first window holds an empty cache and FIFO and the
-    last a short core: their missing frames are masked out of attention and
-    zeroed before the speaker head's convolution, the only two places a frame
-    reads another, so the valid frames come out as upstream's.
+    `[spkcache | fifo | left | core | right]`, each region at full length with
+    its valid frames first (the left context's last). A cache or FIFO not yet
+    full and the last window's short core leave frames missing: they are masked
+    out of attention and zeroed before the speaker head's convolution, the only
+    two places a frame reads another, and the rotary rows number the valid
+    frames alone, so the valid frames come out as upstream's packed sequence.
     """
 
     def __init__(self, tower: Nemotron3_5TranscribeAudioTower):
@@ -128,47 +129,6 @@ class RBLNAudioWindowEncoder(nn.Module):
             x = block(x, cos, sin, key_bias)
         return encoder.final_norm(x)
 
-    def _update_speaker_state(
-        self,
-        spkcache: torch.Tensor,
-        fifo: torch.Tensor,
-        spkcache_preds: torch.Tensor,
-        chunk: torch.Tensor,
-        preds: torch.Tensor,
-        first_window: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Upstream SortformerModules.update for a window that is not the
-        clip's last, at the lengths the start-up check fixes: the FIFO pops
-        `window` frames into the cache, which is compressed every window."""
-        left, window = self.left, self.window
-        context = self.spkcache_len + self.fifo_len
-        fifo = torch.cat([fifo, chunk[:, left : left + window]], dim=1)
-        fifo_preds = torch.cat(
-            [
-                preds[:, self.spkcache_len : context],
-                preds[:, context + left : context + left + window],
-            ],
-            dim=1,
-        )
-        spkcache = torch.cat([spkcache, fifo[:, :window]], dim=1)
-        spkcache_preds = torch.cat([spkcache_preds, fifo_preds[:, :window]], dim=1)
-        # Upstream's first cache holds the window's pops alone, and the boost of
-        # the latest frames starts spkcache_len into it: the empty cache and
-        # FIFO go behind the pops, scored -inf for their zero predictions.
-        spkcache = torch.where(
-            first_window,
-            torch.cat([spkcache[:, context:], spkcache[:, :context]], dim=1),
-            spkcache,
-        )
-        spkcache_preds = torch.where(
-            first_window,
-            torch.cat([spkcache_preds[:, context:], spkcache_preds[:, :context]], 1),
-            spkcache_preds,
-        )
-        modules = self.encoder.diarization_model.sortformer_modules
-        spkcache, spkcache_preds = modules._compress_spkcache(spkcache, spkcache_preds)
-        return spkcache, fifo[:, window:], spkcache_preds
-
     def forward(
         self,
         asr_core: torch.Tensor,
@@ -181,11 +141,11 @@ class RBLNAudioWindowEncoder(nn.Module):
         speaker_cos: torch.Tensor,
         speaker_sin: torch.Tensor,
         speaker_valid: torch.Tensor,
-        first_window: torch.Tensor,
+        cache_lengths: torch.Tensor,
         spkcache: torch.Tensor,
         fifo: torch.Tensor,
         spkcache_preds: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """
         Args:
             asr_core, speaker_core: [window, factor * n_mels] the core frames'
@@ -196,11 +156,14 @@ class RBLNAudioWindowEncoder(nn.Module):
             asr_valid: [1, 1, left + window + right] the window's frames
             speaker_cos, speaker_sin, speaker_valid: the same over the
                 speaker sequence, `speaker_valid` as a [frames, 1] column
-            first_window: [1, 1, 1] whether the window is the clip's first
-            spkcache, fifo, spkcache_preds: the previous window's state
+            cache_lengths: [4] int32, the clip's valid speaker-cache and FIFO
+                frames, whether the cache has been compressed, and the window's
+                core frames
+            spkcache, fifo, spkcache_preds: the clip's speaker state, the aux
+                caches `sortformer_cache_update` moves the window into in place
 
         Returns:
-            The core frames' embeddings and the speaker state for the next window.
+            The core frames' embeddings.
         """
         encoder = self.encoder
         left, window = self.left, self.window
@@ -245,6 +208,26 @@ class RBLNAudioWindowEncoder(nn.Module):
             preds[:, context + left : context + left + window],
         )
         embeddings = self.proj(fused.transpose(1, 2))[0]
-        return embeddings, *self._update_speaker_state(
-            spkcache, fifo, spkcache_preds, chunk, preds, first_window
+        # Upstream's SortformerModules.update, compression included, in place.
+        torch.ops.rbln_custom_ops.sortformer_cache_update(
+            chunk,
+            preds,
+            spkcache,
+            fifo,
+            spkcache_preds,
+            modules.learnable_sil_emb,
+            torch.zeros(1, dtype=torch.int32, device=chunk.device),
+            cache_lengths[0:1],
+            cache_lengths[1:2],
+            cache_lengths[2:3],
+            cache_lengths[3:4],
+            left,
+            modules.spkcache_update_period,
+            modules.sil_frames_per_spk,
+            modules.pred_score_threshold,
+            modules.scores_boost_latest,
+            modules.strong_boost_rate,
+            modules.weak_boost_rate,
+            modules.min_pos_scores_rate,
         )
+        return embeddings
