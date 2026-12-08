@@ -379,13 +379,12 @@ def _validate(vllm_config: "VllmConfig") -> None:
         model_config.uses_mrope
         and not _uses_gated_delta_net(model_config)
         and getattr(text_config, "model_type", None)
-        not in ("qwen2_5_vl_text", "qwen3_vl_text")
+        not in ("qwen2_vl_text", "qwen2_5_vl_text", "qwen3_vl_text")
     ):
-        # The RBLN M-RoPE forward has run on Qwen2.5-VL, Qwen3.5 and Qwen3-VL only.
+        # The RBLN M-RoPE forward has run on the Qwen-VL models and Qwen3.5 only.
         raise ValueError(
-            "M-RoPE models other than Qwen2.5-VL, Qwen3.5 and Qwen3-VL (e.g. "
-            "Qwen2-VL) are not supported on the RBLN vLLM path yet. Use the "
-            "optimum path."
+            "M-RoPE models other than Qwen2-VL, Qwen2.5-VL, Qwen3-VL and Qwen3.5 "
+            "are not supported on the RBLN vLLM path yet. Use the optimum path."
         )
     if (
         "minimax_m3_sparse" in getattr(text_config, "layer_types", ())

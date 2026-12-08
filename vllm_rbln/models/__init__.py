@@ -60,6 +60,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "OPTForCausalLM": "vllm_rbln.models.opt.model:OPTForCausalLM",
     "Qwen2ForCausalLM": "vllm_rbln.models.qwen2.model:Qwen2ForCausalLM",
     "Qwen2MoeForCausalLM": "vllm_rbln.models.qwen2_moe.model:Qwen2MoeForCausalLM",
+    "Qwen2VLForConditionalGeneration": "vllm_rbln.models.qwen2_vl.model:Qwen2VLForConditionalGeneration",
     "Qwen2_5_VLForConditionalGeneration": "vllm_rbln.models.qwen2_5_vl.model:Qwen2_5_VLForConditionalGeneration",
     "Qwen3ForCausalLM": "vllm_rbln.models.qwen3.model:Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "vllm_rbln.models.qwen3_moe.model:Qwen3MoeForCausalLM",

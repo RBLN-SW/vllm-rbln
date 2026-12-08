@@ -1076,7 +1076,9 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="requires max_num_seqs >= 2"):
             reconfigure(_ranks(pipeline_parallel_size=2, max_num_seqs=1))
 
-    @pytest.mark.parametrize("model_type", ["qwen2_5_vl_text", "qwen3_vl_text"])
+    @pytest.mark.parametrize(
+        "model_type", ["qwen2_vl_text", "qwen2_5_vl_text", "qwen3_vl_text"]
+    )
     def test_mrope_is_allowed_for_the_qwen_vl_models(
         self, reconfigure, monkeypatch, model_type
     ):

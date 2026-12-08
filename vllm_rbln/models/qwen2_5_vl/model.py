@@ -49,8 +49,8 @@ FrameTokens = Callable[[Qwen2VLProcessingInfo, str, int], int]
 
 
 class QwenVisionBlock(nn.Module):
-    """A Qwen2.5-VL, Qwen3-VL or EXAONE-4.5 vision block with dense, masked
-    attention; EXAONE's is grouped-query."""
+    """A Qwen2-VL, Qwen2.5-VL, Qwen3-VL or EXAONE-4.5 vision block with dense,
+    masked attention; EXAONE's is grouped-query."""
 
     def __init__(
         self, block: nn.Module, num_heads: int, num_kv_heads: int, head_dim: int
