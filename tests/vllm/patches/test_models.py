@@ -22,6 +22,7 @@ from vllm.transformers_utils.model_arch_config_convertor import (
 )
 
 from vllm_rbln.models import SUPPORTED_MODELS
+from vllm_rbln.patches.axk1 import register_axk1_mla_convertor
 from vllm_rbln.patches.model_arch_config import KvLoraRankMLAConvertor
 from vllm_rbln.patches.models import (
     register_rbln_models,
@@ -52,3 +53,13 @@ def test_vendored_model_registers_its_config_and_mla_convertor(model_type, monke
     assert convertor_cls is KvLoraRankMLAConvertor
     config = SimpleNamespace(model_type=model_type, kv_lora_rank=512)
     assert convertor_cls(config, config).is_deepseek_mla()
+
+
+def test_the_axk1_checkpoint_model_type_is_an_mla_model(monkeypatch):
+    # SKT's checkpoints spell the type AXK1; upstream's MLA tuple has axk1.
+    monkeypatch.delitem(MODEL_ARCH_CONFIG_CONVERTORS, "AXK1", raising=False)
+
+    register_axk1_mla_convertor()
+
+    config = SimpleNamespace(model_type="AXK1", kv_lora_rank=512)
+    assert MODEL_ARCH_CONFIG_CONVERTORS["AXK1"](config, config).is_deepseek_mla()

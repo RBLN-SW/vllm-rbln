@@ -26,6 +26,7 @@ from vllm_rbln.patches.registry import (
 # ruff: noqa: F401
 from . import (
     attention,
+    axk1,
     deepseek_v4,
     distributed_utils,
     dynamic_kv,

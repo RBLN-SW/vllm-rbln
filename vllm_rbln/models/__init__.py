@@ -17,6 +17,7 @@
 # Architecture -> "<module>:<class>" of the RBLN model class that serves it.
 SUPPORTED_MODELS: dict[str, str] = {
     "AfmoeForCausalLM": "vllm_rbln.models.afmoe.model:AfmoeForCausalLM",
+    "AXK1ForCausalLM": "vllm_rbln.models.axk1.model:AXK1ForCausalLM",
     "AXK2ForCausalLM": "vllm_rbln.models.axk2.model:AXK2ForCausalLM",
     "AXK3ForCausalLM": "vllm_rbln.models.axk3.model:AXK3ForCausalLM",
     "DeepSeekMTPModel": "vllm_rbln.models.deepseek_mtp.model:DeepSeekMTP",
