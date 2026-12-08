@@ -1092,6 +1092,26 @@ class TestRejectedConfigs:
 
         reconfigure(qwen_vl)
 
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5"],
+    )
+    @pytest.mark.parametrize(
+        "ranks",
+        [
+            {"tensor_parallel_size": 2},
+            {"pipeline_parallel_size": 2, "max_num_seqs": 2},
+            {"data_parallel_size": 2},
+        ],
+    )
+    def test_the_qwen_vl_models_run_on_one_rank(self, reconfigure, model_type, ranks):
+        def qwen_vl(config):
+            config.model_config.hf_config.model_type = model_type
+            _ranks(**ranks)(config)
+
+        with pytest.raises(ValueError, match="single rank"):
+            reconfigure(qwen_vl)
+
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
             reconfigure(

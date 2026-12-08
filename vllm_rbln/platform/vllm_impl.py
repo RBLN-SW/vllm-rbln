@@ -392,6 +392,22 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "and Qwen3.5 are not supported on the RBLN vLLM path yet. Use the "
             "optimum path."
         )
+    if getattr(model_config.hf_config, "model_type", None) in (
+        "qwen2_vl",
+        "qwen2_5_vl",
+        "qwen3_vl",
+        "qwen3_vl_moe",
+        "exaone4_5",
+    ) and _uses_model_parallel(parallel_config):
+        # The Qwen-VL vision path has run on one rank only.
+        raise ValueError(
+            "The Qwen-VL models and EXAONE-4.5 run on a single rank on the RBLN "
+            "vLLM path for now; got tensor_parallel_size="
+            f"{parallel_config.tensor_parallel_size}, pipeline_parallel_size="
+            f"{parallel_config.pipeline_parallel_size}, data_parallel_size="
+            f"{parallel_config.data_parallel_size}, enable_expert_parallel="
+            f"{parallel_config.enable_expert_parallel}."
+        )
     if (
         "minimax_m3_sparse" in getattr(text_config, "layer_types", ())
         and model_config.dtype != torch.bfloat16
