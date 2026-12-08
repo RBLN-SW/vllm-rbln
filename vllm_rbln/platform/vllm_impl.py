@@ -299,24 +299,32 @@ def _validate(vllm_config: "VllmConfig") -> None:
         raise ValueError("--rbln-use-fused-sampling needs --rbln-use-custom-sampler.")
 
     uses_gdn = _runs_gated_delta_net(vllm_config)
+    # The GatedDeltaNet core and the Qwen-VL vision path have run on one rank only.
+    single_rank = uses_gdn or getattr(model_config.hf_config, "model_type", None) in (
+        "qwen2_vl",
+        "qwen2_5_vl",
+        "qwen3_vl",
+        "qwen3_vl_moe",
+        "exaone4_5",
+    )
+    if single_rank and (
+        parallel_config.tensor_parallel_size > 1
+        or parallel_config.pipeline_parallel_size > 1
+        or parallel_config.data_parallel_size > 1
+    ):
+        raise ValueError(
+            "GatedDeltaNet models, the Qwen-VL models and EXAONE-4.5 run on a "
+            "single rank on the RBLN vLLM path for now; got tensor_parallel_size="
+            f"{parallel_config.tensor_parallel_size}, pipeline_parallel_size="
+            f"{parallel_config.pipeline_parallel_size}, data_parallel_size="
+            f"{parallel_config.data_parallel_size}."
+        )
     if uses_gdn:
         if rbln_config.use_custom_kernel:
             raise ValueError(
                 "GatedDeltaNet models do not take --rbln-use-custom-kernel on the "
                 "RBLN vLLM path yet: its attention kernels read the KV cache in "
                 "another layout than the state, which shares that cache's blocks."
-            )
-        if (
-            parallel_config.tensor_parallel_size > 1
-            or parallel_config.pipeline_parallel_size > 1
-            or parallel_config.data_parallel_size > 1
-        ):
-            raise ValueError(
-                "GatedDeltaNet models run on a single rank on the RBLN vLLM path "
-                f"for now; got tensor_parallel_size="
-                f"{parallel_config.tensor_parallel_size}, pipeline_parallel_size="
-                f"{parallel_config.pipeline_parallel_size}, data_parallel_size="
-                f"{parallel_config.data_parallel_size}."
             )
         text_config = model_config.hf_text_config
         num_v_heads = text_config.linear_num_value_heads
@@ -391,22 +399,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "M-RoPE models other than Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL-MoE "
             "and Qwen3.5 are not supported on the RBLN vLLM path yet. Use the "
             "optimum path."
-        )
-    if getattr(model_config.hf_config, "model_type", None) in (
-        "qwen2_vl",
-        "qwen2_5_vl",
-        "qwen3_vl",
-        "qwen3_vl_moe",
-        "exaone4_5",
-    ) and _uses_model_parallel(parallel_config):
-        # The Qwen-VL vision path has run on one rank only.
-        raise ValueError(
-            "The Qwen-VL models and EXAONE-4.5 run on a single rank on the RBLN "
-            "vLLM path for now; got tensor_parallel_size="
-            f"{parallel_config.tensor_parallel_size}, pipeline_parallel_size="
-            f"{parallel_config.pipeline_parallel_size}, data_parallel_size="
-            f"{parallel_config.data_parallel_size}, enable_expert_parallel="
-            f"{parallel_config.enable_expert_parallel}."
         )
     if (
         "minimax_m3_sparse" in getattr(text_config, "layer_types", ())
