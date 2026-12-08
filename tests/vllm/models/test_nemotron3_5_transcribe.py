@@ -210,11 +210,16 @@ def test_each_window_hands_the_next_upstream_s_speaker_state(tower):
         torch.testing.assert_close(spkcache, state.spkcache, rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(fifo, state.fifo, rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(
-            spkcache_preds, state.spkcache_preds, rtol=1e-12, atol=1e-12
+            spkcache_preds.transpose(1, 2),
+            state.spkcache_preds,
+            rtol=1e-12,
+            atol=1e-12,
         )
 
 
-def test_the_compression_picks_upstream_s_frames(tower):
+# Dense speech; and speech in few frames, so that most picks are -inf.
+@pytest.mark.parametrize("speech_frames", [None, 60])
+def test_the_compression_picks_upstream_s_frames(tower, speech_frames):
     modules = tower.encoder.diarization_model.sortformer_modules
     torch.manual_seed(0)
     num_frames = ONLINE["spkcache_len"] + ONLINE["window_frames"]
@@ -225,6 +230,8 @@ def test_the_compression_picks_upstream_s_frames(tower):
     # Speakers without positive scores, and one silent throughout.
     preds[..., :3] *= 0.6
     preds[..., 7] = 0.1
+    if speech_frames is not None:
+        preds[:, speech_frames:] *= 0.4
     emb_got, preds_got = compress_spkcache(modules, emb, preds.transpose(1, 2))
     emb_want, preds_want = modules._compress_spkcache(emb.clone(), preds.clone())
     torch.testing.assert_close(emb_got, emb_want, rtol=0, atol=0)
