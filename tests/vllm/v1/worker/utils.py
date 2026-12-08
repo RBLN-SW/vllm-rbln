@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
+from unittest.mock import MagicMock
 
 import numpy as np
 import torch
@@ -37,6 +38,7 @@ from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsProcessor,
 )
 
+from vllm_rbln.models.interfaces import EncoderInput
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 
 DEFAULT_PROMPT = [1, 2, 3]
@@ -238,3 +240,30 @@ def schedule_cached(
         ),
         finished_req_ids=finished_req_ids,
     )
+
+
+class MultimodalStub(torch.nn.Module):
+    """A multimodal model that is its own language model."""
+
+    def get_language_model(self):
+        return self
+
+
+class EncoderGraphModel(MultimodalStub):
+    supports_rbln_encoder_graph = True
+    rbln_encoder_input_keys = ("pixel_values",)
+
+    def __init__(self, budgets):
+        super().__init__()
+        self.budgets = budgets
+
+    def get_rbln_encoder_token_budgets(self, vllm_config):
+        return self.budgets
+
+    def get_rbln_encoder_input_specs(self, token_budget):
+        return [EncoderInput("pixels", (token_budget, 1), axis=0, pad=0.0)]
+
+    # Not reached when the state is built.
+    get_encoder_cudagraph_item_specs = MagicMock()
+    select_encoder_cudagraph_items = get_rbln_encoder_module = MagicMock()
+    prepare_rbln_encoder_replay_buffers = MagicMock()
