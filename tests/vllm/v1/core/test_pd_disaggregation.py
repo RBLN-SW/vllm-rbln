@@ -17,6 +17,7 @@
 # prefill (partial). Only reachable with a KV connector attached.
 
 import pytest
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.request import RequestStatus
 
 from tests.vllm.v1.core.utils import (
@@ -108,6 +109,16 @@ class TestAwaitingRemoteKV:
         assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert out2.num_scheduled_tokens == {}
 
+    def test_an_arrived_load_is_admitted_while_new_requests_are_paused(self):
+        # PAUSED_NEW still admits requests that hold KV blocks.
+        sched = _scheduler(matched_tokens=PROMPT_LEN - 1)
+        out = _park_awaiting_remote_kv(sched, _remote_request("0"))
+        sched.add_request(_local_request("L"))
+        sched.set_pause_state(PauseState.PAUSED_NEW)
+        _signal_kv_arrived(sched, out, "0")
+
+        assert sched.schedule().num_scheduled_tokens == {"0": 1}
+
     def test_async_load_parks_under_mamba_block_aligned_split(self):
         # Prefix caching on a hybrid model turns the Mamba split on. The async
         # load schedules no tokens, so the split must not gate it.
@@ -183,6 +194,41 @@ class TestCoexistenceWithDecodes:
         assert "L" not in out2.num_scheduled_tokens
         assert local.status == RequestStatus.WAITING
 
+    def test_promotions_wait_behind_a_running_prefill_that_cannot_allocate(self):
+        # Async scheduling on a consumer defers freeing blocks an in-flight step
+        # writes, so a running prefill short of blocks stays running instead of
+        # preempting itself. A promotion queued behind it would share its next
+        # step.
+        sched = create_rbln_scheduler(
+            block_size=BLOCK_SIZE,
+            num_blocks=100,
+            max_num_batched_tokens=4 * BLOCK_SIZE,
+            max_model_len=MAX_LEN,
+            enable_prefix_caching=True,
+            async_scheduling=True,
+            use_kv_connector=MockKVConfig(
+                matched_tokens=PROMPT_LEN - 1, is_async=True, kv_role="kv_consumer"
+            ),
+        )
+        _park_awaiting_remote_kv(sched, _remote_request("0"))
+        _park_awaiting_remote_kv(sched, _remote_request("1", base=1000))
+        sched.add_request(_local_request("L", num_tokens=8 * BLOCK_SIZE + 10))
+        out = sched.schedule()
+        _signal_kv_arrived(sched, out, "0", "1")
+        in_flight = sched.schedule()
+        assert in_flight.num_scheduled_tokens == {"L": 4 * BLOCK_SIZE}
+
+        pool = sched.kv_cache_manager.block_pool
+        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        blocked = sched.schedule()
+
+        assert blocked.num_scheduled_tokens == {}
+        assert [req.request_id for req in sched.running] == ["L"]
+
+        pool.free_blocks(held)
+        sched.update_from_output(in_flight, make_model_runner_output(in_flight))
+        assert sched.schedule().num_scheduled_tokens == {"L": 10}
+
 
 class TestStrictProducerPhase:
     """A producer reads a 1-token step as a prefill so it can run the prefill
@@ -229,6 +275,27 @@ class TestStrictProducerPhase:
         _signal_kv_arrived(sched, out, "a", "b")
 
         assert sched.schedule().num_scheduled_tokens == scheduled
+
+    def test_promotions_spread_across_the_pp_microbatches(self):
+        # Four loads land together on a PP=2 decoder: half of them per step,
+        # though the compiled decode batch (8 // 2) would hold all four.
+        sched = create_rbln_scheduler(
+            block_size=BLOCK_SIZE,
+            num_blocks=100,
+            max_num_batched_tokens=BLOCK_SIZE,
+            max_model_len=MAX_LEN,
+            max_num_seqs=8,
+            pipeline_parallel_size=2,
+            use_kv_connector=MockKVConfig(
+                matched_tokens=PROMPT_LEN - 1, is_async=True, kv_role="kv_both"
+            ),
+        )
+        for i in range(4):
+            sched.add_request(_remote_request(str(i), base=100 * i))
+        out = sched.schedule()
+        _signal_kv_arrived(sched, out, *map(str, range(4)))
+
+        assert len(sched.schedule().num_scheduled_tokens) == 2
 
     def test_a_one_token_tail_finishes_before_a_waiting_prefill(self):
         # The tail of a 17-token prompt is the producer's prefill, not a decode

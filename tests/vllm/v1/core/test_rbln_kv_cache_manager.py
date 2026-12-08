@@ -266,6 +266,10 @@ class TestSubBlockIndex:
         h = _hashes(3)
         idx.update(1, h[:2])
         assert idx.longest_match(h, lambda b: False) == (1, 2)
+        # Another block holding a later hash of the query does not carry the
+        # match past the miss.
+        idx.update(2, [b"x", b"y", h[2]])
+        assert idx.longest_match([h[0], b"z", h[2]], lambda b: False) == (1, 1)
 
     def test_longest_match_empty_query(self):
         # An empty query -> (None, 0).
