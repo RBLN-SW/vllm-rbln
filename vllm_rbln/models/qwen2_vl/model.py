@@ -30,6 +30,8 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import BatchFeature
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed.utils import split_tensor_along_last_dim
 from vllm.model_executor.models import qwen2_vl
 from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -77,9 +79,7 @@ class QwenVisionBlock(nn.Module):
         block = self.block
         qkv, _ = block.attn.qkv(block.norm1(x))
         heads, kv_heads = self.num_heads, self.num_kv_heads
-        q, k, v = qkv.view(n, heads + 2 * kv_heads, self.head_dim).split(
-            [heads, kv_heads, kv_heads], dim=1
-        )
+        q, k, v = self.split_qkv(qkv)
         q = self._rotate(q, cos, sin).transpose(0, 1)
         k = self._rotate(k, cos, sin).transpose(0, 1)
         v = v.transpose(0, 1)
@@ -91,6 +91,32 @@ class QwenVisionBlock(nn.Module):
         out, _ = block.attn.proj(out.transpose(0, 1).reshape(n, -1))
         x = x + out
         return x + block.mlp(block.norm2(x))
+
+    def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """This rank's [N, heads, head_dim] query, key and value from the fused
+        projection's [q | k | v] rows."""
+        heads, kv_heads = self.num_heads, self.num_kv_heads
+        return qkv.view(qkv.shape[0], heads + 2 * kv_heads, self.head_dim).split(
+            [heads, kv_heads, kv_heads], dim=1
+        )
+
+
+class Qwen2VisionBlock(QwenVisionBlock):
+    """Qwen2-VL's block: its fused projection is one column-parallel linear,
+    so under TP a rank holds a slice of the [q | k | v] rows rather than its
+    heads of each. As upstream's split_qkv, the ranks gather the rows and each
+    takes its heads."""
+
+    def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        attn = self.block.attn
+        if attn.tp_size > 1:
+            qkv = tensor_model_parallel_all_gather(qkv)
+        return tuple(
+            split_tensor_along_last_dim(x, attn.tp_size)[attn.tp_rank].reshape(
+                qkv.shape[0], self.num_heads, self.head_dim
+            )
+            for x in qkv.chunk(3, dim=-1)
+        )
 
 
 def qwen_vision_blocks(visual: nn.Module) -> nn.ModuleList:
@@ -197,7 +223,14 @@ class _RBLNQwen2VisionEncoder(nn.Module):
     def __init__(self, visual: nn.Module):
         super().__init__()
         self.visual = visual
-        self.blocks = qwen_vision_blocks(visual)
+        attn = visual.blocks[0].attn
+        heads, head_dim = (
+            attn.num_attention_heads_per_partition,
+            attn.hidden_size_per_attention_head,
+        )
+        self.blocks = nn.ModuleList(
+            Qwen2VisionBlock(block, heads, heads, head_dim) for block in visual.blocks
+        )
         proj = visual.patch_embed.proj
         self.patch_weight = proj.weight.view(proj.weight.shape[0], -1)
         self.patch_bias = proj.bias

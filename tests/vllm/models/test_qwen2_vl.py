@@ -23,6 +23,7 @@ from vllm.model_executor.models.qwen2_vl import Qwen2VisionTransformer
 
 from vllm_rbln.models.qwen2_vl import model as qwen2_vl
 from vllm_rbln.models.qwen2_vl.model import (
+    Qwen2VisionBlock,
     Qwen2VLForConditionalGeneration,
     RBLNQwen2VLMultiModalProcessor,
 )
@@ -94,3 +95,21 @@ def test_a_video_frame_is_held_to_the_image_bound(monkeypatch):
     }
     with pytest.raises(ValueError, match="288 patches per frame, more than the 256"):
         processor._apply_hf_processor_main(None, {})
+
+
+def test_under_tp_a_rank_takes_its_heads_of_the_gathered_qkv_rows(monkeypatch):
+    # Two ranks, each holding half of the fused [q | k | v] rows of four heads.
+    # Gathered, rank 1 takes heads 2 and 3 of each, as upstream's split_qkv.
+    heads, head_dim = 4, 8
+    full = torch.randn(5, 3 * heads * head_dim)
+    monkeypatch.setattr(qwen2_vl, "tensor_model_parallel_all_gather", lambda x: full)
+    attn = SimpleNamespace(tp_size=2, tp_rank=1)
+    block = Qwen2VisionBlock(
+        SimpleNamespace(attn=attn), heads // 2, heads // 2, head_dim
+    )
+
+    q, k, v = block.split_qkv(full[:, : full.shape[1] // 2])
+
+    expected = full.view(5, 3, heads, head_dim)[:, :, 2:]
+    for got, want in zip((q, k, v), expected.unbind(1), strict=True):
+        torch.testing.assert_close(got, want)
