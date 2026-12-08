@@ -28,8 +28,8 @@ from vllm.multimodal.parse import MultiModalDataItems
 from vllm_rbln.models.qwen2_5_vl.model import (
     Qwen2_5_VLForConditionalGeneration,
     image_frame_tokens,
+    refuse_frames_above_budget,
 )
-from vllm_rbln.models.vision import refuse_frames_above_budget
 
 
 class RBLNExaone4_5_MultiModalProcessor(exaone4_5.Exaone4_5_MultiModalProcessor):

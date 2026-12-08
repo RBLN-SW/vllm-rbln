@@ -42,7 +42,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
 from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
-from vllm_rbln.models.vision import (
+from vllm_rbln.models.qwen2_5_vl.model import (
     qwen_vision_blocks,
     qwen_vl_encoder_token_budgets,
     refuse_frames_above_budget,
