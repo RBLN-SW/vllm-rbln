@@ -596,6 +596,56 @@ class TestSamplerTiming:
         assert ctx._graph_latency is None
 
 
+class TestDraftSync:
+    @pytest.fixture
+    def calls(self, monkeypatch, clock):
+        order: list[str] = []
+
+        def synchronize():
+            order.append("sync")
+            clock.advance(3 * MS)
+
+        def propose(self, *args, **kwargs):
+            order.append("draft")
+            clock.advance(5 * MS)
+            return "drafts"
+
+        monkeypatch.setattr(pm.torch.rbln, "synchronize", synchronize, raising=False)
+        monkeypatch.setattr(pm, "_propose_draft_token_ids", propose)
+        return order
+
+    @staticmethod
+    def _runner(use_eagle):
+        spec = types.SimpleNamespace(use_eagle=lambda: use_eagle)
+        return _Runner(speculative_config=spec)
+
+    def test_eagle_counts_the_wait_but_not_the_drafter(self, calls):
+        runner = self._runner(use_eagle=True)
+        ctx = wm.get_performance_context(runner)
+        ctx.start_pass()
+
+        assert pm.propose_draft_token_ids(runner) == "drafts"
+        assert calls == ["sync", "draft"]
+        assert ctx._graph_latency == pytest.approx(3 * MS)
+
+    @pytest.mark.parametrize(
+        "in_pass, use_eagle",
+        [
+            pytest.param(False, True, id="outside-a-pass"),
+            pytest.param(True, False, id="drafts-after-bookkeeping"),
+        ],
+    )
+    def test_no_sync(self, calls, in_pass, use_eagle):
+        runner = self._runner(use_eagle)
+        ctx = wm.get_performance_context(runner)
+        if in_pass:
+            ctx.start_pass()
+
+        pm.propose_draft_token_ids(runner)
+        assert calls == ["draft"]
+        assert ctx._graph_latency is None
+
+
 class TestModelExecutable:
     @pytest.mark.parametrize(
         "intermediate, expected",
@@ -886,6 +936,24 @@ class TestShutdown:
         assert order == ["shutdown"]
 
 
+class TestBootDrain:
+    @pytest.mark.parametrize(
+        ("wrapper", "original"),
+        [("warmup_model", "_warmup_model"), ("materialize", "_materialize")],
+    )
+    def test_drains_the_device_after_the_graph_runs(
+        self, monkeypatch, wrapper, original
+    ):
+        order: list[str] = []
+        monkeypatch.setattr(pm, original, lambda self: order.append("graphs"))
+        monkeypatch.setattr(
+            pm.torch.rbln, "synchronize", lambda: order.append("sync"), raising=False
+        )
+
+        getattr(pm, wrapper)(types.SimpleNamespace())
+        assert order == ["graphs", "sync"]
+
+
 class TestDescriptors:
     def test_every_target_resolves_to_an_existing_attribute(self):
         ours = [
@@ -893,7 +961,7 @@ class TestDescriptors:
             for d in registry.get_registered_patch_descriptors()
             if d.owner_module == "vllm_rbln.patches.metrics"
         ]
-        assert len(ours) == 10
+        assert len(ours) == 13
         for descriptor in ours:
             owner, attr = registry._resolve_patch_target_owner(descriptor.target)
             assert hasattr(owner, attr), descriptor.target

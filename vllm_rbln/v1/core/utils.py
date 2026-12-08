@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -258,6 +258,10 @@ def has_dsa_indexer(model_config) -> bool:
     )
 
 
+def has_short_conv_ring(model_config) -> bool:
+    return hasattr(model_config.hf_text_config, "sconv_kernel_size")
+
+
 def sub_block_size_in_use(
     *,
     enable_prefix_caching: bool,
@@ -265,6 +269,7 @@ def sub_block_size_in_use(
     block_size: int,
     prefill_chunk_sizes: list[int],
     kv_cache_config: KVCacheConfig,
+    model_config: ModelConfig,
     sub_block_size: int | None = None,
 ) -> int | None:
     """The sub-block size prefix caching runs at (None takes the longest prefill
@@ -290,6 +295,15 @@ def sub_block_size_in_use(
             raise ValueError(
                 f"sub_block_size={wanted} asks for sub-block prefix caching and "
                 f"{off}=False turns it off."
+            )
+        return None
+
+    if has_short_conv_ring(model_config):
+        if wanted:
+            raise ValueError(
+                f"sub_block_size={wanted} resumes a prefix inside a KV block, but "
+                "Inkling keeps one short-convolution ring a block, from the last "
+                "step that ended in it."
             )
         return None
 

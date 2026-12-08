@@ -693,7 +693,9 @@ class TestDetermineAvailableMemory:
         # is called from on both the dynamic and the default path.
         monkeypatch.setattr(dks, "estimate_available_memory", record)
         monkeypatch.setattr(wm, "estimate_model_kernel_size", kernel_size)
-        monkeypatch.setattr(dks, "get_kv_cache_groups", lambda cfg, spec: [])
+        monkeypatch.setattr(
+            dks.kv_cache_utils, "get_kv_cache_groups", lambda cfg, spec: []
+        )
         # WorkerBase always carries the field; None is what no spec decode means.
         worker.speculative_config = speculative_config
         worker.model_runner = SimpleNamespace(
@@ -749,11 +751,17 @@ class TestDetermineAvailableMemory:
         monkeypatch.setattr(wm, "estimate_model_kernel_size", lambda **kw: 111)
         worker.speculative_config = None
         spec = SimpleNamespace()
-        monkeypatch.setattr(dks, "get_kv_cache_groups", lambda cfg, spec: ["g"])
         monkeypatch.setattr(
-            dks, "_max_memory_usage_bytes_from_groups", lambda cfg, groups: 8000
+            dks.kv_cache_utils, "get_kv_cache_groups", lambda cfg, spec: ["g"]
         )
-        monkeypatch.setattr(dks, "_pool_bytes_per_block", lambda groups: 100)
+        monkeypatch.setattr(
+            dks.kv_cache_utils,
+            "_max_memory_usage_bytes_from_groups",
+            lambda cfg, groups: 8000,
+        )
+        monkeypatch.setattr(
+            dks.kv_cache_utils, "_pool_bytes_per_block", lambda groups: 100
+        )
         worker.model_runner = SimpleNamespace(
             model=SimpleNamespace(named_parameters=lambda: iter(_params().items())),
             specialized_moe_decode=False,
@@ -822,6 +830,24 @@ class TestDetermineAvailableMemory:
             == 250
         )
 
+    def test_modelopt_fp4_counts_packed_weights_and_each_scale(
+        self, make_worker, monkeypatch
+    ):
+        params = {
+            "weight": torch.empty((32, 16), dtype=torch.uint8),
+            "weight_scale": torch.empty((32, 2), dtype=torch.float8_e4m3fn),
+            "weight_scale_2": torch.empty(1, dtype=torch.float32),
+            "shared": torch.empty((32, 32), dtype=torch.bfloat16),
+        }
+        cap = self._capture(
+            make_worker,
+            monkeypatch,
+            quantization="modelopt_fp4",
+            device_name="RBLN-CR13",
+            params=params,
+        )
+        assert cap["n_model_bytes"] == sum(p.nbytes for p in params.values())
+
     def test_mxfp4_atom_and_rebel_differ(self, make_worker, monkeypatch):
         atom = self._capture(
             make_worker, monkeypatch, quantization="mxfp4", device_name="RBLN-CA25"
@@ -850,6 +876,19 @@ class TestDetermineAvailableMemory:
             make_worker, monkeypatch, quantization="compressed-tensors", hf_config=hf
         )
         assert cap["n_model_bytes"] == 250
+
+    def test_compressed_tensors_4bit_float_packs_two_a_byte(
+        self, make_worker, monkeypatch
+    ):
+        hf = SimpleNamespace(
+            quantization_config={
+                "config_groups": {"g": {"weights": {"num_bits": 4, "type": "float"}}}
+            }
+        )
+        cap = self._capture(
+            make_worker, monkeypatch, quantization="compressed-tensors", hf_config=hf
+        )
+        assert cap["n_model_bytes"] == 250  # 4-bit, packed 2 (NVFP4)
 
     def test_compressed_tensors_mixed_bits_raises(self, make_worker, monkeypatch):
         hf = SimpleNamespace(

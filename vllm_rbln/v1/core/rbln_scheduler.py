@@ -60,13 +60,17 @@ from vllm_rbln.v1.core.rbln_kv_cache_manager import (
 )
 from vllm_rbln.v1.core.utils import (
     DecodeBatchBudget,
+    has_short_conv_ring,
     is_prefill,
     is_strict_kv_producer,
     num_base_tokens,
     should_defer_spec_step,
     sub_block_size_in_use,
 )
-from vllm_rbln.v1.kv_cache import RBLNMambaManager
+from vllm_rbln.v1.kv_cache import (
+    RBLNDeepseekV4CacheCoordinator,
+    RBLNMambaManager,
+)
 
 logger = init_logger(__name__)
 
@@ -109,8 +113,7 @@ class RBLNEncoderCacheManager(EncoderCacheManager):
 
 @dataclass
 class RBLNSchedulerOutput(SchedulerOutput):
-    """SchedulerOutput extended with KV cache copy operations for sub-block
-    prefix caching."""
+    """KV copies applied before the forward pass."""
 
     kv_cache_copy_ops: list[KVCacheCopyOp] = field(default_factory=list)
 
@@ -176,6 +179,7 @@ class RBLNScheduler(Scheduler):
             block_size=self.block_size,
             prefill_chunk_sizes=prefill_chunk_sizes,
             kv_cache_config=self.kv_cache_config,
+            model_config=self.vllm_config.model_config,
             sub_block_size=rbln_config.sub_block_size,
         )
         if sub_block_size is not None:
@@ -245,6 +249,13 @@ class RBLNScheduler(Scheduler):
 
         self._prefill_chunk_size = rbln_config.max_prefill_chunk_size
         self._is_mm_prefix_lm = self.vllm_config.model_config.is_mm_prefix_lm
+        # NOTE(RBLN): an Inkling prefix-cache hit resumes the short-convolution
+        # ring that the step ending its last block stored. A step the encoder
+        # budget or cache cut short leaves the next one starting mid-block, so
+        # no step may run past the next block boundary.
+        self._steps_end_on_blocks = self.cache_config.enable_prefix_caching and (
+            has_short_conv_ring(self.vllm_config.model_config)
+        )
 
         # NOTE(RBLN): a prompt's block-boundary state is kept by a producer and
         # allocated by a consumer only where the connector scheduler exchanges
@@ -498,6 +509,11 @@ class RBLNScheduler(Scheduler):
             if self._splits_on_mm_prefix(request):
                 num_new_tokens = self._mm_prefix_split(
                     request, request.num_computed_tokens, num_new_tokens
+                )
+            if self._steps_end_on_blocks:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self.block_size - request.num_computed_tokens % self.block_size,
                 )
 
             # Schedule encoder inputs.
@@ -912,6 +928,11 @@ class RBLNScheduler(Scheduler):
                         num_new_tokens = self._mm_prefix_split(
                             request, num_computed_tokens, num_new_tokens
                         )
+                    if self._steps_end_on_blocks:
+                        num_new_tokens = min(
+                            num_new_tokens,
+                            self.block_size - num_computed_tokens % self.block_size,
+                        )
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -1276,7 +1297,20 @@ class RBLNScheduler(Scheduler):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        if kv_cache_block_copies:
+        paged_copy_ops = []
+        coordinator = self.kv_cache_manager.coordinator
+        if isinstance(coordinator, RBLNDeepseekV4CacheCoordinator):
+            for copy in kv_cache_block_copies:
+                group_id, num_tokens = coordinator.partial_block_copies.pop(
+                    copy.dst_block_id
+                )
+                paged_copy_ops.append(
+                    KVCacheCopyOp(
+                        group_id, copy.src_block_id, copy.dst_block_id, num_tokens
+                    )
+                )
+            kv_cache_block_copies = []
+        elif kv_cache_block_copies:
             # The copies run with this step, the first non-empty one at or after
             # it (seq sched_step_seq + 1).
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
@@ -1302,13 +1336,14 @@ class RBLNScheduler(Scheduler):
         )
 
         # Drain pending copy ops from the KV cache manager.
-        # Source-block refs are kept alive until update_from_output(),
+        # Copy endpoint refs are kept alive until update_from_output(),
         # which runs after the model runner finishes (safe for async
         # scheduling / pipeline parallelism).
         if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
             scheduler_output.kv_cache_copy_ops = (
                 self.kv_cache_manager.drain_pending_copy_ops()
             )
+        scheduler_output.kv_cache_copy_ops.extend(paged_copy_ops)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1388,6 +1423,23 @@ class RBLNScheduler(Scheduler):
         data.all_token_ids.clear()
         return data
 
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        result = super()._update_request_with_output(request, new_token_ids, is_stale)
+        if (
+            isinstance(
+                self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
+            )
+            and self.num_prefill_lookahead
+            and not is_stale
+            and request.num_computed_tokens - request.num_in_flight_tokens
+            == request.num_prompt_tokens
+        ):
+            # The final prompt hash needs the first confirmed generated token.
+            self.kv_cache_manager.cache_blocks(request, request.num_prompt_tokens)
+        return result
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> dict[str, Any] | None:
@@ -1413,6 +1465,15 @@ class RBLNScheduler(Scheduler):
             if scheduler_output.kv_cache_copy_ops:
                 self.kv_cache_manager.release_copy_ops(
                     scheduler_output.kv_cache_copy_ops
+                )
+
+        if isinstance(
+            self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
+        ):
+            pool = self.kv_cache_manager.block_pool
+            for op in scheduler_output.kv_cache_copy_ops:
+                pool.free_blocks(
+                    [pool.blocks[op.src_block_id], pool.blocks[op.dst_block_id]]
                 )
 
         return result

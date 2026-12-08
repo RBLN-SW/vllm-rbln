@@ -115,6 +115,8 @@ def _make_runner_stub(**attrs):
     runner.mrope_positions = None
     runner.use_async_scheduling = False
     runner._prev_async_output = None
+    runner.fixed_kv_cache_tensors = {}
+    runner.aux_kv_cache_specs = {}
     runner.kv_cache_whole_block_copy = set()
     for key, value in attrs.items():
         setattr(runner, key, value)
@@ -829,11 +831,19 @@ class TestEcConsumer:
     [[1024, 2304, 12288], []],
     ids=["encoder", "no-local-encoder"],
 )
-def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, buckets):
+@pytest.mark.parametrize("ring_bytes", [0, 24, 48])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_warmup_keys_the_bundle_on_encoder_buckets_and_fixed_cache_sizes(
+    monkeypatch, buckets, ring_bytes, prefix_caching
+):
     from tests.vllm.vllm_config import make_vllm_config
 
-    vllm_config = make_vllm_config()
-    factors = {"mm_encoder_patch_buckets": [1024, 2304, 12288]} if buckets else {}
+    vllm_config = make_vllm_config(enable_prefix_caching=prefix_caching)
+    factors: dict[str, object] = (
+        {"mm_encoder_patch_buckets": [1024, 2304, 12288]} if buckets else {}
+    )
+    if ring_bytes and prefix_caching:
+        factors["fixed_kv_cache_sizes"] = {"ring": ring_bytes}
     expected = mr.mega_cache.config_signature(vllm_config, extra_hash_factors=factors)
     cache = SimpleNamespace(
         config_signature=mr.mega_cache.config_signature, load=Mock(), save=Mock()
@@ -842,6 +852,7 @@ def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, b
     monkeypatch.setattr(mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
     runner = _make_runner_stub(
         vllm_config=vllm_config,
+        cache_config=vllm_config.cache_config,
         model_config=SimpleNamespace(model="m3"),
         model=SimpleNamespace(mm_encoder_patch_buckets=buckets),
         supports_mm_inputs=True,
@@ -849,6 +860,9 @@ def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, b
         offload_context=nullcontext,
         drafter=None,
         _warmup_mm_encoder=Mock(),
+        fixed_kv_cache_tensors={"ring": torch.empty(ring_bytes, dtype=torch.int8)}
+        if ring_bytes
+        else {},
     )
 
     runner.warmup_model()
@@ -871,7 +885,7 @@ def test_warmup_compiles_prefill_at_every_prefill_chunk_size():
 
     runner.run_model_graphs()
 
-    assert calls[:2] == [((1, 128, True), {}), ((1, 256, True), {})]
+    assert calls[:2] == [((1, 256, True), {}), ((1, 128, True), {})]
 
 
 @pytest.mark.parametrize(("query_len", "padded"), [(100, 128), (128, 128), (129, 256)])
@@ -902,7 +916,7 @@ def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(
 
 @pytest.mark.parametrize(
     ("strict_kv_producer", "sampled", "verifies"),
-    [(True, [1], False), (False, [1, 2, 4], True)],
+    [(True, [1], False), (False, [4, 2, 1], True)],
 )
 def test_a_producer_warms_the_sampler_at_one_request(
     monkeypatch, strict_kv_producer, sampled, verifies
@@ -1713,6 +1727,13 @@ def _copy_groups(*groups):
 
 
 class TestProcessKvCacheCopyOps:
+    @staticmethod
+    def _runner(**attrs):
+        attrs.setdefault("shared_kv_cache_layers", {})
+        runner = _make_runner_stub(**attrs)
+        runner._index_kv_cache_layers(runner.kv_cache_config)
+        return runner
+
     @pytest.mark.parametrize(
         "block_axis, shape",
         [(0, (4, 2, 1, 1, 8, 2)), (1, (2, 4, 1, 1, 8, 2))],
@@ -1722,7 +1743,7 @@ class TestProcessKvCacheCopyOps:
         # The rbln_custom_ops and rbln_triton_ops layouts, in that order.
         kv = torch.zeros(shape)
         kv.select(block_axis, 1).fill_(5.0)  # source = block 1
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["l0"],
             kv_cache_block_axes={"l0": block_axis},
@@ -1745,7 +1766,7 @@ class TestProcessKvCacheCopyOps:
         for kb in range(16):
             kv[kb] = float(kb)
         before = kv.clone()
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["sw"],
             kv_cache_block_axes={"sw": 0},
@@ -1760,7 +1781,7 @@ class TestProcessKvCacheCopyOps:
     def test_a_layer_bound_in_another_shape_copies_the_whole_block(self):
         kv = torch.zeros(4, 2, 1, 1, 8, 2)
         kv[1] = 5.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["full"],
             kv_cache_whole_block_copy={"full"},
@@ -1777,7 +1798,7 @@ class TestProcessKvCacheCopyOps:
     def test_device_tensor_copy_mla(self):
         kv = torch.zeros(4, 8, 2)  # (num_blocks, block_tokens, dim)
         kv[1] = 7.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv],
             kv_cache_names=["l0"],
             kv_cache_block_axes={"l0": 0},
@@ -1797,7 +1818,7 @@ class TestProcessKvCacheCopyOps:
         for i, cache in enumerate(caches):
             shape = (8,) + (1,) * (cache.ndim - 2)
             cache[1].copy_(torch.arange(8).view(shape) + i + 1)
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=caches,
             kv_cache_names=["latent", "indexer", "scale"],
             kv_cache_block_axes={"latent": 0, "indexer": 0, "scale": 0},
@@ -1810,13 +1831,60 @@ class TestProcessKvCacheCopyOps:
             assert torch.equal(cache[2, :3].float(), cache[1, :3].float())
             assert torch.count_nonzero(cache[2, 3:].float()) == 0
 
+    def test_shared_layers_copy_once_per_op_in_order(self, monkeypatch):
+        kv = torch.zeros(4, 2, 1, 1, 8, 2)
+        kv[1] = 5.0
+        kv[3] = 9.0
+        other = torch.zeros(4, 2, 1, 1, 8, 2)
+        other[1] = 6.0
+        other[3] = 10.0
+        pairs = []
+        real = torch._foreach_copy_
+
+        def spy(dsts, srcs, *args, **kwargs):
+            pairs.append(len(dsts))
+            return real(dsts, srcs, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "_foreach_copy_", spy)
+        r = self._runner(
+            kv_caches=[kv, kv, other],
+            kv_cache_names=["src", "shared", "own"],
+            shared_kv_cache_layers={"shared": "src"},
+            kv_cache_block_axes={"src": 0, "shared": 0, "own": 0},
+            kv_cache_config=_copy_groups(["src", "shared", "own"]),
+            _kernel_block_sizes=[8],
+            model_config=SimpleNamespace(use_mla=False),
+            runtime_holder=[None],
+        )
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, src, 2, 3) for src in (1, 3, 1)])
+        assert (kv[2, ..., :3, :] == 5.0).all()
+        assert (other[2, ..., :3, :] == 6.0).all()
+        assert (kv[2, ..., 3:, :] == 0.0).all()
+        assert pairs == [6]
+
+    def test_a_shared_cache_keeps_each_distinct_copy(self):
+        kv = torch.zeros(4, 2, 1, 1, 8, 2)
+        kv[1] = 5.0
+        r = self._runner(
+            kv_caches=[kv, kv],
+            kv_cache_names=["prefix", "whole"],
+            kv_cache_whole_block_copy={"whole"},
+            kv_cache_block_axes={"prefix": 0, "whole": 0},
+            kv_cache_config=_copy_groups(["prefix", "whole"]),
+            _kernel_block_sizes=[8],
+            model_config=SimpleNamespace(use_mla=False),
+            runtime_holder=[None],
+        )
+        r._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3)])
+        assert (kv[2] == 5.0).all()
+
     def test_only_the_op_group_is_copied(self):
         # Two groups sharing a buffer keep their blocks apart by block id, so a
         # copy for one group must not touch the other group's layer.
         kv = torch.zeros(2, 4, 2, 1, 1, 8, 2)
         kv[0, 1] = 5.0
         kv[1, 1] = 6.0
-        r = _make_runner_stub(
+        r = self._runner(
             kv_caches=[kv[0], kv[1]],
             kv_cache_names=["a", "b"],
             kv_cache_block_axes={"a": 0, "b": 0},
@@ -1827,6 +1895,46 @@ class TestProcessKvCacheCopyOps:
         r._process_kv_cache_copy_ops([KVCacheCopyOp(1, 1, 2, 8)])
         assert (kv[0, 2] == 0.0).all()
         assert (kv[1, 2] == 6.0).all()
+
+    @pytest.mark.parametrize("ratio", [4, 128])
+    @pytest.mark.parametrize("uniform", [False, True])
+    def test_compressed_copy_uses_entries_and_includes_aux(self, ratio, uniform):
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+
+        from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+        kv = torch.zeros(4, 8, 16)
+        scale = torch.zeros(4, 8)
+        window = torch.full((2, 4, 8), -1.0)
+        kv[1].fill_(7)
+        scale[1].fill_(9)
+        groups = _copy_groups(["kv"])
+        groups.kv_cache_groups[0].kv_cache_spec = MLAAttentionSpec(
+            block_size=8 * ratio,
+            num_kv_heads=1,
+            head_size=16,
+            dtype=torch.float32,
+            tokens_per_state=ratio,
+        )
+        if uniform:
+            groups.kv_cache_groups[0].kv_cache_spec = UniformTypeKVCacheSpecs(
+                block_size=8 * ratio,
+                kv_cache_specs={"kv": groups.kv_cache_groups[0].kv_cache_spec},
+            )
+        runner = self._runner(
+            kv_caches=[kv, scale, window],
+            kv_cache_names=["kv", "scale", "window"],
+            kv_cache_block_axes={"kv": 0, "scale": 0, "window": 0},
+            kv_cache_config=groups,
+            _kernel_block_sizes=[8 * ratio],
+            aux_kv_cache_specs={"scale": RBLNBlockAuxSpec("kv", (8,), torch.float32)},
+            model_config=SimpleNamespace(use_mla=True, enforce_eager=True),
+        )
+        runner._process_kv_cache_copy_ops([KVCacheCopyOp(0, 1, 2, 3 * ratio)])
+        for cache in (kv, scale):
+            assert torch.equal(cache[2, :3], cache[1, :3])
+            assert torch.count_nonzero(cache[2, 3:]) == 0
+        assert (window == -1).all()
 
     def test_a_block_copy_moves_the_whole_page_of_every_cache(self):
         latent = torch.zeros(4, 8, 2)
@@ -3033,10 +3141,30 @@ class TestDecodeGraphShapes:
         shapes = mr.RBLNModelRunner.decode_graph_shapes(runner)
         calls = self._dummies(runner)
         assert len(calls) == len(shapes) + 2
-        assert [args for args, _ in calls[:2]] == [(1, 128, True), (1, 256, True)]
-        for (num_reqs, query_len, override), (args, kw) in zip(shapes, calls[2:]):
-            assert args == (num_reqs, query_len, False)
-            assert kw == {"num_tokens_padded_override": override}
+        assert [args for args, _ in calls[:2]] == [(1, 256, True), (1, 128, True)]
+        issued = [
+            (*args[:2], kw["num_tokens_padded_override"]) for args, kw in calls[2:]
+        ]
+        assert all(args[2] is False for args, _ in calls[2:])
+        assert sorted(issued, key=repr) == sorted(shapes, key=repr)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"buckets": [1, 2, 4], "specialized": False},
+            {"buckets": [4, 1, 2], "specialized": True, "num_spec": 3},
+        ],
+    )
+    def test_decode_dummies_run_largest_first(self, kwargs):
+        # A later graph only reuses the compiler's pooled buffers when an
+        # earlier one was at least as large.
+        calls = self._dummies(self._runner(**kwargs))
+        padded = [
+            kw["num_tokens_padded_override"] or args[0] * args[1]
+            for args, kw in calls[2:]
+        ]
+        assert padded == sorted(padded, reverse=True)
+        assert len(set(padded)) > 1
 
     @pytest.mark.parametrize(
         ("kwargs", "expected"),
@@ -3076,7 +3204,7 @@ class TestDecodeGraphShapes:
         runner.is_strict_kv_producer = True
         assert mr.RBLNModelRunner.decode_graph_shapes(runner) == []
         calls = self._dummies(runner)
-        assert [args for args, _ in calls] == [(1, 128, True), (1, 256, True)]
+        assert [args for args, _ in calls] == [(1, 256, True), (1, 128, True)]
 
 
 @pytest.mark.parametrize(

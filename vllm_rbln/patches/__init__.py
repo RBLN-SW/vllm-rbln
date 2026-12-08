@@ -25,11 +25,14 @@ from vllm_rbln.patches.registry import (
 
 # ruff: noqa: F401
 from . import (
+    afmoe,
     attention,
     axk2,
     axk3,
+    compressed_tensors_config,
     deepseek_mtp,
     deepseek_v2,
+    deepseek_v4,
     distributed_utils,
     dynamic_kv,
     ec_connector_factory,
@@ -40,6 +43,8 @@ from . import (
     gpt_oss,
     gpt_oss_mxfp4_config,
     harmony,
+    inkling,
+    inkling2,
     kv_cache_ready,
     kv_connector_factory,
     kv_connector_utils,
@@ -55,6 +60,7 @@ from . import (
     multiproc_executor,
     muse_glimmer,
     nan_logprobs,
+    nemotron_h,
     oot,
     qwen2_moe,
     qwen3_moe,

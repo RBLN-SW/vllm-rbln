@@ -35,6 +35,7 @@ from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionMetadata
 from vllm_rbln.v1.attention.backends.gdn_attn import RBLNGDNAttentionMetadata
 from vllm_rbln.v1.attention.kv_cache_bindings import (
+    KVCacheViewInfo,
     kv_cache_tensor_key,
     materialize_kv_cache_view,
     resolve_kv_cache,
@@ -251,6 +252,52 @@ class TestSubBlockSettingAtKvInit:
             runner.initialize_kv_cache(make_kv_cache_config(runner))
 
 
+@pytest.mark.parametrize("window", [8, 128])
+def test_fixed_state_survives_attention_pool_resize(make_model_runner, window):
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+
+    from vllm_rbln.model_executor.models.deepseek_v4 import RBLNDeepseekV4WindowCache
+    from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
+    from vllm_rbln.v1.worker.dynamic_kv_sizer import kv_cache_config_at
+
+    runner = make_model_runner(init_kv_cache=False)
+    cache = RBLNDeepseekV4WindowCache(
+        "layer.1", window, 768, torch.uint8, max(64, window)
+    )
+    spec = cache.get_kv_cache_spec(runner.vllm_config)
+    config = make_kv_cache_config(runner)
+    extent = spec.num_state_slots * spec.page_size_bytes
+    total = config.kv_cache_tensors[0].size + extent
+    config.kv_cache_tensors.append(
+        RBLNFixedKVCacheTensor(
+            size=total,
+            layers=["layer.1"],
+            layer_stride=extent,
+            block_stride=spec.page_size_bytes,
+            offset=config.kv_cache_tensors[0].size,
+        )
+    )
+    config.kv_cache_tensors[0].size = total
+    config.kv_cache_groups.append(KVCacheGroupSpec(["layer.1"], spec))
+    runner.initialize_kv_cache(config)
+    before = runner.fixed_kv_cache_tensors["layer.1"]
+    assert cache.kv_cache.shape == (spec.num_state_slots, spec.block_size, 768)
+    assert runner._kernel_block_sizes[1] == spec.block_size
+    assert (
+        runner.input_batch.block_table[1].get_cpu_tensor().shape[1]
+        == (runner.max_model_len + spec.block_size - 1) // spec.block_size
+    )
+    assert set(runner.kv_cache_allocations.values()) == {"layer.0"}
+    assert not getattr(cache.kv_cache, "_dynamo_dynamic_indices", set())
+
+    resized = kv_cache_config_at(config, 2 * config.num_blocks)
+    runner.initialize_kv_cache_tensors(resized, runner._kernel_block_sizes)
+    assert runner.fixed_kv_cache_tensors["layer.1"] is before
+    assert cache.kv_cache.shape == (spec.num_state_slots, spec.block_size, 768)
+    assert set(runner.kv_cache_allocations.values()) == {"layer.0"}
+    assert runner.kv_caches[0].shape[0] == resized.num_blocks
+
+
 class TestCachePositionsFollowCacheOrder:
     """Lookup uses the rank-local order even with variable cache counts."""
 
@@ -427,7 +474,7 @@ class TestBlockAuxKVCaches:
         )
         return SimpleNamespace(get_aux_cache_spec=lambda _config: spec)
 
-    def _allocate(self, runner, config, monkeypatch, auxes):
+    def _allocate(self, runner, config, monkeypatch, auxes, views=None):
         # GLM-5.3, the one model with aux caches, runs a static KV cache.
         monkeypatch.setattr(mr, "dynamic_kv_enabled", lambda _config: False)
         context = runner.compilation_config.static_forward_context
@@ -435,7 +482,13 @@ class TestBlockAuxKVCaches:
             monkeypatch.setitem(context, name, module)
         caches: dict = {}
         bases: dict = {}
-        infos: dict = {}
+        infos = {
+            layer: KVCacheViewInfo(
+                view_shape=(views or {}).get(layer, (config.num_blocks,))
+            )
+            for tensor in config.kv_cache_tensors
+            for layer in tensor.layers
+        }
         axes: dict = {}
         runner._allocate_aux_kv_caches(config, caches, bases, infos, axes)
         return caches, infos, axes
@@ -464,6 +517,23 @@ class TestBlockAuxKVCaches:
         assert caches["aux.1.f"].dtype == torch.float16
         assert infos["aux.1.f"].view_shape == (config.num_blocks, 4, 64)
         assert set(axes.values()) == {0}
+
+    def test_owners_viewing_one_extent_differently_do_not_share(
+        self, make_model_runner, monkeypatch
+    ):
+        # A sliding window views the extent in kernel blocks, a full layer in
+        # cache blocks.
+        runner = make_model_runner(layers=("layer.0", "layer.1"), init_kv_cache=False)
+        config = make_kv_cache_config(runner, groups=[("layer.0",), ("layer.1",)])
+        n = config.num_blocks
+        caches, _, _ = self._allocate(
+            runner,
+            config,
+            monkeypatch,
+            {"aux.0": self._aux("layer.0"), "aux.1": self._aux("layer.1")},
+            views={"layer.0": (2 * n, 8), "layer.1": (n, 16)},
+        )
+        assert caches["aux.0"] is not caches["aux.1"]
 
     def test_owners_on_distinct_extents_do_not_share(
         self, make_model_runner, monkeypatch

@@ -506,6 +506,7 @@ def _build_with_token_budgets(
     limits=None,
     segment_frames=4,
     is_first_rank=True,
+    prefill_chunk_size=512,
 ):
     import vllm_rbln.model_executor.models.minimax_m3 as m3
     from vllm_rbln.config import RBLNConfig
@@ -546,7 +547,9 @@ def _build_with_token_budgets(
             multimodal_config=SimpleNamespace(get_limit_per_prompt=limits.get),
         ),
         quant_config=None,
-        additional_config=RBLNConfig(encoder_token_budgets=budgets),
+        additional_config=RBLNConfig(
+            encoder_token_budgets=budgets, prefill_chunk_size=prefill_chunk_size
+        ),
     )
     return cls(vllm_config=vllm_config)
 
@@ -554,8 +557,9 @@ def _build_with_token_budgets(
 @pytest.mark.parametrize(
     ("configured", "merge_size", "buckets"),
     [
-        # Unset: one bucket, the processor's largest image (672 px: 48 x 48).
-        ([], 2, [2304]),
+        # Unset: 128, 256 and 512 output tokens, then the processor's largest
+        # image (672 px: 48 x 48).
+        ([], 2, [512, 1024, 2048, 2304]),
         ([576, 256], 2, [1024, 2304]),
         ([256, 600], 2, [1024, 2400]),
         ([16, 600], 3, [144, 5400]),
@@ -574,8 +578,9 @@ def test_token_budgets_resolve_to_patch_buckets(
     ("limits", "buckets"),
     [
         # A video segment: 4 temporal patches of a 602,112 px frame (3072 each).
-        ({"image": 0, "video": 1}, [12288]),
-        ({"image": 1, "video": 1}, [2304, 12288]),
+        ({"image": 0, "video": 1}, [512, 1024, 2048, 12288]),
+        # The image bound is a budget of its own below the segment bound.
+        ({"image": 1, "video": 1}, [512, 1024, 2048, 2304, 12288]),
     ],
 )
 def test_default_buckets_cover_enabled_modalities(monkeypatch, limits, buckets):
@@ -627,7 +632,32 @@ def test_default_buckets_deduplicate_equal_modality_bounds(monkeypatch):
     model = _build_with_token_budgets(
         monkeypatch, [], info=info, limits={"image": 1, "video": 1}
     )
-    assert model.mm_encoder_patch_buckets == [2304]
+    assert model.mm_encoder_patch_buckets == [512, 1024, 2048, 2304]
+
+
+@pytest.mark.parametrize(
+    ("prefill_chunk_size", "max_side", "buckets"),
+    [
+        # 128, 256 and 512 output tokens, then the largest image.
+        (128, 672, [512, 1024, 2048, 2304]),
+        # A longer prefill chunk extends the budgets to its own length, but
+        # only below the largest image.
+        (1024, 672, [512, 1024, 2048, 2304]),
+        (1024, 1344, [512, 1024, 2048, 4096, 9216]),
+        ([512, 1536], 1344, [512, 1024, 2048, 4096, 6144, 9216]),
+        # A small image bound keeps only the budgets below it.
+        (512, 448, [512, 1024]),
+        (512, 224, [256]),
+    ],
+)
+def test_unset_token_budgets_reach_the_prefill_chunk_and_the_largest_image(
+    monkeypatch, prefill_chunk_size, max_side, buckets
+):
+    model = _build_with_token_budgets(
+        monkeypatch, [], max_side=max_side, prefill_chunk_size=prefill_chunk_size
+    )
+
+    assert model.mm_encoder_patch_buckets == buckets
 
 
 @pytest.mark.parametrize("image_limit", [0, 1])
@@ -649,7 +679,7 @@ def test_image_only_allows_no_frame_limit(monkeypatch):
     model = _build_with_token_budgets(
         monkeypatch, [], limits={"image": 1, "video": 0}, segment_frames=None
     )
-    assert model.mm_encoder_patch_buckets == [2304]
+    assert model.mm_encoder_patch_buckets == [512, 1024, 2048, 2304]
 
 
 @pytest.mark.parametrize(
@@ -874,7 +904,7 @@ def test_shared_bucket_is_warmed_once(vision_encoder_model):
 
     model.warmup_mm_encoder()
 
-    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [16, 64, 128]
+    assert [call.args[0].shape[0] for call in encoder.call_args_list] == [128, 64, 16]
 
 
 @pytest.mark.parametrize("video_first", [False, True])
@@ -990,7 +1020,7 @@ def test_warmup_runs_every_patch_bucket(
     )
     model.warmup_mm_encoder()
 
-    assert warmed == buckets
+    assert warmed == buckets[::-1]
     # The non-square request must use an already warmed shape, even though the
     # upstream dummy builder clips its width from 700 to 672.
     outputs = model.embed_multimodal(

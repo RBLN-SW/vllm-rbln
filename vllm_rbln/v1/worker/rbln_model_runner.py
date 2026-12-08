@@ -71,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -100,6 +101,7 @@ from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.worker.block_table import SlotMappingMode
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.kv_connector_model_runner_mixin import (
@@ -351,7 +353,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # the KV connector relies on for region<->layer agreement.
         self.kv_cache_names: list[str] = []
         self.kv_cache_positions: dict[str, int] = {}
+        self.kv_cache_copy_indices: list[list[int]] = []
         self.kv_cache_allocations: dict[tuple, str] = {}
+        self.fixed_kv_cache_tensors: dict[str, torch.Tensor] = {}
         # Layers a sub-block hit copies as whole blocks, not just the hit rows.
         self.kv_cache_whole_block_copy: set[str] = set()
         # Initialize in initialize_kv_cache_tensors
@@ -3305,11 +3309,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             assert not isinstance(
                 kv_cache_group.kv_cache_spec, EncoderOnlyAttentionSpec
             )
-            # A MambaSpec group without prefix caching (one state block a request)
-            # has block_size = max_model_len, so its table is one block wide.
-            block_size = kv_cache_group.kv_cache_spec.block_size
+            spec = kv_cache_group.kv_cache_spec
+            block_size = spec.block_size
             block_sizes.append(block_size)
-            max_num_blocks_per_req = cdiv(max_model_len, block_size)
+            max_num_blocks_per_req = spec.max_num_blocks_per_req(
+                self.vllm_config, max_model_len
+            )
             max_num_blocks.append(max_num_blocks_per_req)
 
         if (
@@ -3327,6 +3332,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 block_sizes=block_sizes,
                 kernel_block_sizes=kernel_block_sizes,
                 max_num_blocks_per_req=max_num_blocks,
+                slot_mapping_modes=[
+                    SlotMappingMode.TOKEN_TO_KV_SLOT
+                    if group.kv_cache_spec.uses_slot_mapping
+                    else SlotMappingMode.NONE
+                    for group in kv_cache_config.kv_cache_groups
+                ],
                 num_spec_tokens=self.num_spec_tokens,
                 logitsprocs=self.input_batch.logitsprocs,
                 logitsprocs_need_output_token_ids=self.input_batch.logitsprocs_need_output_token_ids,
@@ -3360,13 +3371,31 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # graph input is a whole tensor, and dynamo refuses a slice's offset.
         device = self.device
         extent_of = kv_cache_extents(kv_cache_config)
+        from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
+
+        fixed = {
+            name
+            for tensor in kv_cache_config.kv_cache_tensors
+            if isinstance(tensor, RBLNFixedKVCacheTensor)
+            for name in tensor.layers
+        }
         buffers = {
             extent: torch.empty(extent[1], dtype=torch.int8, device=device)
-            for extent in set(extent_of.values())
+            for extent in {v for name, v in extent_of.items() if name not in fixed}
         }
         kv_cache_raw_tensors = {
-            layer_name: buffers[extent] for layer_name, extent in extent_of.items()
+            layer_name: buffers[extent]
+            for layer_name, extent in extent_of.items()
+            if layer_name not in fixed
         }
+        # Retain fixed buffers while dynamic KV releases the attention pool;
+        # the driver's baseline snapshot must include their physical storage.
+        for name in fixed:
+            if name not in self.fixed_kv_cache_tensors:
+                self.fixed_kv_cache_tensors[name] = torch.empty(
+                    extent_of[name][1], dtype=torch.int8, device=device
+                )
+            kv_cache_raw_tensors[name] = self.fixed_kv_cache_tensors[name]
 
         layer_names = set()
         for group in kv_cache_config.kv_cache_groups:
@@ -3490,7 +3519,9 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     )
                     view_block_axis = inv_order.index(base_block_axis)
                     kv_cache_block_axes[layer_name] = view_block_axis
-                    if dynamic_kv_enabled(self.vllm_config):
+                    if dynamic_kv_enabled(self.vllm_config) and (
+                        layer_name not in self.fixed_kv_cache_tensors
+                    ):
                         base_dynamic_axis = base_block_axis
                         view_dynamic_axis = view_block_axis
                     else:
@@ -3565,6 +3596,26 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             kv_cache_block_axes,
         )
 
+    def _index_kv_cache_layers(self, kv_cache_config: KVCacheConfig) -> None:
+        self.kv_cache_positions = {
+            name: position for position, name in enumerate(self.kv_cache_names)
+        }
+        owners = self.kv_cache_positions.keys() - self.shared_kv_cache_layers.keys()
+        self.kv_cache_copy_indices = []
+        for group in kv_cache_config.kv_cache_groups:
+            layer_names = set(group.layer_names)
+            layer_names.update(
+                name
+                for name, spec in self.aux_kv_cache_specs.items()
+                if spec.owner in group.layer_names and spec.prefix_cacheable
+            )
+            self.kv_cache_copy_indices.append(
+                sorted(
+                    self.kv_cache_positions[name]
+                    for name in owners.intersection(layer_names)
+                )
+            )
+
     def initialize_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int]
     ) -> dict[str, torch.Tensor]:
@@ -3620,9 +3671,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         forward_context = self.compilation_config.static_forward_context
         self.kv_cache_names = get_kv_cache_names(kv_caches)
-        self.kv_cache_positions = {
-            name: position for position, name in enumerate(self.kv_cache_names)
-        }
+        self._index_kv_cache_layers(kv_cache_config)
         canonical = self._select_canonical_kv_layers_per_pool(kv_cache_config)
         # A drafter layer sharing the target's KV puts the buffers in two graphs,
         # and bound in a full-attention shape rebel-compiler places them apart in
@@ -3663,8 +3712,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 for info in self.kv_cache_view_infos
                 if info.dynamic_axis is not None
             }
-            for index, base in enumerate(self.kv_cache_bases):
-                torch._dynamo.mark_dynamic(base, base_axes[index])
+            for index, axis in base_axes.items():
+                torch._dynamo.mark_dynamic(self.kv_cache_bases[index], axis)
             logger.info(
                 "[Dynamic KV] mark_dynamic(kv_cache_base, dim=%s) applied to %d "
                 "deduped base(s); shape=%s",
@@ -3677,8 +3726,12 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         # on allocation so addresses are never matched across cache generations.
         self.kv_cache_allocations = {}
         for name, cache in zip(self.kv_cache_names, self.kv_caches, strict=True):
-            if name not in self.shared_kv_cache_layers:
-                self.kv_cache_allocations.setdefault(kv_cache_tensor_key(cache), name)
+            if (
+                name in self.fixed_kv_cache_tensors
+                or name in self.shared_kv_cache_layers
+            ):
+                continue
+            self.kv_cache_allocations.setdefault(kv_cache_tensor_key(cache), name)
         self.kv_cache_block_axes = block_axes
         for layer_name, kv_cache in kv_caches.items():
             forward_context[layer_name].kv_cache = kv_cache
@@ -3714,7 +3767,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                 continue
             shape = (num_blocks, *spec.block_shape)
             kind = (spec.owner, shape, spec.dtype)
-            key = (extent_of[spec.owner], shape, spec.dtype, ordinals[kind])
+            home = (extent_of[spec.owner], kv_cache_view_infos[spec.owner].view_shape)
+            key = (home, shape, spec.dtype, ordinals[kind])
             ordinals[kind] += 1
             if (cache := tensors.get(key)) is None:
                 cache = torch.empty(shape, dtype=spec.dtype, device=device)
@@ -3804,6 +3858,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             block_size=self.cache_config.block_size,
             prefill_chunk_sizes=self.prefill_chunk_sizes,
             kv_cache_config=kv_cache_config,
+            model_config=self.model_config,
             sub_block_size=self.rbln_config.sub_block_size,
         )
 
@@ -4160,11 +4215,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         variants.append(({"bonus_token_ids": bonus_token_ids}, dummy_sampling_metadata))
         # One identity plan per k.
         state = self.rejection_sampler.penalty_state
-        fused_shape = torch.Size((batch_size * (num_spec + 1), vocab_size))
         fused_plans = (
             [
-                state.identity_plan(fused_shape, self.device, k)
-                for k in state.k_buckets(fused_shape)
+                state.identity_plan(batch_size * (num_spec + 1), self.device, k)
+                for k in reversed(state.k_buckets(vocab_size))
             ]
             if state is not None and supports_vocab(vocab_size)
             else []
@@ -4274,9 +4328,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
     def run_model_graphs(self) -> None:
         """Every model graph once, at the shapes serving will ask for."""
-        for chunk in self.prefill_chunk_sizes:
+        for chunk in sorted(self.prefill_chunk_sizes, reverse=True):
             self._dummy_run(1, chunk, True)
-        for num_reqs, query_len, override in self.decode_graph_shapes():
+        decode_shapes = sorted(
+            self.decode_graph_shapes(),
+            key=lambda shape: (shape[2] or shape[0] * shape[1], shape[0]),
+            reverse=True,
+        )
+        for num_reqs, query_len, override in decode_shapes:
             self._dummy_run(
                 num_reqs, query_len, False, num_tokens_padded_override=override
             )
@@ -4290,6 +4349,13 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         logger.info("Compile and warming up model.")
 
         extra_hash_factors: dict[str, object] = {}
+        if self.fixed_kv_cache_tensors and self.cache_config.enable_prefix_caching:
+            # Prefix caching enlarges these static inputs, but vLLM omits the
+            # flag from its hash. Batch/spec sizes already cover prefix-off rings.
+            extra_hash_factors["fixed_kv_cache_sizes"] = {
+                name: tensor.numel()
+                for name, tensor in self.fixed_kv_cache_tensors.items()
+            }
         if self.supports_mm_inputs:
             buckets = cast(SupportsRBLNMultiModal, self.model).mm_encoder_patch_buckets
             if buckets:
@@ -4314,7 +4380,7 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     )
                     # 4-1. sampler
                     if not self.is_pooling_model:
-                        for size in batch_buckets:
+                        for size in sorted(batch_buckets, reverse=True):
                             self._dummy_sampler_run(size)
 
                     # 4-2. rejection sampler -- a producer verifies no drafts.
@@ -4380,18 +4446,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         srcs: list[torch.Tensor] = []
         for op in copy_ops:
             group = self.kv_cache_config.kv_cache_groups[op.group_id]
-            layer_names = set(group.layer_names)
             src = op.src_block_id
             dst = op.dst_block_id
-            nt = op.num_tokens
             per_block = (
                 group.kv_cache_spec.block_size // self._kernel_block_sizes[op.group_id]
             )
-            for layer_name, kv_cache in zip(
-                self.kv_cache_names, self.kv_caches, strict=True
-            ):
-                if layer_name not in layer_names:
-                    continue
+            for index in self.kv_cache_copy_indices[op.group_id]:
+                layer_name = self.kv_cache_names[index]
+                kv_cache = self.kv_caches[index]
                 if per_block > 1:
                     # The op names a manager block, which this view holds as
                     # per_block kernel blocks: copy all of them. An eager copy is
@@ -4402,6 +4464,14 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
                     dsts.append(kv_cache.narrow(axis, dst * per_block, per_block))
                     srcs.append(kv_cache.narrow(axis, src * per_block, per_block))
                     continue
+                spec = group.kv_cache_spec
+                if isinstance(spec, UniformTypeKVCacheSpecs):
+                    aux = self.aux_kv_cache_specs.get(layer_name)
+                    spec = spec.kv_cache_specs[aux.owner if aux else layer_name]
+                nt = op.num_tokens
+                if isinstance(spec, MLAAttentionSpec):
+                    assert nt % spec.tokens_per_state == 0
+                    nt //= spec.tokens_per_state
                 # An MLA-family cache is blocks-first whatever the kernel, and
                 # the indexer scale one has no axis after its tokens.
                 if self.model_config.use_mla:
