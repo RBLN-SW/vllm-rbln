@@ -1795,7 +1795,7 @@ wheels = [
 
 [[package]]
 name = "optimum-rbln"
-version = "0.13.0a0"
+version = "0.13.0a4"
 source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "accelerate" },
@@ -1809,9 +1809,9 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c8/54/5e637a314586926ac503f0f035ad784130c760f75963f503704146790cbc/optimum_rbln-0.13.0a0.tar.gz", hash = "sha256:d786669a5c97dcbeb04886c72990b5adc9aa065387bf1c48da17b9581fac196d", size = 706329, upload-time = "2026-12-01T07:25:46.891Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/93/87c8edfd47b6362e7914997f9a0db8f00d5d42afe4226a42dab2dd1187c2/optimum_rbln-0.13.0a4.tar.gz", hash = "sha256:a73ad89e3dc429def1699d5e039dae1ae0980d35293880516852106b3fecf592", size = 713896, upload-time = "2026-12-08T04:27:25.093Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/d6/6870983179782cda8bdfa050a0e4875fc14d804dce6be0176de19235782c/optimum_rbln-0.13.0a0-py3-none-any.whl", hash = "sha256:d33e2c5b84bf1c073d6689593975a3eb48c49c259fc552bcf537b486e2b62d24", size = 799206, upload-time = "2026-12-01T07:25:45.017Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/f4/e7b1e67852b3ff4dbf0126b7c3c36f3430ad5255f6f87f7e54f12bab38bd/optimum_rbln-0.13.0a4-py3-none-any.whl", hash = "sha256:579609c219029be8d084d539d70631c723cc21428197ca1158135d244b23c0b7", size = 797896, upload-time = "2026-12-08T04:27:23.156Z" },
 ]
 
 [[package]]
@@ -2415,7 +2415,7 @@ wheels = [
 
 [[package]]
 name = "rebel-compiler"
-version = "0.13.0.dev144+g7c95b788.prod"
+version = "0.13.0.dev150+g0f1bb567.prod"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "attrs" },
@@ -2434,10 +2434,10 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev144+g7c95b788.prod/rebel_compiler-0.13.0.dev144+g7c95b788.prod-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:502bf4383b11cbf1d78f492bd4e02da3" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev144+g7c95b788.prod/rebel_compiler-0.13.0.dev144+g7c95b788.prod-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:0a4fdf1357faaef920fcdc18987cc80a" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev144+g7c95b788.prod/rebel_compiler-0.13.0.dev144+g7c95b788.prod-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:fd657988b9834d12ddec80d728376cc4" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev144+g7c95b788.prod/rebel_compiler-0.13.0.dev144+g7c95b788.prod-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:dbff7c3aa0e323d2844eb77b93e80349" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:2d01bfabda961da5dd933141a5e05f36" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:6a4550c3442ad0517bf4f3f90a9c980f" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:d53087e024d1c2729384b22a15e3290b" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:8e2fe3fb21047d1009c675e1ece7cb60" },
 ]
 
 [[package]]
@@ -3268,7 +3268,7 @@ requires-dist = [
     { name = "lmcache-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", specifier = ">=0.13.0a0,<0.13.1", index = "https://pypi.org/simple/" },
+    { name = "optimum-rbln", specifier = ">=0.13.0a4,<0.13.1", index = "https://pypi.org/simple/" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },

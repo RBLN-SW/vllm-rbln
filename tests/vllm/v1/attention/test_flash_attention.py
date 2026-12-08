@@ -944,12 +944,6 @@ class TestFlashImplInit:
         impl = make_impl(cfg, kv_cache_dtype=kv_cache_dtype)
         assert impl.kv_cache_dtype == kv_cache_dtype
 
-    def test_fp8_with_sliding_window_raises(self, cfg):
-        # forward() would route to the sliding-window ops, which take no
-        # dequant scales and would read the uint8 container as raw bytes.
-        with pytest.raises(NotImplementedError, match="flash causal"):
-            make_impl(cfg, kv_cache_dtype="fp8", sliding_window=16)
-
     def test_fp8_kv_shared_layer_raises(self, cfg):
         # The KV-shared read passes no K/V and so no dequant scales.
         with pytest.raises(NotImplementedError, match="KV-shared"):
@@ -1002,15 +996,18 @@ class TestFlashImplInit:
         with pytest.raises(AssertionError):
             make_impl(cfg, sinks=torch.zeros(4))
 
-    def test_is_normal_true_when_block_equals_max_and_no_sinks(self, cfg_square):
-        assert make_impl(cfg_square).is_normal is True
-
-    def test_is_normal_false_when_block_differs(self, cfg):
-        # cfg has block_size (1024) != max_model_len (32).
-        assert make_impl(cfg).is_normal is False
-
-    def test_is_normal_false_when_sinks_present(self, cfg_square):
-        assert make_impl(cfg_square, sinks=torch.zeros(8)).is_normal is False
+    @pytest.mark.parametrize(
+        "block_matches_max, has_sinks, expected",
+        [
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
+        ],
+    )
+    def test_is_normal(self, cfg, cfg_square, block_matches_max, has_sinks, expected):
+        config = cfg_square if block_matches_max else cfg
+        sinks = torch.zeros(8) if has_sinks else None
+        assert make_impl(config, sinks=sinks).is_normal is expected
 
 
 @pytest.mark.use_device
@@ -1085,6 +1082,26 @@ class TestForwardSlidingWindow:
         assert tables is md.block_tables  # the whole table, not its first column
         assert window == self.WINDOW
         assert sinks is None
+
+    def test_fp8_cache_format_reaches_only_the_paged_op(self, cfg, monkeypatch):
+        impl = make_impl(cfg, sliding_window=self.WINDOW, kv_cache_dtype="fp8")
+        layer = SimpleNamespace(_k_scale=torch.tensor(0.5), _v_scale=torch.tensor(2.0))
+        qkv = torch.zeros(2, self.HEADS, self.DIM)
+        cache = torch.zeros(
+            1, 2, self.HEADS, 1, self.WINDOW, self.DIM, dtype=torch.uint8
+        )
+        op = Mock(return_value=qkv.view(2, self.HEADS, 1, 1, self.DIM))
+        monkeypatch.setattr(
+            torch.ops.rbln_custom_ops, "sliding_window_attention_v1", op
+        )
+        args = (layer, qkv, qkv, qkv, cache)
+        impl.forward(*args, self._decode_metadata(True), torch.empty_like(qkv))
+        assert op.call_args.kwargs["cache_dtype"] == torch.float8_e4m3fn
+        assert op.call_args.kwargs["k_quantize_scale"] is layer._k_scale
+        assert op.call_args.kwargs["v_quantize_scale"] is layer._v_scale
+
+        with pytest.raises(NotImplementedError, match="paged sliding-window"):
+            impl.forward(*args, self._decode_metadata(False), torch.empty_like(qkv))
 
     def test_otherwise_the_shift_kernel_takes_the_fill_and_one_block(
         self, cfg, monkeypatch

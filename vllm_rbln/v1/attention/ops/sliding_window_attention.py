@@ -117,7 +117,18 @@ def sliding_window_attention_v1(
     *,
     attn_mask: torch.Tensor | None = None,
     is_prompt_sorted: bool = False,
+    cache_dtype: torch.dtype | None = None,
+    k_quantize_scale: torch.Tensor | None = None,
+    v_quantize_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    # Older 16-bit op schemas do not have the FP8 keywords.
+    fp8_args = {}
+    if cache_dtype is not None:
+        fp8_args = dict(
+            cache_dtype=cache_dtype,
+            k_quantize_scale=k_quantize_scale,
+            v_quantize_scale=v_quantize_scale,
+        )
     # Without a mask the converter derives the causal window. Under sequence CP
     # (fewer KV heads than RSD nodes) the compiler writes the rows a node does not
     # own to vLLM's null block, so the cache store is one irregular_scatter per K/V
@@ -136,4 +147,5 @@ def sliding_window_attention_v1(
         sinks,
         is_prompt_sorted=is_prompt_sorted,
         null_block_id=NULL_BLOCK_ID,
+        **fp8_args,
     )

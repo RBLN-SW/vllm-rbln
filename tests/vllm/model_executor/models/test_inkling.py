@@ -89,7 +89,7 @@ def test_speculative_decoding_is_refused():
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=config),
-        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
         speculative_config=SimpleNamespace(method="ngram"),
     )
     with (
