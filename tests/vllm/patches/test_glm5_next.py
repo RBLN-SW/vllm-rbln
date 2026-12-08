@@ -82,10 +82,11 @@ def _config_and_specs(*, pp=1, shards=1, layers=45, mtp=False, mode="none"):
     "layers, pp, shards", [(4, 1, 1), (45, 1, 1), (45, 4, 2), (45, 8, 1)]
 )
 @pytest.mark.parametrize("with_transfer", [False, True])
+@pytest.mark.parametrize("mtp", [False, True])
 def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
-    layers, pp, shards, with_transfer
+    layers, pp, shards, with_transfer, mtp
 ):
-    config, original = _config_and_specs(pp=pp, layers=layers, shards=shards)
+    config, original = _config_and_specs(pp=pp, layers=layers, shards=shards, mtp=mtp)
     config.kv_transfer_config = object() if with_transfer else None
     specs = {}
     pairs = {}
@@ -108,8 +109,23 @@ def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
     group_of = {n: i for i, group in enumerate(groups) for n in group.layer_names}
     for high, low in pairs.items():
         assert group_of[high] != group_of[low]
+    if (layers, pp, shards) == (45, 1, 1):
+        for phase in range(3):
+            for slot in (0, 3):
+                names = [
+                    f"model.layers.{layer}.self_attn.attn.{slot}"
+                    for layer in range(phase, 40, 4)
+                ]
+                assert len({group_of[name] for name in names}) == 1
+        if not mtp:
+            assert (
+                group_of["model.layers.40.self_attn.attn.3"]
+                == group_of["model.layers.44.self_attn.attn.0"]
+            )
     for rank in range(pp):
         start, end = get_pp_indices(layers, rank, pp)
+        if rank == pp - 1:
+            end += int(mtp)
         local = {n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end}
         projected = kv_cache_utils._project_kv_cache_groups_to_worker(groups, local)
         extents = kv_cache_extents(
