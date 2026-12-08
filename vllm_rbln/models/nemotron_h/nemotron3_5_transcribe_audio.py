@@ -51,72 +51,83 @@ def window_layout(tower: Nemotron3_5TranscribeAudioTower) -> tuple[int, ...]:
 
 
 def _topk_mask(scores: torch.Tensor, k: int) -> torch.Tensor:
-    """Where upstream's per-speaker `topk(scores, k, dim=1)` lands, as a mask.
-    The RBLN compiler takes neither its `index_put` nor a scatter there, and
-    its topk leaves the device along the frame axis, so it runs on the last."""
-    _, indices = torch.topk(scores.transpose(1, 2), k, dim=2, sorted=False)
-    frames = torch.arange(scores.shape[1], device=scores.device)
-    hits = frames.view(1, 1, 1, -1) == indices.unsqueeze(-1)
-    return hits.any(dim=2).transpose(1, 2)
+    """Where upstream's per-speaker `topk(scores, k)` over frames lands, as a
+    0/1 mask over speaker-major `scores`: the RBLN compiler takes neither
+    upstream's `index_put` nor a scatter there."""
+    _, indices = torch.topk(scores, k, dim=2, sorted=False)
+    frames = torch.arange(scores.shape[2], dtype=torch.int32, device=scores.device)
+    hits = frames.view(1, 1, 1, -1) == indices.to(torch.int32).unsqueeze(-1)
+    return hits.to(scores.dtype).amax(dim=2)
 
 
 def compress_spkcache(
-    modules: SortformerModules, emb_seq: torch.Tensor, preds: torch.Tensor
+    modules: SortformerModules, emb_seq: torch.Tensor, preds_t: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Upstream SortformerModules._compress_spkcache without its in-place and
-    indexed writes, which the RBLN compiler rejects: the bool count is taken in
-    the scores' dtype, the boosts are masks, and the disabled picks are
-    `where`s. It picks the same frames as upstream."""
-    batch_size, num_frames, n_spk = preds.shape
+    """Upstream SortformerModules._compress_spkcache in ops the RBLN compiler
+    runs on the device, picking the same frames.
+
+    The device `where` needs a last axis that is a multiple of 64 and the
+    compiler lowers neither int64 arithmetic nor bool logic, so the scores are
+    speaker-major with their frames padded to that multiple, indices are
+    int32, masks are 0/1 in the scores' dtype, and the boosts are masks rather
+    than upstream's indexed writes. `preds_t` is upstream's `preds` transposed,
+    `[batch, speakers, frames]`, as are the predictions returned.
+    """
+    batch_size, n_spk, num_frames = preds_t.shape
     cache_len, sil_frames = modules.spkcache_len, modules.sil_frames_per_spk
     per_spk = cache_len // n_spk - sil_frames
     strong_boost = math.floor(per_spk * modules.strong_boost_rate)
     weak_boost = math.floor(per_spk * modules.weak_boost_rate)
     min_pos_scores = math.floor(per_spk * modules.min_pos_scores_rate)
+    row = -(-(num_frames + sil_frames) // 64) * 64
+    dtype = preds_t.dtype
 
+    # [frames | silence | padding], each speaker a row; a zero prediction
+    # scores -inf, as upstream scores a frame that is not speech.
+    padded = F.pad(preds_t, (0, row - num_frames))
     threshold = modules.pred_score_threshold
-    log_probs = torch.log(torch.clamp(preds, min=threshold))
-    log_1_probs = torch.log(torch.clamp(1.0 - preds, min=threshold))
-    log_1_probs_sum = log_1_probs.sum(dim=2, keepdim=True)
+    log_probs = torch.log(torch.clamp(padded, min=threshold))
+    log_1_probs = torch.log(torch.clamp(1.0 - padded, min=threshold))
+    log_1_probs_sum = log_1_probs.sum(dim=1, keepdim=True)
     scores = log_probs - log_1_probs + log_1_probs_sum - math.log(0.5)
 
-    is_speech = preds > 0.5
-    scores = torch.where(is_speech, scores, float("-inf"))
-    is_pos = scores > 0
-    num_pos = is_pos.to(scores.dtype).sum(dim=1, keepdim=True)
-    replace = ~is_pos & is_speech & (num_pos >= min_pos_scores)
-    scores = torch.where(replace, float("-inf"), scores)
+    is_speech = (padded > 0.5).to(dtype)
+    scores = torch.where(is_speech > 0, scores, float("-inf"))
+    is_pos = (scores > 0).to(dtype)
+    num_pos = is_pos.sum(dim=2, keepdim=True)
+    replace = (1.0 - is_pos) * is_speech * (num_pos >= min_pos_scores).to(dtype)
+    scores = torch.where(replace > 0, float("-inf"), scores)
 
+    frames = torch.arange(row, dtype=torch.int32, device=preds_t.device)
     if modules.scores_boost_latest > 0:
-        latest = torch.arange(num_frames, device=scores.device) >= cache_len
-        scores = scores + latest.view(1, -1, 1) * modules.scores_boost_latest
+        latest = ((frames >= cache_len) & (frames < num_frames)).to(dtype)
+        scores = scores + latest * modules.scores_boost_latest
     for boost, scale in ((strong_boost, 2), (weak_boost, 1)):
         scores = scores - _topk_mask(scores, boost) * (scale * math.log(0.5))
     if sil_frames > 0:
-        pad = scores.new_full((batch_size, sil_frames, n_spk), float("inf"))
-        scores = torch.cat([scores, pad], dim=1)
+        is_sil = ((frames >= num_frames) & (frames < num_frames + sil_frames)).to(dtype)
+        scores = torch.where(is_sil > 0, float("inf"), scores)
 
-    num_frames = scores.shape[1]
-    flat = scores.permute(0, 2, 1).reshape(batch_size, -1)
-    topk_values, topk_indices = torch.topk(flat, cache_len, dim=1, sorted=False)
-    topk_indices = torch.where(
-        topk_values != float("-inf"), topk_indices, modules.max_index
+    topk_values, topk_indices = torch.topk(
+        scores.reshape(batch_size, -1), cache_len, dim=1, sorted=False
     )
-    topk_indices, _ = torch.sort(topk_indices, dim=1)
-    is_disabled = topk_indices == modules.max_index
-    topk_indices = torch.remainder(topk_indices, num_frames)
-    is_disabled = is_disabled | (topk_indices >= num_frames - sil_frames)
-    topk_indices = torch.where(is_disabled, 0, topk_indices)
+    topk_indices = topk_indices.to(torch.int32)
+    # Upstream moves -inf picks to max_index before sorting; any key past the
+    # valid ones sorts them last, and their frame is never read.
+    unpicked = (topk_values == float("-inf")).to(torch.int32)
+    topk_indices, _ = torch.sort(topk_indices + unpicked * modules.max_index, dim=1)
+    picked = (topk_indices < modules.max_index).to(dtype)
+    topk_indices = torch.remainder(topk_indices, row)
+    keep = picked * (topk_indices < num_frames).to(dtype)
+    # A silence or padding pick reads past the frames; it is masked out.
+    topk_indices = topk_indices.clamp(max=num_frames - 1)
 
-    emb_gathered = torch.gather(
-        emb_seq, 1, topk_indices.unsqueeze(-1).expand(-1, -1, emb_seq.shape[2])
-    )
+    (index,) = topk_indices
+    emb_gathered = emb_seq.index_select(1, index)
     sil_emb = modules.learnable_sil_emb.to(dtype=emb_seq.dtype)
-    emb_gathered = torch.where(is_disabled.unsqueeze(-1), sil_emb, emb_gathered)
-    preds_gathered = torch.gather(
-        preds, 1, topk_indices.unsqueeze(-1).expand(-1, -1, n_spk)
-    )
-    preds_gathered = torch.where(is_disabled.unsqueeze(-1), 0.0, preds_gathered)
+    keep_emb = keep.unsqueeze(-1).to(emb_seq.dtype)
+    emb_gathered = emb_gathered * keep_emb + sil_emb * (1.0 - keep_emb)
+    preds_gathered = preds_t.index_select(2, index) * keep.unsqueeze(1)
     return emb_gathered, preds_gathered
 
 
@@ -196,7 +207,7 @@ class RBLNAudioWindowEncoder(nn.Module):
             x = x * encoder.xscale
         x = encoder.embed_norm(x)
         cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-        key_bias = (~key_valid).to(x.dtype) * torch.finfo(x.dtype).min
+        key_bias = (1.0 - key_valid) * torch.finfo(x.dtype).min
         for block in blocks:
             x = block(x, cos, sin, key_bias)
         return encoder.final_norm(x)
@@ -216,31 +227,34 @@ class RBLNAudioWindowEncoder(nn.Module):
         left, window = self.left, self.window
         context = self.spkcache_len + self.fifo_len
         fifo = torch.cat([fifo, chunk[:, left : left + window]], dim=1)
+        # Speaker-major: the device concatenates along a last axis of 8
+        # speakers only through a primitive that fails.
+        preds_t = preds.transpose(1, 2)
         fifo_preds = torch.cat(
             [
-                preds[:, self.spkcache_len : context],
-                preds[:, context + left : context + left + window],
+                preds_t[..., self.spkcache_len : context],
+                preds_t[..., context + left : context + left + window],
             ],
-            dim=1,
+            dim=2,
         )
         spkcache = torch.cat([spkcache, fifo[:, :window]], dim=1)
-        spkcache_preds = torch.cat([spkcache_preds, fifo_preds[:, :window]], dim=1)
+        spkcache_preds = torch.cat(
+            [spkcache_preds.transpose(1, 2), fifo_preds[..., :window]], dim=2
+        )
         # Upstream's first cache holds the window's pops alone, and the boost of
         # the latest frames starts spkcache_len into it: the empty cache and
         # FIFO go behind the pops, scored -inf for their zero predictions.
-        spkcache = torch.where(
-            first_window,
-            torch.cat([spkcache[:, context:], spkcache[:, :context]], dim=1),
-            spkcache,
+        # A 0/1 blend rather than a `where`, which the device takes only on a
+        # last axis that is a multiple of 64.
+        rotated = torch.cat([spkcache[:, context:], spkcache[:, :context]], dim=1)
+        spkcache = rotated * first_window + spkcache * (1.0 - first_window)
+        rotated = torch.cat(
+            [spkcache_preds[..., context:], spkcache_preds[..., :context]], dim=2
         )
-        spkcache_preds = torch.where(
-            first_window,
-            torch.cat([spkcache_preds[:, context:], spkcache_preds[:, :context]], 1),
-            spkcache_preds,
-        )
+        spkcache_preds = rotated * first_window + spkcache_preds * (1.0 - first_window)
         modules = self.encoder.diarization_model.sortformer_modules
         spkcache, spkcache_preds = compress_spkcache(modules, spkcache, spkcache_preds)
-        return spkcache, fifo[:, window:], spkcache_preds
+        return spkcache, fifo[:, window:], spkcache_preds.transpose(1, 2)
 
     def forward(
         self,
@@ -266,10 +280,11 @@ class RBLNAudioWindowEncoder(nn.Module):
             asr_context, speaker_context: [left + right, factor * n_mels] the
                 left context, right-aligned, then the right context
             asr_cos, asr_sin: [left + window + right, rot_dim] rotary rows
-            asr_valid: [1, 1, left + window + right] the window's frames
+            asr_valid: [1, 1, left + window + right] 1.0 at the window's
+                frames, 0.0 elsewhere
             speaker_cos, speaker_sin, speaker_valid: the same over the
-                speaker sequence, `speaker_valid` as a [frames, 1] column
-            first_window: [1, 1, 1] whether the window is the clip's first
+                speaker sequence
+            first_window: [1, 1, 1] 1.0 if the window is the clip's first
             spkcache, fifo, spkcache_preds: the previous window's state
 
         Returns:
@@ -298,20 +313,25 @@ class RBLNAudioWindowEncoder(nn.Module):
             embs[0],
             speaker_cos,
             speaker_sin,
-            speaker_valid.view(1, 1, -1),
+            speaker_valid,
         )
         # Upstream's SortformerModules.speaker_probs, masking `speaker_valid`
         # where upstream masks a prefix of each row's length.
-        hidden = modules.encoder_proj(states).masked_fill(~speaker_valid, 0.0)
-        upsampled = modules.subpixel_upsample(hidden.T.unsqueeze(0))[0].T
-        upsampled = upsampled.reshape(-1, hidden.shape[-1])
+        # Frame-major masks would broadcast along the last axis, which the device
+        # does not take, so they apply channel-major. Upstream also masks the
+        # upsampled frames; each pools only its own frame's, so the final mask
+        # suffices.
+        hidden = modules.encoder_proj(states)
+        width = hidden.shape[-1]
+        upsampled = modules.subpixel_upsample(hidden.T.unsqueeze(0) * speaker_valid)
+        upsampled = upsampled[0].T.reshape(-1, width)
         logits = modules.single_hidden_to_spks(
             F.relu(modules.first_hidden_to_hidden(F.relu(upsampled)))
         )
-        output_valid = speaker_valid.repeat_interleave(modules.upsample_factor, 0)
-        high_res_preds = torch.sigmoid(logits) * output_valid
-        preds = downsample_preds(high_res_preds.unsqueeze(0), modules.upsample_factor)
-        preds = torch.where(speaker_valid, preds, 0.0)
+        preds = downsample_preds(
+            torch.sigmoid(logits).unsqueeze(0), modules.upsample_factor
+        )
+        preds = (preds.transpose(1, 2) * speaker_valid).transpose(1, 2)
 
         fused = encoder._fuse(
             asr_encoded.T.unsqueeze(0),
