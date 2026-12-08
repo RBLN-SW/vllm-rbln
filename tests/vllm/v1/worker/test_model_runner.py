@@ -2035,6 +2035,53 @@ def test_the_staged_mm_embeds_take_the_model_state_s_width(make_model_runner):
     assert width != runner.model_config.get_hidden_size()
 
 
+@pytest.mark.parametrize("carries_state", [False, True])
+def test_an_encoder_that_carries_state_gets_its_own_output_buffers(
+    make_model_runner, monkeypatch, carries_state
+):
+    # A carried output is the next run's input, so a static output buffer the
+    # next run writes into would overwrite the input it is reading.
+    import vllm_rbln.v1.worker.model_runner as module
+    from vllm_rbln.v1.worker.model_states.default import DefaultModelState
+
+    model = _MultimodalModel()
+    encoder = nn.Identity()
+    static_output = {}
+
+    def compile(target, **kwargs):
+        static_output[target] = kwargs["use_static_output"]
+        return target
+
+    monkeypatch.setattr(
+        module,
+        "get_model_loader",
+        lambda load_config: SimpleNamespace(load_model=lambda **kwargs: model),
+    )
+    monkeypatch.setattr(module, "compile", compile)
+    monkeypatch.setattr(module, "mark_decoder_regions", lambda model: None)
+    monkeypatch.setattr(module, "build_process_group_dict", lambda: {})
+    monkeypatch.setattr(module, "check_rbln_multimodal", lambda config, model: None)
+    monkeypatch.setattr(
+        module,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    state = object.__new__(DefaultModelState)
+    state.model = model
+    state.encoder_graph_manager = SimpleNamespace(
+        carries_state=carries_state,
+        compile=lambda compile_encoder: compile_encoder(encoder),
+    )
+    state.language_model_path = ["language_model"]
+    monkeypatch.setattr(module, "init_model_state", lambda *args: state)
+    runner = make_model_runner()
+    runner.encoder_cache = object()
+
+    runner.load_model()
+
+    assert static_output[encoder] is not carries_state
+
+
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):
     runner = make_model_runner(additional_config={"prefill_chunk_size": [64, 128]})
     short, _ = _step(runner, schedule_new("a", prompt_token_ids=[list(range(40))]))

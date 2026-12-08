@@ -317,6 +317,34 @@ def test_each_encoder_run_takes_the_smallest_budget_holding_its_rows():
     assert [output.shape[0] for output in outputs] == [4, 18]
 
 
+def test_a_carried_input_starts_each_item_at_its_pad_and_takes_the_last_output():
+    from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
+
+    class CountingModel(_FrameModel):
+        def get_rbln_encoder_input_specs(self, token_budget):
+            return [
+                *super().get_rbln_encoder_input_specs(token_budget),
+                EncoderInput("runs_before", (1,), axis=0, pad=0.0, carried=True),
+            ]
+
+    manager = RBLNEncoderGraphManager(
+        CountingModel([[8, 8, 4], [8]]), [4], torch.device("cpu")
+    )
+    seen = []
+
+    def encoder(pixels, runs_before):
+        seen.append(int(runs_before))
+        return pixels[::2, 0], runs_before + 1
+
+    manager.encoder = encoder
+
+    outputs = manager.execute({"pixel_values": None})
+
+    assert manager.carries_state
+    assert seen == [0, 1, 2, 0]
+    assert [output.shape[0] for output in outputs] == [10, 4]
+
+
 def test_precomputed_embeddings_bypass_the_compiled_encoder():
     from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
