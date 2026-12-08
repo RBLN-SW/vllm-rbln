@@ -35,7 +35,10 @@ if TYPE_CHECKING:
 
 
 class EncoderInput(NamedTuple):
-    """Shape and staging policy for one vision encoder input."""
+    """Shape and staging policy for one encoder input. A carried input is the
+    state one run of an item hands the next: the encoder returns it after its
+    embeddings, in the specs' order, and an item's first run takes it filled
+    with its pad. Carried inputs come last and are not staged."""
 
     name: str
     shape: tuple[int, ...]
@@ -44,6 +47,7 @@ class EncoderInput(NamedTuple):
     dtype: torch.dtype | None = None
     allow_prefix_copy: bool = True
     use_registered_host_buffer: bool = False
+    carried: bool = False
 
     def nbytes(self, default_dtype: torch.dtype) -> int:
         return prod(self.shape) * (self.dtype or default_dtype).itemsize
@@ -58,9 +62,9 @@ def supports_rbln_multimodal_embeddings(model: object) -> bool:
 
 @runtime_checkable
 class SupportsRBLNEncoderGraph(Protocol):
-    """A vision encoder that `RBLNEncoderGraphManager` runs: compiled once per
-    token budget, one image or video frame a run, its inputs staged into the
-    padded buffers of the smallest budget that holds the frame.
+    """An encoder that `RBLNEncoderGraphManager` runs: compiled once per token
+    budget, one image, video frame or audio window a run, its inputs staged
+    into the padded buffers of the smallest budget that holds the run.
 
     The first two methods are upstream's `SupportsEncoderCudaGraph` ones, so a
     model inherits upstream's. The others stand in for its capture and replay
@@ -99,14 +103,15 @@ class SupportsRBLNEncoderGraph(Protocol):
 
     def get_rbln_encoder_input_specs(self, token_budget: int) -> list[EncoderInput]:
         """The encoder's inputs at `token_budget`, each padded with its `pad`
-        past a frame's rows along its `axis`."""
+        past a run's rows along its `axis`."""
         ...
 
     def prepare_rbln_encoder_replay_buffers(
         self, mm_kwargs: dict[str, Any]
     ) -> list[list[torch.Tensor]]:
-        """One item's encoder runs, in order: each the input specs' tensors at
-        the run's rows, which the first input carries along its spec's axis."""
+        """One item's encoder runs, in order: each the tensors of the input
+        specs that are not carried, the first holding the run's rows along its
+        spec's axis."""
         ...
 
 
