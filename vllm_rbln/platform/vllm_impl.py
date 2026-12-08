@@ -493,17 +493,24 @@ def _validate(vllm_config: "VllmConfig") -> None:
 
     # GLM-5.3's kpool indexer tail ring holds 3 + K positions in at most 8
     # slots. The GatedDeltaNet verify kernel takes up to 7 drafts; 1 to 5 ran
-    # on a device.
+    # on a device. Neither bounds the drafts of a model with Mamba-2 layers only.
     spec = vllm_config.speculative_config
+    bounded = text_config.model_type == "glm5_next_text" or _runs_gated_delta_net(
+        vllm_config
+    )
     if (
         spec is not None
         and _keeps_recurrent_state(vllm_config)
-        and (spec.method != "mtp" or not 1 <= spec.num_speculative_tokens <= 5)
+        and (
+            spec.method != "mtp"
+            or spec.num_speculative_tokens < 1
+            or (bounded and spec.num_speculative_tokens > 5)
+        )
     ):
         raise ValueError(
             "Speculative decoding over a recurrent state on RBLN runs the model's "
-            "MTP head with num_speculative_tokens 1 to 5 only; got "
-            f"method={spec.method!r}, "
+            "MTP head only, with num_speculative_tokens 1 to 5 over GatedDeltaNet "
+            f"or GLM-5.3 KDA layers; got method={spec.method!r}, "
             f"num_speculative_tokens={spec.num_speculative_tokens}."
         )
 

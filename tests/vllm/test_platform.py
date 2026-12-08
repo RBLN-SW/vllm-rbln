@@ -945,6 +945,23 @@ class TestRejectedConfigs:
         for drafts in (1, 5):
             reconfigure(speculative("mtp", drafts))
 
+    def test_mamba2_models_speculate_with_their_mtp_head_only(
+        self, reconfigure, nemotron_h
+    ):
+        def speculative(method, num_speculative_tokens):
+            def mutate(config):
+                nemotron_h(config)
+                config.speculative_config = _spec(
+                    method=method, num_speculative_tokens=num_speculative_tokens
+                )
+
+            return mutate
+
+        for method, drafts in (("eagle", 1), ("mtp", 0)):
+            with pytest.raises(ValueError, match="MTP head only"):
+                reconfigure(speculative(method, drafts))
+        reconfigure(speculative("mtp", 8))
+
     def test_gdn_mtp_takes_16_bit_activations(self, reconfigure, gdn):
         def forced_to_fp32(config):
             gdn(config)
