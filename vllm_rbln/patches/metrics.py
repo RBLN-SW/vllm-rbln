@@ -20,7 +20,7 @@ place. Without asynchronous scheduling, sample_tokens ends on the read of the
 sampled tokens that the executor would otherwise make after it returns; with it,
 that read stays in the next step, as it does when serving. A speculator reads
 them before drafting, so that read is in the sum and the drafter is not. A stage
-before the last ends on a device wait, its hand-off being asynchronous.
+before the last ends when the worker completes its hand-off.
 With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs completed
 on the calling thread during the forward call. Each vision encoder run is
 reported per staged input shape as ENCODER, through the device wait its CPU copy
@@ -44,6 +44,7 @@ from vllm_rbln.v1.metrics.performance import (
     metrics_enabled,
 )
 from vllm_rbln.v1.worker.async_utils import AsyncOutput
+from vllm_rbln.v1.worker.dp_utils import BatchRoute
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
 from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
@@ -87,13 +88,13 @@ def execute_model(self, *args, **kwargs):
 def sample_tokens(self, *args, **kwargs):
     output = _sample_tokens(self, *args, **kwargs)
     ctx = get_performance_context(self)
-    if ctx.in_pass:
+    if (
+        ctx.in_pass
+        and isinstance(output, AsyncOutput)
+        and not self.scheduler_config.async_scheduling
+    ):
         start = time.perf_counter()
-        if not isinstance(output, AsyncOutput):
-            # A stage before the last: its hand-off does not wait on its compute.
-            torch.rbln.synchronize()
-        elif not self.scheduler_config.async_scheduling:
-            output.sampled_token_ids()
+        output.sampled_token_ids()
         ctx.add_graph_time(time.perf_counter() - start)
     ctx.end_pass()
     return output
@@ -181,15 +182,13 @@ def determine_batch_execution_and_padding(
     result = _determine_batch_execution_and_padding(
         self, num_reqs, query_len, is_prefill, **kwargs
     )
-    batch_desc, _num_tokens_across_dp = result
+    batch_desc, _, route = result
     if batch_desc is None:
         # A drained group runs nothing, so no pass opens.
         return result
     if is_prefill:
         phase = Phase.PREFILL
-    elif batch_desc.num_tokens_padded == self.max_num_tokens:
-        # The MoE pad dimension at the prefill size: this decode ran the
-        # prefill-sized graph, which only a DP peer's prefill causes.
+    elif route is BatchRoute.ANY_PREFILL:
         phase = Phase.PADDED_DECODE
     else:
         phase = Phase.DECODE

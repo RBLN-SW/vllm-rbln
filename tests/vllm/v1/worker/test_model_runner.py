@@ -78,7 +78,7 @@ def _step(runner, scheduler_output):
     runner.add_requests(scheduler_output)
     runner.update_requests(scheduler_output)
     batch_req_state = runner.gather_batch_req_state(scheduler_output)
-    batch_desc, _ = runner._determine_batch_execution_and_padding(
+    batch_desc, _, _ = runner._determine_batch_execution_and_padding(
         len(batch_req_state.req_ids),
         batch_req_state.query_len,
         not batch_req_state.decode_graph_eligible,
@@ -1694,21 +1694,21 @@ class TestResolveBatchDescriptor:
     # data_parallel_size == 1: no peer to agree with, so the rule alone decides.
     def test_decode_pads_to_bucket(self, make_model_runner):
         runner = make_model_runner()
-        batch_desc, _across = runner._determine_batch_execution_and_padding(3, 3, False)
+        batch_desc, _, _ = runner._determine_batch_execution_and_padding(3, 3, False)
         bucket = runner.bucketing_manager.find_decode_batch_bucket(3)
         assert batch_desc.num_reqs_padded == bucket
         assert batch_desc.query_len == 3
 
     def test_prefill_uses_unpadded(self, make_model_runner):
-        batch_desc, _across = (
-            make_model_runner()._determine_batch_execution_and_padding(1, 30, True)
+        batch_desc, _, _ = make_model_runner()._determine_batch_execution_and_padding(
+            1, 30, True
         )
         assert batch_desc.num_reqs_padded == 1
 
     def test_single_dp_returns_no_token_padding(self, make_model_runner):
         # Nothing to agree with, so the caller pads neither tokens nor the context.
-        batch_desc, across = make_model_runner()._determine_batch_execution_and_padding(
-            3, 1, False
+        batch_desc, across, _ = (
+            make_model_runner()._determine_batch_execution_and_padding(3, 1, False)
         )
         assert batch_desc.num_tokens_padded is None
         assert across is None

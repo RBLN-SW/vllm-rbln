@@ -115,6 +115,7 @@ from vllm_rbln.v1.worker.block_table import BlockTables
 from vllm_rbln.v1.worker.bucketing import get_bucketing_manager
 from vllm_rbln.v1.worker.dp_utils import (
     BatchDescriptor,
+    BatchRoute,
     DPStatus,
     ShapeConfig,
     coordinate_batch_across_dp,
@@ -1054,13 +1055,13 @@ class RBLNModelRunner:
         *,
         is_idle: bool = False,
         pinned_num_tokens_padded: int | None = None,
-    ) -> tuple[BatchDescriptor | None, torch.Tensor | None]:
+    ) -> tuple[BatchDescriptor | None, torch.Tensor | None, BatchRoute]:
         """This step's padded batch, agreed with the other DP ranks in one CPU
         all-reduce (see dp_utils.py), and the token counts the ranks reported.
         None when every DP rank is idle."""
         num_tokens = num_reqs * query_len
         if self.dp_size == 1:
-            batch_desc, _ = determine_batch_execution_and_padding(
+            batch_desc, route = determine_batch_execution_and_padding(
                 cfg=self.shape_config,
                 num_reqs=num_reqs,
                 num_tokens=num_tokens,
@@ -1068,7 +1069,7 @@ class RBLNModelRunner:
                 status=None,
                 pinned_num_tokens_padded=pinned_num_tokens_padded,
             )
-            return batch_desc, None
+            return batch_desc, None, route
         batch_desc, route, self.dp_status = coordinate_batch_across_dp(
             cfg=self.shape_config,
             dp_size=self.dp_size,
@@ -1089,7 +1090,7 @@ class RBLNModelRunner:
             query_len,
             batch_desc,
         )
-        return batch_desc, self.dp_status.num_tokens_across_dp
+        return batch_desc, self.dp_status.num_tokens_across_dp, route
 
     def prepare_inputs(
         self, batch_req_state: "BatchReqState", batch_desc: BatchDescriptor
@@ -1331,7 +1332,7 @@ class RBLNModelRunner:
                     self.ec_connector.no_forward(scheduler_output).ec_connector_output,
                 )
             batch_req_state = self.gather_batch_req_state(scheduler_output)
-            batch_desc, num_tokens_across_dp = (
+            batch_desc, num_tokens_across_dp, _ = (
                 self._determine_batch_execution_and_padding(
                     len(batch_req_state.req_ids),
                     batch_req_state.query_len,
@@ -1356,7 +1357,7 @@ class RBLNModelRunner:
             num_reqs = len(scheduler_output.num_scheduled_tokens)
             query_len = scheduler_output.total_num_scheduled_tokens // num_reqs
             decode = query_len in self.decode_query_lens
-            batch_desc, num_tokens_across_dp = (
+            batch_desc, num_tokens_across_dp, _ = (
                 self._determine_batch_execution_and_padding(
                     num_reqs,
                     query_len,

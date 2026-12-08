@@ -26,7 +26,7 @@ import vllm_rbln.patches.metrics as pm
 import vllm_rbln.v1.metrics.performance as wm
 from vllm_rbln.patches import registry
 from vllm_rbln.v1.worker.async_utils import AsyncOutput
-from vllm_rbln.v1.worker.dp_utils import BatchDescriptor
+from vllm_rbln.v1.worker.dp_utils import BatchDescriptor, BatchRoute
 
 MS = 0.001
 
@@ -100,8 +100,7 @@ def run_pass(ctx, clock, *, phase, before=0.0, model=0.0, sample=None, after=0.0
 
 
 def _desc(num_tokens_padded):
-    """The descriptor as the metrics patch reads it: only the padded token
-    dimension decides the phase."""
+    """A decode batch descriptor with the specified padded token count."""
     return BatchDescriptor(
         num_reqs_padded=4, query_len=1, num_tokens_padded=num_tokens_padded
     )
@@ -126,7 +125,7 @@ def _decode_pass(monkeypatch, *, sample_ms=0.0, clock=None):
     monkeypatch.setattr(
         pm,
         "_determine_batch_execution_and_padding",
-        lambda self, *a, **k: (_desc(64), None),
+        lambda self, *a, **k: (_desc(64), None, BatchRoute.AGREED),
     )
 
     def sample(self, *args):
@@ -416,22 +415,19 @@ class TestRenderMetrics:
 
 class TestPhase:
     @pytest.mark.parametrize(
-        "is_prefill, num_tokens_padded, expected",
+        "is_prefill, route, num_tokens_padded, expected",
         [
-            (True, None, wm.Phase.PREFILL),
-            (True, 128, wm.Phase.PREFILL),
-            # num_tokens_padded is the MoE pad dimension: matching the prefill dim
-            # means this decode ran the prefill-sized graph.
-            (False, 128, wm.Phase.PADDED_DECODE),
-            (False, 64, wm.Phase.DECODE),
-            # Without DP the runner computes no padding at all.
-            (False, None, wm.Phase.DECODE),
+            (True, BatchRoute.LOCAL, None, wm.Phase.PREFILL),
+            (True, BatchRoute.ANY_PREFILL, 128, wm.Phase.PREFILL),
+            (False, BatchRoute.ANY_PREFILL, 128, wm.Phase.PADDED_DECODE),
+            (False, BatchRoute.AGREED, 64, wm.Phase.DECODE),
+            (False, BatchRoute.LOCAL, None, wm.Phase.DECODE),
         ],
     )
-    def test_phase_follows_the_padded_token_count(
-        self, monkeypatch, is_prefill, num_tokens_padded, expected
+    def test_phase_follows_the_batch_route(
+        self, monkeypatch, is_prefill, route, num_tokens_padded, expected
     ):
-        padding = (_desc(num_tokens_padded), None)
+        padding = (_desc(num_tokens_padded), None, route)
         monkeypatch.setattr(
             pm, "_determine_batch_execution_and_padding", lambda self, *a, **k: padding
         )
@@ -445,12 +441,41 @@ class TestPhase:
         )
         assert ctx._phase is expected
 
+    @pytest.mark.parametrize(
+        "route, expected",
+        [
+            (BatchRoute.UNSPECIALIZED, wm.Phase.DECODE),
+            (BatchRoute.ANY_PREFILL, wm.Phase.PADDED_DECODE),
+        ],
+    )
+    def test_dp_routes_with_the_same_padding_have_different_phases(
+        self, monkeypatch, route, expected
+    ):
+        from vllm_rbln.v1.worker import model_runner
+
+        monkeypatch.setattr(
+            model_runner,
+            "coordinate_batch_across_dp",
+            lambda **kwargs: (
+                _desc(128),
+                route,
+                types.SimpleNamespace(num_tokens_across_dp=None),
+            ),
+        )
+        runner = _Runner(dp_size=2, dp_rank=0, shape_config=object(), dp_status=None)
+        ctx = wm.get_performance_context(runner)
+        ctx.start_pass()
+
+        pm.determine_batch_execution_and_padding(runner, 4, 1, False)
+
+        assert ctx._phase is expected
+
     def test_phase_is_not_marked_outside_a_pass(self, monkeypatch):
         # The dummy run reaches the same method with no pass open.
         monkeypatch.setattr(
             pm,
             "_determine_batch_execution_and_padding",
-            lambda self, *a, **k: (_desc(128), None),
+            lambda self, *a, **k: (_desc(128), None, BatchRoute.ANY_PREFILL),
         )
         runner = _Runner()
         ctx = wm.get_performance_context(runner)
@@ -594,14 +619,6 @@ class TestStepEnd:
         )
         assert not reads and not device_waits
         assert graph == pytest.approx([1 * MS])
-
-    def test_a_stage_before_the_last_waits_for_its_compute(
-        self, monkeypatch, clock, device_waits
-    ):
-        # Its hand-off is sent asynchronously, so nothing else waits on the forward.
-        graph = self._end_pass(monkeypatch, _Runner(), "kv-connector-output")
-        assert device_waits == ["sync"]
-        assert graph == pytest.approx([6 * MS])
 
     def test_no_wait_outside_a_pass(self, monkeypatch, device_waits):
         reads = []
