@@ -23,6 +23,7 @@ from typing import Any
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.model_executor.model_loader.utils import get_model_architecture
+from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -49,9 +50,6 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import iter_kv_connectors
 from vllm_rbln.logger import init_logger
-from vllm_rbln.models.interfaces import (
-    supports_rbln_multimodal_embeddings,
-)
 from vllm_rbln.v1.core.rbln_kv_cache_manager import (
     KVCacheCopyOp,
     RBLNKVCacheManager,
@@ -137,7 +135,6 @@ class RBLNScheduler(Scheduler):
             self.num_lookahead_tokens, self.num_spec_tokens
         )
 
-        self.mm_prefill_lookahead = 0
         if (
             self.num_prefill_lookahead
             and self.vllm_config.model_config.supports_multimodal_inputs
@@ -145,35 +142,31 @@ class RBLNScheduler(Scheduler):
             spec = self.vllm_config.speculative_config
             assert spec is not None
             draft_cls, _ = get_model_architecture(spec.draft_model_config)
-            if supports_rbln_multimodal_embeddings(draft_cls):
-                self.mm_prefill_lookahead = self.num_prefill_lookahead
-
-        if self.mm_prefill_lookahead:
-            if self.mm_prefill_lookahead != 1:
-                raise NotImplementedError(
-                    "Multimodal drafting requires num_prefill_lookahead_tokens=1; "
-                    f"got {self.mm_prefill_lookahead}. Multi-module multimodal "
-                    "MTP is not supported."
+            if supports_multimodal_embeddings(draft_cls):
+                if self.num_prefill_lookahead != 1:
+                    raise NotImplementedError(
+                        "Multimodal drafting requires num_prefill_lookahead_tokens=1; "
+                        f"got {self.num_prefill_lookahead}. Multi-module multimodal "
+                        "MTP is not supported."
+                    )
+                # One-token lookahead can add a whole encoder item beyond the
+                # target window; retain an additional compute/cache allowance.
+                encoder_compute_budget = self.max_num_encoder_input_tokens
+                self.max_num_encoder_input_tokens *= 2
+                manager = self.encoder_cache_manager
+                self.encoder_cache_manager = manager.create_manager(
+                    cache_size=2 * manager.cache_size, vllm_config=self.vllm_config
                 )
-            # One-token lookahead can add a whole encoder item to the baseline
-            # demand. Each allowance already fits the largest item, so doubling
-            # provides a conservative bound.
-            encoder_compute_budget = self.max_num_encoder_input_tokens
-            self.max_num_encoder_input_tokens *= 2
-            manager = self.encoder_cache_manager
-            self.encoder_cache_manager = manager.create_manager(
-                cache_size=2 * manager.cache_size, vllm_config=self.vllm_config
-            )
-            logger.info(
-                "Multimodal draft prefill lookahead=%d: "
-                "max_num_encoder_input_tokens=%d -> %d, "
-                "encoder_cache_size=%d -> %d (embedding rows).",
-                self.mm_prefill_lookahead,
-                encoder_compute_budget,
-                self.max_num_encoder_input_tokens,
-                manager.cache_size,
-                self.encoder_cache_manager.cache_size,
-            )
+                logger.info(
+                    "Multimodal draft prefill lookahead=%d: "
+                    "max_num_encoder_input_tokens=%d -> %d, "
+                    "encoder_cache_size=%d -> %d (embedding rows).",
+                    self.num_prefill_lookahead,
+                    encoder_compute_budget,
+                    self.max_num_encoder_input_tokens,
+                    manager.cache_size,
+                    self.encoder_cache_manager.cache_size,
+                )
 
         rbln_config: RBLNConfig = self.vllm_config.additional_config
 
@@ -544,7 +537,7 @@ class RBLNScheduler(Scheduler):
                     request.num_computed_tokens,
                     num_new_tokens,
                     encoder_compute_budget,
-                    shift_computed_tokens=self.mm_prefill_lookahead,
+                    shift_computed_tokens=self.num_prefill_lookahead,
                 )
 
             if self.need_mamba_block_aligned_split:
@@ -957,7 +950,7 @@ class RBLNScheduler(Scheduler):
                             num_computed_tokens,
                             num_new_tokens,
                             encoder_compute_budget,
-                            shift_computed_tokens=self.mm_prefill_lookahead,
+                            shift_computed_tokens=self.num_prefill_lookahead,
                         )
                         if num_new_tokens == 0:
                             # The request cannot be scheduled.
@@ -1461,6 +1454,18 @@ class RBLNScheduler(Scheduler):
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
+        if shift_computed_tokens:
+            # Target model: MM inputs enabled by the serving configuration.
+            if not self.vllm_config.model_config.supports_multimodal_inputs:
+                shift_computed_tokens = 0
+            else:
+                spec = self.vllm_config.speculative_config
+                assert spec is not None
+                draft_cls, _ = get_model_architecture(spec.draft_model_config)
+                # Draft model: support for externally supplied MM embeddings.
+                if not supports_multimodal_embeddings(draft_cls):
+                    shift_computed_tokens = 0
+
         cache_manager = self.encoder_cache_manager
         connector = self.ec_connector
         eviction_snapshot: AbstractContextManager[None] = nullcontext()

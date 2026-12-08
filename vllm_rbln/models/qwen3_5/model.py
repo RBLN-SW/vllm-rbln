@@ -27,7 +27,7 @@ embeddings built on the host and a key mask hiding the padding.
 
 import math
 from collections.abc import Iterable, Mapping
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -404,8 +404,6 @@ class Qwen3_5MTP(qwen3_5_mtp.Qwen3_5MTP):
     """Upstream's drafter with its layers numbered past the target's (the runner
     orders the KV caches by the number in a layer's name, one layer a number),
     built as the target's layers."""
-
-    supports_rbln_multimodal_embeddings: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)

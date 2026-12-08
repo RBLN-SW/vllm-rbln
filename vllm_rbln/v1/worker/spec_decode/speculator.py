@@ -28,7 +28,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 
-from vllm_rbln.models.interfaces import supports_rbln_multimodal_embeddings
 from vllm_rbln.v1.core.utils import is_strict_kv_producer
 from vllm_rbln.v1.worker.attn_utils import KVCaches
 from vllm_rbln.v1.worker.block_table import BlockTables
@@ -191,11 +190,6 @@ class DraftModelSpeculator(BaseSpeculator):
         self.takes_mm_embeds = model_state.supports_mm_inputs and (
             supports_multimodal_embeddings(self.model)
         )
-        if self.takes_mm_embeds and not supports_rbln_multimodal_embeddings(self.model):
-            raise NotImplementedError(
-                "The draft model must declare supports_rbln_multimodal_embeddings"
-                "=True to use external multimodal embeddings on RBLN."
-            )
         if self.takes_mm_embeds and (
             self.vllm_config.parallel_config.pipeline_parallel_size != 1
         ):

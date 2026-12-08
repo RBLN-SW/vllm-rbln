@@ -17,6 +17,7 @@
 
 import inspect
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -2969,32 +2970,56 @@ class TestMultimodalDraftEncoderLookahead:
         else:
             sched = self._scheduler(num_mtp_layers=num_mtp_layers)
             assert sched.num_prefill_lookahead == 3
-            assert sched.mm_prefill_lookahead == 0
+            sched.add_request(
+                make_request(
+                    "image",
+                    list(range(384)),
+                    1024,
+                    mm_features=[image_at(128, 64)],
+                )
+            )
+            out = sched.schedule()
+            assert out.num_scheduled_tokens == {"image": 128}
+            assert out.scheduled_encoder_inputs == {}
+
+    def test_external_mm_drafting_doubles_existing_encoder_allowances(
+        self, monkeypatch
+    ):
+        class Draft:
+            supports_multimodal_embeddings = False
+
+        monkeypatch.setattr(
+            rbln_scheduler, "get_model_architecture", lambda config: (Draft, "Draft")
+        )
+        baseline = self._scheduler()
+        Draft.supports_multimodal_embeddings = True
+        sched = self._scheduler()
+
+        assert sched.num_prefill_lookahead == baseline.num_prefill_lookahead == 1
+        assert (
+            sched.max_num_encoder_input_tokens
+            == 2 * baseline.max_num_encoder_input_tokens
+        )
+        assert (
+            sched.encoder_cache_manager.cache_size
+            == 2 * baseline.encoder_cache_manager.cache_size
+        )
 
     @pytest.mark.parametrize("running", [False, True])
-    @pytest.mark.parametrize(
-        "draft_accepts_mm,draft_accepts_rbln_mm",
-        [(False, False), (False, True), (True, False), (True, True)],
-    )
+    @pytest.mark.parametrize("draft_accepts_mm", [False, True])
     @pytest.mark.parametrize("with_text_prefix", [False, True])
     def test_encodes_an_image_starting_just_after_the_target_chunk(
         self,
         monkeypatch,
         running,
         draft_accepts_mm,
-        draft_accepts_rbln_mm,
         with_text_prefix,
     ):
-        from vllm_rbln.models.qwen3_5.model import Qwen3_5MTP as RBLNQwen3_5MTP
+        class Draft:
+            supports_multimodal_embeddings = draft_accepts_mm
 
         monkeypatch.setattr(
-            RBLNQwen3_5MTP, "supports_multimodal_embeddings", draft_accepts_mm
-        )
-        monkeypatch.setattr(
-            RBLNQwen3_5MTP,
-            "supports_rbln_multimodal_embeddings",
-            draft_accepts_rbln_mm,
-            raising=False,
+            rbln_scheduler, "get_model_architecture", lambda config: (Draft, "Draft")
         )
         sched = self._scheduler()
         offset = 256 if running else 128
@@ -3015,7 +3040,7 @@ class TestMultimodalDraftEncoderLookahead:
 
         assert out.num_scheduled_tokens == {"image": 128}
         assert out.scheduled_encoder_inputs == (
-            {"image": [0]} if draft_accepts_mm and draft_accepts_rbln_mm else {}
+            {"image": [0]} if draft_accepts_mm else {}
         )
 
     def test_encoder_budget_backpressure_leaves_the_lookahead_unencoded(self):
@@ -3037,6 +3062,41 @@ class TestMultimodalDraftEncoderLookahead:
         out = sched.schedule()
         assert out.num_scheduled_tokens == {"images": 128}
         assert out.scheduled_encoder_inputs == {"images": [1]}
+
+    @pytest.mark.parametrize("draft_accepts_mm", [False, True])
+    def test_ec_saves_use_the_effective_encoder_window(
+        self, monkeypatch, draft_accepts_mm
+    ):
+        class Draft:
+            supports_multimodal_embeddings = draft_accepts_mm
+
+        monkeypatch.setattr(
+            rbln_scheduler, "get_model_architecture", lambda config: (Draft, "Draft")
+        )
+        sched = self._scheduler()
+        request = make_request(
+            "image", list(range(384)), 1024, mm_features=[image_at(128, 64)]
+        )
+        sched.encoder_cache_manager.allocate(request, 0)
+        connector = Mock(
+            spec=rbln_scheduler.RblnECCPUConnector, is_producer=True, is_consumer=False
+        )
+        sched.ec_connector = connector
+
+        result = sched._try_schedule_encoder_inputs(
+            request,
+            0,
+            128,
+            sched.max_num_encoder_input_tokens,
+            shift_computed_tokens=sched.num_prefill_lookahead,
+        )
+
+        assert result[0] == []
+        assert result[1] == 128
+        if draft_accepts_mm:
+            connector.update_state_after_cache_hit.assert_called_once_with(request, 0)
+        else:
+            connector.update_state_after_cache_hit.assert_not_called()
 
     @pytest.mark.parametrize("offset, first_length", [(0, 1), (64, 256)])
     def test_adjacent_images_make_progress(self, offset, first_length):
