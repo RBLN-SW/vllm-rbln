@@ -102,6 +102,58 @@ class _RBLNQwen3VisionEncoder(nn.Module):
         return torch.cat([x, *deepstack], dim=-1) if deepstack else x
 
 
+def add_deepstack_level(
+    hidden_states: torch.Tensor,
+    deepstack: torch.Tensor | None,
+    deepstack_row: torch.Tensor | None,
+) -> torch.Tensor:
+    """Add the layer's deepstack level, `deepstack_row` of the stacked levels.
+    The row is a tensor, not an index baked into the layer's graph, so every
+    layer runs one body."""
+    if deepstack is None:
+        return hidden_states
+    assert deepstack_row is not None
+    return hidden_states + deepstack.index_select(0, deepstack_row)[0]
+
+
+def deepstack_forward(
+    model: nn.Module,
+    positions: torch.Tensor,
+    inputs_embeds: torch.Tensor | None,
+    deepstack_input_embeds: torch.Tensor,
+) -> torch.Tensor | IntermediateTensors:
+    """Upstream's language model forward with the deepstack levels stacked as
+    one [levels + 1, B, S, H] tensor, each layer taking the row of its number,
+    the zero row last past the levels."""
+    # The runner stages images on the first rank only.
+    assert inputs_embeds is not None and get_pp_group().is_first_rank
+    hidden_states, residual = inputs_embeds, None
+    zero_row = deepstack_input_embeds.shape[0] - 1
+    aux_hidden_states = model._maybe_add_hidden_state([], 0, hidden_states, residual)
+    for layer_idx, layer in islice(
+        enumerate(model.layers), model.start_layer, model.end_layer
+    ):
+        row = torch.tensor(
+            [min(layer_idx, zero_row)],
+            dtype=torch.int32,
+            device=deepstack_input_embeds.device,
+        )
+        hidden_states, residual = layer(
+            positions, hidden_states, residual, deepstack_input_embeds, row
+        )
+        model._maybe_add_hidden_state(
+            aux_hidden_states, layer_idx + 1, hidden_states, residual
+        )
+    if not get_pp_group().is_last_rank:
+        return IntermediateTensors(
+            {"hidden_states": hidden_states, "residual": residual}
+        )
+    hidden_states, _ = model.norm(hidden_states, residual)
+    if aux_hidden_states:
+        return hidden_states, aux_hidden_states
+    return hidden_states
+
+
 class _RBLNQwen3VLDecoderLayer(qwen3_vl.Qwen3VLDecoderLayer):
     """Upstream's layer, adding its deepstack level inside its own region.
 
@@ -119,10 +171,7 @@ class _RBLNQwen3VLDecoderLayer(qwen3_vl.Qwen3VLDecoderLayer):
         deepstack_row: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_states, residual = super().forward(positions, hidden_states, residual)
-        if deepstack is not None:
-            assert deepstack_row is not None
-            hidden_states = hidden_states + deepstack.index_select(0, deepstack_row)[0]
-        return hidden_states, residual
+        return add_deepstack_level(hidden_states, deepstack, deepstack_row), residual
 
 
 class _RBLNQwen3LLMModel(qwen3_vl.Qwen3LLMModel):
@@ -146,33 +195,7 @@ class _RBLNQwen3LLMModel(qwen3_vl.Qwen3LLMModel):
                 inputs_embeds,
                 deepstack_input_embeds,
             )
-        # The runner stages images on the first rank only.
-        assert inputs_embeds is not None and get_pp_group().is_first_rank
-        hidden_states, residual = inputs_embeds, None
-        zero_row = deepstack_input_embeds.shape[0] - 1
-        aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-        for layer_idx, layer in islice(
-            enumerate(self.layers), self.start_layer, self.end_layer
-        ):
-            row = torch.tensor(
-                [min(layer_idx, zero_row)],
-                dtype=torch.int32,
-                device=deepstack_input_embeds.device,
-            )
-            hidden_states, residual = layer(
-                positions, hidden_states, residual, deepstack_input_embeds, row
-            )
-            self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, residual
-            )
-        if not get_pp_group().is_last_rank:
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
-            )
-        hidden_states, _ = self.norm(hidden_states, residual)
-        if aux_hidden_states:
-            return hidden_states, aux_hidden_states
-        return hidden_states
+        return deepstack_forward(self, positions, inputs_embeds, deepstack_input_embeds)
 
 
 class RBLNQwen3VLMultiModalProcessor(qwen3_vl.Qwen3VLMultiModalProcessor):

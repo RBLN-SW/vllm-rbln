@@ -65,6 +65,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "Qwen3ForCausalLM": "vllm_rbln.models.qwen3.model:Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "vllm_rbln.models.qwen3_moe.model:Qwen3MoeForCausalLM",
     "Qwen3VLForConditionalGeneration": "vllm_rbln.models.qwen3_vl.model:Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration": "vllm_rbln.models.qwen3_vl_moe.model:Qwen3VLMoeForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5MTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MTP",
