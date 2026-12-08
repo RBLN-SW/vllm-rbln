@@ -608,6 +608,27 @@ def test_a_kv_shared_layer_is_copied_once_through_its_target(monkeypatch):
     assert (cache[2, :3] == 1).all() and (cache[2, 3:] == 2).all()
 
 
+def test_a_block_copy_takes_a_buffer_two_groups_share_once(monkeypatch):
+    # gpt-oss: a full-attention and a sliding-window layer view one buffer.
+    buffer = torch.zeros(4, 8, 2)
+    copied = []
+    foreach_copy = torch._foreach_copy_
+
+    def record(dsts, srcs):
+        copied.append(len(dsts))
+        foreach_copy(dsts, srcs)
+
+    monkeypatch.setattr(torch, "_foreach_copy_", record)
+    _copy(
+        [(8, 8, [("full", buffer, 0)]), (8, 4, [("window", buffer.view(8, 4, 2), 0)])],
+        [],
+        block_copies=[KVCacheBlockCopy(1, 2), KVCacheBlockCopy(0, 3)],
+    )
+    assert copied == [2]
+    assert (buffer[2, :4] == 2).all() and (buffer[2, 4:] == 3).all()
+    assert (buffer[3, :4] == 0).all() and (buffer[3, 4:] == 1).all()
+
+
 @pytest.mark.parametrize("bases", [[], [torch.ones(4, 8)]], ids=["own", "shared"])
 def test_blocks_to_zero_are_left_as_they_are(bases):
     # Upstream asks for new blocks zeroed for caches of mixed precisions, as

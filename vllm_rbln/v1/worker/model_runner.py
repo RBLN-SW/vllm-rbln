@@ -908,6 +908,9 @@ class RBLNModelRunner:
         assert self.kv_caches is not None
         dsts: list[torch.Tensor] = []
         srcs: list[torch.Tensor] = []
+        # Groups share buffers. The same (buffer, src, dst) twice makes the
+        # device copy pair by pair instead of in one batch.
+        copied: set[tuple[int, int, int]] = set()
         for group_id, src, dst, num_tokens in copies:
             group = self.kv_cache_config.kv_cache_groups[group_id]
             per_block = (
@@ -922,6 +925,10 @@ class RBLNModelRunner:
                 if per_block > 1 or num_tokens is None:
                     # A manager block is per_block kernel blocks, and only a
                     # whole one is the same bytes in every kernel's layout.
+                    buffer_copy = (cache.data_ptr(), src, dst)
+                    if buffer_copy in copied:
+                        continue
+                    copied.add(buffer_copy)
                     dsts.append(cache.narrow(axis, dst * per_block, per_block))
                     srcs.append(cache.narrow(axis, src * per_block, per_block))
                 else:
