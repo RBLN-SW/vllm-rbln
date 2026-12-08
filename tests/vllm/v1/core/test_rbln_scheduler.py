@@ -273,6 +273,59 @@ def test_window_prefix_hit_inside_compressed_blocks(
     assert scheduler.kv_cache_manager.reset_prefix_cache()
 
 
+@pytest.mark.parametrize("remote_tokens,scheduled,copies", [(64, 52, 0), (16, 100, 1)])
+def test_window_partial_hit_yields_only_to_a_longer_remote_hit(
+    remote_tokens, scheduled, copies
+):
+    # The local hit ends 16 tokens into a 64-token block, and the connector is
+    # asked from the block boundary. A longer remote hit replaces the partial
+    # block; a shorter one is dropped, so the tail copy and the load never overlap.
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+
+    from vllm_rbln.platform import RblnPlatform
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
+
+    register_all_kvcache_specs(None)
+    RblnPlatform.register_custom_kv_cache_specs(None)
+    window = RBLNDeepseekV4WindowSpec(
+        num_state_slots=33,
+        blocks_per_request=4,
+        sliding_window=32,
+        prefix_match_unit=16,
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    kv = make_kv_cache_config(
+        [full_attention_spec(16), full_attention_spec(64), window], 64
+    )
+    kv.prefix_cache_retention_interval = 0
+    sched = create_rbln_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=256,
+        max_model_len=256,
+        block_size=64,
+        hash_block_size=16,
+        enable_prefix_caching=True,
+        kv_cache_config=kv,
+        use_kv_connector=MockKVConfig(matched_tokens=remote_tokens),
+    )
+    # Kept running: the mock connector does not support HMA on finish.
+    seed = make_request("seed", list(range(80)), 16, max_tokens=5)
+    sched.add_request(seed)
+    out = sched.schedule()
+    sched.update_from_output(out, make_model_runner_output(out, 0))
+    request = make_request("1", list(range(80)) + [900 + i for i in range(100)], 16)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    sched.add_request(request)
+    assert sched.kv_cache_manager.get_computed_blocks(request)[1] == 80
+
+    out = sched.schedule()
+    assert out.num_scheduled_tokens == {"1": scheduled}
+    assert len(out.kv_cache_copy_ops) == copies
+
+
 @pytest.mark.parametrize("drafts", [0, 1, 3])
 @pytest.mark.parametrize("max_tokens", [1, 2])
 def test_single_request_window_pool_retains_both_mtp_replay_boundaries(
@@ -712,18 +765,18 @@ class TestPendingRunnerBlockDeltas:
         assert sum(len(g) for g in stored.get_block_ids()) == 2 * single
 
     def test_drain_attaches_to_cached_reqs_and_pops(self):
-        # drain prepends the pending delta to req_to_new_blocks and pops it.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10)[0]
-        delta = self._scheduled_delta(sched, req)
-        sched._add_pending_runner_block_delta(req.request_id, delta)
-        req_to_new_blocks = {
-            req.request_id: sched.kv_cache_manager.empty_kv_cache_blocks
-        }
+        # drain prepends the pending delta to req_to_new_blocks and pops it: the
+        # runner appends the step's blocks after the ones it never received.
+        sched = create_rbln_scheduler(max_num_seqs=4)
+        req, other = create_requests(2, num_tokens=10)
+        pending = self._scheduled_delta(sched, req)
+        new = self._scheduled_delta(sched, other)
+        sched._add_pending_runner_block_delta(req.request_id, pending)
+        req_to_new_blocks = {req.request_id: new}
         sched._drain_pending_runner_block_deltas([req], req_to_new_blocks)
         assert req.request_id not in sched._pending_runner_block_deltas
-        assert any(
-            len(g) > 0 for g in req_to_new_blocks[req.request_id].get_block_ids()
+        assert req_to_new_blocks[req.request_id].get_block_ids() == tuple(
+            p + n for p, n in zip(pending.get_block_ids(), new.get_block_ids())
         )
 
 
@@ -1011,8 +1064,12 @@ class TestTrySubBlockMatch:
         # external > match -> the match is released and (None, 0) returned.
         sched = self._seeded_scheduler()
         query = make_request("q", list(range(8)) + [100] * 16, 16)
+        pool = sched.kv_cache_manager.block_pool
         _, local, _ = sched.kv_cache_manager.get_computed_blocks(query)
+        num_free = pool.get_num_free_blocks()
         assert sched._try_sub_block_match(query, local, 12) == (None, 0)
+        # The match pinned the donor block; releasing it frees the block again.
+        assert pool.get_num_free_blocks() == num_free
 
     def test_no_match_returns_none(self):
         # No sub-block match at all -> (None, 0).
@@ -1264,6 +1321,39 @@ class TestScheduleNoMixedBatching:
         assert req_a.request_id not in out.num_scheduled_tokens
         assert req_b.request_id in out.num_scheduled_tokens
 
+    def test_a_prefill_waits_behind_a_decode_ready_resume(self):
+        # A's prefix hit on resume leaves it one token short, so it rejoins
+        # the decodes; the eviction cannot reach it, so B's prefill waits.
+        sched = create_rbln_scheduler(
+            max_num_seqs=4, block_size=16, num_blocks=100, enable_prefix_caching=True
+        )
+        req_a = make_request("A", list(range(16)), 16, max_tokens=8)
+        advance_to_decode(sched, req_a)
+        sched.running.remove(req_a)
+        sched._preempt_request(req_a, 0.0)
+        sched.add_request(make_request("B", list(range(100, 132)), 16))
+
+        out = sched.schedule()
+
+        assert out.num_scheduled_tokens == {"A": 1}
+
+    def test_an_evicted_decode_keeps_its_drafts(self):
+        sched = create_rbln_scheduler(
+            max_num_batched_tokens=128,
+            block_size=128,
+            num_blocks=10000,
+            num_speculative_tokens=3,
+        )
+        req_a = create_requests(1, num_tokens=64, req_ids=["A"])[0]
+        advance_to_decode(sched, req_a)
+        req_a.spec_token_ids = [1, 2, 3]
+        sched.add_request(create_requests(1, num_tokens=64, req_ids=["B"])[0])
+
+        out = sched.schedule()
+
+        assert list(out.num_scheduled_tokens) == ["B"]
+        assert req_a.spec_token_ids == [1, 2, 3]
+
 
 class TestScheduleDecodeBatchLimit:
     def test_decode_batch_capped_by_pipeline_parallel(self):
@@ -1369,6 +1459,50 @@ class TestSchedulePrefillAllocation:
             sched.update_from_output(out, make_model_runner_output(out))
         assert chunks == [64, 64, 64, 8]
 
+    def test_a_prompt_logprobs_request_computes_what_the_connector_holds(self):
+        # Prompt logprobs need every prompt position computed in this engine.
+        sched = create_rbln_scheduler(
+            max_num_batched_tokens=64,
+            max_model_len=64,
+            use_kv_connector=MockKVConfig(matched_tokens=32),
+        )
+        request = make_request("0", list(range(40)), 16, prompt_logprobs=1)
+        request.kv_transfer_params = {"do_remote_prefill": True}
+        sched.add_request(request)
+
+        assert sched.schedule().num_scheduled_tokens == {"0": 40}
+
+    @staticmethod
+    def _prefill_chunks(sched, request):
+        sched.add_request(request)
+        chunks = []
+        while request.num_computed_tokens < request.num_prompt_tokens:
+            out = sched.schedule()
+            chunks.append(out.num_scheduled_tokens[request.request_id])
+            sched.update_from_output(out, make_model_runner_output(out))
+        return chunks
+
+    def test_running_chunks_leave_the_mtp_prefill_lookahead_whole(self):
+        # Multi-module MTP reads the next num_prefill_lookahead prompt tokens at
+        # a chunk boundary, so the second chunk stops three tokens short.
+        sched = create_rbln_scheduler(max_num_batched_tokens=16, max_model_len=64)
+        sched.num_prefill_lookahead = 3
+
+        chunks = self._prefill_chunks(sched, make_request("0", list(range(34)), 16))
+        assert chunks == [16, 15, 3]
+
+    def test_mamba_chunks_end_on_blocks_under_encoder_caps(self):
+        # The encoder budget stops a chunk before the next image; the Mamba
+        # split runs after it and pulls the end back to a block boundary.
+        sched = create_rbln_scheduler(max_num_batched_tokens=32, max_model_len=128)
+        sched.need_mamba_block_aligned_split = True
+        sched.max_num_encoder_input_tokens = 8
+        sched.encoder_cache_manager = EncoderCacheManager(cache_size=24)
+        images = [image_at(4, 8), image_at(20, 8), image_at(40, 8)]
+        request = make_request("0", list(range(100)), 16, mm_features=images)
+
+        assert self._prefill_chunks(sched, request) == [16, 16, 32, 32, 4]
+
     def test_partial_block_is_cached_once_decode_fills_it(self):
         # A prompt that stops mid-block leaves it uncached until decode supplies
         # the missing token.
@@ -1452,6 +1586,12 @@ class TestMmPrefixChunks:
         # Soft tokens at 10..19: the first chunk ends before them.
         image = self._feature("image", 9, [False] + [True] * 10 + [False])
         assert self._chunks(monkeypatch, [image]) == [10, 16, 14]
+
+    def test_a_later_chunk_is_cut_before_a_range_too(self, monkeypatch):
+        # Soft tokens at 24..35: the second chunk, scheduled from the running
+        # queue, ends before them.
+        image = self._feature("image", 23, [False] + [True] * 12 + [False])
+        assert self._chunks(monkeypatch, [image]) == [16, 8, 16]
 
     def test_an_image_takes_the_chunk_size_not_the_budget(self, monkeypatch):
         # Soft tokens at 10..15 fit the second 8-token chunk.
@@ -1580,6 +1720,22 @@ class TestScheduleSpecDecodeCap:
         assert out.num_scheduled_tokens[req_a.request_id] == 1
         assert out.num_scheduled_tokens[req_b.request_id] == 1
         assert out.scheduled_spec_decode_tokens == {}
+
+    def test_drafts_past_the_max_model_len_are_trimmed(self):
+        # Prompt 2044 + 1 sampled under opt-125m's 2048: positions up to 2047
+        # remain, so one base token and two of the four drafts are scheduled.
+        sched = self._scheduler()
+        req = self._request(2044, "A")
+        sched.add_request(req)
+        out = sched.schedule()
+        sched.update_from_output(out, make_model_runner_output(out))
+        out = sched.schedule()
+        sched.update_from_output(out, make_model_runner_output(out, 1))
+        req.spec_token_ids = [1, 2, 3, 4]
+        out = sched.schedule()
+        assert out.num_scheduled_tokens == {"A": 3}
+        assert out.scheduled_spec_decode_tokens == {"A": [1, 2]}
+        assert req.spec_token_ids == []
 
 
 class TestFixedWindowReservation:
@@ -1872,14 +2028,38 @@ class TestPreemption:
         assert resumed.block_ids == sched.kv_cache_manager.get_block_ids("A")
         assert "A" not in out.scheduled_cached_reqs.req_ids
 
+    def test_a_cache_reset_preemption_reaches_the_runner(self):
+        # reset_prefix_cache preempts between steps. The runner drops a request's
+        # state only for ids in preempted_req_ids, so the next step lists them.
+        sched = create_rbln_scheduler()
+        reqs = create_requests(2, num_tokens=10, max_tokens=5)
+        for r in reqs:
+            sched.add_request(r)
+        while len(sched.running) < 2 or any(
+            is_prefill(r, strict_kv_producer=False) for r in sched.running
+        ):
+            out = sched.schedule()
+            sched.update_from_output(out, make_model_runner_output(out, 0))
+
+        assert sched.reset_prefix_cache(reset_running_requests=True)
+        out = sched.schedule()
+
+        assert out.preempted_req_ids == {r.request_id for r in reqs}
+
 
 class TestPortDriftConformance:
     def test_override_signatures_match_upstream(self):
         # The overrides stay call-compatible with the upstream Scheduler base.
-        for name in ("update_from_output", "_preempt_request", "_free_request"):
+        overrides = [
+            name
+            for name, value in vars(RBLNScheduler).items()
+            if callable(value) and name != "__init__" and hasattr(Scheduler, name)
+        ]
+        assert "schedule" in overrides
+        for name in overrides:
             base = inspect.signature(getattr(Scheduler, name))
             override = inspect.signature(getattr(RBLNScheduler, name))
-            assert list(override.parameters) == list(base.parameters)
+            assert list(override.parameters) == list(base.parameters), name
 
 
 # The classes below drive complete generation runs rather than single steps, to
@@ -2204,6 +2384,107 @@ class TestPriorityScheduling:
         assert victims, "expected a preemption under KV pressure"
         assert all(r.is_finished() for r in reqs)
 
+    @staticmethod
+    def _decoding(sched, specs):
+        requests = []
+        for i, (name, prompt_len, priority, max_tokens) in enumerate(specs):
+            request = make_request(
+                name, list(range(50 * i, 50 * i + prompt_len)), 4, max_tokens=max_tokens
+            )
+            request.priority = priority
+            sched.add_request(request)
+            out = sched.schedule()
+            sched.update_from_output(out, make_model_runner_output(out, 7))
+            requests.append(request)
+        return requests
+
+    def test_an_unscheduled_victim_ahead_does_not_skip_the_next_request(self):
+        # "v" sits out this step, its max_tokens reached by the output in
+        # flight. Preempting it for "x" shifts "y" down one index.
+        sched = create_rbln_scheduler(
+            block_size=4,
+            num_blocks=5,
+            max_num_batched_tokens=16,
+            max_model_len=32,
+            async_scheduling=True,
+            policy="priority",
+        )
+        v, _, _ = self._decoding(
+            sched, [("v", 2, 1, 3), ("x", 2, 0, 20), ("y", 3, 0, 20)]
+        )
+        first = sched.schedule()
+        sched.schedule()
+        sched.update_from_output(first, make_model_runner_output(first, 7))
+
+        out = sched.schedule()
+        assert v.status == RequestStatus.PREEMPTED
+        assert out.num_scheduled_tokens == {"x": 1, "y": 1}
+
+    def test_a_request_that_preempts_itself_lets_the_next_one_run(self):
+        sched = create_rbln_scheduler(
+            block_size=4,
+            num_blocks=3,
+            max_num_batched_tokens=16,
+            max_model_len=32,
+            policy="priority",
+        )
+        low, _ = self._decoding(sched, [("low", 2, 1, 20), ("high", 1, 0, 20)])
+        for _ in range(2):
+            out = sched.schedule()
+            assert out.num_scheduled_tokens == {"low": 1, "high": 1}
+            sched.update_from_output(out, make_model_runner_output(out, 7))
+
+        out = sched.schedule()
+        assert low.status == RequestStatus.PREEMPTED
+        assert out.num_scheduled_tokens == {"high": 1}
+
+
+class TestResumeWithOutputInFlight:
+    @staticmethod
+    def _preempt_mid_flight(requires_kv_delivery):
+        """Preempt "b" with two of its steps in flight, then abort "a" so the
+        blocks are free to resume it."""
+        sched = create_rbln_scheduler(
+            block_size=16,
+            num_blocks=4,
+            max_num_batched_tokens=32,
+            max_model_len=64,
+            async_scheduling=True,
+        )
+        # What a connector that must deliver the KV of every block reports.
+        sched.requires_kv_delivery = requires_kv_delivery
+        for name, base in (("a", 0), ("b", 100)):
+            sched.add_request(
+                make_request(name, list(range(base, base + 14)), 16, max_tokens=30)
+            )
+            out = sched.schedule()
+            sched.update_from_output(out, make_model_runner_output(out, 7))
+        b = sched.requests["b"]
+        in_flight = [sched.schedule(), sched.schedule()]
+        done = in_flight.pop(0)
+        sched.update_from_output(done, make_model_runner_output(done, 7))
+        in_flight.append(sched.schedule())
+        assert b.status == RequestStatus.PREEMPTED
+        sched.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+        return sched, b, in_flight
+
+    def test_resume_waits_for_the_output_in_flight(self):
+        sched, b, in_flight = self._preempt_mid_flight(requires_kv_delivery=False)
+        out = sched.schedule()
+        assert out.num_scheduled_tokens == {}
+        for step in [*in_flight, out]:
+            sched.update_from_output(step, make_model_runner_output(step, 7))
+
+        assert sched.schedule().num_scheduled_tokens == {"b": b.num_tokens}
+
+    def test_a_kv_delivering_connector_drops_the_output_and_resumes(self):
+        sched, b, in_flight = self._preempt_mid_flight(requires_kv_delivery=True)
+        assert sched.schedule().num_scheduled_tokens == {"b": 16}
+        for step in in_flight:
+            sched.update_from_output(step, make_model_runner_output(step, 7))
+
+        assert b.num_tokens == 16
+
 
 @pytest.mark.usefixtures("cr13")
 class TestSpecDecodeReadyJoin:
@@ -2239,6 +2520,30 @@ class TestSpecDecodeReadyJoin:
         assert out.num_scheduled_tokens[req1.request_id] == 1  # decode-ready join
         assert out.num_scheduled_tokens[req0.request_id] == 5
         assert len(out.scheduled_spec_decode_tokens[req0.request_id]) == 4
+
+
+class TestSpecStepWithoutAnAnchor:
+    def test_drafts_without_a_new_base_token_wait_for_the_step_output(self):
+        # Sync PP: the decode step is still in flight, so the drafts have no
+        # sampled token to verify against yet.
+        sched = create_rbln_scheduler(
+            max_num_seqs=4,
+            pipeline_parallel_size=2,
+            num_speculative_tokens=3,
+            block_size=16,
+            num_blocks=100,
+        )
+        req = create_requests(1, num_tokens=10, block_size=16, req_ids=["A"])[0]
+        advance_to_decode(sched, req)
+        out = sched.schedule()
+        assert out.num_scheduled_tokens == {"A": 1}
+
+        req.spec_token_ids = [1, 2, 3]
+        assert sched.schedule().num_scheduled_tokens == {}
+
+        sched.update_from_output(out, make_model_runner_output(out, 0))
+        req.spec_token_ids = [1, 2, 3]
+        assert sched.schedule().num_scheduled_tokens == {"A": 4}
 
 
 class TestNoSpecDuringPrefill:
@@ -2595,14 +2900,15 @@ class TestAdmissionCoversFirstDecodeStep:
     BLOCK = 16
     NUM_SPEC_TOKENS = 3
 
-    def _admit_beside_decodes(self, prompt_len, **config):
+    def _admit_beside_decodes(self, prompt_len, num_blocks=7, remote=False, **config):
         """Two decodes take two blocks each, leaving two of the six free, then
-        a prompt of ``prompt_len`` arrives. Returns the scheduler and it."""
+        a prompt of ``prompt_len`` arrives, with its KV on a remote prefill
+        engine if ``remote``. Returns the scheduler and it."""
         sched = create_rbln_scheduler(
             block_size=self.BLOCK,
             max_num_batched_tokens=self.BLOCK,
             max_model_len=4 * self.BLOCK,
-            num_blocks=7,
+            num_blocks=num_blocks,
             max_num_seqs=4,
             num_speculative_tokens=self.NUM_SPEC_TOKENS,
             **config,
@@ -2618,6 +2924,8 @@ class TestAdmissionCoversFirstDecodeStep:
         request = make_request(
             "v", [900 + i for i in range(prompt_len)], self.BLOCK, max_tokens=4
         )
+        if remote:
+            request.kv_transfer_params = {"do_remote_prefill": True}
         sched.add_request(request)
         return sched, request
 
@@ -2679,6 +2987,36 @@ class TestAdmissionCoversFirstDecodeStep:
 
         assert not sched.requests
         assert request.num_preemptions == 0
+
+    def test_the_watermark_stays_free_on_top_of_the_first_decode_step(self):
+        sched, request = self._admit_beside_decodes(
+            26, enable_prefix_caching=True, num_blocks=8
+        )
+        # The three free blocks hold the prompt through its first decode step,
+        # but not with a watermark block kept free on top.
+        sched.kv_cache_manager.watermark_blocks = 1
+        out = sched.schedule()
+
+        assert set(out.num_scheduled_tokens) == {"d0", "d1"}
+        assert request.num_computed_tokens == 0
+
+    def test_an_async_load_waits_for_its_first_decode_step_lookahead(self):
+        # An async load allocates no lookahead, so the local and remote block
+        # counts match, but its first decode step still needs it: 26 + 1 + 3
+        # tokens fit the two free blocks, the lookahead does not.
+        sched, request = self._admit_beside_decodes(
+            26,
+            enable_prefix_caching=True,
+            remote=True,
+            use_kv_connector=MockKVConfig(
+                matched_tokens=25, is_async=True, kv_role="kv_consumer"
+            ),
+        )
+        out = sched.schedule()
+
+        assert set(out.num_scheduled_tokens) == {"d0", "d1"}
+        assert request.status == RequestStatus.WAITING
+        assert request.num_computed_tokens == 0
 
 
 class TestAdmissionCoversMambaBoundaryBlock:
@@ -3020,6 +3358,37 @@ class TestMultimodalDraftEncoderLookahead:
             {"image": [0]} if draft_accepts_mm and draft_accepts_rbln_mm else {}
         )
 
+    @pytest.mark.parametrize("draft_accepts_mm", [False, True])
+    def test_a_multimodal_drafter_doubles_the_encoder_allowances(
+        self, monkeypatch, draft_accepts_mm
+    ):
+        from vllm_rbln.models.qwen3_5.model import Qwen3_5MTP
+
+        monkeypatch.setattr(
+            Qwen3_5MTP, "supports_multimodal_embeddings", draft_accepts_mm
+        )
+        monkeypatch.setattr(
+            Qwen3_5MTP,
+            "supports_rbln_multimodal_embeddings",
+            draft_accepts_mm,
+            raising=False,
+        )
+        sched = self._scheduler()
+        base = Scheduler(
+            vllm_config=sched.vllm_config,
+            kv_cache_config=sched.kv_cache_config,
+            block_size=1024,
+            log_stats=True,
+            structured_output_manager=sched.structured_output_manager,
+        )
+        factor = 2 if draft_accepts_mm else 1
+        assert sched.max_num_encoder_input_tokens == (
+            factor * base.max_num_encoder_input_tokens
+        )
+        assert sched.encoder_cache_manager.cache_size == (
+            factor * base.encoder_cache_manager.cache_size
+        )
+
     def test_encoder_budget_backpressure_leaves_the_lookahead_unencoded(self):
         # Upstream does not shorten the chunk for the drafter's read-ahead into
         # an image the budget leaves out; the drafter takes token embeddings.
@@ -3085,6 +3454,21 @@ def test_eagle_steps_through_adjacent_images_with_a_one_image_encoder_cache():
         sched.update_from_output(out, make_model_runner_output(out))
 
 
+def test_a_request_the_encoder_cache_cannot_take_yields_its_turn():
+    # Another request's image fills the encoder cache, so "image" schedules
+    # nothing this step and the text request behind it runs instead.
+    sched = create_rbln_scheduler(max_num_batched_tokens=32, max_model_len=64)
+    sched.max_num_encoder_input_tokens = 8
+    sched.encoder_cache_manager = EncoderCacheManager(cache_size=8)
+    holder = make_request("holder", list(range(20)), 16, mm_features=[image_at(2, 8)])
+    sched.encoder_cache_manager.allocate(holder, 0)
+    images = [image_at(0, 8)]
+    sched.add_request(make_request("image", list(range(20)), 16, mm_features=images))
+    sched.add_request(make_request("text", list(range(200, 220)), 16))
+
+    assert sched.schedule().num_scheduled_tokens == {"text": 20}
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
 def test_short_conv_ring_steps_end_on_every_block_boundary(
     monkeypatch, enable_prefix_caching
@@ -3114,6 +3498,24 @@ def test_short_conv_ring_steps_end_on_every_block_boundary(
         sched.update_from_output(out, make_model_runner_output(out))
 
     assert steps == ([6, 2, 8, 8, 8] if enable_prefix_caching else [6, 8, 8, 8, 2])
+
+
+def test_short_conv_ring_admission_ends_on_a_block_boundary(monkeypatch):
+    # A prefill chunk twice the block would carry a new request past its first
+    # block boundary.
+    monkeypatch.setattr(rbln_scheduler, "has_short_conv_ring", lambda config: True)
+    sched = create_rbln_scheduler(
+        enable_prefix_caching=True,
+        block_size=8,
+        max_num_batched_tokens=16,
+        max_model_len=64,
+    )
+    request = make_request("0", list(range(32)), 8)
+    sched.add_request(request)
+
+    out = sched.schedule()
+
+    assert out.num_scheduled_tokens == {"0": 8}
 
 
 class TestStateBoundaryAdmission:

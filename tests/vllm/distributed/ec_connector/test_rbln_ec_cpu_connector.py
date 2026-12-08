@@ -454,3 +454,24 @@ def test_a_runner_hit_restarts_the_remote_wait_budget(ec_consumer):
 
     assert scheduler._ec_transfer_pending(request, 0)
     assert transport.connect.call_count == 1
+
+
+def test_a_runner_hit_the_draft_lookahead_reaches_is_republished(connect):
+    connector = connect(ec_role="ec_both", role=ECConnectorRole.SCHEDULER)
+    request = make_request("ahead", list(range(16)), 16, mm_features=[image_at(8, 3)])
+    scheduler = create_rbln_scheduler(
+        max_num_seqs=4, max_num_batched_tokens=8, max_model_len=64
+    )
+    scheduler.ec_connector = connector
+    scheduler.mm_prefill_lookahead = 1
+    scheduler.max_num_encoder_input_tokens = 16
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=16)
+    scheduler.encoder_cache_manager.allocate(request, 0)
+    scheduler.encoder_cache_manager.free(request)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    # The image starts right after the chunk, inside the drafter's one-token
+    # lookahead, so its runner hit is saved in the same step.
+    assert output.num_scheduled_tokens == {request.request_id: 8}
+    assert request.mm_features[0].identifier in output.ec_connector_metadata.saves

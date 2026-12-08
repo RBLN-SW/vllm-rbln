@@ -541,6 +541,7 @@ class RBLNKVCacheManager(KVCacheManager):
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
         result = super().allocate_slots(
             request,
@@ -554,6 +555,7 @@ class RBLNKVCacheManager(KVCacheManager):
             full_sequence_must_fit=full_sequence_must_fit,
             reserved_blocks=reserved_blocks,
             has_scheduled_reqs=has_scheduled_reqs,
+            skip_zeroing_group_ids=skip_zeroing_group_ids,
         )
 
         if result is not None and not delay_cache_blocks:

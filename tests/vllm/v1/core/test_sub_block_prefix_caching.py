@@ -71,6 +71,11 @@ class TestScheduleSubBlockCopyOps:
         out = sched.schedule()
         assert len(out.kv_cache_copy_ops) == 1
         assert out.kv_cache_copy_ops[0].num_tokens == 8
+        # The copied tokens are reported as a local prefix cache hit.
+        assert req1.prefill_stats.num_local_cached_tokens == 8
+        # The step writes up to token 24, past the copy, so it needs two blocks.
+        assert req1.num_computed_tokens == 24
+        assert len(out.scheduled_new_reqs[0].block_ids[0]) == 2
 
     def test_update_from_output_releases_copy_ops(self):
         # The next update_from_output releases the copy ops' source refs.
@@ -414,7 +419,11 @@ class TestSubBlockMatchAgainstFullPool:
 
         assert "1" in out.num_scheduled_tokens
         assert out.kv_cache_copy_ops == []
-        assert request.num_external_computed_tokens == SUB_BLOCK_SIZE
+        # The step starts past the connector's tokens, which nothing else covers.
+        assert (
+            request.num_computed_tokens - out.num_scheduled_tokens["1"]
+            == SUB_BLOCK_SIZE
+        )
 
     def test_match_on_a_held_source_is_not_retried(self, monkeypatch):
         # Releasing a match whose source a running request holds frees no block,
