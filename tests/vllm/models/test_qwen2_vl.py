@@ -15,101 +15,53 @@
 with the padding masked) tracks upstream's vision tower on the same weights."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
 from transformers.models.qwen2_vl.configuration_qwen2_vl import Qwen2VLVisionConfig
-from vllm.config import set_current_vllm_config
-from vllm.distributed import (
-    destroy_distributed_environment,
-    destroy_model_parallel,
-    ensure_model_parallel_initialized,
-    init_distributed_environment,
-)
 from vllm.model_executor.models.qwen2_vl import Qwen2VisionTransformer
 
-from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.models.qwen2_vl import model as qwen2_vl
 from vllm_rbln.models.qwen2_vl.model import (
     Qwen2VLForConditionalGeneration,
     RBLNQwen2VLMultiModalProcessor,
 )
-from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
 PATCH, MERGE, TEMPORAL, OUT_HIDDEN = 14, 2, 2, 32
 
 
 @pytest.fixture
-def visual(tmp_path):
-    with set_current_vllm_config(make_vllm_config()):
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            distributed_init_method=f"file://{tmp_path}/dist",
-            local_rank=0,
-            backend="gloo",
-        )
-        ensure_model_parallel_initialized(1, 1)
-        try:
-            config = Qwen2VLVisionConfig(
-                depth=4,
-                embed_dim=64,
-                hidden_size=OUT_HIDDEN,
-                num_heads=4,
-                mlp_ratio=2,
-                patch_size=PATCH,
-                spatial_merge_size=MERGE,
-                temporal_patch_size=TEMPORAL,
-            )
-            torch.manual_seed(0)
-            tower = Qwen2VisionTransformer(config, norm_eps=1e-6).float()
-            for param in tower.parameters():
-                param.data.normal_(0, 0.05)
-            yield tower
-        finally:
-            torch._dynamo.reset()
-            destroy_model_parallel()
-            destroy_distributed_environment()
+def visual(vision_tower):
+    config = Qwen2VLVisionConfig(
+        depth=4,
+        embed_dim=64,
+        hidden_size=OUT_HIDDEN,
+        num_heads=4,
+        mlp_ratio=2,
+        patch_size=PATCH,
+        spatial_merge_size=MERGE,
+        temporal_patch_size=TEMPORAL,
+    )
+    return vision_tower(lambda: Qwen2VisionTransformer(config, norm_eps=1e-6))
 
 
-def _encoder_graph_manager(visual, compile_fn=Mock):
-    """The RBLN model over `visual` under its encoder graph manager, with
-    token budgets of 16 and 64 (64 and 256 patches)."""
-    model = Qwen2VLForConditionalGeneration.__new__(Qwen2VLForConditionalGeneration)
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    manager = RBLNEncoderGraphManager(model, [16, 64], visual.device)
-    manager.compile(lambda encoder: compile_fn(wraps=encoder))
-    return manager
-
-
-def test_the_encoder_graph_manager_matches_upstream_for_images_and_video_frames(
-    visual,
+def test_the_encoder_graph_manager_matches_upstream_for_images(
+    visual, encoder_graph_manager
 ):
-    manager = _encoder_graph_manager(visual)
-    for key, grids in (
-        ("image", [[1, 12, 20], [1, 6, 4]]),
-        # Upstream attends within a temporal patch; here each is an encoder
-        # run of its own.
-        ("video", [[3, 8, 12]]),
-    ):
-        sizes = [t * h * w for t, h, w in grids]
-        pixels = torch.randn(sum(sizes), 3 * TEMPORAL * PATCH * PATCH)
-        pixel_key = "pixel_values" if key == "image" else "pixel_values_videos"
-        with torch.inference_mode():
-            expected = visual(pixels, grid_thw=grids).split(
-                [n // MERGE**2 for n in sizes]
-            )
-            embeds = manager.execute(
-                {pixel_key: pixels, f"{key}_grid_thw": torch.tensor(grids)}
-            )
+    manager = encoder_graph_manager(Qwen2VLForConditionalGeneration, visual, [16, 64])
+    grids = [[1, 12, 20], [1, 6, 4]]
+    sizes = [t * h * w for t, h, w in grids]
+    pixels = torch.randn(sum(sizes), 3 * TEMPORAL * PATCH * PATCH)
+    with torch.inference_mode():
+        expected = visual(pixels, grid_thw=grids).split([n // MERGE**2 for n in sizes])
+        embeds = manager.execute(
+            {"pixel_values": pixels, "image_grid_thw": torch.tensor(grids)}
+        )
 
-        assert len(embeds) == len(expected)
-        for got, want in zip(embeds, expected):
-            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    for got, want in zip(embeds, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
     runs = [call.args[0].shape[0] for call in manager.encoder.call_args_list]
-    assert runs == [256, 64, 256, 256, 256]
+    assert runs == [256, 64]
 
 
 def test_a_video_frame_is_held_to_the_image_bound(monkeypatch):

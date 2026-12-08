@@ -66,19 +66,7 @@ def _model():
     return model
 
 
-def test_the_layers_take_the_rbln_attention_moe_and_deepstack_classes():
-    model = _model()
-    model.use_rbln_layers()
-
-    language_model = model.language_model.model
-    assert type(language_model) is qwen3_vl_moe_rbln._RBLNQwen3MoeLLMModel
-    for layer in language_model.layers:
-        assert type(layer) is qwen3_vl_moe_rbln._RBLNQwen3VLMoeDecoderLayer
-        assert type(layer.self_attn.attn) is RBLNAttention
-        assert type(layer.mlp) is Qwen3MoeSparseMoeBlock
-
-
-def test_each_layer_adds_its_level_and_the_rest_add_nothing(monkeypatch):
+def test_the_rbln_layers_add_their_level_after_upstreams_moe_layer(monkeypatch):
     # Upstream's MoE layer doubles the hidden states here; the RBLN layer adds
     # its level after it, and the layers past the levels add the zero row.
     monkeypatch.setattr(
@@ -93,6 +81,13 @@ def test_each_layer_adds_its_level_and_the_rest_add_nothing(monkeypatch):
     )
     model = _model()
     model.use_rbln_layers()
+    language_model = model.language_model.model
+    assert type(language_model) is qwen3_vl_moe_rbln._RBLNQwen3MoeLLMModel
+    for layer in language_model.layers:
+        assert type(layer) is qwen3_vl_moe_rbln._RBLNQwen3VLMoeDecoderLayer
+        assert type(layer.self_attn.attn) is RBLNAttention
+        assert type(layer.mlp) is Qwen3MoeSparseMoeBlock
+
     inputs_embeds = torch.randn(1, 3, HIDDEN)
     levels = torch.randn(LEVELS, 1, 3, HIDDEN)
     stacked = torch.cat([levels, torch.zeros(1, 1, 3, HIDDEN)])

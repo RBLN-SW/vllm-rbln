@@ -16,23 +16,13 @@ emits them past the main embedding, and the model's state hands the language
 model the same levels upstream's buffer holds."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
-from vllm.config import set_current_vllm_config
-from vllm.distributed import (
-    destroy_distributed_environment,
-    destroy_model_parallel,
-    ensure_model_parallel_initialized,
-    init_distributed_environment,
-)
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
 
-from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.models.qwen3_vl.model import Qwen3VLForConditionalGeneration
-from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 from vllm_rbln.v1.worker.model_states.qwen3_vl import Qwen3VLModelState
 
 PATCH, MERGE, TEMPORAL = 16, 2, 2
@@ -40,52 +30,32 @@ OUT_HIDDEN, LEVELS = 32, 2
 
 
 @pytest.fixture
-def visual(tmp_path):
-    with set_current_vllm_config(make_vllm_config()):
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            distributed_init_method=f"file://{tmp_path}/dist",
-            local_rank=0,
-            backend="gloo",
-        )
-        ensure_model_parallel_initialized(1, 1)
-        try:
-            config = Qwen3VLVisionConfig(
-                depth=3,
-                hidden_size=64,
-                intermediate_size=128,
-                num_heads=4,
-                patch_size=PATCH,
-                spatial_merge_size=MERGE,
-                temporal_patch_size=TEMPORAL,
-                num_position_embeddings=64,
-                out_hidden_size=OUT_HIDDEN,
-                hidden_act="gelu_pytorch_tanh",
-                deepstack_visual_indexes=[0, 1],
-            )
-            torch.manual_seed(0)
-            tower = Qwen3_VisionTransformer(config, norm_eps=1e-6).float()
-            for param in tower.parameters():
-                param.data.normal_(0, 0.05)
-            yield tower
-        finally:
-            torch._dynamo.reset()
-            destroy_model_parallel()
-            destroy_distributed_environment()
+def visual(vision_tower):
+    config = Qwen3VLVisionConfig(
+        depth=3,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        patch_size=PATCH,
+        spatial_merge_size=MERGE,
+        temporal_patch_size=TEMPORAL,
+        num_position_embeddings=64,
+        out_hidden_size=OUT_HIDDEN,
+        hidden_act="gelu_pytorch_tanh",
+        deepstack_visual_indexes=[0, 1],
+    )
+    return vision_tower(lambda: Qwen3_VisionTransformer(config, norm_eps=1e-6))
 
 
-def test_image_embeddings_carry_the_deepstack_levels_as_upstream(visual):
+def test_image_embeddings_carry_the_deepstack_levels_as_upstream(
+    visual, encoder_graph_manager
+):
     # Two images, each padded to its bucket, so the levels go through the same
     # key mask as the main embedding.
     grids = [[1, 8, 12], [1, 6, 4]]
     sizes = [t * h * w for t, h, w in grids]
     pixels = torch.randn(sum(sizes), 3 * TEMPORAL * PATCH * PATCH)
-    model = Qwen3VLForConditionalGeneration.__new__(Qwen3VLForConditionalGeneration)
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    manager = RBLNEncoderGraphManager(model, [16, 32], visual.device)
-    manager.compile(lambda encoder: Mock(wraps=encoder))
+    manager = encoder_graph_manager(Qwen3VLForConditionalGeneration, visual, [16, 32])
 
     with torch.inference_mode():
         expected = visual(pixels, grid_thw=grids).split(
