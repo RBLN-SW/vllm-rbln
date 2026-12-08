@@ -1400,7 +1400,7 @@ class RBLNModelRunner:
         mm_embeds, mm_mask = self.input_stager.stage_mm_embeds(
             mm_rows,
             mm_mask,
-            self.model_config.get_hidden_size(),
+            self.model_state.mm_embeds_size(),
             InputLayout(
                 num_reqs=input_batch.num_reqs,
                 num_reqs_padded=input_batch.num_reqs_after_padding,
