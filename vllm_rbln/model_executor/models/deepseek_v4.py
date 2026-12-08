@@ -113,9 +113,6 @@ class _RBLNDeepseekV4Cache(nn.Module, AttentionLayerBase):
 
 
 class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
-    # Planes of a row: the cache is [NB, bs, planes, width / planes] when > 1.
-    planes: int = 1
-
     def __init__(
         self,
         prefix: str,
@@ -130,6 +127,7 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
         assert width % planes == 0
         self.segment = segment
         self.width = width
+        # Planes of a row: the cache is [NB, bs, planes, width / planes] when > 1.
         self.planes = planes
         self.dtype = dtype
         self.block_size = block_size
