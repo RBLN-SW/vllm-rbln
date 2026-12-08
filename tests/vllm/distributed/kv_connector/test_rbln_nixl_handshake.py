@@ -8095,7 +8095,7 @@ class TestKdaPairsByHeadGroupEndToEnd:
     """GLM-5.3's KDA layer with the real numbers, through the plan a peer of
     another TP degree gets: 64 heads, a 1024-token page holding 16 of them, so
     the TP1 producer registers four state caches a layer and a TP4 rank one,
-    each beside its conv ring and its MTP draft, every cache over four chiplet
+    alongside the conv ring, MTP drafts and residuals, over four chiplet
     slices. The KDA group counts and cache names are the backend's own."""
 
     PREFIX = "model.layers.0.self_attn"
@@ -8111,9 +8111,11 @@ class TestKdaPairsByHeadGroupEndToEnd:
     @classmethod
     def _side(cls, tp_size):
         groups = 4 // tp_size
-        names = [f"{cls.PREFIX}.attn.{k}" for k in range(2 * groups + 1)]
+        names = [f"{cls.PREFIX}.attn.{k}" for k in range(3 * groups + 1)]
         ring = cls.RING_TP1 if tp_size == 1 else cls.RING_TP4
-        specs = [cls.STATE] * groups + [ring] + [cls.DRAFT] * groups
+        specs = (
+            [cls.STATE] * groups + [ring] + [cls.DRAFT] * groups + [cls.STATE] * groups
+        )
         return names, specs, groups
 
     @classmethod
@@ -8132,7 +8134,7 @@ class TestKdaPairsByHeadGroupEndToEnd:
         w._kv_areas = 4
         w.num_regions = 4 * len(names)
         w.region_names = [name for name in names for _ in range(4)]
-        w._block_state_layers = set(names[:groups])
+        w._block_state_layers = set(names[:groups] + names[2 * groups + 1 :])
         w._block_aux_specs = {names[groups]: SimpleNamespace(owner=names[0])} | {
             names[groups + 1 + j]: SimpleNamespace(owner=names[j])
             for j in range(groups)
@@ -8210,6 +8212,13 @@ class TestKdaPairsByHeadGroupEndToEnd:
                 )
                 for area in range(4)
             ]
+            + [
+                (
+                    (9 + rank) * 4 + area,
+                    [Piece(0, 12 + area, 0, cls.QUARTER, 4, (0, 1))],
+                )
+                for area in range(4)
+            ]
         )
 
     @classmethod
@@ -8234,6 +8243,13 @@ class TestKdaPairsByHeadGroupEndToEnd:
                 (
                     8 + area,
                     [Piece(0, (5 + rank) * 4 + area, 0, cls.DRAFT_QUARTER, 4, (0, 1))],
+                )
+                for area in range(4)
+            ]
+            + [
+                (
+                    12 + area,
+                    [Piece(0, (9 + rank) * 4 + area, 0, cls.QUARTER, 4, (0, 1))],
                 )
                 for area in range(4)
             ]
