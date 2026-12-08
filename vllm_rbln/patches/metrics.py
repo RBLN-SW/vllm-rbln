@@ -62,6 +62,7 @@ _determine_batch_execution_and_padding = (
 )
 _materialize = DynamicKvSizer.materialize
 _compile_encoder = RBLNEncoderGraphManager.compile
+_send_handoff = RBLNWorker._send_handoff
 _shutdown = RBLNWorker.shutdown
 
 _ACTIVE_CTX: PerformanceContext | None = None
@@ -77,8 +78,8 @@ def execute_model(self, *args, **kwargs):
     _ACTIVE_CTX = ctx
     ctx.start_pass()
     output = _execute_model(self, *args, **kwargs)
-    # None and a stage's hand-off are closed by sample_tokens or pool; an output
-    # here is a step with no forward, which nobody else would end.
+    # The pass stays open for sampling, pooling or a PP hand-off. Any other
+    # output is a step with no forward.
     if output is not None and not isinstance(output, IntermediateTensors):
         ctx.end_pass()
     return output
@@ -209,6 +210,23 @@ def materialize(self, *args, **kwargs):
     torch.rbln.synchronize()
 
 
+@functools.wraps(_send_handoff)
+def send_handoff(self, output):
+    ctx = getattr(self.model_runner, _CTX_ATTR, None)
+    if ctx is None or not ctx.in_pass:
+        return _send_handoff(self, output)
+
+    start = time.perf_counter()
+    handles = _send_handoff(self, output)
+    for handle in handles:
+        handle.wait()
+    # This step consumed the waits normally deferred to the next forward.
+    self._pp_send_work = []
+    ctx.add_graph_time(time.perf_counter() - start)
+    ctx.end_pass()
+    return handles
+
+
 @functools.wraps(_shutdown)
 def shutdown(self):
     # The runner is built in init_device(), not __init__, so a worker that failed
@@ -284,6 +302,12 @@ def _register_patches() -> None:
             materialize,
             "Runs every graph again after the KV resize, just before the first "
             "request; without a drain the first measured prefill waits behind them.",
+        ),
+        (
+            "vllm_rbln.v1.worker.worker.RBLNWorker._send_handoff",
+            send_handoff,
+            "Charges a pipeline stage's send and wait to the step that produced "
+            "its output, then closes that step's measured pass.",
         ),
         (
             "vllm_rbln.v1.worker.worker.RBLNWorker.shutdown",

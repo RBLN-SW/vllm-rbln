@@ -89,6 +89,7 @@ from vllm_rbln.v1.worker.utils import (
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import Handle
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
@@ -440,23 +441,17 @@ class RBLNWorker(WorkerBase):
         if not isinstance(output, IntermediateTensors):
             return output
 
-        # Sent whole, without upstream's all_gather_group split: the next stage
-        # receives straight into its fixed graph-input buffers.
-        metrics = getattr(self.model_runner, "_metrics_ctx", None)
-        start = time.perf_counter() if metrics is not None and metrics.in_pass else None
-        handles = get_pp_group().isend_tensor_dict(output.tensors)
-        if metrics is not None and start is not None:
-            # The next step normally waits for these sends. Charge the wait to
-            # the step that issued them when collecting metrics.
-            for handle in handles:
-                handle.wait()
-            metrics.add_graph_time(time.perf_counter() - start)
-            metrics.end_pass()
-        else:
-            self._pp_send_work = handles[1:]
+        self._send_handoff(output)
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def _send_handoff(self, output: IntermediateTensors) -> list["Handle"]:
+        # Sent whole, without upstream's all_gather_group split: the next stage
+        # receives straight into its fixed graph-input buffers.
+        handles = get_pp_group().isend_tensor_dict(output.tensors)
+        self._pp_send_work = handles[1:]
+        return handles
 
     @torch.inference_mode()
     @worker_fail_fast
