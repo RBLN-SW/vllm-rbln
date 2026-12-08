@@ -441,12 +441,14 @@ class RBLNWorker(WorkerBase):
         if not isinstance(output, IntermediateTensors):
             return output
 
-        self._send_handoff(output)
+        self._send_pp_intermediate_tensors(output)
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
 
-    def _send_handoff(self, output: IntermediateTensors) -> list["Handle"]:
+    def _send_pp_intermediate_tensors(
+        self, output: IntermediateTensors
+    ) -> list["Handle"]:
         # Sent whole, without upstream's all_gather_group split: the next stage
         # receives straight into its fixed graph-input buffers.
         handles = get_pp_group().isend_tensor_dict(output.tensors)

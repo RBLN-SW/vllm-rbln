@@ -1397,10 +1397,12 @@ class TestPipelineSend:
     def test_a_measured_pipeline_stage_closes_on_its_own_send(
         self, make_worker, monkeypatch
     ):
-        from vllm_rbln.patches.metrics import send_handoff
+        from vllm_rbln.patches.metrics import send_pp_intermediate_tensors
         from vllm_rbln.v1.metrics.performance import PerformanceContext, Phase
 
-        monkeypatch.setattr(RBLNWorker, "_send_handoff", send_handoff)
+        monkeypatch.setattr(
+            RBLNWorker, "_send_pp_intermediate_tensors", send_pp_intermediate_tensors
+        )
         calls: list[str] = []
         worker = self._worker(make_worker, monkeypatch, calls)
         metrics = PerformanceContext("runner")

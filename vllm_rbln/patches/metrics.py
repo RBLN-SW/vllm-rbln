@@ -62,7 +62,7 @@ _determine_batch_execution_and_padding = (
 )
 _materialize = DynamicKvSizer.materialize
 _compile_encoder = RBLNEncoderGraphManager.compile
-_send_handoff = RBLNWorker._send_handoff
+_send_pp_intermediate_tensors = RBLNWorker._send_pp_intermediate_tensors
 _shutdown = RBLNWorker.shutdown
 
 _ACTIVE_CTX: PerformanceContext | None = None
@@ -210,14 +210,14 @@ def materialize(self, *args, **kwargs):
     torch.rbln.synchronize()
 
 
-@functools.wraps(_send_handoff)
-def send_handoff(self, output):
+@functools.wraps(_send_pp_intermediate_tensors)
+def send_pp_intermediate_tensors(self, output):
     ctx = getattr(self.model_runner, _CTX_ATTR, None)
     if ctx is None or not ctx.in_pass:
-        return _send_handoff(self, output)
+        return _send_pp_intermediate_tensors(self, output)
 
     start = time.perf_counter()
-    handles = _send_handoff(self, output)
+    handles = _send_pp_intermediate_tensors(self, output)
     for handle in handles:
         handle.wait()
     # This step consumed the waits normally deferred to the next forward.
@@ -304,8 +304,8 @@ def _register_patches() -> None:
             "request; without a drain the first measured prefill waits behind them.",
         ),
         (
-            "vllm_rbln.v1.worker.worker.RBLNWorker._send_handoff",
-            send_handoff,
+            "vllm_rbln.v1.worker.worker.RBLNWorker._send_pp_intermediate_tensors",
+            send_pp_intermediate_tensors,
             "Charges a pipeline stage's send and wait to the step that produced "
             "its output, then closes that step's measured pass.",
         ),
