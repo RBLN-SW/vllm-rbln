@@ -1362,10 +1362,7 @@ class TestPipelineSend:
             "get_pp_group",
             lambda: SimpleNamespace(
                 is_first_rank=True,
-                isend_tensor_dict=lambda tensors: [
-                    SimpleNamespace(wait=lambda: None),
-                    handle,
-                ],
+                isend_tensor_dict=lambda tensors: [None, handle],
             ),
         )
         worker = make_worker()
@@ -1379,45 +1376,14 @@ class TestPipelineSend:
     def test_a_forward_waits_for_the_previous_step_s_sends(
         self, make_worker, monkeypatch
     ):
-        from vllm_rbln.v1.metrics.performance import PerformanceContext
-
         calls: list[str] = []
         worker = self._worker(make_worker, monkeypatch, calls)
-        metrics = PerformanceContext("runner")
-        metrics.start_pass()
-        worker.model_runner._metrics_ctx = metrics
         step = SimpleNamespace(total_num_scheduled_tokens=1)
 
         assert worker.execute_model(step) is None
         worker.execute_model(step)
 
         assert calls == ["forward", "wait", "forward"]
-        assert metrics.in_pass
-
-    def test_a_measured_pipeline_stage_closes_on_its_own_send(
-        self, make_worker, monkeypatch
-    ):
-        from vllm_rbln.patches.metrics import send_pp_intermediate_tensors
-        from vllm_rbln.v1.metrics.performance import PerformanceContext, Phase
-
-        monkeypatch.setattr(
-            RBLNWorker, "_send_pp_intermediate_tensors", send_pp_intermediate_tensors
-        )
-        calls: list[str] = []
-        worker = self._worker(make_worker, monkeypatch, calls)
-        metrics = PerformanceContext("runner")
-        worker.model_runner._metrics_ctx = metrics
-        step = SimpleNamespace(total_num_scheduled_tokens=1)
-
-        for _ in range(2):
-            metrics.start_pass()
-            metrics.mark_phase(Phase.DECODE)
-            metrics.add_graph_time(0.001)
-            assert worker.execute_model(step) is None
-
-        assert calls == ["forward", "wait", "forward", "wait"]
-        assert metrics._e2e[Phase.DECODE].call_count == 2
-        assert not metrics.in_pass
 
     def test_a_pooling_stage_that_sends_still_pools(self, make_worker, monkeypatch):
         worker = self._worker(make_worker, monkeypatch, [], pooling=True)

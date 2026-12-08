@@ -620,6 +620,14 @@ class TestStepEnd:
         assert not reads and not device_waits
         assert graph == pytest.approx([1 * MS])
 
+    def test_a_stage_before_the_last_waits_for_its_compute(
+        self, monkeypatch, clock, device_waits
+    ):
+        # Its hand-off is sent asynchronously, so nothing else waits on the forward.
+        graph = self._end_pass(monkeypatch, _Runner(), "kv-connector-output")
+        assert device_waits == ["sync"]
+        assert graph == pytest.approx([6 * MS])
+
     def test_no_wait_outside_a_pass(self, monkeypatch, device_waits):
         reads = []
         output = _async_output(lambda: reads.append("read"))
@@ -882,7 +890,7 @@ class TestDescriptors:
             for d in registry.get_registered_patch_descriptors()
             if d.owner_module == "vllm_rbln.patches.metrics"
         ]
-        assert len(ours) == 12
+        assert len(ours) == 11
         for descriptor in ours:
             owner, attr = registry._resolve_patch_target_owner(descriptor.target)
             assert hasattr(owner, attr), descriptor.target

@@ -89,7 +89,6 @@ from vllm_rbln.v1.worker.utils import (
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.distributed.parallel_state import Handle
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
@@ -441,19 +440,13 @@ class RBLNWorker(WorkerBase):
         if not isinstance(output, IntermediateTensors):
             return output
 
-        self._send_pp_intermediate_tensors(output)
-        if self.model_runner.is_pooling_model:
-            return self.model_runner.pool()
-        return None
-
-    def _send_pp_intermediate_tensors(
-        self, output: IntermediateTensors
-    ) -> list["Handle"]:
         # Sent whole, without upstream's all_gather_group split: the next stage
         # receives straight into its fixed graph-input buffers.
         handles = get_pp_group().isend_tensor_dict(output.tensors)
         self._pp_send_work = handles[1:]
-        return handles
+        if self.model_runner.is_pooling_model:
+            return self.model_runner.pool()
+        return None
 
     @torch.inference_mode()
     @worker_fail_fast

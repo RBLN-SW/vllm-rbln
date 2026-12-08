@@ -20,7 +20,7 @@ place. Without asynchronous scheduling, sample_tokens ends on the read of the
 sampled tokens that the executor would otherwise make after it returns; with it,
 that read stays in the next step, as it does when serving. A speculator reads
 them before drafting, so that read is in the sum and the drafter is not. A stage
-before the last ends when the worker completes its hand-off.
+before the last ends on a device wait, its hand-off being asynchronous.
 With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs completed
 on the calling thread during the forward call. Each vision encoder run is
 reported per staged input shape as ENCODER, through the device wait its CPU copy
@@ -62,7 +62,6 @@ _determine_batch_execution_and_padding = (
 )
 _materialize = DynamicKvSizer.materialize
 _compile_encoder = RBLNEncoderGraphManager.compile
-_send_pp_intermediate_tensors = RBLNWorker._send_pp_intermediate_tensors
 _shutdown = RBLNWorker.shutdown
 
 _ACTIVE_CTX: PerformanceContext | None = None
@@ -78,8 +77,8 @@ def execute_model(self, *args, **kwargs):
     _ACTIVE_CTX = ctx
     ctx.start_pass()
     output = _execute_model(self, *args, **kwargs)
-    # The pass stays open for sampling, pooling or a PP hand-off. Any other
-    # output is a step with no forward.
+    # None and a stage's hand-off are closed by sample_tokens or pool; an output
+    # here is a step with no forward, which nobody else would end.
     if output is not None and not isinstance(output, IntermediateTensors):
         ctx.end_pass()
     return output
@@ -89,13 +88,13 @@ def execute_model(self, *args, **kwargs):
 def sample_tokens(self, *args, **kwargs):
     output = _sample_tokens(self, *args, **kwargs)
     ctx = get_performance_context(self)
-    if (
-        ctx.in_pass
-        and isinstance(output, AsyncOutput)
-        and not self.scheduler_config.async_scheduling
-    ):
+    if ctx.in_pass:
         start = time.perf_counter()
-        output.sampled_token_ids()
+        if not isinstance(output, AsyncOutput):
+            # A stage before the last: its hand-off does not wait on its compute.
+            torch.rbln.synchronize()
+        elif not self.scheduler_config.async_scheduling:
+            output.sampled_token_ids()
         ctx.add_graph_time(time.perf_counter() - start)
     ctx.end_pass()
     return output
@@ -210,23 +209,6 @@ def materialize(self, *args, **kwargs):
     torch.rbln.synchronize()
 
 
-@functools.wraps(_send_pp_intermediate_tensors)
-def send_pp_intermediate_tensors(self, output):
-    ctx = getattr(self.model_runner, _CTX_ATTR, None)
-    if ctx is None or not ctx.in_pass:
-        return _send_pp_intermediate_tensors(self, output)
-
-    start = time.perf_counter()
-    handles = _send_pp_intermediate_tensors(self, output)
-    for handle in handles:
-        handle.wait()
-    # This step consumed the waits normally deferred to the next forward.
-    self._pp_send_work = []
-    ctx.add_graph_time(time.perf_counter() - start)
-    ctx.end_pass()
-    return handles
-
-
 @functools.wraps(_shutdown)
 def shutdown(self):
     # The runner is built in init_device(), not __init__, so a worker that failed
@@ -302,12 +284,6 @@ def _register_patches() -> None:
             materialize,
             "Runs every graph again after the KV resize, just before the first "
             "request; without a drain the first measured prefill waits behind them.",
-        ),
-        (
-            "vllm_rbln.v1.worker.worker.RBLNWorker._send_pp_intermediate_tensors",
-            send_pp_intermediate_tensors,
-            "Charges a pipeline stage's send and wait to the step that produced "
-            "its output, then closes that step's measured pass.",
         ),
         (
             "vllm_rbln.v1.worker.worker.RBLNWorker.shutdown",
