@@ -44,6 +44,7 @@ from vllm_rbln.v1.metrics.performance import (
     metrics_enabled,
 )
 from vllm_rbln.v1.worker.async_utils import AsyncOutput
+from vllm_rbln.v1.worker.dp_utils import BatchRoute
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
 from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
@@ -181,15 +182,13 @@ def determine_batch_execution_and_padding(
     result = _determine_batch_execution_and_padding(
         self, num_reqs, query_len, is_prefill, **kwargs
     )
-    batch_desc, _num_tokens_across_dp = result
+    batch_desc, _, route = result
     if batch_desc is None:
         # A drained group runs nothing, so no pass opens.
         return result
     if is_prefill:
         phase = Phase.PREFILL
-    elif batch_desc.num_tokens_padded == self.max_num_tokens:
-        # The MoE pad dimension at the prefill size: this decode ran the
-        # prefill-sized graph, which only a DP peer's prefill causes.
+    elif route is BatchRoute.ANY_PREFILL:
         phase = Phase.PADDED_DECODE
     else:
         phase = Phase.DECODE
