@@ -23,6 +23,7 @@ to the clip's next run.
 
 import torch
 import torch.nn.functional as F
+from rebel.ops.torch_custom_ops.sortformer import sortformer_boost_counts
 from torch import nn
 from vllm.model_executor.models.nemotron3_5_transcribe_audio import (
     Nemotron3_5TranscribeAudioTower,
@@ -109,6 +110,15 @@ class RBLNAudioWindowEncoder(nn.Module):
         self.left, self.window, self.right, self.spkcache_len, self.fifo_len = (
             window_layout(tower)
         )
+        modules = self.encoder.diarization_model.sortformer_modules
+        self.boost_counts = sortformer_boost_counts(
+            modules.spkcache_len,
+            modules.n_spk,
+            modules.sil_frames_per_spk,
+            modules.strong_boost_rate,
+            modules.weak_boost_rate,
+            modules.min_pos_scores_rate,
+        )
 
     def _encode(
         self,
@@ -156,9 +166,9 @@ class RBLNAudioWindowEncoder(nn.Module):
             asr_valid: [1, 1, left + window + right] the window's frames
             speaker_cos, speaker_sin, speaker_valid: the same over the
                 speaker sequence, `speaker_valid` as a [frames, 1] column
-            cache_lengths: [4] int32, the clip's valid speaker-cache and FIFO
-                frames, whether the cache has been compressed, and the window's
-                core frames
+            cache_lengths: [5] int32, the clip's valid speaker-cache and FIFO
+                frames, whether the cache has been compressed, the window's core
+                frames and the frames its FIFO pops into the cache
             spkcache, fifo, spkcache_preds: the clip's speaker state, the aux
                 caches `sortformer_cache_update` moves the window into in place
 
@@ -181,11 +191,11 @@ class RBLNAudioWindowEncoder(nn.Module):
         modules = speaker.sortformer_modules
         x = torch.cat([speaker_context[:left], speaker_core, speaker_context[left:]])
         chunk = speaker.encoder.pre_encode.proj(x).unsqueeze(0)
-        embs = torch.cat([spkcache, fifo, chunk], dim=1)
+        embs = torch.cat([spkcache, fifo, chunk[0]])
         states = self._encode(
             speaker.encoder,
             self.speaker_blocks,
-            embs[0],
+            embs,
             speaker_cos,
             speaker_sin,
             speaker_valid.view(1, 1, -1),
@@ -210,24 +220,18 @@ class RBLNAudioWindowEncoder(nn.Module):
         embeddings = self.proj(fused.transpose(1, 2))[0]
         # Upstream's SortformerModules.update, compression included, in place.
         torch.ops.rbln_custom_ops.sortformer_cache_update(
-            chunk,
-            preds,
+            chunk[0, left : left + window],
+            torch.cat(
+                [preds[0, :context], preds[0, context + left : context + left + window]]
+            ),
             spkcache,
             fifo,
             spkcache_preds,
             modules.learnable_sil_emb,
-            torch.zeros(1, dtype=torch.int32, device=chunk.device),
-            cache_lengths[0:1],
-            cache_lengths[1:2],
-            cache_lengths[2:3],
-            cache_lengths[3:4],
-            left,
-            modules.spkcache_update_period,
+            cache_lengths,
             modules.sil_frames_per_spk,
             modules.pred_score_threshold,
             modules.scores_boost_latest,
-            modules.strong_boost_rate,
-            modules.weak_boost_rate,
-            modules.min_pos_scores_rate,
+            *self.boost_counts,
         )
         return embeddings

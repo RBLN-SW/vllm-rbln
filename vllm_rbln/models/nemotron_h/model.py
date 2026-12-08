@@ -296,16 +296,12 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             EncoderInput(
                 "speaker_valid", (speaker_frames, 1), 0, 1.0, dtype=torch.bool
             ),
-            EncoderInput("cache_lengths", (4,), 0, 0.0, dtype=torch.int32),
+            EncoderInput("cache_lengths", (5,), 0, 0.0, dtype=torch.int32),
             # One clip's state: a request's audio items encode one at a time.
-            EncoderInput("spkcache", (1, spkcache_len, width), 1, 0.0, aux_cache=True),
-            EncoderInput("fifo", (1, fifo_len, width), 1, 0.0, aux_cache=True),
+            EncoderInput("spkcache", (spkcache_len, width), 0, 0.0, aux_cache=True),
+            EncoderInput("fifo", (fifo_len, width), 0, 0.0, aux_cache=True),
             EncoderInput(
-                "spkcache_preds",
-                (1, spkcache_len, speaker.n_spk),
-                1,
-                0.0,
-                aux_cache=True,
+                "spkcache_preds", (spkcache_len, speaker.n_spk), 0, 0.0, aux_cache=True
             ),
         ]
 
@@ -371,7 +367,12 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                 ]
             )
             core = core_end - first
-            lengths = torch.tensor([cache, fifo, compressed, core], dtype=torch.int32)
+            pop, *after = sortformer_cache_lengths(
+                cache, fifo, compressed, core, spkcache_len, fifo_len, period
+            )
+            lengths = torch.tensor(
+                [cache, fifo, compressed, core, pop], dtype=torch.int32
+            )
             run = []
             for x in frames:
                 context = x.new_zeros(left + right, x.shape[1])
@@ -388,9 +389,7 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                     lengths,
                 ]
             )
-            cache, fifo, compressed = sortformer_cache_lengths(
-                cache, fifo, compressed, core, spkcache_len, fifo_len, period
-            )
+            cache, fifo, compressed = after
         return runs
 
 

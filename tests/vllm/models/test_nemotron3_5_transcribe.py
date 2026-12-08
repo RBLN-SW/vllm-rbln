@@ -207,11 +207,11 @@ def test_each_window_hands_the_next_upstream_s_speaker_state(tower):
         # The aux caches hold upstream's state, its valid frames first.
         cache, queue = state.spkcache.shape[1], state.fifo.shape[1]
         torch.testing.assert_close(
-            spkcache[:, :cache], state.spkcache, rtol=1e-12, atol=1e-12
+            spkcache[:cache], state.spkcache[0], rtol=1e-12, atol=1e-12
         )
-        torch.testing.assert_close(fifo[:, :queue], state.fifo, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(fifo[:queue], state.fifo[0], rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(
-            spkcache_preds[:, :cache], state.spkcache_preds, rtol=1e-12, atol=1e-12
+            spkcache_preds[:cache], state.spkcache_preds[0], rtol=1e-12, atol=1e-12
         )
 
 
