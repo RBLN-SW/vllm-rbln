@@ -360,6 +360,42 @@ class TestSubBlockHitUnderTheSchedulerBlock:
         ]
 
 
+class TestSubBlockHitUnderPrefillLookahead:
+    # Multi-module MTP with three modules may re-prefill the last two tokens of
+    # a chunk, so neither the full block nor the sub-block index may serve them.
+    @pytest.mark.parametrize("chunk,hit", [(16, 12), (20, 16)])
+    def test_a_hit_stops_short_of_re_prefillable_tokens(self, monkeypatch, chunk, hit):
+        from vllm.config import VllmConfig
+
+        monkeypatch.setattr(
+            VllmConfig, "num_prefill_lookahead_tokens", property(lambda self: 3)
+        )
+        sched = create_rbln_scheduler(
+            enable_prefix_caching=True,
+            block_size=BLOCK_SIZE,
+            sub_block_size=SUB_BLOCK_SIZE,
+            max_num_batched_tokens=chunk,
+            max_model_len=64,
+            num_speculative_tokens=3,
+            speculative_method="mtp",
+        )
+        donor = make_request("0", list(range(40)), BLOCK_SIZE)
+        sched.add_request(donor)
+        out = sched.schedule()
+        sched.update_from_output(out, make_model_runner_output(out))
+        assert donor.num_computed_tokens == chunk
+
+        sharer = make_request("1", list(range(chunk)) + [100] * 20, BLOCK_SIZE)
+        manager = sched.kv_cache_manager
+        _, num_full, _ = manager.get_computed_blocks(sharer, sharer.num_tokens - 1)
+        match = manager.get_computed_blocks_sub_block(sharer, num_full)
+        num_sub = 0
+        if match is not None:
+            num_sub = match.num_tokens
+            manager.release_sub_block_match(match)
+        assert num_full + num_sub == hit
+
+
 class TestSubBlockMatchAgainstFullPool:
     # A match touches its source block before allocation. When no request holds
     # that block, the touch takes it out of the free queue, so the match must

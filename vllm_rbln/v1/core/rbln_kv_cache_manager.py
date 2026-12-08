@@ -763,7 +763,10 @@ class RBLNKVCacheManager(KVCacheManager):
             mark_cached: Whether to assign a synthetic ``block_hash`` so the
                 upstream LRU preserves the block.
         """
-        num_computed_tokens = request.num_computed_tokens
+        # Multi-module MTP may still re-prefill the trailing tokens.
+        num_computed_tokens = max(
+            0, request.num_computed_tokens - self.coordinator.num_reprefillable_tokens
+        )
         state = self._get_or_compute_sub_hashes(request)
         blocks = self.coordinator.get_blocks(request.request_id)
 
