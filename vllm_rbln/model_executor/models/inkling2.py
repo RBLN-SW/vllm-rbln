@@ -327,9 +327,7 @@ class RBLNInkling2Attention(nn.Module):
             "cache_dtype": cache.cache_dtype,
         }
         if self.is_local:
-            out = torch.ops.rbln_custom_ops.sliding_window_attention_v1(
-                *args, self.extent, **extra
-            )
+            out = torch.ops.rbln_custom_ops.swa_v1(*args, self.extent, **extra)
         else:
             out = torch.ops.rbln_custom_ops.gqa(
                 *args, null_block_id=NULL_BLOCK_ID, **extra

@@ -236,7 +236,7 @@ def test_kv_cache_dtype_reaches_the_attention_kernel(
         seq_lens=torch.zeros(batch, 1, dtype=torch.int32),
         is_prompt_sorted=False,
     )
-    kernel = "sliding_window_attention_v1" if is_local else "gqa"
+    kernel = "swa_v1" if is_local else "gqa"
     with (
         patch.object(attn, "_short_convs", return_value=(kv, kv)),
         patch.object(cache, "inputs", return_value=(torch.empty(0), metadata)),

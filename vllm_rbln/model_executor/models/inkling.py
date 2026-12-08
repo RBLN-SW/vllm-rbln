@@ -287,7 +287,7 @@ class RBLNInklingAttention(nn.Module):
         )
         rel_bias = heads_first(rel, kv_heads, groups)
         if self.is_local:
-            out = torch.ops.rbln_custom_ops.sliding_window_attention_v1(
+            out = torch.ops.rbln_custom_ops.swa_v1(
                 *args,
                 self.extent,
                 is_prompt_sorted=metadata.is_prompt_sorted,
