@@ -58,18 +58,19 @@ steps:
   # All gates must pass before the heavy test pipelines are even uploaded.
   - wait: ~
 
-  - group: ":gear: vllm-rbln optimum tests"
-    key: "optimum"
-    steps:
-      - label: ":sparkles: upload optimum-pr"
-        checkout:
-          sparse:
-            paths:
-              - .buildkite
-        command: |
-          TARGET_BRANCH=$${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-dev}
-          git fetch origin $$TARGET_BRANCH
-          buildkite-agent pipeline upload .buildkite/pipelines/optimum-pr/pipeline.yml --git-diff-base origin/$$TARGET_BRANCH
+  # FIXME: Re-enable once the optimum model path is ported to vLLM 0.34.
+  # - group: ":gear: vllm-rbln optimum tests"
+  #   key: "optimum"
+  #   steps:
+  #     - label: ":sparkles: upload optimum-pr"
+  #       checkout:
+  #         sparse:
+  #           paths:
+  #             - .buildkite
+  #       command: |
+  #         TARGET_BRANCH=$${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-dev}
+  #         git fetch origin $$TARGET_BRANCH
+  #         buildkite-agent pipeline upload .buildkite/pipelines/optimum-pr/pipeline.yml --git-diff-base origin/$$TARGET_BRANCH
 
   - group: ":snake: vllm-rbln tests"
     key: "vllm-rbln"
