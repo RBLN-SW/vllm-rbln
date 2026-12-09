@@ -47,6 +47,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -429,11 +430,19 @@ class RBLNGlm5NextKDA(nn.Module):
             )
             for j in range(self.num_groups)
         )
+        # The state's stored dtype (mamba_ssm_cache_dtype; float32 when "auto"). A
+        # float32 state is its 16-bit cell plus what the cell rounds away, a cache
+        # beside the state; a bfloat16 one is the cell alone.
+        cache_config = vllm_config.cache_config
+        _, ssm_dtype = MambaStateDtypeCalculator.kda_state_dtype(
+            dtype, cache_config.mamba_cache_dtype, cache_config.mamba_ssm_cache_dtype
+        )
+        self.state_dtype = str(ssm_dtype).removeprefix("torch.")
         self.residuals = nn.ModuleList(
             RBLNGlm5NextStateCache(
                 kda_cache_name(prefix, KDA_RESIDUAL, j, self.num_groups)
             )
-            for j in range(self.num_groups)
+            for j in range(self.num_groups if self.state_dtype == "float32" else 0)
         )
         self.positions_from = self.states[0].prefix
         spec = vllm_config.speculative_config
@@ -575,8 +584,10 @@ class RBLNGlm5NextKDA(nn.Module):
             if pad:
                 qj, kj, vj, gj = (F.pad(x, (0, 0, 0, pad)) for x in (qj, kj, vj, gj))
                 bj = F.pad(bj, (0, pad))
-            residual, low_load, low_store, _ = self.residuals[j].inputs()
-            residual = residual.view_as(state)
+            residual = low_load = low_store = None
+            if self.residuals:
+                residual, low_load, low_store, _ = self.residuals[j].inputs()
+                residual = residual.view_as(state)
             if metadata.is_prefill:
                 o = torch.ops.rbln_custom_ops.kda_prefill(
                     qj,
@@ -592,6 +603,7 @@ class RBLNGlm5NextKDA(nn.Module):
                     residual,
                     low_load,
                     low_store,
+                    self.state_dtype,
                 )[:, :, :tokens]
             elif self.drafts is None:
                 o = torch.ops.rbln_custom_ops.kda_decode(
@@ -607,6 +619,7 @@ class RBLNGlm5NextKDA(nn.Module):
                     residual,
                     low_load,
                     low_store,
+                    self.state_dtype,
                 )
             else:
                 assert tokens == self.num_drafts + 1, tokens
@@ -627,6 +640,7 @@ class RBLNGlm5NextKDA(nn.Module):
                     residual,
                     low_load,
                     low_store,
+                    self.state_dtype,
                 )
             o = o.transpose(1, 2)  # [B, T, h, D]
             o = self.o_norm(o) * torch.sigmoid(gate[:, :, heads].float()).to(o.dtype)

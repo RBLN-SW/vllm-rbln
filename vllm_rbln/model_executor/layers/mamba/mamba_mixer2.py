@@ -92,6 +92,26 @@ class RBLNMambaMixer2(MambaMixer2):
             block_shape=(width, 2, group_channels // CONV_LANES, CONV_LANES),
             dtype=model_config.dtype,
         )
+        # A float32 state (mamba_ssm_cache_dtype, Nemotron-H's default) is its
+        # 16-bit cell plus what the cell rounds away, a state cache row a state
+        # block ([groups, heads a group, P / 64, N, 64], the kernels' own form):
+        # the kernels read cell + residual and store both, so a decay or an update
+        # below a cell's last bit is not dropped at every step. A 16-bit state is
+        # the cell alone.
+        self.residual = None
+        if rbln_state_dtype(model_config, self.cache_config) == "float32":
+            self.residual = RBLNMamba2BlockAuxCache(
+                f"{self.prefix}.residual",
+                owner=self.prefix,
+                block_shape=(
+                    self.local_groups,
+                    self.local_heads // self.local_groups,
+                    self.head_dim // STATE_LANES,
+                    self.ssm_state_size,
+                    STATE_LANES,
+                ),
+                dtype=model_config.dtype,
+            )
         self.drafts = None
         if self.num_spec:
             self.drafts = RBLNMamba2BlockAuxCache(
@@ -228,6 +248,14 @@ class RBLNMambaMixer2(MambaMixer2):
         value = value.permute(0, 2, 3, 1, 4)
         state = resolve_kv_cache(metadata, self.prefix)
         state_dtype = rbln_state_dtype(self.model_config, self.cache_config)
+        # The residual moves with its state: the same blocks read and written.
+        residual = {}
+        if self.residual is not None:
+            residual = {
+                "residual": self.residual.inputs(),
+                "residual_index": metadata.load_blocks,
+                "residual_store_index": metadata.store_blocks,
+            }
         if metadata.is_prefill:
             assert metadata.valid_mask is not None
             valid_mask = metadata.valid_mask[..., :seq_len]
@@ -243,6 +271,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 metadata.has_initial_state,
                 store_index=metadata.store_blocks,
                 state_dtype=state_dtype,
+                **residual,
             )
         elif self.drafts is None:
             core = torch.ops.rbln_custom_ops.mamba2_decode(
@@ -254,6 +283,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 metadata.load_blocks,
                 store_index=metadata.store_blocks,
                 state_dtype=state_dtype,
+                **residual,
             )
         else:
             assert seq_len == self.num_spec + 1, seq_len
@@ -271,6 +301,7 @@ class RBLNMambaMixer2(MambaMixer2):
                 store_index=metadata.store_blocks,
                 draft_store_index=metadata.store_blocks,
                 state_dtype=state_dtype,
+                **residual,
             )
         # [batch, groups, ratio, seq, P] -> [batch, seq, heads, P]
         core = core.permute(0, 3, 1, 2, 4).reshape(batch, seq_len, heads, head_dim)

@@ -106,6 +106,20 @@ def _grouped(layer, ring, monkeypatch):
     grouped.in_proj_qkvz.weight.data = layer.in_proj_qkvz.weight.data.clone()
     grouped.conv1d = SimpleNamespace(weight=layer.conv1d.weight.clone())
     grouped.conv_ring = SimpleNamespace(inputs=lambda: ring)
+    # A float32 state's rounding residual, a state cache row a block beside the
+    # ring; a 16-bit state has none.
+    residual = torch.zeros(
+        ring.shape[0],
+        HEADS_K,
+        HEADS_V // HEADS_K,
+        HEAD_DIM // 64,
+        HEAD_DIM,
+        64,
+        dtype=ring.dtype,
+    )
+    grouped.residual = None
+    if rbln_state_dtype(layer.model_config, layer.cache_config) == "float32":
+        grouped.residual = SimpleNamespace(inputs=lambda: residual)
     # The model's own regrouping, over a checkpoint its parent has loaded. The
     # second decoder layer is a full-attention one, which it passes over.
     monkeypatch.setattr(
@@ -295,7 +309,8 @@ def test_padded_prefill_then_decode_tracks_hf(
 
 
 @pytest.mark.use_device
-def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float32"])
+def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch, ssm_dtype):
     # The layer as the model builds it; upstream's constructor puts parameters
     # on the device.
     import vllm.distributed.parallel_state as parallel_state
@@ -307,6 +322,7 @@ def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
     text.linear_key_head_dim = text.linear_value_head_dim = HEAD_DIM
     text.linear_conv_kernel_dim = KERNEL
     config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     monkeypatch.setattr(
         config.model_config, "_architecture", "Qwen3_5ForConditionalGeneration"
     )
@@ -321,6 +337,20 @@ def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
         if hasattr(module, "get_aux_cache_spec")
     }
     ring, drafts = specs[".conv_ring"], specs[".drafts"]
+    # A float32 state's rounding residual: a state cache row a block, which a
+    # prefix resuming at a block boundary reads with the state. A 16-bit state
+    # (the bfloat16 model's "auto") has none.
+    assert (".residual" in specs) == (ssm_dtype == "float32")
+    if ssm_dtype == "float32":
+        residual = specs[".residual"]
+        assert residual.block_shape == (
+            HEADS_K,
+            HEADS_V // HEADS_K,
+            HEAD_DIM // 64,
+            HEAD_DIM,
+            64,
+        )
+        assert (residual.prefix_cacheable, residual.verify_only) == (True, False)
     # The ring holds the two drafts beside the taps.
     assert ring.block_shape == (KERNEL - 1 + 2, 1, CONV_DIM // 64, 64)
     assert (ring.prefix_cacheable, ring.verify_only) == (True, False)
@@ -574,7 +604,8 @@ class TestStateSpec:
     "architecture",
     ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"],
 )
-def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float32"])
+def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture, ssm_dtype):
     def init_upstream(layer, _text_config, config, prefix):
         torch.nn.Module.__init__(layer)
         layer.head_k_dim = layer.head_v_dim = HEAD_DIM
@@ -592,6 +623,9 @@ def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
             get_num_kv_heads=lambda _: HEADS_K,
             get_head_size=lambda: HEAD_DIM,
         ),
+        cache_config=SimpleNamespace(
+            mamba_cache_dtype="auto", mamba_ssm_cache_dtype=ssm_dtype
+        ),
         parallel_config=None,
     )
     context = config.compilation_config.static_forward_context
@@ -602,6 +636,7 @@ def test_gdn_aux_caches_sort_after_their_state(monkeypatch, architecture):
         PREFIX,
         f"{PREFIX}.conv_ring",
         f"{PREFIX}.drafts",
+        *([f"{PREFIX}.residual"] if ssm_dtype == "float32" else []),
     ]
 
 

@@ -416,7 +416,7 @@ def test_vision_encoder_builds_its_inputs_from_upstream_rope(monkeypatch):
     assert not key_bias[..., :8].any() and (key_bias[..., 8:] < -1e4).all()
 
 
-def _glm5_layers(monkeypatch):
+def _glm5_layers(monkeypatch, ssm_dtype="auto"):
     """A KDA layer and a DSA indexer built on a small config; returns it."""
     import vllm.distributed.parallel_state as parallel_state
     from vllm.config import set_current_vllm_config
@@ -438,12 +438,13 @@ def _glm5_layers(monkeypatch):
     text.q_lora_rank = 64
     config.model_config.dtype = torch.bfloat16
     config.cache_config.cache_dtype = "fp8"
+    config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
     monkeypatch.setattr(
         parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
     )
     with set_current_vllm_config(config):
-        glm.RBLNGlm5NextKDA(text, "model.layers.0.self_attn")
+        config.kda = glm.RBLNGlm5NextKDA(text, "model.layers.0.self_attn")
         glm.RBLNGlm5NextIndexer(text, "model.layers.1.self_attn.indexer")
     return config
 
@@ -459,6 +460,23 @@ def test_kda_states_carry_their_boundary_over_a_transfer(monkeypatch):
         for j in (0, 1, 5, 6)
     ]
     assert all(type(spec) is RBLNMambaSpec for spec in specs)
+
+
+@pytest.mark.parametrize(
+    "ssm_dtype, state_dtype",
+    [("auto", "float32"), ("float32", "float32"), ("bfloat16", "bfloat16")],
+)
+def test_kda_keeps_a_residual_for_a_float32_state_only(
+    monkeypatch, ssm_dtype, state_dtype
+):
+    config = _glm5_layers(monkeypatch, ssm_dtype)
+    context = config.compilation_config.static_forward_context
+    assert config.kda.state_dtype == state_dtype
+    # Two head groups: states 0-1, the conv ring 2, drafts 3-4, residuals 5-6.
+    residuals = {f"model.layers.0.self_attn.attn.{j}" for j in (5, 6)}
+    kept = residuals if state_dtype == "float32" else set()
+    assert residuals & set(context) == kept
+    assert len(config.kda.residuals) == len(kept)
 
 
 def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
