@@ -25,6 +25,7 @@ import torch
 from torch import nn
 from transformers import Gemma4VisionConfig, Gemma4VisionModel
 from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.model_executor.models.gemma4 import Gemma4Attention
 from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
@@ -899,3 +900,36 @@ def test_each_expert_down_projection_takes_its_per_expert_scale(
     torch.testing.assert_close(loaded[prefix + "experts.down_proj"][0], down[0] * 2)
     torch.testing.assert_close(loaded[prefix + "experts.down_proj"][1], down[1] * 5)
     assert "model.language_model.norm.weight" in loaded
+
+
+class _Layers(list):
+    """`model_arch_config` as the hook reads it: indexable per layer."""
+
+    @property
+    def total_num_hidden_layers(self) -> int:
+        return len(self)
+
+
+def _head_sizes_config() -> SimpleNamespace:
+    """One sliding (256) and one full (512) layer, Gemma4's head sizes."""
+    layers = _Layers([SimpleNamespace(head_size=256), SimpleNamespace(head_size=512)])
+    model_config = SimpleNamespace(
+        model_arch_config=layers,
+        hf_text_config=SimpleNamespace(
+            layer_types=["sliding_attention", "full_attention"]
+        ),
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        attention_config=SimpleNamespace(backend=None, flash_attn_version=None),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+    )
+
+
+@pytest.mark.parametrize(
+    "arch", ["Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"]
+)
+def test_the_attention_backend_is_left_to_the_platform(arch):
+    config = _head_sizes_config()
+    MODELS_CONFIG_MAP[arch].verify_and_update_config(config)
+    assert config.attention_config.backend is None

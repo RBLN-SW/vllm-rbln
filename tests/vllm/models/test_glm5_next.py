@@ -1171,3 +1171,33 @@ def test_the_moe_block_scales_the_routed_experts_and_adds_the_clamped_shared(lim
         gate, up = hidden.clamp(max=limit), hidden.clamp(min=-limit, max=limit)
     assert routed == [torch.float32]
     torch.testing.assert_close(out, hidden * 2.5 + torch.nn.functional.silu(gate) * up)
+
+
+def test_a_glm5_next_mtp_draft_counts_its_mtp_layers(monkeypatch):
+    # Upstream renames a GLM-5.3 target's config for its MTP draft and keeps the
+    # target's num_hidden_layers there; the base convertor would report that.
+    from transformers import Glm5NextConfig
+    from vllm.config import SpeculativeConfig
+    from vllm.transformers_utils.config import get_hf_text_config
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        MODEL_ARCH_CONFIG_CONVERTORS,
+        ModelArchConfigConvertorBase,
+    )
+
+    from vllm_rbln.patches.models import register_glm5_next_mtp_convertor
+
+    monkeypatch.delitem(MODEL_ARCH_CONFIG_CONVERTORS, "glm5_next_mtp", raising=False)
+    config = Glm5NextConfig(
+        architectures=["Glm5NextForCausalLM"],
+        text_config={"num_hidden_layers": 45, "num_nextn_predict_layers": 2},
+    )
+    draft = SpeculativeConfig.hf_config_override(config)
+
+    register_glm5_next_mtp_convertor()
+
+    # The lookup ModelConfig.get_model_arch_config makes.
+    convertor_cls = MODEL_ARCH_CONFIG_CONVERTORS.get(
+        draft.model_type, ModelArchConfigConvertorBase
+    )
+    convertor = convertor_cls(draft, get_hf_text_config(draft))
+    assert convertor.get_num_hidden_layers() == 2

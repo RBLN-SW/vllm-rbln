@@ -12,53 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""The patches DeepSeek-V4's bounded window cache needs from vLLM's KV cache
+planning and engine core. They are kept together rather than by upstream
+package: they exist for one cache layout and go away together."""
+
 import functools
 
-from vllm_rbln.patches.registry import add_registration, register_patch
-
-
-@add_registration(
-    reason=(
-        "RBLN's paged windows require bounded prefix retention, "
-        "do not support KV transfer, and limit speculative lookahead."
-    )
-)
-def register_deepseek_v4_config() -> None:
-    from vllm.model_executor.models.config import (
-        MODELS_CONFIG_MAP,
-        DeepseekV4ForCausalLMConfig,
-    )
-
-    class RBLNDeepseekV4Config(DeepseekV4ForCausalLMConfig):
-        @classmethod
-        def verify_and_update_config(cls, vllm_config) -> None:
-            cache = vllm_config.cache_config
-            if (
-                cache.enable_prefix_caching
-                and cache.prefix_cache_retention_interval is None
-            ):
-                raise ValueError(
-                    "DeepSeek-V4 prefix_cache_retention_interval must be 0 "
-                    "or a positive interval; dense retention (None) is "
-                    "not supported."
-                )
-            speculative = vllm_config.speculative_config
-            if cache.enable_prefix_caching and speculative is not None:
-                speculative.disable_eagle_block_drop = True
-            if speculative is not None and speculative.num_speculative_tokens > 3:
-                raise ValueError(
-                    "DeepSeek-V4 on RBLN supports at most 3 speculative tokens; "
-                    "longer verification windows are not supported yet."
-                )
-            if vllm_config.kv_transfer_config is not None:
-                raise ValueError(
-                    "DeepSeek-V4 KV transfer requires separate capacities and slot "
-                    "IDs for compressed and window caches; this is not supported "
-                    "by the RBLN connectors yet."
-                )
-            super().verify_and_update_config(vllm_config)
-
-    MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = RBLNDeepseekV4Config
+from vllm_rbln.patches.registry import register_patch
 
 
 @register_patch(

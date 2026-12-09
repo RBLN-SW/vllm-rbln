@@ -760,3 +760,91 @@ def test_the_drafter_returns_the_streams_in_the_input_dtype_after_a_cut_prefill(
     out = layer.forward_mtp(positions, embeds, previous, torch.zeros_like(positions))
 
     assert out.dtype == torch.bfloat16
+
+
+def test_config_keeps_upstream_quantization_without_mamba_setup():
+    from vllm.config import AttentionConfig
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    hf_config = SimpleNamespace(
+        model_type="deepseek_v4", quantization_config={"quant_method": "fp8"}
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        attention_config=AttentionConfig(indexer_sparse_logits=False),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    adapter = MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"]
+    adapter.verify_and_update_model_config(config.model_config)
+    adapter.verify_and_update_config(config)
+    assert hf_config.quantization_config["quant_method"] == "deepseek_v4_fp8"
+
+
+def test_config_rejects_unsupported_window_cache_transfer():
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4096),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=False,
+            block_size=2048,
+        ),
+        speculative_config=None,
+        kv_transfer_config=object(),
+    )
+    with pytest.raises(ValueError, match="KV transfer"):
+        MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"].verify_and_update_config(config)
+
+
+@pytest.mark.parametrize("retention", [None, 0, 512, 8192])
+def test_prefix_caching_supports_bounded_retention(monkeypatch, retention):
+    from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        DeepseekV4ForCausalLMConfig,
+    )
+
+    monkeypatch.setattr(
+        DeepseekV4ForCausalLMConfig, "verify_and_update_config", lambda config: None
+    )
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="DeepseekV4ForCausalLM"),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True,
+            block_size=2048,
+            prefix_cache_retention_interval=retention,
+            prefix_match_unit=None,
+        ),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=True),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    adapter = MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"]
+    if retention is not None:
+        adapter.verify_and_update_config(config)
+    else:
+        with pytest.raises(ValueError, match="retention"):
+            adapter.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize("drafts", [4, 8])
+def test_speculation_rejects_unsupported_verification_geometry(monkeypatch, drafts):
+    from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        DeepseekV4ForCausalLMConfig,
+    )
+
+    monkeypatch.setattr(
+        DeepseekV4ForCausalLMConfig,
+        "verify_and_update_config",
+        classmethod(lambda cls, cfg: None),
+    )
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        speculative_config=SimpleNamespace(num_speculative_tokens=drafts),
+    )
+    with pytest.raises(ValueError, match="at most 3"):
+        MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"].verify_and_update_config(config)
