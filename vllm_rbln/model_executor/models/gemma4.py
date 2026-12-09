@@ -90,6 +90,32 @@ def _build_mm_prefix_sliding_mask(
     return (within_prefix & within_window).to(dtype).view(1, 1, query_length, -1)
 
 
+def _head_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Gemma4RMSNorm in x's dtype. HF's float() and type_as stay as two casts
+    when the off-64 head_dim padding sits between them and the norm; the
+    compiler runs the norm in the model dtype either way."""
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.eps)
+    return x * norm.weight if norm.with_scale else x
+
+
+# The encoder's sandwich norms on the text model's token-cut residual ops: each
+# chiplet keeps its own patch rows between blocks, so the o_proj / down sums
+# reduce-scatter and every norm runs on a quarter of the rows (else the all-reduce
+# leaves the whole image on every chiplet, and the norms run four times).
+def _vision_read(norm: nn.Module, residual: torch.Tensor) -> torch.Tensor:
+    """The block input RMSNorm(residual) * weight."""
+    return torch.ops.rbln_custom_ops.residual_read(residual, norm.weight, norm.eps)
+
+
+def _vision_write(
+    norm: nn.Module, residual: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """residual + RMSNorm(y) * weight."""
+    return torch.ops.rbln_custom_ops.gemma4_dense_residual_write(
+        residual, y, norm.weight, norm.eps
+    )
+
+
 class _RBLNGemma4VisionEncoder(nn.Module):
     """Run Gemma4's vision tower and text projection in one static graph."""
 
@@ -115,7 +141,8 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         )
         # HF's rope slices a head into its x and y halves and joins them back,
         # which round-trips DRAM on a large image. rotate_half on each half is
-        # a block of one signed channel permutation, so the rope is a matmul.
+        # a block of one signed channel permutation, so the rope is a matmul,
+        # batched over the heads in forward.
         half = vision_tower.config.head_dim // 4
         rot = torch.zeros(2 * half, 2 * half)
         for j in range(half):
@@ -150,32 +177,42 @@ class _RBLNGemma4VisionEncoder(nn.Module):
         )
         rope = F.embedding(pixel_position_ids.clamp(min=0), self.rope_table)
         half = rope.shape[-1] // 2
-        cos = rope[..., :half].flatten(-2).unsqueeze(2)
-        sin = rope[..., half:].flatten(-2).unsqueeze(2)
+        # [patches, head_dim], shared by the heads of the one image
+        cos = rope[0, :, :, :half].flatten(-2)
+        sin = rope[0, :, :, half:].flatten(-2)
         for layer in tower.encoder.layers:
             residual = hidden_states
-            hidden_states = layer.input_layernorm(hidden_states)
+            hidden_states = _vision_read(layer.input_layernorm, residual)
             attn = layer.self_attn
             shape = (*hidden_states.shape[:-1], -1, attn.head_dim)
-            q = attn.q_norm(attn.q_proj(hidden_states).view(shape))
-            k = attn.k_norm(attn.k_proj(hidden_states).view(shape))
-            v = attn.v_norm(attn.v_proj(hidden_states).view(shape))
-            q = q * cos + torch.matmul(q, self.rope_rot) * sin
-            k = k * cos + torch.matmul(k, self.rope_rot) * sin
+            q = _head_rms_norm(attn.q_norm, attn.q_proj(hidden_states).view(shape))
+            k = _head_rms_norm(attn.k_norm, attn.k_proj(hidden_states).view(shape))
+            v = _head_rms_norm(attn.v_norm, attn.v_proj(hidden_states).view(shape))
             # [heads, patches, head_dim] of the one image: 3D matmuls lower to
             # batched matmuls; the 4D form, which SDPA also falls back to for an
             # off-64 head_dim, does not and runs slower.
             q, k, v = q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1)
+            # The rope in the same layout, one rotation per head: a [patches,
+            # head_dim] matmul would move the heads into the rows and back.
+            rot = self.rope_rot.expand(q.shape[0], -1, -1)
+            q = q * cos + torch.matmul(q, rot) * sin
+            rot = self.rope_rot.expand(k.shape[0], -1, -1)
+            k = k * cos + torch.matmul(k, rot) * sin
             k = k.repeat_interleave(attn.num_key_value_groups, dim=0)
             v = v.repeat_interleave(attn.num_key_value_groups, dim=0)
             scores = torch.matmul(q, k.transpose(1, 2)) * attn.scaling + key_bias
             out = torch.matmul(torch.softmax(scores, dim=-1), v)
-            out = out.transpose(0, 1).reshape(residual.shape)
-            hidden_states = residual + layer.post_attention_layernorm(attn.o_proj(out))
+            # Merge the heads from the 4D layout: the 3D merge leaves a transpose
+            # the following layernorm then runs behind.
+            out = out.unsqueeze(0).transpose(1, 2).reshape(residual.shape)
+            hidden_states = _vision_write(
+                layer.post_attention_layernorm, residual, attn.o_proj(out)
+            )
             residual = hidden_states
-            hidden_states = layer.pre_feedforward_layernorm(hidden_states)
-            hidden_states = layer.post_feedforward_layernorm(layer.mlp(hidden_states))
-            hidden_states = residual + hidden_states
+            hidden_states = _vision_read(layer.pre_feedforward_layernorm, hidden_states)
+            hidden_states = _vision_write(
+                layer.post_feedforward_layernorm, residual, layer.mlp(hidden_states)
+            )
 
         output_length = pixel_values.shape[1] // tower.config.pooling_kernel_size**2
         pooled, _ = tower.pooler(
