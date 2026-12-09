@@ -56,10 +56,19 @@ def is_strict_kv_producer(vllm_config: VllmConfig) -> bool:
     )
 
 
-def is_prefill(request: Request, *, strict_kv_producer: bool) -> bool:
-    # A strict producer compiles no decode graph, so a step with one token left is
-    # a prefill too; the prefill graph takes it, padded to prefill_chunk_size.
-    if strict_kv_producer:
+def is_prefill_only(vllm_config: VllmConfig) -> bool:
+    """Whether this engine compiles no decode graph: a strict KV producer's peer
+    decodes, and a pooling request ends with its prompt."""
+    return (
+        is_strict_kv_producer(vllm_config)
+        or vllm_config.model_config.runner_type == "pooling"
+    )
+
+
+def is_prefill(request: Request, *, prefill_only: bool) -> bool:
+    # With no decode graph, a step with one token left is a prefill too; the
+    # prefill graph takes it, padded to prefill_chunk_size.
+    if prefill_only:
         return request.num_computed_tokens < request.num_tokens
     return (
         request.num_computed_tokens == 0
@@ -67,15 +76,13 @@ def is_prefill(request: Request, *, strict_kv_producer: bool) -> bool:
     )
 
 
-def step_is_prefill(
-    scheduler_output: SchedulerOutput, *, strict_kv_producer: bool
-) -> bool:
+def step_is_prefill(scheduler_output: SchedulerOutput, *, prefill_only: bool) -> bool:
     if any(req.num_computed_tokens == 0 for req in scheduler_output.scheduled_new_reqs):
         return True
     if 0 in scheduler_output.scheduled_cached_reqs.num_computed_tokens:
         # Resumed from preemption, recomputing from the start.
         return True
-    min_base_tokens = 1 if strict_kv_producer else 2
+    min_base_tokens = 1 if prefill_only else 2
     return any(
         num_base_tokens(
             scheduler_output.num_scheduled_tokens,
