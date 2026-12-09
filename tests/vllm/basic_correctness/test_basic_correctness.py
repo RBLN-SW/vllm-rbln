@@ -24,6 +24,8 @@ MODELS = [
     CompileModelSpec("meta-llama/Llama-3.2-1B-Instruct"),
     CompileModelSpec("Qwen/Qwen3-0.6B"),
     CompileModelSpec("google/gemma-3-1b-it"),
+    # Served through upstream's Transformers modeling backend
+    CompileModelSpec("HuggingFaceTB/SmolLM3-3B"),
     # Quantization schemes
     CompileModelSpec("Qwen/Qwen3-0.6B-FP8"),
     CompileModelSpec("RedHatAI/Qwen2.5-0.5B-quantized.w8a16"),

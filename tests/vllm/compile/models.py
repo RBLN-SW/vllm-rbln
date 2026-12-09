@@ -74,4 +74,11 @@ MODELS: list[CompileModelSpec] = [
     _MINIMAX_BASE.variant(data_parallel_size=4),
     _MINIMAX_BASE.variant(tensor_parallel_size=4),
     _MINIMAX_BASE.variant(max_num_seqs=4, pipeline_parallel_size=4),
+    # Served through upstream's Transformers modeling backend; a NoPE layer
+    # every fourth.
+    CompileModelSpec(
+        "HuggingFaceTB/SmolLM3-3B",
+        {"max_num_seqs": 1, "block_size": 1024},
+        chips=REBEL,
+    ),
 ]
