@@ -19,6 +19,7 @@ from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 if TYPE_CHECKING:
     from vllm.config import ECTransferConfig
 
+_OPTIMUM_CPU_CONNECTOR_NAME = "RblnOptimumECCPUConnector"
 _NIXL_CONNECTOR_NAME = "RblnECNixlConnector"
 
 
@@ -33,6 +34,11 @@ def resolve_nixl_read_grants(
     return bool(ec_config.get_from_extra_config("read_grants", False))
 
 
+ECConnectorFactory.register_connector(
+    _OPTIMUM_CPU_CONNECTOR_NAME,
+    "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_optimum_ec_cpu_connector",
+    _OPTIMUM_CPU_CONNECTOR_NAME,
+)
 ECConnectorFactory.register_connector(
     _NIXL_CONNECTOR_NAME,
     "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector",
