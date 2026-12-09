@@ -96,8 +96,6 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
-from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
 )
@@ -493,24 +491,6 @@ class RBLNModelRunner:
         )
         # init_attn_backend adds each to its target's group, on the target's cache.
         self.shared_kv_cache_layers = get_shared_kv_cache_layers(self.vllm_config)
-        # The FP8 DSA scale store silently drops a write past a KV block.
-        if is_fp8_rbln_indexer(
-            self.cache_config.cache_dtype, self.vllm_config.attention_config
-        ):
-            for groups in self.attn_groups:
-                for attn_group in groups:
-                    block_size = attn_group.kv_cache_spec.block_size
-                    if attn_group.backend is RBLNDeepseekV32IndexerBackend and any(
-                        block_size % chunk for chunk in self.prefill_chunk_sizes
-                    ):
-                        raise ValueError(
-                            "The FP8 DSA indexer scale cache requires block_size "
-                            f"({block_size}) to be a multiple of every prefill "
-                            "bucket; got prefill_chunk_size="
-                            f"{self.prefill_chunk_sizes}. A scale update cannot "
-                            "cross a KV block, even when prefix or sub-block "
-                            "caching is disabled."
-                        )
         # As upstream shares one workspace buffer across the builders, every
         # builder stages the inputs that do not depend on its group into one dict.
         group_shared: dict[tuple, torch.Tensor] = {}
