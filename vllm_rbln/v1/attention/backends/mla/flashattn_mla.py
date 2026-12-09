@@ -23,14 +23,14 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear
-from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionType,
     MLAAttentionImpl,
 )
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
-from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 from vllm_rbln.logger import init_logger
 
@@ -46,7 +46,6 @@ from ..flash_attention import (
 logger = init_logger(__name__)
 
 
-@register_backend(AttentionBackendEnum.FLASH_ATTN_MLA)
 class RBLNFlashAttnMLABackend(MLACommonBackend):
     """MLA backend for RBLN."""
 
@@ -79,6 +78,21 @@ class RBLNFlashAttnMLABackend(MLACommonBackend):
         cache_dtype_str: str = "auto",
     ) -> tuple[int, ...]:
         return (num_blocks, block_size, head_size)
+
+
+class RBLNMLAPrefillBackend(MLAPrefillBackend):
+    """What `MLAAttention` builds as its prefill backend. The RBLN impl runs
+    prefill in its own kernel, so nothing calls into this one."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "RBLN_MLA"
+
+    def run_prefill_new_tokens(self, *args, **kwargs):
+        raise NotImplementedError("The RBLN MLA impl runs prefill itself.")
+
+    def run_prefill_context_chunk(self, *args, **kwargs):
+        raise NotImplementedError("The RBLN MLA impl runs prefill itself.")
 
 
 class RBLNFlashAttnMLAImpl(MLAAttentionImpl[RBLNFlashAttentionMetadata]):
@@ -116,8 +130,8 @@ class RBLNFlashAttnMLAImpl(MLAAttentionImpl[RBLNFlashAttentionMetadata]):
         index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         # Upstream routes sparse top-k indices to the impl through a shared
-        # buffer that the index group builder assigns. RBLN's patched Indexer
-        # returns them and the patched MLAAttention.forward passes them in, so
+        # buffer that the index group builder assigns. RBLN's Indexer
+        # returns them and RBLNMLAAttention.forward passes them in, so
         # the builder has nothing to drive here; it is accepted only because
         # MLAAttention.__init__ passes it to every sparse impl.
         self.num_heads = num_heads

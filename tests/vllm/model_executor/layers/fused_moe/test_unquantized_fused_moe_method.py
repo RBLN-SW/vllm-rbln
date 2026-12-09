@@ -157,13 +157,14 @@ def test_apply_refuses_expert_biases():
         method.apply(layer, x, routing)
 
 
-def test_apply_runs_a_non_gated_expert():
-    """relu2_no_mul (Nemotron-H): w13 is up alone, and the expert is relu(up)^2."""
+def test_apply_runs_non_gated_experts():
+    """Nemotron-H's relu2 experts: w13 is up alone, relu(x @ up)^2 @ w2."""
     g = torch.Generator().manual_seed(0)
+    activation = MoEActivation.RELU2_NO_MUL
     layer = SimpleNamespace(
         w13_weight=torch.randn(EXPERTS, INTER, HIDDEN, generator=g) * 0.1,
         w2_weight=torch.randn(EXPERTS, HIDDEN, INTER, generator=g) * 0.1,
-        activation=MoEActivation.RELU2_NO_MUL,
+        activation=activation,
         expert_map=None,
         swiglu_alpha=None,
         swiglu_limit=None,
@@ -174,13 +175,11 @@ def test_apply_runs_a_non_gated_expert():
 
     config = SimpleNamespace(compilation_config=CompilationConfig(custom_ops=["all"]))
     with set_current_vllm_config(config):
-        # Upstream FusedMoEConfig refuses a non-gated activation off CUDA / XPU /
-        # ROCm, so the config stays gated; apply() reads layer.activation.
-        method = RBLNUnquantizedFusedMoEMethod(_moe_config(MoEActivation.SILU, None))
+        method = RBLNUnquantizedFusedMoEMethod(_moe_config(activation, None))
     out = method.apply(layer, x, routing)
 
     expected = torch.zeros(TOKENS, HIDDEN)
     for e in range(EXPERTS):
-        up = x @ layer.w13_weight[e].T
-        expected += (torch.relu(up) ** 2 @ layer.w2_weight[e].T) * routing[e, :, None]
+        hidden = torch.relu(x @ layer.w13_weight[e].T).square()
+        expected += (hidden @ layer.w2_weight[e].T) * routing[e, :, None]
     torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)

@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from vllm.config import set_current_vllm_config
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.vllm.v1.attention.utils import build_metadata
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.model_executor.layers.mamba.mamba_mixer2 import RBLNMambaMixer2
@@ -138,7 +139,7 @@ def _common(query_len: int, seq_len: int) -> SimpleNamespace:
 
 
 def _run(layer, vllm_config, builder, state, hidden, common, positions, prefill, pad):
-    metadata = builder.build(common, positions, pad, prefill)
+    metadata = build_metadata(builder, common, positions, pad, prefill)
     infos = [KVCacheViewInfo(base_index=0, view_shape=tuple(state.shape))]
     attach_kv_cache_bindings(
         metadata, [state], [state], infos, kv_cache_positions={PREFIX: 0}
@@ -271,6 +272,8 @@ def test_state_takes_the_manager_that_keeps_an_mtp_resume_state(monkeypatch):
         dtypes=(torch.uint8,),
         mamba_cache_mode="align",
         num_speculative_blocks=3,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=1,
     )
     monkeypatch.setattr(MambaBase, "get_kv_cache_spec", lambda self, config: upstream)
     spec = RBLNMambaMixer2.__new__(RBLNMambaMixer2).get_kv_cache_spec(None)
@@ -278,4 +281,9 @@ def test_state_takes_the_manager_that_keeps_an_mtp_resume_state(monkeypatch):
     register_all_kvcache_specs(None)
     RblnPlatform.register_custom_kv_cache_specs(None)
     assert KVCacheSpecRegistry.get_manager_class(spec) is RBLNMambaManager
-    assert vars(spec) == {**vars(upstream), "num_speculative_blocks": 0}
+    assert vars(spec) == {
+        **vars(upstream),
+        "num_speculative_blocks": 0,
+        "num_prefill_checkpoint_blocks": 0,
+        "prefill_checkpoint_alignment": None,
+    }

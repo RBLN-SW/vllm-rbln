@@ -31,7 +31,6 @@ Look for each of these:
 
 - **Files nobody asked for** — docs, examples, scripts, changelogs
 - **Scratch files** left over from iterating
-- **Single-use helpers** that should be inlined
 - **Abstractions** built for one call site
 - **Comments that narrate the code**, describe your changes, or address the reader
 - **Comments added to code you did not otherwise change**

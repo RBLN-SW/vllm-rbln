@@ -26,7 +26,7 @@ from tests.vllm.runners import DPRequest
 from tests.vllm.utils import devices_needed, rbln_device_count
 
 if TYPE_CHECKING:
-    from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
+    from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
 
 PROMPT = "The quick brown fox jumps over the lazy dog."
 MAX_TOKENS = 8
@@ -74,10 +74,10 @@ def test_compile_and_generate(
 def test_minimax_m3_small_config_compiles_and_generates(
     vllm_runner, tmp_path, kv_cache_dtype
 ):
+    from transformers import MiniMaxM3VLTextConfig
     from vllm import SamplingParams
-    from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
 
-    config = MiniMaxM3TextConfig(
+    config = MiniMaxM3VLTextConfig(
         architectures=["MiniMaxM3SparseForCausalLM"],
         vocab_size=256,
         hidden_size=512,
@@ -91,7 +91,16 @@ def test_minimax_m3_small_config_compiles_and_generates(
         num_experts_per_tok=2,
         max_position_embeddings=4096,
         num_mtp_modules=0,
+        # Read from the checkpoint's own fields; this config class has no default.
+        scoring_func="sigmoid",
+        use_routing_bias=True,
+        n_shared_experts=1,
         moe_layer_freq=[0, 1],
+        sparse_attention_config={
+            "sparse_num_index_heads": 1,
+            "sparse_attention_freq": [0, 1],
+            "sparse_disable_index_value": [0, 1],
+        },
         quantization_config={
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
@@ -102,11 +111,6 @@ def test_minimax_m3_small_config_compiles_and_generates(
                 },
             },
         },
-    )
-    config.sparse_attention_config.update(
-        sparse_num_index_heads=1,
-        sparse_attention_freq=[0, 1],
-        sparse_disable_index_value=[0, 1],
     )
     config.save_pretrained(tmp_path)
 
@@ -160,42 +164,40 @@ class SamplerDtypeProbe:
         from unittest.mock import patch
 
         runner = self.model_runner
-        model_executable = runner.model_executable
+        compute_logits = runner.compute_logits
         sampler_warmup = runner.sampler.warm_up
-        rejection_sampler = runner.rejection_sampler.impl
-        rejection_sample = rejection_sampler.rejection_sample
+        rejection_sampler = runner.rejection_sampler
+        rejection_graph = rejection_sampler._graph
         compiled_regular_dtypes = set()
         compiled_spec_dtypes = set()
         sampler_warmup_dtypes = set()
         target_warmup_dtypes = set()
         bonus_warmup_dtypes = set()
 
-        def record_output(**kwargs):
-            output = model_executable(**kwargs)
-            dtype = str(output[1].dtype)
-            query_len = kwargs["input_ids"].size(1)
-            if runner.is_prefill or query_len == 1:
-                compiled_regular_dtypes.add(dtype)
-            elif query_len == runner.num_spec_tokens + 1:
-                compiled_spec_dtypes.add(dtype)
-            return output
+        def record_logits(hidden_states):
+            logits = compute_logits(hidden_states)
+            # One request runs at a time, so a verification window is the
+            # only batch of more than one row.
+            if hidden_states.shape[0] == runner.num_speculative_steps + 1:
+                compiled_spec_dtypes.add(str(logits.dtype))
+            else:
+                compiled_regular_dtypes.add(str(logits.dtype))
+            return logits
 
-        def record_sampler_inputs(logits, sampling_metadata):
+        def record_sampler_inputs(logits):
             sampler_warmup_dtypes.add(str(logits.dtype))
-            return sampler_warmup(logits, sampling_metadata)
+            return sampler_warmup(logits)
 
-        def record_rejection_inputs(*args, **kwargs):
-            target_warmup_dtypes.add(str(args[5].dtype))
-            if (bonus_logits := kwargs["bonus_logits"]) is not None:
+        def record_rejection_inputs(*args):
+            target_warmup_dtypes.add(str(args[1].dtype))
+            if (bonus_logits := args[9]) is not None:
                 bonus_warmup_dtypes.add(str(bonus_logits.dtype))
-            return rejection_sample(*args, **kwargs)
+            return rejection_graph(*args)
 
         with (
-            patch.object(runner, "model_executable", record_output),
+            patch.object(runner, "compute_logits", record_logits),
             patch.object(runner.sampler, "warm_up", record_sampler_inputs),
-            patch.object(
-                rejection_sampler, "rejection_sample", record_rejection_inputs
-            ),
+            patch.object(rejection_sampler, "_graph", record_rejection_inputs),
         ):
             runner.warmup_model()
 

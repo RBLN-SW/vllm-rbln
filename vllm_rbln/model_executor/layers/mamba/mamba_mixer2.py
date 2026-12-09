@@ -48,11 +48,12 @@ class RBLNMamba2BlockAuxCache(RBLNGDNBlockAuxCache):
 class RBLNMambaMixer2(MambaMixer2):
     def __init__(self, *args, **kwargs) -> None:
         # Registered out of tree, so every model that builds upstream's layer
-        # lands here; only Nemotron-H's forward and platform rules are covered.
-        architecture = get_current_vllm_config().model_config.architecture
-        if architecture != "NemotronHForCausalLM":
+        # lands here; only Nemotron-H's forward and platform rules are covered,
+        # whether served alone or as a speech model's language model.
+        model_type = get_current_vllm_config().model_config.hf_text_config.model_type
+        if model_type != "nemotron_h":
             raise NotImplementedError(
-                f"The RBLN Mamba-2 layer covers Nemotron-H only; got {architecture}."
+                f"The RBLN Mamba-2 layer covers Nemotron-H only; got {model_type}."
             )
         super().__init__(*args, **kwargs)
         for label, dim in (("state", self.ssm_state_size), ("head", self.head_dim)):
@@ -131,9 +132,19 @@ class RBLNMambaMixer2(MambaMixer2):
         return (torch.uint8 if dtype.itemsize == 1 else dtype,)
 
     def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec | None:
+        # The kernels store a block-boundary state from the prefill step itself,
+        # so the state takes neither upstream's prefill checkpoint blocks nor its
+        # per-draft ones.
         spec = super().get_kv_cache_spec(vllm_config)
         fields_ = {f.name: getattr(spec, f.name) for f in fields(spec)}
-        return RBLNMambaSpec(**{**fields_, "num_speculative_blocks": 0})
+        return RBLNMambaSpec(
+            **{
+                **fields_,
+                "num_speculative_blocks": 0,
+                "num_prefill_checkpoint_blocks": 0,
+                "prefill_checkpoint_alignment": None,
+            }
+        )
 
     def forward(
         self,

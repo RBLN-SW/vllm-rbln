@@ -176,3 +176,33 @@ def test_create_weights_sizes_w13_by_its_shards(monkeypatch, shards):
         shards * INTER // BLOCK,
         HIDDEN // BLOCK,
     )
+
+
+def test_the_rbln_config_gives_moe_layers_the_rbln_method(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.fp8 import (
+        Fp8LinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.fp8 import (
+        Fp8MoEMethod as UpstreamFp8MoEMethod,
+    )
+
+    from tests.vllm.vllm_config import make_vllm_config
+
+    # Upstream's MoE method picks a CUDA backend when built; only its type is read.
+    monkeypatch.setattr(UpstreamFp8MoEMethod, "__init__", lambda self, *a: None)
+    experts = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    experts.moe_config = SimpleNamespace()
+    config = fp8.RBLNFp8Config(
+        is_checkpoint_fp8_serialized=True, weight_block_size=[BLOCK, BLOCK]
+    )
+    with set_current_vllm_config(make_vllm_config()):
+        method = config.get_quant_method(experts, "model.layers.0.mlp.experts")
+        linear = config.get_quant_method(
+            ReplicatedLinear.__new__(ReplicatedLinear), "model.layers.0.o_proj"
+        )
+    assert type(method) is Fp8MoEMethod
+    assert method.quant_config is config
+    assert type(linear) is Fp8LinearMethod
