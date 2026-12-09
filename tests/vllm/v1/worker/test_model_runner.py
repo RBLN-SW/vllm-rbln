@@ -2019,6 +2019,30 @@ def test_the_compiled_forward_merges_the_image_embeddings(
     assert model.seen["inputs_embeds"] is None
 
 
+def test_the_staged_mm_embeds_take_the_model_state_s_width(make_model_runner):
+    """Qwen3-VL's rows carry the deepstack levels past the main embedding, so
+    the stager is told the state's width, not the hidden size."""
+    from vllm_rbln.models.qwen3_vl.model import Qwen3VLModelState
+
+    runner = make_model_runner()
+    state = object.__new__(Qwen3VLModelState)
+    state.model = SimpleNamespace(visual_dim=5, multiscale_dim=10)
+    runner.model_state = state
+    runner.input_stager.stage_mm_embeds = MagicMock(return_value=(None, None))
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        input_ids=torch.zeros(1, 3, dtype=torch.long),
+        query_len_after_padding=4,
+    )
+
+    runner._stage_mm_embeds(input_batch, [], torch.zeros(1, 3, 1))
+
+    (_, _, width, _), _ = runner.input_stager.stage_mm_embeds.call_args
+    assert width == 15
+    assert width != runner.model_config.get_hidden_size()
+
+
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):
     runner = make_model_runner(additional_config={"prefill_chunk_size": [64, 128]})
     short, _ = _step(runner, schedule_new("a", prompt_token_ids=[list(range(40))]))
