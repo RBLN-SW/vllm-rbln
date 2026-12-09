@@ -148,8 +148,6 @@ def _build_glm5_next_phase_groups():
             ordered = [name for _, _, name in states]
             for i, group in enumerate(state_groups):
                 group.layer_names = ordered[i :: len(state_groups)]
-        elif vllm_config.kv_transfer_config is not None:
-            return groups
 
         layer_types = config.layer_types
         period = next(

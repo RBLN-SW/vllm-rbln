@@ -232,10 +232,7 @@ class RBLNDeepseekV4AuxCache(_RBLNDeepseekV4Cache):
         self.block_shape = (owner.block_size // owner.compress_ratio,)
         self.dtype = dtype
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
-        return None
-
-    def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
         return RBLNBlockAuxSpec(self.owner_prefix, self.block_shape, self.dtype)
 
     def get_attn_backend(self):

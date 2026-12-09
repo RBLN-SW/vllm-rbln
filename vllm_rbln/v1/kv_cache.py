@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import prod
 from typing import Any
 
@@ -30,9 +30,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
+    KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
     get_mamba_prefill_checkpoint_position,
 )
 from vllm.v1.request import Request
@@ -258,25 +260,26 @@ def window_splits_block(spec: SlidingWindowSpec) -> bool:
 
 
 @dataclass(frozen=True)
-class RBLNBlockAuxSpec:
+class RBLNBlockAuxSpec(KVCacheSpec):
     """A per-block cache region beside a scheduled KV layer's cache.
 
-    `prefix_cacheable=False` means this region's previous contents do not affect
-    the result when a prefix resumes at a block boundary, so it need not be saved
-    or restored. The buffer must still be allocated and readable: kernels may read
-    it physically (the tail ring with two or more MTP drafts, masked draft rows).
-    It is per aux region, not vLLM's group-level `KVCacheSpec.prefix_cacheable`.
+    `prefix_cacheable=False` skips prefix save/restore at block boundaries. The
+    buffer remains allocated and readable for masked kernel reads. This is per
+    region, distinct from vLLM's group-level `KVCacheSpec.prefix_cacheable`.
 
-    `verify_only=True` means only a spec-decode verify step reads this region, and
-    only what an earlier verify on the same engine wrote. A strict KV producer never
-    verifies, so it does not allocate the region, and a request's first verify on a
-    peer reads none of it, so no KV connector registers it on any role. It does not
-    follow from `prefix_cacheable=False`: the tail ring resumes mid-block on a peer.
+    `verify_only=True` is scratch read only by later verifies on the same engine.
+    Strict KV producers do not allocate it, and connectors never transfer it.
+    A non-prefix-cacheable tail ring still transfers to resume mid-block on a peer.
+
+    This declaration is returned by `get_kv_cache_spec`. The cache planner
+    resolves its owner and replaces it with an ordinary per-layer spec in that
+    owner's group. The placeholder block_size is never used to schedule tokens.
     """
 
     owner: str
     block_shape: tuple[int, ...]
     dtype: torch.dtype
+    block_size: int = field(default=1, kw_only=True)
     prefix_cacheable: bool = True
     verify_only: bool = False
     # The axis of block_shape a TP rank's share of its owner's heads cuts, each
@@ -286,6 +289,30 @@ class RBLNBlockAuxSpec:
     @property
     def page_size_bytes(self) -> int:
         return prod(self.block_shape) * get_dtype_size(self.dtype)
+
+    @property
+    def has_layer_views(self) -> bool:
+        return False
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
+class RBLNOwnedCacheSpecs(UniformTypeKVCacheSpecs):
+    """One block table with independently contiguous cache components.
+
+    Persistent components are ordinary per-layer specs. Verification workspace
+    has allocation descriptors, but no scheduler or connector layer of its own.
+    """
+
+    owner_spec: KVCacheSpec
+    aux_specs: dict[str, RBLNBlockAuxSpec]
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return self.owner_spec.prefix_cacheable
 
 
 @dataclass(frozen=True)

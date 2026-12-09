@@ -62,6 +62,7 @@ from . import (
     nan_logprobs,
     nemotron_h,
     oot,
+    owned_cache,
     qwen2_moe,
     qwen3_moe,
     qwen3_next,

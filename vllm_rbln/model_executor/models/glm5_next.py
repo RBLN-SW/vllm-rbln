@@ -230,10 +230,7 @@ class RBLNGlm5NextAuxCache(_RBLNGlm5NextCache):
         self.head_axis = head_axis
         self.verify_only = verify_only
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
-        return None
-
-    def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
         return RBLNBlockAuxSpec(
             self.owner,
             self.block_shape,

@@ -17,9 +17,11 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from vllm.config import SchedulerConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.model_executor.model_loader.utils import get_model_architecture
@@ -120,6 +122,7 @@ class RBLNSchedulerOutput(SchedulerOutput):
 
 class RBLNScheduler(Scheduler):
     encoder_cache_manager: EncoderCacheManager
+    scheduler_config: SchedulerConfig
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -250,6 +253,17 @@ class RBLNScheduler(Scheduler):
         self._strict_kv_producer = is_strict_kv_producer(self.vllm_config)
 
         self._prefill_chunk_size = rbln_config.max_prefill_chunk_size
+        if (
+            self.need_mamba_block_aligned_split
+            and self._prefill_chunk_size < self.block_size
+        ):
+            # Upstream alignment uses this threshold to decide whether an
+            # unfinished block can advance. Include the compiled chunk limit.
+            self.scheduler_config = copy(self.vllm_config.scheduler_config)
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            self.scheduler_config.long_prefill_token_threshold = min(
+                threshold or self._prefill_chunk_size, self._prefill_chunk_size
+            )
         self._is_mm_prefix_lm = self.vllm_config.model_config.is_mm_prefix_lm
         # NOTE(RBLN): an Inkling prefix-cache hit resumes the short-convolution
         # ring that the step ending its last block stored. A step the encoder

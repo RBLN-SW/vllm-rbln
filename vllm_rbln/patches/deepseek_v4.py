@@ -237,28 +237,6 @@ def _deepseek_v4_pages(kv_cache_groups):
 
 
 @register_patch(
-    target="vllm.v1.core.kv_cache_utils.get_kv_cache_groups",
-    reason=(
-        "Upstream groups DeepSeek-V4 for FlashMLA's packed block-outermost "
-        "layout. RBLN kernels require whole per-layer tensors, grouped by token "
-        "block size, with separate bounded pools for sliding windows."
-    ),
-    build=True,
-)
-def _build_deepseek_v4_kv_cache_groups():
-    from vllm.v1.core import kv_cache_utils
-
-    original = kv_cache_utils.get_kv_cache_groups
-
-    @functools.wraps(original)
-    def get_kv_cache_groups(vllm_config, kv_cache_spec):
-        groups = deepseek_v4_kv_cache_groups(vllm_config, kv_cache_spec)
-        return groups if groups is not None else original(vllm_config, kv_cache_spec)
-
-    return get_kv_cache_groups
-
-
-@register_patch(
     target="vllm.v1.engine.core.resolve_kv_cache_block_sizes",
     reason=(
         "DSV4 window pages can be smaller than prefix_match_unit. Hash at the "
@@ -308,100 +286,6 @@ def _build_deepseek_v4_prefix_block_sizes():
 
 
 @register_patch(
-    target="vllm.v1.core.kv_cache_utils._get_kv_cache_bytes_per_block",
-    reason=(
-        "Upstream's largest-group estimate cannot represent DeepSeek-V4's "
-        "separate per-layer regions. Fixed window pools do not grow with the "
-        "paged block pool."
-    ),
-    build=True,
-)
-def _build_deepseek_v4_bytes_per_block():
-    from vllm.v1.core import kv_cache_utils
-
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-
-    @functools.wraps(original)
-    def _get_kv_cache_bytes_per_block(kv_cache_groups):
-        pages = _deepseek_v4_pages(kv_cache_groups)
-        if pages is None:
-            return original(kv_cache_groups)
-        return sum(page for _, page, slots in pages if slots is None)
-
-    return _get_kv_cache_bytes_per_block
-
-
-@register_patch(
-    target="vllm.v1.core.kv_cache_utils.get_kv_cache_config_from_groups",
-    reason=(
-        "The RBLN DeepSeek-V4 groups (deepseek_v4_kv_cache_groups) give "
-        "every layer its own "
-        "layer-outermost region: the paged caches' and the windows' pages "
-        "differ in size and in "
-        "how the compiler cuts them over the chiplets, so no two layers alias."
-    ),
-    build=True,
-)
-def _build_deepseek_v4_kv_cache_config():
-    from vllm.v1.core import kv_cache_utils
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
-
-    from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
-
-    original = kv_cache_utils.get_kv_cache_config_from_groups
-
-    @functools.wraps(original)
-    def get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, available_memory):
-        pages = (
-            _deepseek_v4_pages(kv_cache_groups)
-            if _is_deepseek_v4(vllm_config)
-            else None
-        )
-        if pages is None:
-            return original(vllm_config, kv_cache_groups, available_memory)
-        fixed_bytes = sum(page * slots for _, page, slots in pages if slots is not None)
-        bytes_per_block = sum(page for _, page, slots in pages if slots is None)
-        num_blocks = kv_cache_utils.may_override_num_blocks(
-            vllm_config,
-            (available_memory - fixed_bytes) // bytes_per_block
-            if bytes_per_block
-            else 1,
-        )
-        size = fixed_bytes + bytes_per_block * num_blocks
-        if vllm_config.cache_config.num_gpu_blocks_override is None and (
-            num_blocks < 1 or size > available_memory
-        ):
-            raise ValueError(
-                "DeepSeek-V4 fixed state slots exceed the available KV budget; "
-                "reduce max_num_seqs or increase the KV memory budget."
-            )
-        tensors, offset = [], 0
-        for name, page, slots in pages:
-            extent = page * (num_blocks if slots is None else slots)
-            tensor_type = KVCacheTensor if slots is None else RBLNFixedKVCacheTensor
-            tensors.append(
-                tensor_type(
-                    size=size,
-                    layers=[name],
-                    layer_stride=extent,
-                    block_stride=page,
-                    offset=offset,
-                )
-            )
-            offset += extent
-        return KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=tensors,
-            kv_cache_groups=kv_cache_groups,
-            prefix_cache_retention_interval=(
-                vllm_config.cache_config.prefix_cache_retention_interval
-            ),
-        )
-
-    return get_kv_cache_config_from_groups
-
-
-@register_patch(
     target="vllm.v1.core.kv_cache_utils._max_memory_usage_bytes_from_groups",
     reason=(
         "Upstream charges every device group to one shared block pool. RBLN V4 "
@@ -419,109 +303,26 @@ def _build_deepseek_v4_memory_usage():
 
     @functools.wraps(original)
     def max_memory_usage(vllm_config, groups):
-        pages = _deepseek_v4_pages(groups)
+        from vllm_rbln.patches.owned_cache import owner_groups
+
+        native = owner_groups(groups)
+        pages = _deepseek_v4_pages(native)
         if pages is None:
             return original(vllm_config, groups)
         fixed = sum(page * slots for _, page, slots in pages if slots is not None)
-        page = sum(page for _, page, slots in pages if slots is None)
+        page = kv_cache_utils._get_kv_cache_bytes_per_block(groups)
         # Empty PP groups still consume IDs in the scheduler's global pool.
         blocks = sum(
             cdiv(
                 g.kv_cache_spec.max_memory_usage_bytes(vllm_config),
                 g.kv_cache_spec.page_size_bytes,
             )
-            for g in groups
+            for g in native
             if not isinstance(g.kv_cache_spec, RBLNDeepseekV4WindowSpec)
         )
         return fixed + page * blocks
 
     return max_memory_usage
-
-
-@register_patch(
-    target="vllm.v1.engine.core.get_kv_cache_configs",
-    reason=(
-        "Upstream reconciles PP ranks by replanning with N * page_bytes. RBLN V4 "
-        "requires fixed_window_bytes + N * page_bytes; auto-fit, overrides and PP "
-        "resizing must preserve the independent window pools."
-    ),
-    build=True,
-)
-def _build_deepseek_v4_kv_cache_configs():
-    from vllm.v1.core import kv_cache_utils
-    from vllm.v1.engine import core as engine_core
-    from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheSpecRegistry
-
-    from vllm_rbln.v1.worker.utils import rescale_kv_cache_config
-
-    original = engine_core.get_kv_cache_configs
-
-    @functools.wraps(original)
-    def get_kv_cache_configs(vllm_config, kv_cache_specs, available_memory):
-        if not _is_deepseek_v4(vllm_config):
-            return original(vllm_config, kv_cache_specs, available_memory)
-        merged: dict[str, KVCacheSpec] = {}
-        for specs in kv_cache_specs:
-            for name, spec in specs.items():
-                assert name not in merged or merged[name] == spec
-                merged[name] = spec
-        KVCacheSpecRegistry.check_kv_cache_spec_registry(merged)
-        global_groups = deepseek_v4_kv_cache_groups(vllm_config, merged)
-        assert global_groups is not None
-        projected = [
-            kv_cache_utils._project_kv_cache_groups_to_worker(global_groups, specs)
-            for specs in kv_cache_specs
-        ]
-        page_bytes = [kv_cache_utils._pool_bytes_per_block(g) for g in projected]
-        override = vllm_config.cache_config.num_gpu_blocks_override
-        if override is not None:
-            available_memory = [
-                override * page
-                + sum(
-                    size * slots
-                    for _, size, slots in _deepseek_v4_pages(groups)
-                    if slots is not None
-                )
-                for groups, page in zip(projected, page_bytes)
-            ]
-        check_memory = [
-            memory - page for memory, page in zip(available_memory, page_bytes)
-        ]
-        if vllm_config.model_config.original_max_model_len == -1:
-            kv_cache_utils._auto_fit_max_model_len(vllm_config, projected, check_memory)
-        for groups, memory in zip(projected, check_memory):
-            kv_cache_utils._check_enough_kv_cache_memory(
-                memory,
-                functools.partial(
-                    kv_cache_utils._max_memory_usage_bytes_from_groups,
-                    vllm_config,
-                    groups,
-                ),
-                vllm_config.model_config.max_model_len,
-                functools.partial(
-                    kv_cache_utils._estimate_max_model_len_from_groups,
-                    vllm_config,
-                    groups,
-                ),
-            )
-        configs = [
-            kv_cache_utils.get_kv_cache_config_from_groups(vllm_config, groups, memory)
-            for groups, memory in zip(projected, available_memory)
-        ]
-        num_blocks = min(
-            (cfg.num_blocks for cfg, page in zip(configs, page_bytes) if page),
-            default=1,
-        )
-        for cfg in configs:
-            rescale_kv_cache_config(cfg, num_blocks)
-            cfg.kv_tp_replicas = kv_cache_utils.kv_cache_groups_tp_replicas(
-                cfg.kv_cache_groups,
-                vllm_config.parallel_config.tensor_parallel_size,
-                vllm_config.parallel_config.decode_context_parallel_size,
-            )
-        return configs
-
-    return get_kv_cache_configs
 
 
 @register_patch(

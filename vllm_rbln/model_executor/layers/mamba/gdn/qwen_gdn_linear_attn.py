@@ -73,10 +73,7 @@ class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
 
     def forward(self) -> None: ...
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> None:
-        return None
-
-    def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
         return RBLNBlockAuxSpec(
             self.owner,
             self.block_shape,

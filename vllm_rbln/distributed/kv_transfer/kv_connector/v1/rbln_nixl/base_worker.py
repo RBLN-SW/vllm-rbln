@@ -50,7 +50,6 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.attention.backends.glm5_next import kda_state_band
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -81,7 +80,12 @@ class RblnNixlWorkerBase(
             writes_into_peer=self._writes_into_peer,
         )
 
-        self._block_aux_specs: dict[str, RBLNBlockAuxSpec] = {}
+        from vllm_rbln.patches.owned_cache import owned_specs
+
+        components = owned_specs(kv_cache_config.kv_cache_groups)
+        self._block_aux_specs = {
+            n: s for n, s in components.items() if not s.verify_only
+        }
         self._block_state_layers: set[str] = set()
         band_heads, head_bytes = kda_state_band(vllm_config) or (0, 0)
         groups = []
@@ -95,7 +99,8 @@ class RblnNixlWorkerBase(
             changed = False
             for name, spec in specs.items():
                 if isinstance(spec, MambaSpec) and len(spec.shapes) == 1:
-                    self._block_state_layers.add(name)
+                    if name not in self._block_aux_specs:
+                        self._block_state_layers.add(name)
                     spec = RblnBlockTransferSpec(
                         spec.block_size, spec.page_size_bytes, band_heads, head_bytes
                     )
@@ -113,11 +118,18 @@ class RblnNixlWorkerBase(
             )
         # Upstream's Mamba worker requires a (conv, SSM) pair. Single-state
         # layers instead register one indivisible payload, as do block auxiliaries.
-        transfer_config = (
-            replace(kv_cache_config, kv_cache_groups=groups)
-            if self._block_state_layers
-            else kv_cache_config
-        )
+        transfer_config = kv_cache_config
+        if components or self._block_state_layers:
+            transfer_names = {n for g in groups for n in g.layer_names}
+            transfer_config = replace(
+                kv_cache_config,
+                kv_cache_groups=groups,
+                kv_cache_tensors=[
+                    replace(t, layers=[n for n in t.layers if n in transfer_names])
+                    for t in kv_cache_config.kv_cache_tensors
+                    if any(n in transfer_names for n in t.layers)
+                ],
+            )
         self._block_state_groups = {
             i
             for i, group in enumerate(kv_cache_config.transfer_groups)
@@ -129,6 +141,8 @@ class RblnNixlWorkerBase(
         if self._block_state_layers:
             self._supports_pp_hma = True
         super().__init__(vllm_config, engine_id, transfer_config)
+        if self._block_aux_specs:
+            self.register_block_aux_kv_caches(self._block_aux_specs)
 
         # The descriptor arithmetic addresses a rank's whole region, which is
         # why a context-parallel peer is refused at the handshake; ours would be
