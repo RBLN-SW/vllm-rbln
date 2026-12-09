@@ -109,6 +109,15 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
         raise ValueError(
             "--kv-sharing-fast-prefill is not supported on the optimum model impl."
         )
+    # Only an EC producer loads the encoder alone.
+    ec_config = vllm_config.ec_transfer_config
+    if vllm_config.is_mm_encoder_only and not (
+        ec_config is not None and ec_config.is_encode_only
+    ):
+        raise ValueError(
+            "--mm-encoder-only is supported on the optimum model impl only for "
+            "an EC producer (--ec-transfer-config with ec_role 'ec_producer')."
+        )
 
     # Everything below, and the sync at the end, reads additional_config as an
     # OptimumRBLNConfig. The sync also writes its derived fields back.

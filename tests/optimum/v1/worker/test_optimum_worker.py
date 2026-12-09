@@ -65,7 +65,6 @@ def test_memory_sizing_applies_prepared_block_count(
     worker = make_worker(ProfilerConfig())
     worker.model_runner = SimpleNamespace(
         vllm_config=cfg,
-        is_ec_producer_only=False,
         get_kv_cache_spec=lambda: {"layer": None},
         model=SimpleNamespace(
             kv_block_adapter=KVCacheBlockAdapter(cfg, 8),
@@ -88,6 +87,33 @@ def test_memory_sizing_applies_prepared_block_count(
     assert worker.determine_available_memory() == expected_blocks * 128
     assert observed == [8 if override is None else override]
     assert cfg.additional_config.num_blocks_override == override
+
+
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_an_encoder_only_instance_runs_the_encoder_runner(
+    make_worker, monkeypatch, encoder_only
+):
+    worker = make_worker(ProfilerConfig())
+    worker.vllm_config.is_mm_encoder_only = encoder_only
+    worker.vllm_config.device_config = SimpleNamespace(device=torch.device("cpu"))
+    worker.model_config = SimpleNamespace(seed=0)
+    worker.distributed_init_method = "tcp://localhost:12345"
+    monkeypatch.setattr(worker, "_init_host_threads", lambda: None)
+    monkeypatch.setattr(
+        optimum_worker, "init_worker_distributed_environment", lambda *a: None
+    )
+    monkeypatch.setattr(optimum_worker, "set_random_seed", lambda seed: None)
+    monkeypatch.setattr(
+        optimum_worker, "ensure_ec_transfer_initialized", lambda config: None
+    )
+    for name in ("RBLNOptimumModelRunner", "RBLNOptimumMMEncoderModelRunner"):
+        monkeypatch.setattr(optimum_worker, name, lambda *args, name=name: name)
+
+    worker.init_device()
+
+    assert worker.model_runner == (
+        "RBLNOptimumMMEncoderModelRunner" if encoder_only else "RBLNOptimumModelRunner"
+    )
 
 
 def _fake_super_init(

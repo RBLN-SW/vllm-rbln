@@ -63,6 +63,9 @@ from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
 from vllm_rbln.v1.worker.sample.sampler import Sampler
 from vllm_rbln.v1.worker.states import RequestState
 from vllm_rbln.v1.worker.optimum_cpu_ops import post_update
+from vllm_rbln.v1.worker.optimum_mm_encoder_model_runner import (
+    RBLNOptimumMMEncoderModelRunner,
+)
 from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
 from vllm_rbln.v1.worker.optimum_model_state import OptimumModelState
 from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
@@ -110,8 +113,11 @@ def test_npu_sampler_buckets_reuse_logits(
     torch.testing.assert_close(reordered_logits[:3], logits[rows])
 
 
-def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunner:
+def make_runner(
+    config: SimpleNamespace, runner_cls=RBLNOptimumModelRunner
+) -> RBLNOptimumModelRunner:
     config.reasoning_config = None
+    config.is_mm_encoder_only = getattr(config, "is_mm_encoder_only", False)
     config.watermark_config = None
     config.lora_config = getattr(config, "lora_config", None)
     config.model_config.runner_type = getattr(
@@ -131,21 +137,26 @@ def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunner:
     config.model_config.logits_processors = getattr(
         config.model_config, "logits_processors", None
     )
-    return RBLNOptimumModelRunner(config, torch.device("cpu"))
+    return runner_cls(config, torch.device("cpu"))
 
 
 class _ECConnector:
-    """Upstream's runner wrapper; entering a step loads `loads` into the cache."""
+    """Upstream's runner wrapper: entering a step loads `loads` into the cache,
+    and leaving it records the outputs the step added, which a producer saves."""
 
     def __init__(self, encoder_cache, loads=None):
         self.encoder_cache = encoder_cache
         self.loads = loads or {}
         self.output = ECConnectorOutput(finished_recving={"loaded"})
+        self.saved: list[set[str]] = []
 
     @contextmanager
     def maybe_get_output(self, scheduler_output):
-        self.encoder_cache.encoder_outputs.update(self.loads)
+        outputs = self.encoder_cache.encoder_outputs
+        outputs.update(self.loads)
+        cached = set(outputs)
         yield self.output
+        self.saved.append(outputs.keys() - cached)
 
     def no_forward(self, scheduler_output):
         return SimpleNamespace(ec_connector_output=self.output)
@@ -1367,6 +1378,103 @@ def test_ec_connector_loads_encoder_outputs_before_prefill(monkeypatch):
 
     idle = runner.execute_model(RBLNSchedulerOutput.make_empty())
     assert idle.ec_connector_output is runner.ec_connector.output
+
+
+def test_encoder_only_runner_encodes_each_window_for_the_ec_connector(monkeypatch):
+    class Model(torch.nn.Module, RBLNOptimumMultimodalMixin):
+        supports_mrope = True
+
+        def __init__(self):
+            super().__init__()
+            self.get_mrope_input_positions = Mock()
+            self.embed_multimodal = Mock(
+                side_effect=lambda **kwargs: list(next(iter(kwargs.values())).unbind())
+            )
+
+        def get_language_model(self):
+            return SimpleNamespace(rbln_config=SimpleNamespace())
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: 8,
+            get_hidden_size=lambda: 2,
+            supports_multimodal_inputs=True,
+            uses_mrope=True,
+            mrope_num_dims=3,
+            rswa_window=None,
+            dtype=torch.float32,
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(
+            attn_block_size=8, use_custom_sampler=False
+        ),
+        is_mm_encoder_only=True,
+    )
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_model_runner.get_ec_connector",
+        lambda vllm_config, encoder_cache: _ECConnector(encoder_cache),
+    )
+    runner = make_runner(config, RBLNOptimumMMEncoderModelRunner)
+    model = Model()
+    runner.load_model(model=model)
+    assert runner.get_kv_cache_spec() == {}
+    media = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem(
+                {
+                    "pixel_values": MultiModalFieldElem(
+                        data=torch.full((1, 2), float(offset)),
+                        field=MultiModalBatchedField(),
+                    )
+                }
+            ),
+            modality="image",
+            identifier=f"image-{offset}",
+            mm_position=PlaceholderRange(offset=offset, length=1),
+        )
+        for offset in (1, 4)
+    ]
+    prompt = [1, 2, 3, 4, 5, 6]
+    first = RBLNSchedulerOutput.make_empty()
+    first.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="r0",
+            prompt_token_ids=prompt,
+            mm_features=media,
+            sampling_params=SamplingParams(temperature=0),
+            pooling_params=None,
+            block_ids=(),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=prompt,
+        )
+    ]
+    second = RBLNSchedulerOutput.make_empty()
+    second.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["r0"],
+        new_token_ids=[],
+        new_block_ids=[None],
+        num_computed_tokens=[3],
+        num_output_tokens=[0],
+    )
+    connector = runner.ec_connector
+    for output in (first, second):
+        output.num_scheduled_tokens = {"r0": 3}
+        output.total_num_scheduled_tokens = 3
+
+        result = runner.execute_model(output)
+
+        assert result.req_ids == ["r0"]
+        assert result.sampled_token_ids == [[]]
+        assert result.ec_connector_output is connector.output
+    assert connector.saved == [{"image-1"}, {"image-4"}]
+    assert runner.execute_model_state is None
+    model.get_mrope_input_positions.assert_not_called()
+
+    idle = runner.execute_model(RBLNSchedulerOutput.make_empty())
+    assert idle.ec_connector_output is connector.output
 
 
 @pytest.mark.parametrize(

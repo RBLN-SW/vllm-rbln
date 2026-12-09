@@ -67,14 +67,17 @@ class OptimumModelState:
 
         model_config = vllm_config.model_config
         scheduler_config = vllm_config.scheduler_config
-        self.rope_state = get_rope_state(
-            model_config,
-            model,
-            max_num_reqs=scheduler_config.max_num_seqs,
-            max_num_tokens=scheduler_config.max_num_batched_tokens,
-            max_model_len=model_config.max_model_len,
-            device=device,
-        )
+        # Positions feed only the language model, which an encoder-only
+        # instance does not load.
+        if not vllm_config.is_mm_encoder_only:
+            self.rope_state = get_rope_state(
+                model_config,
+                model,
+                max_num_reqs=scheduler_config.max_num_seqs,
+                max_num_tokens=scheduler_config.max_num_batched_tokens,
+                max_model_len=model_config.max_model_len,
+                device=device,
+            )
         self.encoder_runner = EncoderRunner(
             model=cast("SupportsMultiModal", model),
             max_num_tokens=scheduler_config.max_num_batched_tokens,

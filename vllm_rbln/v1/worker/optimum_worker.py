@@ -45,6 +45,9 @@ from vllm_rbln.utils.optimum.configuration.runtime_config import (
     resolve_runtime_num_blocks,
     update_num_blocks,
 )
+from vllm_rbln.v1.worker.optimum_mm_encoder_model_runner import (
+    RBLNOptimumMMEncoderModelRunner,
+)
 from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
 from vllm_rbln.v1.worker.utils import (
     RblnProfilerWrapper,
@@ -153,7 +156,12 @@ class RBLNOptimumWorker(WorkerBase):
         # so that encoder-only instances can skip KV cache allocation).
         ensure_ec_transfer_initialized(self.vllm_config)
 
-        self.model_runner = RBLNOptimumModelRunner(self.vllm_config, self.device)
+        runner_cls = (
+            RBLNOptimumMMEncoderModelRunner
+            if self.vllm_config.is_mm_encoder_only
+            else RBLNOptimumModelRunner
+        )
+        self.model_runner = runner_cls(self.vllm_config, self.device)
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -161,16 +169,6 @@ class RBLNOptimumWorker(WorkerBase):
         kv_cache_spec = self.model_runner.get_kv_cache_spec()
         num_layers = len(kv_cache_spec)
         page_size = get_uniform_page_size(kv_cache_spec.values())
-
-        if self.model_runner.is_ec_producer_only:
-            # EC producer has no real LLM; the scheduler still spins up
-            # a KV-cache manager, so report enough memory to satisfy
-            # vLLM's max_model_len sizing check. Nothing is actually
-            # allocated because initialize_cache() is a no-op.
-            max_model_len = self.model_runner.vllm_config.model_config.max_model_len
-            block_size = self.model_runner.vllm_config.cache_config.block_size
-            num_blocks = max_model_len // block_size + 1
-            return num_blocks * page_size * num_layers
 
         adapter = self.model_runner.model.kv_block_adapter
         num_gpu_blocks = adapter.get_available_num_blocks()
@@ -259,9 +257,8 @@ class RBLNOptimumWorker(WorkerBase):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
 
-        # EC producer has no decoder — skip warmup entirely.
-        if self.model_runner.is_ec_producer_only:
-            logger.info("EC producer: skipping warmup (no decoder).")
+        if self.vllm_config.is_mm_encoder_only:
+            logger.info("Encoder-only instance: skipping warm up (no sampler).")
             return compilation_times
 
         if not envs.VLLM_RBLN_ENABLE_WARM_UP:

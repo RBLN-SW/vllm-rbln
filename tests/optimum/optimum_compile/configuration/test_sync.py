@@ -82,6 +82,20 @@ class TestSync:
         ):
             check_and_update(cfg)
 
+    def test_platform_rejects_encoder_only_without_an_ec_producer(self):
+        from vllm.config import CacheConfig
+
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(
+            ec_transfer_config=None,
+            speculative_config=None,
+            cache_config=CacheConfig(),
+            is_mm_encoder_only=True,
+        )
+        with pytest.raises(ValueError, match="only for an EC producer"):
+            check_and_update(cfg)
+
     def test_platform_rejects_ec_transfer(self):
         from vllm_rbln.platform.optimum_impl import check_and_update
 
@@ -389,6 +403,7 @@ class TestSync:
             additional_config={"prefill_chunk_size": prefill_chunk_size},
             speculative_config=None,
             ec_transfer_config=None,
+            is_mm_encoder_only=False,
         )
         observed = []
 
@@ -479,6 +494,7 @@ class TestSync:
             additional_config={},
             speculative_config=None,
             ec_transfer_config=None,
+            is_mm_encoder_only=False,
         )
         observed = []
 
