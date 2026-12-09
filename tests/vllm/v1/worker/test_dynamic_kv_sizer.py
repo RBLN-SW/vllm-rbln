@@ -950,7 +950,7 @@ class TestKvCopyStreamReserve:
         "chunks, crosses_blocks", [([256, 512], False), ([256, 512, 768], True)]
     )
     def test_grouped_attention_matches_the_scheduler(
-        self, main_spec, dtype, sub_block_size, chunks, crosses_blocks, cr13
+        self, main_spec, dtype, sub_block_size, chunks, crosses_blocks
     ):
         from vllm_rbln.v1.core.utils import sub_block_size_in_use
 
@@ -1015,6 +1015,7 @@ class TestKvCopyStreamReserve:
                     model_config=model_config,
                     cache_dtype=cache_dtype,
                     attention_config=AttentionConfig(),
+                    multi_block_store=True,
                     sub_block_size=sub_block_size,
                 )
                 assert result == 512
@@ -1053,6 +1054,8 @@ class TestKvCopyStreamReserve:
                     enable_sub_block_cache=sub_block_cache,
                     sub_block_size=sub_block_size,
                     prefill_chunk_size=list(prefill_chunk_sizes),
+                    # As the platform's hook sets it on REBEL CR13.
+                    multi_block_store=True,
                 ),
             ),
             model_runner=SimpleNamespace(kv_cache_config=SimpleNamespace()),
@@ -1076,7 +1079,7 @@ class TestKvCopyStreamReserve:
             == dks.DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES
         )
 
-    def test_the_configured_size_reaches_the_eligibility_check(self, monkeypatch, cr13):
+    def test_the_configured_size_reaches_the_eligibility_check(self, monkeypatch):
         # Not the prefill chunk: RBLNConfig.sub_block_size decouples the two.
         seen: list[int] = []
 

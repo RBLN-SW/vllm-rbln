@@ -63,6 +63,7 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
     # Everything below reads additional_config as an RBLNConfig.
     vllm_config.additional_config = build_rbln_config(vllm_config.additional_config)
 
+    _resolve_npu_features(vllm_config.additional_config)
     _validate(vllm_config)
     _override(vllm_config)
     _wire(vllm_config)
@@ -133,6 +134,23 @@ def validate_request(
             parameter="max_tokens",
             value=params.max_tokens,
         )
+
+
+def _resolve_npu_features(rbln_config: "RBLNConfig") -> None:
+    """Set the NPU features that the config doesn't give from the host's NPU.
+
+    The rules after this read the features, not the NPU's name. A host that
+    cannot name its NPU, such as a compile-only worker, gets none of them: each
+    one only refuses a configuration or keeps a smaller setting when it is off.
+    """
+    from vllm_rbln.platform import RblnPlatform
+
+    if rbln_config.multi_block_store is None:
+        # get_device_name() raises RuntimeError where the host cannot name its NPU.
+        try:
+            rbln_config.multi_block_store = RblnPlatform.is_cr13()
+        except RuntimeError:
+            rbln_config.multi_block_store = False
 
 
 def _uses_gated_delta_net(model_config) -> bool:
@@ -507,16 +525,15 @@ def _validate(vllm_config: "VllmConfig") -> None:
             f"{max_block_size}."
         )
 
-    from vllm.platforms import current_platform
-
-    # REBEL CR13 stores a step longer than a block across blocks, except in its
-    # sparse attention kernels (DeepSeek-V3.2, GLM-5.3, MiniMax-M3).
+    # An NPU with the multi-block store (REBEL CR13) stores a step longer than a
+    # block across blocks, except in its sparse attention kernels (DeepSeek-V3.2,
+    # GLM-5.3, MiniMax-M3).
     sparse = has_dsa_indexer(model_config) or "minimax_m3_sparse" in getattr(
         text_config, "layer_types", ()
     )
     crosses = max_num_batched_tokens > block_size
     if (
-        crosses and (sparse or not current_platform.is_cr13())
+        crosses and (sparse or not rbln_config.multi_block_store)
     ) or block_size > max_block_size:
         lower = "max_num_batched_tokens <= " if crosses else ""
         raise ValueError(

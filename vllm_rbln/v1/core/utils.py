@@ -27,8 +27,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.platforms import current_platform
-
 from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 
 if TYPE_CHECKING:
@@ -232,6 +230,7 @@ def sub_block_size_in_use(
     model_config: ModelConfig,
     cache_dtype: str,
     attention_config: AttentionConfig,
+    multi_block_store: bool | None,
     sub_block_size: int | None = None,
 ) -> int | None:
     """The sub-block size prefix caching runs at (None takes the longest prefill
@@ -241,6 +240,9 @@ def sub_block_size_in_use(
     for is honored or refused with a ValueError, never dropped on the way. The
     derived default returns None wherever it does not fit instead, since a run
     that never asked for sub-blocks should not fail over them.
+
+    `multi_block_store` is `RBLNConfig.multi_block_store`; unset reads as
+    without the store.
     """
     # Imported here: the manager pulls in vllm.distributed.kv_events (numba).
     from vllm_rbln.v1.core.rbln_kv_cache_manager import RBLNKVCacheManager
@@ -301,16 +303,14 @@ def sub_block_size_in_use(
             "tensors, no sliding-window group may hold a window smaller than "
             "its block that divides it."
         )
-    # Left until last: the equal case never asks, so a compile-only worker with
-    # no NPU to name still starts on the default setting.
-    if sub_block_size != prefill_chunk_size and not current_platform.is_cr13():
+    if sub_block_size != prefill_chunk_size and not multi_block_store:
         if not wanted:
             return None
         raise ValueError(
             f"sub_block_size={sub_block_size} below prefill_chunk_size="
             f"{prefill_chunk_size} makes a prefill chunk span two blocks, "
             "which needs the multi-block store that only REBEL CR13 carries; "
-            f"this is {current_platform.get_device_name()}."
+            "this NPU has none."
         )
     # DSA constructors select the indexer by index_topk. Its FP8 scale store
     # cannot span blocks; apply this limit only after sub-blocks are in use.

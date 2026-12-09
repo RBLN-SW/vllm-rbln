@@ -190,6 +190,7 @@ class RBLNScheduler(Scheduler):
             kv_cache_config=self.kv_cache_config,
             model_config=self.vllm_config.model_config,
             cache_dtype=self.cache_config.cache_dtype,
+            multi_block_store=rbln_config.multi_block_store,
             sub_block_size=rbln_config.sub_block_size,
             attention_config=self.vllm_config.attention_config,
         )
