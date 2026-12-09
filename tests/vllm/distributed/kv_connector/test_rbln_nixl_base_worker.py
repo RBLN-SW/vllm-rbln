@@ -37,7 +37,6 @@ from tests.vllm.distributed.kv_connector.utils import (
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.metadata import (
     ChipletSplitAxis,
-    RblnNixlAgentMetadata,
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.pull_worker import (
     RblnNixlPullConnectorWorker,
@@ -440,26 +439,6 @@ class TestSwaWindowDelegation:
         monkeypatch.setattr(NixlBaseConnectorWorker, "add_remote_agent", super_agent)
         assert worker.add_remote_agent(MagicMock(engine_id="peer"), 2, 4, 3) == "agent"
         assert calls == [(2, 4, 3)]
-
-    @pytest.mark.parametrize(("pp_size", "kept"), [(1, True), (2, False)])
-    def test_a_pipelined_peer_drops_the_engine_wide_pairing(
-        self, monkeypatch, pp_size, kept
-    ):
-        # Upstream refuses an engine whose ranks pair differently, and each
-        # stage of a pipelined peer arrives as a rank pairing its own layers.
-        worker = build_worker(monkeypatch)
-        worker._dst_pairs = {"peer": "the first stage's pairing"}
-        seen = []
-        monkeypatch.setattr(
-            NixlBaseConnectorWorker,
-            "add_remote_agent",
-            lambda self, *_: seen.append("peer" in self._dst_pairs),
-        )
-        meta = MagicMock(spec=RblnNixlAgentMetadata, engine_id="peer", pp_size=pp_size)
-
-        worker.add_remote_agent(meta, 0, 1, 1)
-
-        assert seen == [kept]
 
     def test_add_remote_agent_is_idempotent_on_rehandshake(self, monkeypatch):
         # With SWA active, a remote already handshaked returns its cached name

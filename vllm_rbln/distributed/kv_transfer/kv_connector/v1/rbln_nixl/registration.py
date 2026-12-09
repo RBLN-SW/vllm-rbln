@@ -473,7 +473,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 unregistered_on[extent].append(layer)
         self._set_region_layers(
             [
-                [layer, *unregistered_on.get(extents.get(layer, (-1, -1)), ())]
+                [layer, *unregistered_on.get(extents[layer], ())]
                 for layer in region_layers
             ]
         )
@@ -970,6 +970,15 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 len(kv_caches),
             )
             return
+        unstaged = sorted(
+            self.kv_cache_config.transfer_group_index_by_layer.keys() - kv_caches.keys()
+        )
+        if unstaged:
+            raise NotImplementedError(
+                "RBLN NIXL: host staging copies a transfer group through each of "
+                f"its layers' buffers, and {unstaged} share another layer's "
+                "buffer without one of their own. Use kv_buffer_device='rbln'."
+            )
         if self._use_rbln_nixl_backend:
             import nixl_rbln
 

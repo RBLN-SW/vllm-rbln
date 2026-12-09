@@ -1243,6 +1243,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         path = make_zmq_path("tcp", host, port)
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         overlapping: list[int] = []
+        covered: set[int] = set()
 
         with zmq_ctx(zmq.REQ, path) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 5000)  # ms; avoid hang on dead server
@@ -1345,6 +1346,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                     # neither: which of our layers it holds, and which of our
                     # chiplet areas. Both narrow a whole-engine handle.
                     overlap = self._layer_overlap(names)
+                    covered.update(local for _, local in overlap)
                     if not overlap:
                         continue
                     # The peer's stage reaches past our band, so several of our
@@ -1373,6 +1375,11 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         # layers and the trim makes that quotient our own, so it
                         # runs first, on what the peer published.
                         self._check_d2d_region_pairing(metadata, remote_tp_size)
+                        # Upstream holds every rank of an engine to one pairing,
+                        # and a stage pairs only its own layers. A stage is read
+                        # through the per-shard lists, so no stage's pairing stays.
+                        if pp_size > 1:
+                            self._dst_pairs.pop(metadata.engine_id, None)
                         agent = self.add_remote_agent(
                             self._trim_agent_meta_to_layers(metadata, overlap)
                             if partial
@@ -1381,6 +1388,8 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                             remote_tp_size,
                             metadata.dcp_size,
                         )
+                        if pp_size > 1:
+                            self._dst_pairs.pop(metadata.engine_id, None)
                         remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = agent
 
                     # After the agent: registering it is what validates the
@@ -1422,6 +1431,17 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         peer_region_group_ids=metadata.region_group_ids,
                     )
                     overlapping.append(global_rank)
+            if pp_size > 1 and not notif_agents_only:
+                missing = [
+                    name
+                    for index, name in enumerate(self.local_seen_layer_names)
+                    if index not in covered
+                ]
+                if missing:
+                    raise RuntimeError(
+                        f"RBLN NIXL: no pipeline stage of {expected_engine_id} "
+                        f"holds the KV layers {missing}."
+                    )
         # Published once, not accumulated: a handshake that raises partway
         # leaves no entry, so the retry that follows starts from empty instead
         # of appending its shards a second time and reading every block twice.
@@ -1556,22 +1576,24 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         """
         assert isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
         ours = self._regions_by_layer
+        paired = ours
         if nixl_agent_meta.pp_size > 1:
             held = {n for names in nixl_agent_meta.region_members for n in names}
-            self._regions_by_layer = {n: r for n, r in ours.items() if n in held}
+            paired = {n: r for n, r in ours.items() if n in held}
+        self._regions_by_layer = paired
         try:
             pairs = super()._pair_regions(nixl_agent_meta)
         finally:
             self._regions_by_layer = ours
-        # Upstream also compares the one group a region names, which holds
-        # here for one of the layers on a shared buffer. The layers' own
-        # groups are what the block lists are indexed by.
+        # Upstream also compares the one group a region names, which is one
+        # layer's on a shared buffer. Block lists are indexed by each paired
+        # layer's own group, and a layer the peer does not place matches none.
         local_groups = self.kv_cache_config.transfer_group_index_by_layer
-        layer_groups_match = all(
-            local_groups.get(layer, group) == group
-            for layer, group in nixl_agent_meta.layer_group_ids.items()
+        remote_groups = nixl_agent_meta.layer_group_ids
+        groups_match = all(
+            remote_groups.get(layer) == local_groups[layer] for layer in paired
         )
-        return replace(pairs, groups_match=layer_groups_match)
+        return replace(pairs, groups_match=groups_match)
 
     def _register_remote_engine_prelude(
         self,
@@ -2120,14 +2142,6 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 )
             # Equal TP, or host staging's one region per layer: local region i
             # IS remote region i, which upstream's descriptor math assumes.
-            if (
-                isinstance(nixl_agent_meta, RblnNixlAgentMetadata)
-                and nixl_agent_meta.pp_size > 1
-            ):
-                # Upstream holds every rank of an engine to one pairing, and a
-                # pipeline stage arrives as a rank pairing its own layers. The
-                # per-shard lists pair a stage; nothing reads this entry.
-                self._dst_pairs.pop(nixl_agent_meta.engine_id, None)
             return super().add_remote_agent(
                 nixl_agent_meta, remote_tp_rank, remote_tp_size, remote_dcp_size
             )
