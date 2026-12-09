@@ -16,7 +16,6 @@
 compiled and its image embeddings merged inside the compiled graph."""
 
 import math
-import os
 from collections.abc import Iterable
 
 import torch
@@ -103,25 +102,18 @@ def _head_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
 # chiplet keeps its own patch rows between blocks, so the o_proj / down sums
 # reduce-scatter and every norm runs on a quarter of the rows (else the all-reduce
 # leaves the whole image on every chiplet, and the norms run four times).
-_VISION_TOKEN_CUT = os.environ.get("RBLN_TMP_G4V_TOKEN_CUT", "1") == "1"
-
-
 def _vision_read(norm: nn.Module, residual: torch.Tensor) -> torch.Tensor:
     """The block input RMSNorm(residual) * weight."""
-    if _VISION_TOKEN_CUT:
-        return torch.ops.rbln_custom_ops.residual_read(residual, norm.weight, norm.eps)
-    return norm(residual)
+    return torch.ops.rbln_custom_ops.residual_read(residual, norm.weight, norm.eps)
 
 
 def _vision_write(
     norm: nn.Module, residual: torch.Tensor, y: torch.Tensor
 ) -> torch.Tensor:
     """residual + RMSNorm(y) * weight."""
-    if _VISION_TOKEN_CUT:
-        return torch.ops.rbln_custom_ops.gemma4_dense_residual_write(
-            residual, y, norm.weight, norm.eps
-        )
-    return residual + norm(y)
+    return torch.ops.rbln_custom_ops.gemma4_dense_residual_write(
+        residual, y, norm.weight, norm.eps
+    )
 
 
 class _RBLNGemma4VisionEncoder(nn.Module):
