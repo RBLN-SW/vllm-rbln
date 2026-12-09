@@ -22,8 +22,10 @@ import torch
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
 
-from vllm_rbln.models.qwen3_vl.model import Qwen3VLForConditionalGeneration
-from vllm_rbln.v1.worker.model_states.qwen3_vl import Qwen3VLModelState
+from vllm_rbln.models.qwen3_vl.model import (
+    Qwen3VLForConditionalGeneration,
+    Qwen3VLModelState,
+)
 
 PATCH, MERGE, TEMPORAL = 16, 2, 2
 OUT_HIDDEN, LEVELS = 32, 2

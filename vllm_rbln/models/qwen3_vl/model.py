@@ -47,6 +47,7 @@ from vllm_rbln.models.qwen2_vl.model import (
     qwen_vl_encoder_token_budgets,
     refuse_frames_above_budget,
 )
+from vllm_rbln.v1.worker.model_states.default import DefaultModelState
 
 
 def qwen3_frame_tokens(info: Qwen2VLProcessingInfo, modality: str, seq_len: int) -> int:
@@ -209,6 +210,34 @@ class RBLNQwen3VLMultiModalProcessor(qwen3_vl.Qwen3VLMultiModalProcessor):
     info=qwen3_vl.Qwen3VLProcessingInfo,
     dummy_inputs=qwen3_vl.Qwen3VLDummyInputsBuilder,
 )
+class Qwen3VLModelState(DefaultModelState):
+    """Qwen3-VL: the encoder's rows carry the deepstack levels past the main
+    embedding, so the merge splits them off and hands the model the levels
+    stacked, a zero row last for the layers past the last level."""
+
+    def mm_embeds_size(self) -> int:
+        return self.model.visual_dim + self.model.multiscale_dim
+
+    def merge_mm_embeds(
+        self, model: nn.Module, model_inputs: dict[str, Any]
+    ) -> dict[str, Any]:
+        mm_embeds = model_inputs.pop("mm_embeds", None)
+        if mm_embeds is None:
+            return model_inputs
+        is_mm = model_inputs.pop("mm_mask") > 0.5
+        main, *levels = mm_embeds.split(model.visual_dim, dim=-1)
+        text_embeds = self.text_embeds(model, model_inputs["input_ids"])
+        model_inputs["inputs_embeds"] = torch.where(is_mm, main, text_embeds)
+        model_inputs["input_ids"] = None
+        if levels:
+            # Upstream's levels are zero on text tokens.
+            model_inputs["deepstack_input_embeds"] = torch.stack(
+                [torch.where(is_mm, level, 0.0) for level in levels]
+                + [torch.zeros_like(main)]
+            )
+        return model_inputs
+
+
 class Qwen3VLForConditionalGeneration(
     qwen3_vl.Qwen3VLForConditionalGeneration, SupportsRBLNEncoderGraph
 ):
@@ -242,8 +271,6 @@ class Qwen3VLForConditionalGeneration(
 
     @staticmethod
     def get_model_state_cls():
-        from vllm_rbln.v1.worker.model_states.qwen3_vl import Qwen3VLModelState
-
         return Qwen3VLModelState
 
     # The encoder graph manager's: item specs and selection are upstream's.
