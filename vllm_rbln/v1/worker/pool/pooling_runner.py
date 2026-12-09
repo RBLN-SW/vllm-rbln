@@ -14,8 +14,6 @@
 
 import numpy as np
 import torch
-from torch import nn
-from vllm.config import VllmConfig
 from vllm.v1.outputs import PoolerOutput
 from vllm.v1.pool.metadata import PoolingMetadata
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
@@ -25,23 +23,9 @@ from vllm_rbln.v1.worker.states import RequestState
 
 
 class RBLNPoolingRunner(PoolingRunner):
-    """Upstream's pooling runner over the RBLN batch: the pooler runs on the
-    host, over the request rows of the [num_reqs_padded, query_len_padded]
-    output and the step's metadata built there."""
-
-    def __init__(self, model: nn.Module, vllm_config: VllmConfig):
-        super().__init__(model, vllm_config)
-        # The head is where upstream asks for float32, and a float32 op on an
-        # RBLN device tensor runs at reduced precision: a normalized embedding
-        # comes out off unit norm. The layers under the pooler go with it;
-        # DispatchPooler keeps its poolers in a plain mapping, which
-        # nn.Module.to() does not follow.
-        pooler = self.model.pooler
-        for module in (pooler, *getattr(pooler, "poolers_by_task", {}).values()):
-            module.to("cpu")
-
-    def dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
-        super().dummy_pooler_run(hidden_states.cpu())
+    """Upstream's pooling runner over the RBLN batch: the pooler runs eagerly
+    on the request rows of the [num_reqs_padded, query_len_padded] output,
+    with the step's metadata built on the host."""
 
     def pool(
         self,
@@ -58,7 +42,7 @@ class RBLNPoolingRunner(PoolingRunner):
             -1,
         )
         hidden_states = torch.cat(
-            [rows[i, :n].cpu() for i, n in enumerate(num_scheduled.tolist())]
+            [rows[i, :n] for i, n in enumerate(num_scheduled.tolist())]
         )
         slots = input_batch.idx_mapping_np
         pooling_params = [self.pooling_params[i] for i in slots.tolist()]
