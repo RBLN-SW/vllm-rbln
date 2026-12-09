@@ -19,6 +19,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from vllm.model_executor.layers.pooler import DispatchPooler
+from vllm.model_executor.layers.pooler.seqwise import (
+    ClassifierPoolerHead,
+    LastPool,
+    SequencePooler,
+)
+from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 from vllm.v1.pool.metadata import PoolingStates
@@ -122,3 +129,52 @@ def test_a_pooler_that_reads_token_ids_gets_each_request_s_prompt():
 
     _, metadata = seen[0]
     assert metadata.prompt_token_ids_cpu.tolist() == [[5, 6, 7], [8, 9, 0]]
+
+
+class _Classifier(torch.nn.Module):
+    """As the sequence classification adapter builds one: the score layer
+    sits under the pooler's head."""
+
+    is_pooling_model = True
+
+    def __init__(self, vllm_config=None):
+        super().__init__()
+        self.score = torch.nn.Linear(HIDDEN, 1, bias=False, dtype=torch.float32)
+        head = ClassifierPoolerHead(classifier=self.score, head_dtype=torch.float32)
+        self.pooler = DispatchPooler(
+            {"classify": SequencePooler(pooling=LastPool(), head=head)}
+        )
+
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError
+
+    def forward(self, input_ids, positions):
+        raise NotImplementedError
+
+
+@pytest.mark.use_device
+def test_a_classifier_under_the_pooler_scores_a_device_output_on_the_host():
+    # float32 ops on an RBLN device tensor run at reduced precision.
+    device = current_platform.device_type
+    model = _Classifier().to(device)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_pooling_task=lambda tasks: "classify", pooler_config=None
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    runner = RBLNPoolingRunner(model, config)
+    runner.add_request("r0", 0, PoolingParams(task="classify"), None)
+    req_states = RequestState(4, 16, 8, torch.device("cpu"))
+    req_states.prompt_len.np[0] = 3
+    rows = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [0.0, 0.0]])
+
+    # The warm-up run takes the graph's rows as a step does.
+    runner.dummy_pooler_run(rows.to(device))
+    pooler_output, finished_mask = runner.pool(
+        rows.to(device), _batch(1, 4, [3], [0], [0]), req_states
+    )
+
+    assert finished_mask == [True]
+    assert pooler_output[0].device.type == "cpu"
+    assert torch.equal(pooler_output[0], model.score(rows[2]))
