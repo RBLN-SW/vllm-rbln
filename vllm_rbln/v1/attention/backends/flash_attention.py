@@ -18,19 +18,23 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadataBuilder,
     AttentionType,
+    MultipleOf,
 )
-from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     CommonAttentionMetadata,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheSpec,
+    SlidingWindowSpec,
+    is_quantized_kv_cache,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
@@ -44,23 +48,13 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
     attention_block_axis,
 )
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec, window_splits_block
 
-from ..ops.attention_naive import (
-    attention_naive_decode,
-    attention_naive_prefill,
-)
-from ..ops.causal_attention_naive import (
-    causal_attention_naive_decode,
-    causal_attention_naive_prefill,
-)
-from ..ops.flash_attention_naive import (
-    flash_attention_naive_decode,
-    flash_attention_naive_prefill,
-)
-from ..ops.flash_causal_attention_naive import (
-    flash_causal_attention_naive_decode,
-    flash_causal_attention_naive_prefill,
+from ..ops import (  # noqa: F401  registers the rbln_triton_ops full-attention ops
+    triton_attention_naive,
+    triton_causal_attention_naive,
+    triton_flash_attention_naive,
+    triton_flash_causal_attention,
 )
 from ..ops.sliding_window_attention import (
     sliding_window_attention_naive_decode,
@@ -83,7 +77,6 @@ def _fp8_cache_dtype(kv_cache_dtype: str) -> torch.dtype | None:
     }.get(kv_cache_dtype)
 
 
-@register_backend(AttentionBackendEnum.FLASH_ATTN)
 class RBLNFlashAttentionBackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -103,6 +96,18 @@ class RBLNFlashAttentionBackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type["RBLNFlashAttentionMetadataBuilder"]:
         return RBLNFlashAttentionMetadataBuilder
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # The window kernel addresses a block whose window divides it as
+        # window-sized kernel blocks, and any other block whole.
+        if isinstance(kv_cache_spec, SlidingWindowSpec) and window_splits_block(
+            kv_cache_spec
+        ):
+            return [kv_cache_spec.sliding_window]
+        return [MultipleOf(1)]
 
     @staticmethod
     def get_kv_cache_shape(
@@ -244,6 +249,15 @@ class RBLNFlashAttentionMetadataBuilder(
             )
 
         self._staged: dict[tuple, torch.Tensor] = {}
+        # One staging dict every KV cache group's builder shares, set by the
+        # runner as upstream's set_workspace_buffer: the slots that do not
+        # depend on the group reach the graph as one input each.
+        self._group_shared: dict[tuple, torch.Tensor] | None = None
+        # The RBLN model runner sorts every batch by descending length.
+        self.is_prompt_sorted = True
+
+    def set_group_shared_staging(self, shared: dict[tuple, torch.Tensor]) -> None:
+        self._group_shared = shared
 
     def _stage(
         self,
@@ -272,14 +286,8 @@ class RBLNFlashAttentionMetadataBuilder(
         buf.copy_(t)
         return buf
 
-    def stage(
-        self,
-        metadata: RBLNFlashAttentionMetadata,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
-        """`group_shared` is one staging dict the caller hands every KV cache
-        group of a step, so the slots that do not depend on the group reach the
-        graph as one input each."""
+    def stage(self, metadata: RBLNFlashAttentionMetadata) -> None:
+        group_shared = self._group_shared
         metadata.seq_lens = self._stage(metadata.seq_lens, "seq_idx", group_shared)
         metadata.block_tables = self._stage(metadata.block_tables, "block_tables")
         metadata.attn_masks = self._stage(metadata.attn_masks, "attn_masks")
@@ -303,17 +311,17 @@ class RBLNFlashAttentionMetadataBuilder(
 
     def build(
         self,
+        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
+        fast_build: bool = False,
+        *,
         batch_pad: int,
         is_prefill: bool,
         skip_attn_masks: bool = False,
         back_pad: torch.Tensor | None = None,
-        is_prompt_sorted: bool = False,
         num_accepted: torch.Tensor | None = None,
         state_load_pos: torch.Tensor | None = None,
         mm_prefix_row_ends: torch.Tensor | None = None,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
         defer_staging: bool = False,
     ) -> RBLNFlashAttentionMetadata:
         """`mm_prefix_row_ends`, on a prefill of an mm prefix LM, holds for each
@@ -321,6 +329,8 @@ class RBLNFlashAttentionMetadataBuilder(
         its range's last position for an mm row. None on any other step."""
         num_reqs = common_attn_metadata.num_reqs
         # The runner can defer staging until its token feedback is ready.
+        positions = common_attn_metadata.positions
+        assert positions is not None
         query_start_loc_cpu = common_attn_metadata.query_start_loc
         seq_lens_cpu = common_attn_metadata.seq_lens
         block_tables_tensor = common_attn_metadata.block_table_tensor
@@ -417,7 +427,7 @@ class RBLNFlashAttentionMetadataBuilder(
             local_block_tables=local_block_tables,
             swa_attn_masks=swa_attn_masks,
             use_custom_kernel=self.use_custom_kernel,
-            is_prompt_sorted=is_prompt_sorted,
+            is_prompt_sorted=self.is_prompt_sorted,
             num_accepted=(
                 None
                 if num_accepted is None
@@ -426,7 +436,7 @@ class RBLNFlashAttentionMetadataBuilder(
         )
 
         if not defer_staging:
-            self.stage(attn_metadata, group_shared)
+            self.stage(attn_metadata)
         return attn_metadata
 
     def use_cascade_attention(self, *args, **kwargs) -> bool:
@@ -515,13 +525,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
             self.sinks is None
         )
 
-        # forward() dispatches on (sliding_window, is_causal, is_normal), and
-        # only the flash causal target hands the fp8 dequant scales and the
-        # real cache dtype to the compiled op -- and only on the
-        # rbln_custom_ops path (the rbln_triton_ops kernels take neither).
-        # Every other target would read the uint8 byte container as raw bytes
-        # with no scales, so reject those combinations here rather than
-        # producing garbage. All the dispatch inputs are fixed by __init__.
+        # The sliding-window cache layout is selected by the metadata in forward().
         if self.kv_cache_dtype.startswith("fp8"):
             if self.use_custom_kernel:
                 raise NotImplementedError(
@@ -529,11 +533,10 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     "--rbln-use-custom-kernel: the rbln_triton_ops "
                     "attention kernels take no dequant scales."
                 )
-            if self.sliding_window is not None or not self.is_causal or self.is_normal:
+            if not self.is_causal or self.is_normal:
                 raise NotImplementedError(
-                    "fp8 KV cache is only supported by the flash causal "
-                    "attention path (causal attention, "
-                    "block_size != max_model_len, no sliding window); got "
+                    "fp8 KV cache requires flash causal or paged sliding-window "
+                    "attention; got "
                     f"sliding_window={self.sliding_window}, "
                     f"is_causal={self.is_causal}, is_normal={self.is_normal}."
                 )
@@ -638,8 +641,8 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
         #  block2: 10, block3: 5, ...]
         # attn_output = [batch,H,4,L,D]
         # TODO(post-GA): the torch custom ops narrow to mla, gqa, swa_v1 and
-        # swa_v0. The full-layer path then calls gqa too and this branch folds
-        # into it; until then only gqa takes None k / v for a full layer.
+        # swa_v0. A KV-shared full layer keeps its own gqa call: it reads with no
+        # K/V and so no dequant scales.
         if reads_shared_kv and self.sliding_window is None:
             assert not attn_metadata.is_prefill
             attn_output = torch.ops.rbln_custom_ops.gqa(
@@ -659,6 +662,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
                 # whole table.
+                cache_dtype = _fp8_cache_dtype(self.kv_cache_dtype)
                 attn_output = sliding_window_attention_v1(
                     query,
                     key,
@@ -671,8 +675,19 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     self.sinks,
                     attn_mask=attn_metadata.swa_attn_masks,
                     is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                    cache_dtype=cache_dtype,
+                    k_quantize_scale=layer._k_scale
+                    if cache_dtype is not None
+                    else None,
+                    v_quantize_scale=layer._v_scale
+                    if cache_dtype is not None
+                    else None,
                 )
             else:
+                if self.kv_cache_dtype.startswith("fp8"):
+                    raise NotImplementedError(
+                        "fp8 KV cache requires paged sliding-window attention."
+                    )
                 assert self.sliding_window == kv_cache.size(-2), (
                     "SWA kernel_block_size must match window_size"
                 )
@@ -711,133 +726,47 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                         is_prompt_sorted=attn_metadata.is_prompt_sorted,
                     )
 
-        elif self.is_causal:
-            if self.is_normal:
-                if attn_metadata.is_prefill:
-                    attn_output = causal_attention_naive_prefill(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        attn_metadata.seq_lens,
-                        self.scale,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
-                else:
-                    attn_output = causal_attention_naive_decode(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        attn_metadata.seq_lens,
-                        self.scale,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
-            else:
-                # * batched attention - seq_lens[B, 1] == seq_idx,
-                #   original sequence index
-                # * otherwise         - seq_lens[B, P] == seq_lens_tensor,
-                #   dynamic size for each partition
-                k_quantize_scale = layer._k_scale
-                v_quantize_scale = layer._v_scale
-                cache_dtype = _fp8_cache_dtype(self.kv_cache_dtype)
-                if attn_metadata.is_prefill:
-                    attn_output = flash_causal_attention_naive_prefill(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        self.scale,
-                        attn_metadata.seq_lens,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        k_quantize_scale,
-                        v_quantize_scale,
-                        cache_dtype,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
-                else:
-                    attn_output = flash_causal_attention_naive_decode(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        self.scale,
-                        attn_metadata.seq_lens,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        k_quantize_scale,
-                        v_quantize_scale,
-                        cache_dtype,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
+        elif not self.use_custom_kernel:
+            # Every full-attention layer goes through gqa, which picks eager or flash
+            # (block_tables' width), causal or query x key (is_causal, the mask) and
+            # the phase (batch size) itself. The fp8 trio goes where the flash causal
+            # op took it; __init__ already refuses fp8 everywhere else.
+            flash_causal = self.is_causal and not self.is_normal
+            attn_output = torch.ops.rbln_custom_ops.gqa(
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata.seq_lens,
+                self.scale,
+                attn_metadata.block_tables,
+                sinks=self.sinks,
+                attn_mask=None if self.is_causal else attn_metadata.attn_masks,
+                is_causal=self.is_causal,
+                k_quantize_scale=layer._k_scale if flash_causal else None,
+                v_quantize_scale=layer._v_scale if flash_causal else None,
+                cache_dtype=(
+                    _fp8_cache_dtype(self.kv_cache_dtype) if flash_causal else None
+                ),
+                is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                null_block_id=NULL_BLOCK_ID,
+            )
+
         else:
+            # --rbln-use-custom-kernel: the rbln_triton_ops kernels, which have no gqa.
+            # Each takes the per-family ops' positional order, scale again as a dummy.
+            phase = "prefill" if attn_metadata.is_prefill else "decode"
+            family = ("" if self.is_normal else "flash_") + (
+                "causal_" if self.is_causal else ""
+            )
+            op = getattr(torch.ops.rbln_triton_ops, f"{family}attention_naive_{phase}")
+            mask = () if self.is_causal else (attn_metadata.attn_masks,)
+            seq_lens, block_tables = attn_metadata.seq_lens, attn_metadata.block_tables
             if self.is_normal:
-                if attn_metadata.is_prefill:
-                    attn_output = attention_naive_prefill(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        attn_metadata.attn_masks,
-                        attn_metadata.seq_lens,
-                        self.scale,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
-                else:
-                    attn_output = attention_naive_decode(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        attn_metadata.attn_masks,
-                        attn_metadata.seq_lens,
-                        self.scale,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
+                args = (*mask, seq_lens, self.scale, block_tables)
             else:
-                if attn_metadata.is_prefill:
-                    attn_output = flash_attention_naive_prefill(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        attn_metadata.attn_masks,
-                        self.scale,
-                        attn_metadata.seq_lens,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
-                else:
-                    attn_output = flash_attention_naive_decode(
-                        query,
-                        key,
-                        value,
-                        kv_cache,
-                        attn_metadata.attn_masks,
-                        self.scale,
-                        attn_metadata.seq_lens,
-                        attn_metadata.block_tables,
-                        self.sinks,
-                        use_custom_kernel=self.use_custom_kernel,
-                        is_prompt_sorted=attn_metadata.is_prompt_sorted,
-                    )
+                args = (*mask, self.scale, seq_lens, block_tables)
+            attn_output = op(query, key, value, kv_cache, *args, self.scale)
 
         # 2. attention output reshape for attention backend return
         # attn_output = [batch,H*4,L,D] -> [batch,L,H*4,D] -> [batch*L,H*4,D]

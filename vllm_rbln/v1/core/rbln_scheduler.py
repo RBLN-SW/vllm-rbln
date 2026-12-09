@@ -32,7 +32,6 @@ from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import (
-    CachedRequestData,
     NewRequestData,
     SchedulerOutput,
 )
@@ -50,7 +49,7 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import iter_kv_connectors
 from vllm_rbln.logger import init_logger
-from vllm_rbln.model_executor.models.interfaces import (
+from vllm_rbln.models.interfaces import (
     supports_rbln_multimodal_embeddings,
 )
 from vllm_rbln.v1.core.rbln_kv_cache_manager import (
@@ -60,13 +59,16 @@ from vllm_rbln.v1.core.rbln_kv_cache_manager import (
 )
 from vllm_rbln.v1.core.utils import (
     DecodeBatchBudget,
+    has_short_conv_ring,
     is_prefill,
     is_strict_kv_producer,
-    num_base_tokens,
     should_defer_spec_step,
     sub_block_size_in_use,
 )
-from vllm_rbln.v1.kv_cache import RBLNMambaManager
+from vllm_rbln.v1.kv_cache import (
+    RBLNDeepseekV4CacheCoordinator,
+    RBLNMambaManager,
+)
 
 logger = init_logger(__name__)
 
@@ -109,8 +111,7 @@ class RBLNEncoderCacheManager(EncoderCacheManager):
 
 @dataclass
 class RBLNSchedulerOutput(SchedulerOutput):
-    """SchedulerOutput extended with KV cache copy operations for sub-block
-    prefix caching."""
+    """KV copies applied before the forward pass."""
 
     kv_cache_copy_ops: list[KVCacheCopyOp] = field(default_factory=list)
 
@@ -120,6 +121,17 @@ class RBLNScheduler(Scheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+
+        # schedule() does not implement these upstream paths.
+        if self.prefix_replay_tokens:
+            raise NotImplementedError(
+                "RBLN does not support KV cache groups with prefix replay "
+                f"(prefix_replay_tokens={self.prefix_replay_tokens})."
+            )
+        if self.defer_async_loads:
+            raise NotImplementedError(
+                "RBLN does not support deferred async KV loads (HiSparse)."
+            )
 
         self.num_lookahead_tokens: int = max(
             self.num_lookahead_tokens, self.num_spec_tokens
@@ -179,6 +191,7 @@ class RBLNScheduler(Scheduler):
             model_config=self.vllm_config.model_config,
             cache_dtype=self.cache_config.cache_dtype,
             sub_block_size=rbln_config.sub_block_size,
+            attention_config=self.vllm_config.attention_config,
         )
         if sub_block_size is not None:
             hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
@@ -247,6 +260,13 @@ class RBLNScheduler(Scheduler):
 
         self._prefill_chunk_size = rbln_config.max_prefill_chunk_size
         self._is_mm_prefix_lm = self.vllm_config.model_config.is_mm_prefix_lm
+        # NOTE(RBLN): an Inkling prefix-cache hit resumes the short-convolution
+        # ring that the step ending its last block stored. A step the encoder
+        # budget or cache cut short leaves the next one starting mid-block, so
+        # no step may run past the next block boundary.
+        self._steps_end_on_blocks = self.cache_config.enable_prefix_caching and (
+            has_short_conv_ring(self.vllm_config.model_config)
+        )
 
         # NOTE(RBLN): a prompt's block-boundary state is kept by a producer and
         # allocated by a consumer only where the connector scheduler exchanges
@@ -501,10 +521,16 @@ class RBLNScheduler(Scheduler):
                 num_new_tokens = self._mm_prefix_split(
                     request, request.num_computed_tokens, num_new_tokens
                 )
+            if self._steps_end_on_blocks:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self.block_size - request.num_computed_tokens % self.block_size,
+                )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
+            duplicate_encoder_inputs: list[int] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
                 (
@@ -512,6 +538,7 @@ class RBLNScheduler(Scheduler):
                     num_new_tokens,
                     new_encoder_compute_budget,
                     external_load_encoder_input,
+                    duplicate_encoder_inputs,
                 ) = self._try_schedule_encoder_inputs(
                     request,
                     request.num_computed_tokens,
@@ -634,17 +661,13 @@ class RBLNScheduler(Scheduler):
             # Encoder-related.
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
-                # Allocate the encoder cache.
-                for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
-                    if self.ec_connector is not None:
-                        self.ec_connector.update_state_after_alloc(request, i)
                 encoder_compute_budget = new_encoder_compute_budget
-            if external_load_encoder_input:
-                for i in external_load_encoder_input:
-                    self.encoder_cache_manager.allocate(request, i)
-                    if self.ec_connector is not None:
-                        self.ec_connector.update_state_after_alloc(request, i)
+            if encoder_inputs_to_schedule or external_load_encoder_input:
+                self._allocate_encoder_inputs(
+                    request,
+                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                )
 
             # NOTE(RBLN): hold the running decode batch within the shared budget
             # -- the compiled ceiling (max_num_seqs // pp) and the ceil(demand/pp)
@@ -853,6 +876,7 @@ class RBLNScheduler(Scheduler):
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
+                duplicate_encoder_inputs = []
                 new_encoder_compute_budget = encoder_compute_budget
 
                 if load_kv_async:
@@ -914,6 +938,11 @@ class RBLNScheduler(Scheduler):
                         num_new_tokens = self._mm_prefix_split(
                             request, num_computed_tokens, num_new_tokens
                         )
+                    if self._steps_end_on_blocks:
+                        num_new_tokens = min(
+                            num_new_tokens,
+                            self.block_size - num_computed_tokens % self.block_size,
+                        )
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -922,6 +951,7 @@ class RBLNScheduler(Scheduler):
                             num_new_tokens,
                             new_encoder_compute_budget,
                             external_load_encoder_input,
+                            duplicate_encoder_inputs,
                         ) = self._try_schedule_encoder_inputs(
                             request,
                             num_computed_tokens,
@@ -1119,18 +1149,14 @@ class RBLNScheduler(Scheduler):
                 # Encoder-related.
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                        if self.ec_connector is not None:
-                            self.ec_connector.update_state_after_alloc(request, i)
                     encoder_compute_budget = new_encoder_compute_budget
-                # Allocate for external load encoder cache
-                if external_load_encoder_input:
-                    for i in external_load_encoder_input:
-                        self.encoder_cache_manager.allocate(request, i)
-                        if self.ec_connector is not None:
-                            self.ec_connector.update_state_after_alloc(request, i)
+                if encoder_inputs_to_schedule or external_load_encoder_input:
+                    self._allocate_encoder_inputs(
+                        request,
+                        (encoder_inputs_to_schedule or [])
+                        + external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                    )
 
                 if not is_prefill(request, strict_kv_producer=self._strict_kv_producer):
                     # NOTE(RBLN): A decode-ready request joins the decode batch
@@ -1229,16 +1255,6 @@ class RBLNScheduler(Scheduler):
             if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
                 self.kv_cache_manager.schedule_sub_block_indexing(req)
 
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
-        with record_function_or_nullcontext("schedule: get_num_common_prefix_blocks"):
-            if self.running:
-                any_request_id = self.running[0].request_id
-                num_common_prefix_blocks = (
-                    self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
-                )
-
         # NOTE(RBLN): Reconcile block deltas already committed in the KV cache
         # manager but not yet delivered to the model runner.
         self._drain_pending_runner_block_deltas(
@@ -1247,27 +1263,25 @@ class RBLNScheduler(Scheduler):
         )
 
         # Construct the scheduler output.
+        # A resumed request is sent in full, as a new one: its blocks were freed
+        # and its runner state dropped at preemption.
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(),
+                req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )
-            for req in scheduled_new_reqs
+            for req in itertools.chain(scheduled_new_reqs, scheduled_resumed_reqs)
         ]
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
                 scheduled_running_reqs,
-                scheduled_resumed_reqs,
                 num_scheduled_tokens,
                 scheduled_spec_decode_tokens,
                 req_to_new_blocks,
             )
-
-        # Record the request ids that were scheduled in this step.
-        self.prev_step_scheduled_req_ids.clear()
-        self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
         new_block_ids_to_zero = (
             (self.kv_cache_manager.take_new_block_ids() or None)
@@ -1278,7 +1292,20 @@ class RBLNScheduler(Scheduler):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        if kv_cache_block_copies:
+        paged_copy_ops = []
+        coordinator = self.kv_cache_manager.coordinator
+        if isinstance(coordinator, RBLNDeepseekV4CacheCoordinator):
+            for copy in kv_cache_block_copies:
+                group_id, num_tokens = coordinator.partial_block_copies.pop(
+                    copy.dst_block_id
+                )
+                paged_copy_ops.append(
+                    KVCacheCopyOp(
+                        group_id, copy.src_block_id, copy.dst_block_id, num_tokens
+                    )
+                )
+            kv_cache_block_copies = []
+        elif kv_cache_block_copies:
             # The copies run with this step, the first non-empty one at or after
             # it (seq sched_step_seq + 1).
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
@@ -1290,7 +1317,6 @@ class RBLNScheduler(Scheduler):
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
             preempted_req_ids={req.request_id for req in preempted_reqs},
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
@@ -1304,13 +1330,14 @@ class RBLNScheduler(Scheduler):
         )
 
         # Drain pending copy ops from the KV cache manager.
-        # Source-block refs are kept alive until update_from_output(),
+        # Copy endpoint refs are kept alive until update_from_output(),
         # which runs after the model runner finishes (safe for async
         # scheduling / pipeline parallelism).
         if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
             scheduler_output.kv_cache_copy_ops = (
                 self.kv_cache_manager.drain_pending_copy_ops()
             )
+        scheduler_output.kv_cache_copy_ops.extend(paged_copy_ops)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1346,49 +1373,22 @@ class RBLNScheduler(Scheduler):
         self._pending_runner_block_deltas.pop(request.request_id, None)
         super()._preempt_request(request, timestamp, drop_stale_output)
 
-    def _make_cached_request_data(
-        self,
-        running_reqs: list[Request],
-        resumed_reqs: list[Request],
-        num_scheduled_tokens: dict[str, int],
-        spec_decode_tokens: dict[str, list[int]],
-        req_to_new_blocks: dict[str, KVCacheBlocks],
-    ) -> CachedRequestData:
-        data = super()._make_cached_request_data(
-            running_reqs,
-            resumed_reqs,
-            num_scheduled_tokens,
-            spec_decode_tokens,
-            req_to_new_blocks,
-        )
-        # NOTE(RBLN): multi-accept token propagation to the non-last PP rank
-        # (sync scheduling). After a verify accepts k drafts, that rank's write
-        # cursor lags num_computed by up to num_spec, so the base's base-length
-        # new_token_ids can't fill [cursor : num_computed + base] -> stale tokens.
-        # Extend the payload backward by num_spec to cover the max lag; the runner
-        # writes it by absolute position, idempotently overwriting mis-speculated
-        # slots. Only the sync-PP spec path is touched.
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        result = super()._update_request_with_output(request, new_token_ids, is_stale)
         if (
-            self.use_pp
-            and not self.scheduler_config.async_scheduling
-            and self.num_spec_tokens > 0
-            and data.new_token_ids
+            isinstance(
+                self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
+            )
+            and self.num_prefill_lookahead
+            and not is_stale
+            and request.num_computed_tokens - request.num_in_flight_tokens
+            == request.num_prompt_tokens
         ):
-            for idx, req in enumerate(itertools.chain(running_reqs, resumed_reqs)):
-                if idx >= len(data.new_token_ids):
-                    break
-                req_id = req.request_id
-                base = num_base_tokens(num_scheduled_tokens, spec_decode_tokens, req_id)
-                lo = max(0, req.num_computed_tokens - self.num_spec_tokens)
-                hi = req.num_computed_tokens + base
-                data.new_token_ids[idx] = req.all_token_ids[lo:hi]
-        # NOTE(RBLN): the RBLN model runner never reads
-        # CachedRequestData.all_token_ids. After a prefill-only step every decode
-        # request is outside prev_step_scheduled_req_ids, so upstream ships a full
-        # token copy for each of them, and under the mp executor the worker
-        # unpickles it on the critical path before the next decode.
-        data.all_token_ids.clear()
-        return data
+            # The final prompt hash needs the first confirmed generated token.
+            self.kv_cache_manager.cache_blocks(request, request.num_prompt_tokens)
+        return result
 
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
@@ -1415,6 +1415,15 @@ class RBLNScheduler(Scheduler):
             if scheduler_output.kv_cache_copy_ops:
                 self.kv_cache_manager.release_copy_ops(
                     scheduler_output.kv_cache_copy_ops
+                )
+
+        if isinstance(
+            self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
+        ):
+            pool = self.kv_cache_manager.block_pool
+            for op in scheduler_output.kv_cache_copy_ops:
+                pool.free_blocks(
+                    [pool.blocks[op.src_block_id], pool.blocks[op.dst_block_id]]
                 )
 
         return result
@@ -1444,18 +1453,6 @@ class RBLNScheduler(Scheduler):
             request, num_computed_tokens, local_cache_hashes=local_cache_hashes
         )
 
-    def _free_encoder_inputs(self, request: Request) -> None:
-        # Drafting finishes before the scheduler processes the step's output;
-        # retain each item until the target has also consumed it.
-        if self.is_encoder_decoder:
-            super()._free_encoder_inputs(request)
-            return
-        num_computed = request.num_computed_tokens - request.num_output_placeholders
-        for input_id in list(self.encoder_cache_manager.get_cached_input_ids(request)):
-            pos = request.mm_features[input_id].mm_position
-            if pos.offset + pos.length <= num_computed:
-                self._free_encoder_input(request, input_id)
-
     def _try_schedule_encoder_inputs(
         self,
         request: Request,
@@ -1463,7 +1460,7 @@ class RBLNScheduler(Scheduler):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
-    ) -> tuple[list[int], int, int, list[int]]:
+    ) -> tuple[list[int], int, int, list[int], list[int]]:
         cache_manager = self.encoder_cache_manager
         connector = self.ec_connector
         eviction_snapshot: AbstractContextManager[None] = nullcontext()
@@ -1479,6 +1476,7 @@ class RBLNScheduler(Scheduler):
                 adjusted_num_new_tokens,
                 adjusted_encoder_compute_budget,
                 external_load_encoder_input,
+                duplicate_encoder_inputs,
             ) = super()._try_schedule_encoder_inputs(
                 request,
                 num_computed_tokens,
@@ -1520,6 +1518,7 @@ class RBLNScheduler(Scheduler):
                 adjusted_num_new_tokens,
                 adjusted_encoder_compute_budget,
                 external_load_encoder_input,
+                duplicate_encoder_inputs,
             )
         # NOTE(RBLN): an EC consumer compiles no vision encoder, so an image the
         # connector cannot supply fails the request; upstream encodes it locally.
@@ -1530,7 +1529,7 @@ class RBLNScheduler(Scheduler):
             request.request_id,
         )
         self.encoder_cache_mismatch_reqs.add(request.request_id)
-        return [], 0, encoder_compute_budget, []
+        return [], 0, encoder_compute_budget, [], []
 
     def _fits_first_decode_step(
         self,

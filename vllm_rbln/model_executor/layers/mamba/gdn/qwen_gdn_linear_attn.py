@@ -25,6 +25,8 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_rbln.v1.attention.backends.gdn_attn import (
@@ -33,6 +35,15 @@ from vllm_rbln.v1.attention.backends.gdn_attn import (
 )
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, register_kv_cache
+
+
+def rbln_state_dtype(model_config, cache_config) -> str:
+    _, ssm_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        model_config.dtype,
+        cache_config.mamba_cache_dtype,
+        cache_config.mamba_ssm_cache_dtype,
+    )
+    return str(ssm_dtype).removeprefix("torch.")
 
 
 class RBLNGDNBlockAuxCache(nn.Module, AttentionLayerBase):
@@ -93,10 +104,13 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # Registered out of tree, so other models that build upstream's layer land
         # here too; only the RBLN Qwen3.5 class regroups the weights for it.
         architecture = vllm_config.model_config.architecture
-        if architecture != "Qwen3_5ForConditionalGeneration":
+        if architecture not in (
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForConditionalGeneration",
+        ):
             raise NotImplementedError(
-                "The RBLN GatedDeltaNet layer covers the dense Qwen3.5 models "
-                f"only; got {architecture}."
+                "The RBLN GatedDeltaNet layer covers the Qwen3.5 models only; "
+                f"got {architecture}."
             )
         super().__init__(config, vllm_config, prefix, **kwargs)
         if self.head_k_dim != self.head_v_dim or self.head_k_dim % STATE_LANES:
@@ -140,12 +154,15 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
 
     def get_state_shape(self) -> tuple[tuple[int, ...]]:
-        # A full-attention KV block, the flash backend's without the custom
-        # kernel (which the platform refuses for a GDN model).
-        # TODO(RBLN): use the linear value heads instead of self.num_kv_heads.
-        return (
-            (2, self.num_kv_heads, 1, self.cache_config.block_size, self.kv_head_size),
+        # A full-attention KV block (the flash backend's without the custom
+        # kernel) viewed by key head. TODO(RBLN): upstream's (Hv, Dv, Dk)
+        # once the compiler takes the state in its own shape.
+        num_k_heads = self.num_k_heads // self.tp_size
+        rows, rest = divmod(
+            self.num_kv_heads * self.cache_config.block_size, num_k_heads
         )
+        assert rest == 0, "a key head's state fills whole rows of the block"
+        return ((2, num_k_heads, 1, rows, self.kv_head_size),)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         # The verify kernel replays accepted drafts from the draft buffer, so
@@ -154,10 +171,12 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         return replace(spec, num_speculative_blocks=0)
 
     def get_state_dtype(self) -> tuple[torch.dtype]:
-        # The delta-rule kernels take the state in the activation dtype.
-        # TODO(RBLN): support cache_config.mamba_ssm_cache_dtype (float32 in the
-        # Qwen3.5 HF config).
-        return (self.model_config.dtype,)
+        # The state's precision is the kernels' state_dtype (rbln_state_dtype), not
+        # its container: either way it takes 16 bits a value in these cells.
+        dtype = kv_cache_dtype_str_to_dtype(
+            self.cache_config.cache_dtype, self.model_config
+        )
+        return (torch.uint8 if dtype.itemsize == 1 else dtype,)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """
@@ -175,6 +194,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         seq_len = num_tokens // batch
         state = resolve_kv_cache(metadata, self.prefix)
+        state_dtype = rbln_state_dtype(self.model_config, self.cache_config)
         ring = self.conv_ring.inputs()
         tp_size = self.tp_size
         num_k_heads = self.num_k_heads // tp_size
@@ -233,6 +253,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 metadata.load_blocks,
                 metadata.has_initial_state,
                 store_index=metadata.store_blocks,
+                state_dtype=state_dtype,
             )
         elif self.drafts is None:
             core = torch.ops.rbln_custom_ops.recurrent_gated_delta_rule(
@@ -244,6 +265,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 state,
                 metadata.load_blocks,
                 store_index=metadata.store_blocks,
+                state_dtype=state_dtype,
             )
         else:
             # The state cannot roll back: the verify stores it after token 0 and
@@ -264,6 +286,7 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 draft_index=metadata.load_blocks,
                 store_index=metadata.store_blocks,
                 draft_store_index=metadata.store_blocks,
+                state_dtype=state_dtype,
             )
         # [batch, num_k_heads, ratio, seq, 128] -> [batch, seq, num_v_heads, 128]
         core = core.permute(0, 3, 1, 2, 4).reshape(

@@ -37,7 +37,6 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.kv_cache_interface import SlidingWindowSpec, UniformTypeKVCacheSpecs
 from vllm.v1.request import Request
 
-import vllm_rbln.platform as platform
 from tests.vllm.v1.core.utils import (
     full_attention_spec,
     make_hybrid_manager,
@@ -357,24 +356,10 @@ class TestCanUseSubBlockCaching:
         )
         assert not RBLNKVCacheManager.can_use_sub_block_caching(cfg_bad, 4)
 
-    @pytest.mark.parametrize(
-        "device_tensor, window, eligible",
-        [(False, 4, False), (False, 8, True), (False, 3, True), (True, 4, True)],
-        ids=[
-            "runtime-window-kernel",
-            "runtime-block-kernel",
-            "runtime-non-dividing",
-            "device-tensor",
-        ],
-    )
-    def test_the_runtime_copy_takes_no_window_kernel_blocks(
-        self, monkeypatch, device_tensor, window, eligible
-    ):
-        # The runtime KV copy moves a block's first rows, where a window smaller
-        # than the block that divides it does not hold the prefix.
-        monkeypatch.setattr(platform, "USE_DEVICE_TENSOR", device_tensor)
+    @pytest.mark.parametrize("window", [4, 8, 3])
+    def test_sliding_window_kernel_blocks_are_eligible(self, window):
         cfg = make_kv_cache_config([sliding_window_spec(8, window)])
-        assert RBLNKVCacheManager.can_use_sub_block_caching(cfg, 4) is eligible
+        assert RBLNKVCacheManager.can_use_sub_block_caching(cfg, 4)
 
 
 class TestManagerInit:
@@ -513,9 +498,32 @@ class TestGetComputedBlocksSubBlock:
         req0 = make_request("0", list(range(8)), 8)
         prefill_request(manager, req0)
         manager.free(req0)
-        req1 = make_request("1", list(range(4)) + [100] * 8, 8)
-        req1.skip_reading_prefix_cache = True
+        req1 = make_request(
+            "1", list(range(4)) + [100] * 8, 8, skip_reading_prefix_cache=True
+        )
         assert manager.get_computed_blocks_sub_block(req1, 0) is None
+
+    @pytest.mark.parametrize(("start", "matched"), [(3, None), (4, 4)])
+    def test_prompt_logprob_start_bounds_the_sub_block_match(self, start, matched):
+        # The first 4 tokens match a sub-block; the match may not reach past
+        # the first prompt row the request scores.
+        manager = make_manager(8, 4, 10)
+        req0 = make_request("0", list(range(8)), 8)
+        prefill_request(manager, req0)
+        manager.free(req0)
+        req1 = make_request(
+            "1",
+            list(range(4)) + [100] * 8,
+            8,
+            prompt_logprobs=1,
+            prompt_logprob_start=start,
+            # Without it a prompt-logprobs request reads no cache at all.
+            skip_reading_prefix_cache=False,
+        )
+        match = manager.get_computed_blocks_sub_block(req1, 0)
+        assert (match and match.num_tokens) == matched
+        if match is not None:
+            manager.release_sub_block_match(match)
 
     def test_prompt_logprobs_skips_sub_block_cache(self):
         # A prompt_logprobs request skips prefix-cache reads (both full and

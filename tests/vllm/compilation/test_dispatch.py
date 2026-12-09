@@ -19,6 +19,7 @@
 
 import json
 import types
+from dataclasses import fields
 from types import SimpleNamespace
 
 import pytest
@@ -279,31 +280,29 @@ class TestDispatch:
 
 # The situations one runner process stages, as (kwargs, forward-context key).
 # Faithful to what reaches a dispatched model: input_stager.StagedModelInputs
-# .as_kwargs() names the arguments, rbln_model_runner._prepare_model_inputs
+# StagedModelInputs names the arguments, model_runner._model_forward
 # shapes them (int32 ids, int64 positions, [num_reqs, query_len]), and
 # dispatch._forward_context_key reads (is_prefill, dp pad width, kv connector).
 #
 # Only variation a single process can produce is listed. The batch buckets and
 # the DP pad width change from step to step; the query length grows with
-# speculative tokens; intermediate tensors arrive on a non-first pipeline rank.
+# speculative tokens.
 # has_kv_transfer_group() is fixed for the process's lifetime, so it cannot
 # collide with itself and is not a case here.
 def _staged(num_reqs, query_len, *, token_indices=0, intermediate=False):
     shape = (num_reqs, query_len)
-    tensors = None
-    if intermediate:
-        tensors = IntermediateTensors(
-            {"hidden_states": torch.zeros(num_reqs, query_len, 8)}
-        )
-    return {
+    staged = {
         "input_ids": torch.zeros(shape, dtype=torch.int32),
         "positions": torch.zeros(shape, dtype=torch.int64),
-        "intermediate_tensors": tensors,
-        "inputs_embeds": None,
         "token_indices": (
             torch.zeros(token_indices, dtype=torch.int32) if token_indices else None
         ),
     }
+    if intermediate:
+        staged["intermediate_tensors"] = IntermediateTensors(
+            {"hidden_states": torch.zeros(num_reqs, query_len, 8)}
+        )
+    return staged
 
 
 PREFILL = (True, None, False)
@@ -321,7 +320,8 @@ SITUATIONS: dict[str, tuple[dict, tuple]] = {
     # and the graph reads it as dp_metadata.max_pads_across_dp.shape[0].
     "decode-b4-dp8": (_staged(4, 1), (False, 8, False)),
     "decode-b4-dp16": (_staged(4, 1), (False, 16, False)),
-    # Same again, with a pipeline rank's inbound activations.
+    # A non-first PP rank also takes the previous stage's states
+    # (model_runner._model_forward).
     "decode-b4-pp": (_staged(4, 1, intermediate=True), DECODE),
 }
 
@@ -330,11 +330,7 @@ def key_of(monkeypatch, kwargs, context_key):
     """The one key a fresh Dispatcher registers for a single call."""
 
     def model_wrapper(
-        input_ids,
-        positions,
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        token_indices=None,
+        input_ids, positions, token_indices=None, intermediate_tensors=None
     ):
         return "eager"
 
@@ -381,15 +377,13 @@ class TestKeyDiscrimination:
     def test_the_situations_cover_every_dispatched_argument(self):
         # Drift alarm: a new argument on the model call is a new axis the key may
         # have to carry, and a table that does not mention it would keep passing.
-        staged = StagedModelInputs(
-            input_ids=torch.zeros(1, 1, dtype=torch.int32),
-            positions=torch.zeros(1, 1, dtype=torch.int64),
-            intermediate_tensors=None,
-            inputs_embeds=None,
-            token_indices=None,
-        )
+        # hidden_states feeds only a drafter's graph, whose Dispatcher is its own.
+        staged = {field.name for field in fields(StagedModelInputs)} - {"hidden_states"}
         for kwargs, _context_key in SITUATIONS.values():
-            assert set(kwargs) == set(staged.as_kwargs())
+            assert set(kwargs) - {"intermediate_tensors"} == staged
+        assert any(
+            "intermediate_tensors" in kwargs for kwargs, _ in SITUATIONS.values()
+        )
 
 
 @pytest.mark.use_device

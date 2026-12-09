@@ -23,9 +23,11 @@ original_get_pp_indices = get_pp_indices
 @register_patch(
     target="vllm.distributed.utils.get_pp_indices",
     reason=(
-        "Honor VLLM_RBLN_NUM_HIDDEN_LAYERS: build only the first N decoder "
-        "layers, so bring-up and tests compile a fraction of the model "
-        "instead of all of it."
+        "Upstream cannot build fewer layers than the config names while leaving "
+        "the config intact: hf_overrides num_hidden_layers also moves what is "
+        "indexed past the last layer (MTP layers, layer_types periods, KV "
+        "grouping). VLLM_RBLN_NUM_HIDDEN_LAYERS builds only the first N decoder "
+        "layers, so bring-up and tests compile a fraction of the model."
     ),
     condition=lambda: envs.VLLM_RBLN_NUM_HIDDEN_LAYERS > 0,
 )

@@ -37,13 +37,13 @@ dependencies = [
     "setuptools-scm>=8",
     "pyyaml",
     "datasets>=4.0.0",
-    "vllm==0.31.0+empty",
+    "vllm==0.34.0+empty",
     "torch",
     "torchvision",
     "torchaudio",
     "torchcodec",
     "torch-rbln>=0.13.0.dev0,<0.13.1 ; platform_machine == 'x86_64'",
-    "optimum-rbln>=0.13.0.dev0,<0.13.1",
+    "optimum-rbln>=0.13.0a0,<0.13.1",
     "numba==0.65.0",
 ]
 
@@ -79,7 +79,9 @@ runtime = [
 ]
 kv_connectors = [
     "nixl-rbln>=0.13.0.dev0,<0.13.1",
-    "lmcache-rbln>=0.13.0.dev0,<0.13.1",
+    # lmcache 0.5.7 needs opentelemetry-api<=1.40 and vLLM 0.34 needs >=1.45.1.
+    # Uncomment once an lmcache-rbln release resolves with vLLM 0.34.
+    # "lmcache-rbln>=0.13.0.dev0,<0.13.1",
 ]
 
 
@@ -114,10 +116,10 @@ markers = [
 
 # FIXME(kblee): remove when axk2 support in upstream
 # `_skt_*.py` are byte-identical copies of SKT-AI/vllm's axk2 sources (see
-# vllm_rbln/patches/axk2/ORIGIN). Must stay above [tool.ruff.lint]: TOML cannot
+# vllm_rbln/models/axk2/ORIGIN). Must stay above [tool.ruff.lint]: TOML cannot
 # reopen [tool.ruff] once a subtable of it has been declared.
 [tool.ruff]
-extend-exclude = ["vllm_rbln/patches/axk2/_skt_*.py"]
+extend-exclude = ["vllm_rbln/models/axk2/_skt_*.py"]
 force-exclude = true
 
 [tool.ruff.lint]
@@ -152,6 +154,12 @@ ignore = [
     "UP007",
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# FIXME: vllm_rbln.v1.sample is gone on the proto branch, so isort files these
+# imports as third-party. Remove once the optimum path port (#1619) restores it.
+"tests/optimum/**" = ["I001"]
+"benchmarks/benchmark_sampler.py" = ["I001"]
+
 [tool.ruff.format]
 docstring-code-format = true
 
@@ -163,12 +171,12 @@ follow_imports = "silent"
 
 # FIXME(kblee): remove when axk2 support in upstream
 # `_skt_*.py` are byte-identical copies of SKT-AI/vllm's axk2 sources (see
-# vllm_rbln/patches/axk2/ORIGIN); they are frozen, so exclude them from
+# vllm_rbln/models/axk2/ORIGIN); they are frozen, so exclude them from
 # type-checking, mirroring the [tool.ruff] extend-exclude above.
 [[tool.mypy.overrides]]
 module = [
-    "vllm_rbln.patches.axk2._skt_model",
-    "vllm_rbln.patches.axk2._skt_config",
+    "vllm_rbln.models.axk2._skt_model",
+    "vllm_rbln.models.axk2._skt_config",
 ]
 ignore_errors = true
 
@@ -217,7 +225,7 @@ torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 torchcodec = { index = "pytorch-cpu" }
-optimum-rbln = { index = "pypi" }
+optimum-rbln = { git = "https://github.com/rebel-eunji/optimum-rbln.git", rev = "d238fb6bf7db1a13a66b3cc353eecac02bf65014" }
 
 [tool.typos.default]
 binary = false

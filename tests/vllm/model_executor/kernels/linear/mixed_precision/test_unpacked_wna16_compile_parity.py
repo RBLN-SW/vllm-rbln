@@ -89,12 +89,25 @@ _GROUPED_BIAS_XFAIL = pytest.mark.xfail(
 )
 
 
+# Channelwise only: grouped already fails on REBEL for its own reason.
+_INT4_TENSOR_DTYPE_XFAIL = pytest.mark.xfail(
+    raises=torch._dynamo.exc.BackendCompilerFailed,
+    reason="TODO(rbln-int4-tensor-dtype): rebel_compiler narrows the int4 "
+    "weight to i4 and add_module has no TensorDtype for it ('Unknown string "
+    "value for enum TensorDtype: int4'); drop when int4 compiles.",
+    strict=True,
+)
+
+
 @pytest.fixture(autouse=True)
 def _quant_bits(request, monkeypatch):
     # Production sets this in process_weights_after_loading, which these tests
     # start downstream of.
-    weight_type = request.node.callspec.params["weight_type"]
+    params = request.node.callspec.params
+    weight_type = params["weight_type"]
     monkeypatch.setenv("RBLN_QUANT_BITS", str(weight_type.mantissa))
+    if weight_type == scalar_types.uint4b8 and params["group_size"] == -1:
+        request.applymarker(_INT4_TENSOR_DTYPE_XFAIL)
 
 
 def _agrees(actual, reference) -> bool:

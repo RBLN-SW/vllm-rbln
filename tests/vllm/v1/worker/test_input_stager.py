@@ -22,7 +22,6 @@ from vllm.platforms import current_platform
 from vllm_rbln.v1.worker.input_stager import (
     InputLayout,
     InputStager,
-    StagedModelInputs,
 )
 
 
@@ -56,25 +55,6 @@ class TestInputLayout:
     def test_shape_is_padded_dims(self):
         layout = _layout(num_reqs=2, num_reqs_padded=4, query_len=3, query_len_padded=8)
         assert layout.shape == (4, 8)
-
-
-class TestStagedModelInputs:
-    def test_as_kwargs_maps_all_fields(self):
-        a, b, c, d, e = (object() for _ in range(5))
-        staged = StagedModelInputs(
-            input_ids=a,
-            positions=b,
-            intermediate_tensors=c,
-            inputs_embeds=d,
-            token_indices=e,
-        )
-        assert staged.as_kwargs() == {
-            "input_ids": a,
-            "positions": b,
-            "intermediate_tensors": c,
-            "inputs_embeds": d,
-            "token_indices": e,
-        }
 
 
 @pytest.mark.use_device
@@ -383,20 +363,3 @@ class TestMultimodalEmbeddings:
         expected_mask.zero_()
         expected_mask[0, 0] = 1
         torch.testing.assert_close(next_mask.cpu(), expected_mask)
-
-
-@pytest.mark.use_device
-class TestPassthrough:
-    def test_intermediate_and_embeds_passed_through(self):
-        stager = _stager()
-        inter = object()
-        emb = object()
-        staged = stager.stage(
-            input_ids=_ids(2, 3),
-            positions=_ids(2, 3),
-            layout=_layout(),
-            intermediate_tensors=inter,
-            inputs_embeds=emb,
-        )
-        assert staged.intermediate_tensors is inter
-        assert staged.inputs_embeds is emb

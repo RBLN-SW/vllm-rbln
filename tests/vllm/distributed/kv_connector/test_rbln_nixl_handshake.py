@@ -42,6 +42,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlBaseConnectorWorker,
     NixlPullConnectorWorker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _RegionPairs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlHandshakePayload,
 )
@@ -53,6 +56,7 @@ from tests.vllm.distributed.kv_connector.utils import (
     fill_region_geometry,
     mock_vllm_config,
     patched_in_package,
+    per_block_rows,
     set_shape,
     shape,
     uniform_grid,
@@ -753,11 +757,14 @@ class TestPpHandshakeFanout:
             block_lens=[10 * i for i in range(8)],
             # One name per REGION, so a layer with K and V appears twice.
             region_names=[f"layer.{i}" for i in range(4) for _ in range(2)],
+            region_members=[[f"layer.{i}"] for i in range(4) for _ in range(2)],
         )
         sliced = w._trim_agent_meta_to_layers(meta, [(2, 0)])
         assert list(sliced.kv_caches_base_addr) == [0x40, 0x50]
         assert list(sliced.block_lens) == [40, 50]
         assert list(sliced.registered_layer_names) == ["layer.2"]
+        # What upstream pairs the regions on, so it moves with them too.
+        assert sliced.region_members == [["layer.2"], ["layer.2"]]
 
     def test_trim_keeps_the_axes_of_the_owned_layers(self):
         # One axis a logical region, not one a region: cut by the region
@@ -1194,8 +1201,9 @@ class TestPpHandshakeFanout:
 
 
 class TestPeerRegionView:
-    # Runs the real upstream loop, so a release that stops reading a region length
-    # through `get_backend_aware_kv_block_len` shows up here as wrong lengths.
+    # Runs the real upstream pairing and builder: a peer stage's regions pair
+    # with ours through the layers each holds (`_pair_regions`), and upstream
+    # reads our lengths at the region each pairs with.
 
     # A consumer holding every layer, the last of which is a speculative draft
     # whose KV region is 6x the target's. rpl = 2 (K/V), so region 2L..2L+1
@@ -1216,8 +1224,18 @@ class TestPeerRegionView:
         if not uniform_lens:
             w.block_len_per_layer[-cls.RPL :] = [cls.DRAFT_LEN] * cls.RPL
         w._region_is_mla = [False] * (w.num_regions - mla_tail) + [True] * mla_tail
-        # Empty as upstream's __init__ leaves it: regions pair by index.
-        w._transfer_layer_region_indices = ()
+        w._set_region_layers(
+            [[name] for name in w.local_seen_layer_names for _ in range(cls.RPL)]
+        )
+        w.kv_cache_config = MagicMock()
+        w.kv_cache_config.transfer_group_index_by_layer = dict.fromkeys(
+            w.local_seen_layer_names, 0
+        )
+        # Not pipelined here, and as upstream's __init__ leaves the rest.
+        w.pp_size = 1
+        w._has_mamba = False
+        w._packed_member_layouts = {}
+        w._head_sharded_draft_regions = set()
         w._kv_areas = 1
         set_shape(w, chunk_mode=False)
         w.device_id = 0
@@ -1232,13 +1250,16 @@ class TestPeerRegionView:
     @classmethod
     def _peer(cls, *, layer_names, block_lens, num_blocks=2, base=PEER_BASE):
         n = len(block_lens)
+        members = [[name] for name in layer_names for _ in range(cls.RPL)][:n]
         return _agent_meta(
             engine_id="p",
             # Distinct, easily-read bases: region i starts at base * (i + 1).
             kv_caches_base_addr=[base * (i + 1) for i in range(n)],
             block_lens=list(block_lens),
             num_blocks=num_blocks,
-            region_names=list(layer_names),
+            region_names=[name for (name,) in members] or None,
+            region_group_ids=[0] * n,
+            region_members=members,
             pp_size=4,
         )
 
@@ -1250,20 +1271,22 @@ class TestPeerRegionView:
         return plan
 
     def test_a_stage_holding_our_tail_reads_its_own_lengths(self):
-        # The failing shape: the peer is the LAST pipeline stage, so its region
-        # positions are 0..3 while ours are 10..13. Untranslated, our layers 0-1
-        # lengths land on the peer's draft regions -- the length mismatch NIXL
-        # rejects at transfer setup.
+        # The peer is the LAST pipeline stage, so its region positions are 0..3
+        # while ours are 10..13. Paired by position, our layers 0-1 lengths
+        # land on the peer's draft regions -- the length mismatch NIXL rejects
+        # at transfer setup.
         w = self._consumer()
         peer = self._peer(
             layer_names=["l5", "l6"],
             block_lens=[self.TARGET_LEN] * 2 + [self.DRAFT_LEN] * 2,
         )
 
-        out = w._build_fa_remote(self._plan(), peer, block_size_ratio=1)
+        pairs = w._pair_regions(peer)
+        out = w._build_fa_remote(self._plan(), peer, 1, pairs.partner)
 
+        assert pairs.partner == [10, 11, 12, 13]
         # 4 regions x 2 blocks, region-major.
-        assert [ln for _, ln, _ in out] == [
+        assert [ln for _, ln, _ in per_block_rows(out)] == [
             self.TARGET_LEN,
             self.TARGET_LEN,  # peer region 0 = our region 10 (layer 5, K)
             self.TARGET_LEN,
@@ -1274,22 +1297,6 @@ class TestPeerRegionView:
             self.DRAFT_LEN,  # region 3 = our 13 (draft, V)
         ]
 
-    def test_without_the_view_the_tail_stage_reads_the_wrong_lengths(self):
-        # The translation suppressed -- what upstream does on its own. Kept so the
-        # fix cannot regress into a no-op: the draft regions come back target-sized.
-        w = self._consumer()
-        peer = self._peer(
-            layer_names=["l5", "l6"],
-            block_lens=[self.TARGET_LEN] * 2 + [self.DRAFT_LEN] * 2,
-        )
-
-        with patch.object(
-            RblnNixlPullConnectorWorker, "_peer_region_ids", return_value=None
-        ):
-            out = w._build_fa_remote(self._plan(), peer, block_size_ratio=1)
-
-        assert [ln for _, ln, _ in out] == [self.TARGET_LEN] * 8
-
     def test_the_peer_list_carries_the_chunk_range_at_equal_tp(self):
         """A peer with our TP degree is served by the list upstream builds,
         while ours carries the chunk range like any other shard's. A prepared
@@ -1298,30 +1305,33 @@ class TestPeerRegionView:
         device rejects at transfer time, not at registration."""
         w = self._consumer()
         peer = self._peer(layer_names=["l5", "l6"], block_lens=[self.TARGET_LEN] * 4)
+        partner = w._pair_regions(peer).partner
 
-        plain = w._build_fa_remote(self._plan(), peer, block_size_ratio=1)
+        plain = w._build_fa_remote(self._plan(), peer, 1, partner)
         with patch.object(
             RblnNixlPullConnectorWorker,
             "_shard_chunk_grid",
             return_value=uniform_grid(1, 2, regions=4),
         ) as grid:
-            both = w._build_fa_remote(self._plan(), peer, block_size_ratio=1)
+            both = w._build_fa_remote(self._plan(), peer, 1, partner)
 
         # The peer's block size, not ours: its addresses are what is being
         # cut. And this builder serves the peers this rank does not band by
         # head, so every region is one piece and no plan cuts the runs.
         assert grid.call_args.kwargs == {"block_size": peer.block_size}
         # Upstream hands back its own descriptor shape, and the chunk range is
-        # CONCATENATED onto it. `+` there is arithmetic on the very rows this
-        # is meant to follow, and a descriptor merely wrong reaches the device.
-        assert both.dtype == np.uint64 and both.shape[1] == 3
+        # CONCATENATED onto it in that shape, since upstream reads the rows'
+        # counts back. `+` there is arithmetic on the very rows this is meant
+        # to follow, and a descriptor merely wrong reaches the device.
+        assert both.dtype == np.uint64 and both.shape[1] == plain.shape[1] == 5
         assert np.array_equal(both[: len(plain)], plain)
-        assert len(both) == len(plain) * 3
-        addr, span, dev = (int(x) for x in plain[0])
-        assert np.array_equal(
-            both[len(plain) : len(plain) + 2],
-            [(addr, span // 2, dev), (addr + span // 2, span // 2, dev)],
-        )
+        plain_blocks, both_blocks = per_block_rows(plain), per_block_rows(both)
+        assert len(both_blocks) == len(plain_blocks) * 3
+        addr, span, dev = plain_blocks[0]
+        assert both_blocks[len(plain_blocks) : len(plain_blocks) + 2] == [
+            (addr, span // 2, dev),
+            (addr + span // 2, span // 2, dev),
+        ]
 
     def test_more_than_one_run_walks_the_piece(self):
         # A head cut gives a span one run per head the region holds, so the
@@ -1330,49 +1340,46 @@ class TestPeerRegionView:
         # of the second land on the same address.
         w = self._consumer()
         peer = self._peer(layer_names=["l5", "l6"], block_lens=[self.TARGET_LEN] * 4)
+        partner = w._pair_regions(peer).partner
 
-        plain = w._build_fa_remote(self._plan(), peer, block_size_ratio=1)
+        plain = per_block_rows(w._build_fa_remote(self._plan(), peer, 1, partner))
         with patch.object(
             RblnNixlPullConnectorWorker,
             "_shard_chunk_grid",
             return_value=uniform_grid(2, 2, regions=4),
         ):
-            both = w._build_fa_remote(self._plan(), peer, block_size_ratio=1)
+            both = per_block_rows(w._build_fa_remote(self._plan(), peer, 1, partner))
 
         assert len(both) == len(plain) * 5
-        addr, span, dev = (int(x) for x in plain[0])
+        addr, span, dev = plain[0]
         quarter = span // 4
         # run 0's two chunks, then run 1's -- the second run starts halfway.
-        assert np.array_equal(
-            both[len(plain) : len(plain) + 4],
-            [
-                (addr, quarter, dev),
-                (addr + quarter, quarter, dev),
-                (addr + 2 * quarter, quarter, dev),
-                (addr + 3 * quarter, quarter, dev),
-            ],
-        )
+        assert both[len(plain) : len(plain) + 4] == [
+            (addr, quarter, dev),
+            (addr + quarter, quarter, dev),
+            (addr + 2 * quarter, quarter, dev),
+            (addr + 3 * quarter, quarter, dev),
+        ]
 
-    def test_a_stage_starting_at_our_first_layer_needs_no_translation(self):
-        # The first stage's positions already are our region ids, which is why a
-        # pipelined consumer never hit this: its band always starts at 0.
+    def test_a_stage_starting_at_our_first_layer_pairs_with_our_first_regions(self):
         w = self._consumer()
         peer = self._peer(layer_names=["l0", "l1"], block_lens=[self.TARGET_LEN] * 4)
 
-        assert w._peer_region_ids(peer) is None
+        assert w._pair_regions(peer).partner == [0, 1, 2, 3]
 
-    def test_a_peer_that_advertises_no_layers_is_left_positional(self):
-        # Nothing to match on, so the positions stay upstream's -- which is what
-        # every peer that does not publish its layers gets.
+    def test_a_peer_that_advertises_no_layers_is_refused(self):
+        # Nothing to pair on, and position is not a pairing.
         w = self._consumer()
         peer = self._peer(layer_names=[], block_lens=[self.TARGET_LEN] * 4)
 
-        assert w._peer_region_ids(peer) is None
+        with pytest.raises(RuntimeError, match="did not advertise the layers"):
+            w._pair_regions(peer)
 
-    # Whether a region is REPLICATE is read through the view too, and it decides
-    # how many remote ranks a block is gathered from. Showing that needs a plan
-    # with more than one source rank and a non-zero offset: with one rank and no
-    # offset the answer is inert, and a case built that way asserts nothing.
+    # Whether a region is REPLICATE is read at the region each pairs with, and
+    # it decides how many remote ranks a block is gathered from. Showing that
+    # needs a plan with more than one source rank and a non-zero offset: with
+    # one rank and no offset the answer is inert, and a case built that way
+    # asserts nothing.
     SPLIT_PLAN_RANKS = (0, 1)
     OFFSET_FACTOR = 1
 
@@ -1385,12 +1392,16 @@ class TestPeerRegionView:
 
     def test_a_stage_holding_our_replicated_tail_reads_each_block_once(self):
         # Our last two layers are key-only REPLICATE, and the peer is the stage
-        # that holds them: positions 0..3 are our regions 10..13. Read through the
-        # view they are replicated, so each block is one whole read at offset 0.
+        # that holds them: positions 0..3 are our regions 10..13, replicated,
+        # so each block is one whole read at offset 0.
         w = self._consumer(mla_tail=self.RPL * 2, uniform_lens=True)
         peer = self._peer(layer_names=["l5", "l6"], block_lens=[self.TARGET_LEN] * 4)
 
-        out = w._build_fa_remote(self._split_plan(), peer, block_size_ratio=1)
+        out = per_block_rows(
+            w._build_fa_remote(
+                self._split_plan(), peer, 1, w._pair_regions(peer).partner
+            )
+        )
 
         assert [ln for _, ln, _ in out] == [self.TARGET_LEN] * 8
         bases = [self.PEER_BASE * (i + 1) for i in range(4)]
@@ -1398,39 +1409,14 @@ class TestPeerRegionView:
             base + block * self.TARGET_LEN for base in bases for block in range(2)
         ]
 
-    def test_without_the_view_a_replicated_tail_is_gathered_as_split(self):
-        # The translation suppressed: positions 0..3 read our regions 0..3, which
-        # are SPLIT, so every block comes back half-length at a rank offset --
-        # bytes from the wrong half of a region that has no second half.
-        w = self._consumer(mla_tail=self.RPL * 2, uniform_lens=True)
-        peer = self._peer(layer_names=["l5", "l6"], block_lens=[self.TARGET_LEN] * 4)
-
-        with patch.object(
-            RblnNixlPullConnectorWorker, "_peer_region_ids", return_value=None
-        ):
-            out = w._build_fa_remote(self._split_plan(), peer, block_size_ratio=1)
-
-        reads = len(self.SPLIT_PLAN_RANKS)
-        assert [ln for _, ln, _ in out] == [self.TARGET_LEN // reads] * 8
-        # And every address is shifted by the per-rank offset a replicated
-        # region is read without -- asserted as the addresses themselves, since
-        # the offset here is one region span and a modulo cannot see it.
-        offset = self.OFFSET_FACTOR * self.TARGET_LEN
-        bases = [self.PEER_BASE * (i + 1) for i in range(4)]
-        assert [addr for addr, _, _ in out] == [
-            base + offset + block * self.TARGET_LEN
-            for base in bases
-            for block in range(2)
-        ]
-
     def test_a_peer_publishing_other_regions_than_we_own_is_refused(self):
-        # A peer whose region count disagrees would pair by position and differ
-        # in length.
+        # A peer whose layer spans another number of regions would pair by
+        # position and differ in length.
         w = self._consumer()
         peer = self._peer(layer_names=["l5", "l6"], block_lens=[self.TARGET_LEN] * 3)
 
-        with pytest.raises(RuntimeError, match="the peer publishes"):
-            w._peer_region_ids(peer)
+        with pytest.raises(NotImplementedError, match="spans 1 NIXL regions"):
+            w._pair_regions(peer)
 
 
 class TestLayerOverlap:
@@ -2187,8 +2173,8 @@ class TestAnEngineCutOnTwoAxes:
             }
         }
         w._region_is_mla = [False] * len(regions)
-        # Empty as upstream's __init__ leaves it: regions pair by index.
-        w._transfer_layer_region_indices = ()
+        # Empty as upstream's __init__ leaves it: no head-sharded draft.
+        w._head_sharded_draft_regions = set()
         w._kv_per_block = 2 if cut.packed else 1
         per_layer = 1 if cut.packed else 2
         token = ChipletSplitAxis.TOKEN
@@ -2236,14 +2222,14 @@ class TestAnEngineCutOnTwoAxes:
             region_names=[name for name in names for _ in range(per_layer)],
         )
         plan = MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0)
-        remote = w._build_fa_remote(plan, peer, block_size_ratio=1)
+        remote = w._build_fa_remote(plan, peer, 1, region_ids)
         key = ("peer", 0)
         w._shard_region_group_ids = {key: (0,) * len(region_ids)}
         w._shard_peer_region_group_ids = dict(w._shard_region_group_ids)
         w._shard_descs_per_block = {key: (1,) * len(region_ids)}
         w._shard_chunk_grids = {key: grid}
         local = [tuple(int(x) for x in d) for d in local]
-        return w, grid, region_ids, local, remote.tolist()
+        return w, grid, region_ids, local, per_block_rows(remote)
 
     @staticmethod
     def _bytes(descs, bases, lens, num_blocks, region_ids):
@@ -2692,9 +2678,6 @@ class TestValidateRemoteAgentHandshake:
         w.dst_region_num_blocks = {"eng": [dst_num_blocks] * (num_layers * 2 * areas)}
         w.region_group_ids = [0] * (num_layers * 2 * areas)
         w.dst_region_group_ids = {"eng": [0] * (num_layers * 2 * areas)}
-        w.dst_uses_region_group_mapping = {"eng": False}
-        w._uses_region_group_mapping = False
-        w._transfer_layer_region_indices = ()
         w.nixl_memory_type = "VRAM"
         w.region_mem_types = ["VRAM"] * (num_layers * 2 * areas)
         w.dst_region_mem_types = {"eng": ["VRAM"] * (num_layers * 2 * areas)}
@@ -2833,13 +2816,30 @@ class TestValidateRemoteAgentHandshake:
         w.dst_num_blocks = {}
         w.transfer_topo.register_remote_engine = MagicMock()
         w.transfer_topo.block_size_ratio.return_value = 1
+        # Upstream's __init__ state, and a pairing that keeps every peer region:
+        # upstream pairs by layer before it validates, and this peer is one
+        # only the validation refuses.
+        w._has_mamba = False
+        w._packed_member_layouts = {}
+        w._head_sharded_draft_regions = set()
+        w._dst_pairs = {}
+        w._pair_regions = MagicMock(
+            return_value=_RegionPairs(
+                remote=list(range(57)),
+                local=list(range(57)),
+                group=[0] * 57,
+                remote_regions=list(range(57)),
+                partner=list(range(57)),
+            )
+        )
 
         with pytest.raises(RuntimeError, match="KV regions over"):
             NixlBaseConnectorWorker.add_remote_agent(
                 w,
                 _agent_meta(
                     kv_caches_base_addr=[0] * 57,  # not a whole number per layer
-                    region_names=[f"l{i}" for i in range(28)],
+                    block_lens=[64] * 57,
+                    region_names=[f"l{min(i // 2, 27)}" for i in range(57)],
                     kv_split_axes=[ChipletSplitAxis.HEAD] * 56,
                 ),
                 0,
@@ -3992,7 +3992,7 @@ def _region_bases(layouts, num_blocks):
 def _decode_units(rows, *, bases, layouts, num_blocks):
     """(region, the units it covers) for each descriptor row."""
     out = []
-    for addr, length, _dev in np.asarray(rows).tolist():
+    for addr, length, _dev in per_block_rows(rows):
         hits = [
             r
             for r, base in enumerate(bases)
@@ -4145,6 +4145,8 @@ def _shard_worker(w, *, layouts, num_blocks, chunked):
     w._shard_region_spans = {}
     w._borrowed_src_handles = set()
     w.use_host_buffer = False
+    # As upstream's __init__ leaves it: no head-sharded draft.
+    w._head_sharded_draft_regions = set()
     if not hasattr(w, "_logical_region_geometry"):
         # One head-cut region per layout, as a single-area region is.
         fill_region_geometry(w, areas=1, axes=[ChipletSplitAxis.HEAD] * len(layouts))
@@ -4689,7 +4691,6 @@ class TestAHeadCutMeetsAContextCutAcrossTp:
         regions, pieces = w._head_matched_plan(meta, 0, 1, peer_areas=None)
         assert regions == list(range(w.num_regions))
         assert all(len(p) == 1 for p in pieces)
-        w._transfer_layer_region_indices = None
         w.region_num_blocks = [self.NUM_BLOCKS] * w.num_regions
         w.block_stride_per_layer = w.block_len_per_layer
         bases = w.kv_caches_base_addr["eng"][rank_l]
@@ -4950,7 +4951,10 @@ class TestStageDescriptorSweep:
                 return_value=_as_grid(grid, len(peer_layouts)),
             ):
                 remote = w._build_fa_remote(
-                    TestPeerRegionView._plan(), meta, block_size_ratio=1
+                    TestPeerRegionView._plan(),
+                    meta,
+                    1,
+                    w._shard_local_region_ids(tuple(layers)),
                 )
                 w._register_shard_xfer_state(
                     "p",
@@ -5316,7 +5320,7 @@ class TestADecodeContextParallelPeerIsRefused:
         w.dst_region_num_blocks = {}
         w.dst_region_group_ids = {}
         w.dst_region_mem_types = {}
-        w.dst_uses_region_group_mapping = {}
+        w._dst_pairs = {}
         w.region_group_ids = []
         w.nixl_memory_type = "VRAM"
         w.kv_caches_base_addr = defaultdict(dict)
@@ -5370,7 +5374,7 @@ class TestARefusedPeerLeavesNothingBehind:
         w.dst_region_num_blocks = {}
         w.dst_region_group_ids = {}
         w.dst_region_mem_types = {}
-        w.dst_uses_region_group_mapping = {}
+        w._dst_pairs = {}
         w.region_group_ids = []
         w.nixl_memory_type = "VRAM"
         w.kv_caches_base_addr = defaultdict(dict)
@@ -6198,42 +6202,13 @@ class TestARefusedPeerLeavesNothingBehind:
         )
 
 
-class TestOnePermutationPerView:
-    """`_regions_viewed_as` reorders `block_len_per_layer` for the duration.
-
-    Its own docstring says the lengths are reordered "not just routed through
-    the accessor that used to own this translation" -- so inside the scope the
-    index IS the peer's position and the accessor must not translate again.
-    """
-
-    @staticmethod
-    def _worker():
-        w = object.__new__(RblnNixlPullConnectorWorker)
-        w.block_len_per_layer = [10, 20, 30]
-        w._viewed_region_ids = None
-        w._mamba_ssm_size = (0, 0)
-        w.transfer_topo = MagicMock(virtually_split_kv_in_blocks=False)
-        return w
-
-    def test_a_peer_position_reads_the_region_it_names(self):
-        w = self._worker()
-        # The peer's region 0 is our region 2, its 1 is our 0, its 2 is our 1.
-        with w._regions_viewed_as([2, 0, 1]):
-            got = [w.get_backend_aware_kv_block_len(i) for i in range(3)]
-        assert got == [30, 10, 20]
-
-    def test_outside_a_view_the_index_is_our_own(self):
-        w = self._worker()
-        assert [w.get_backend_aware_kv_block_len(i) for i in range(3)] == [10, 20, 30]
-
-
 class TestTheRemoteRegionLedger:
-    """vllm 0.30 put four per-engine region lists beside ``dst_num_blocks``.
+    """Upstream keeps three per-engine region lists beside ``dst_num_blocks``,
+    and the peer's region pairs.
 
-    Upstream writes all five the first time it pairs a peer, inside its own
+    Upstream writes them all the first time it pairs a peer, inside its own
     ``add_remote_agent``. Two RBLN routes register a peer themselves and never
-    reach that body, while the transfer paths index the four with no guard
-    (``pull_worker`` for the mapping flag, ``push_worker`` for all three).
+    reach that body, while the transfer paths index them with no guard.
     """
 
     @staticmethod
@@ -6243,11 +6218,11 @@ class TestTheRemoteRegionLedger:
         w.dst_num_blocks = {}
         w.dst_region_num_blocks = {}
         w.dst_region_group_ids = {}
-        w.dst_uses_region_group_mapping = {}
         w.dst_region_mem_types = {}
         w.kv_caches_base_addr = defaultdict(dict)
         w.dst_xfer_side_handles = defaultdict(dict)
         w.region_group_ids = list(region_group_ids)
+        w._dst_pairs = {}
         w.nixl_memory_type = "VRAM"
         w.nixl_wrapper = MagicMock()
         w._logical_region_kv_heads = [8]
@@ -6278,8 +6253,11 @@ class TestTheRemoteRegionLedger:
         # count over its own region count, which is what upstream falls back to.
         assert w.dst_region_num_blocks["peer"] == [4, 4]
         assert w.dst_region_group_ids["peer"] == [0, 0]
-        assert w.dst_uses_region_group_mapping["peer"] is False
         assert w.dst_region_mem_types["peer"] == ["VRAM", "VRAM"]
+        # The descriptors list the peer in our region order.
+        pairs = w._dst_pairs["peer"]
+        assert pairs.remote == pairs.local == pairs.partner == [0, 1]
+        assert pairs.group == [0, 0] and pairs.groups_match
 
     def test_the_peers_own_lists_win(self):
         # A peer that advertises them is not described by our geometry: it is
@@ -6298,8 +6276,6 @@ class TestTheRemoteRegionLedger:
 
         assert w.dst_region_num_blocks["peer"] == [7, 9]
         assert w.dst_region_group_ids["peer"] == [0, 1]
-        # Two distinct groups is exactly what turns the mapping on.
-        assert w.dst_uses_region_group_mapping["peer"] is True
         assert w.dst_region_mem_types["peer"] == ["DRAM", "DRAM"]
 
 
@@ -6759,7 +6735,7 @@ class TestHeadMatchedAgentRegistration:
         w.dst_region_num_blocks = {}
         w.dst_region_group_ids = {}
         w.dst_region_mem_types = {}
-        w.dst_uses_region_group_mapping = {}
+        w._dst_pairs = {}
         w.region_group_ids = []
         w.kv_caches_base_addr = {"eng": {}}
         w.dst_xfer_side_handles = {"eng": {}}
@@ -7684,11 +7660,13 @@ class TestAPackedBlockNeedsAnEqualPeerBlockSize:
         with patch.object(
             NixlBaseConnectorWorker, "_validate_remote_agent_handshake"
         ) as upstream:
-            worker._validate_remote_agent_handshake(meta, remote_tp_size=1)
+            worker._validate_remote_agent_handshake(
+                meta, remote_tp_size=1, local_region_ids=[3]
+            )
 
-        # The DCP size travels with it: upstream 0.30 takes it as a third
-        # argument, and dropping it would validate against the default.
-        upstream.assert_called_once_with(meta, 1, 1)
+        # The DCP size and the regions ours pair with travel with it; dropping
+        # either would validate against upstream's default.
+        upstream.assert_called_once_with(meta, 1, 1, [3])
 
 
 class TestPairArea:
@@ -7836,6 +7814,8 @@ class TestADeadPeerIsReported:
         w._recving_metadata = {}
         w._recving_transfers = collections.defaultdict(list)
         w._recv_failures = set()
+        # Where upstream records the peers a read failed against.
+        w._failed_remote_engines = set()
         w._is_hma_required = False
         w.xfer_stats = MagicMock()
         w._engines_to_rehandshake = set()
@@ -8095,7 +8075,7 @@ class TestKdaPairsByHeadGroupEndToEnd:
     """GLM-5.3's KDA layer with the real numbers, through the plan a peer of
     another TP degree gets: 64 heads, a 1024-token page holding 16 of them, so
     the TP1 producer registers four state caches a layer and a TP4 rank one,
-    each beside its conv ring and its MTP draft, every cache over four chiplet
+    alongside the conv ring, MTP drafts and residuals, over four chiplet
     slices. The KDA group counts and cache names are the backend's own."""
 
     PREFIX = "model.layers.0.self_attn"
@@ -8111,9 +8091,11 @@ class TestKdaPairsByHeadGroupEndToEnd:
     @classmethod
     def _side(cls, tp_size):
         groups = 4 // tp_size
-        names = [f"{cls.PREFIX}.attn.{k}" for k in range(2 * groups + 1)]
+        names = [f"{cls.PREFIX}.attn.{k}" for k in range(3 * groups + 1)]
         ring = cls.RING_TP1 if tp_size == 1 else cls.RING_TP4
-        specs = [cls.STATE] * groups + [ring] + [cls.DRAFT] * groups
+        specs = (
+            [cls.STATE] * groups + [ring] + [cls.DRAFT] * groups + [cls.STATE] * groups
+        )
         return names, specs, groups
 
     @classmethod
@@ -8132,7 +8114,7 @@ class TestKdaPairsByHeadGroupEndToEnd:
         w._kv_areas = 4
         w.num_regions = 4 * len(names)
         w.region_names = [name for name in names for _ in range(4)]
-        w._block_state_layers = set(names[:groups])
+        w._block_state_layers = set(names[:groups] + names[2 * groups + 1 :])
         w._block_aux_specs = {names[groups]: SimpleNamespace(owner=names[0])} | {
             names[groups + 1 + j]: SimpleNamespace(owner=names[j])
             for j in range(groups)
@@ -8210,6 +8192,13 @@ class TestKdaPairsByHeadGroupEndToEnd:
                 )
                 for area in range(4)
             ]
+            + [
+                (
+                    (9 + rank) * 4 + area,
+                    [Piece(0, 12 + area, 0, cls.QUARTER, 4, (0, 1))],
+                )
+                for area in range(4)
+            ]
         )
 
     @classmethod
@@ -8234,6 +8223,13 @@ class TestKdaPairsByHeadGroupEndToEnd:
                 (
                     8 + area,
                     [Piece(0, (5 + rank) * 4 + area, 0, cls.DRAFT_QUARTER, 4, (0, 1))],
+                )
+                for area in range(4)
+            ]
+            + [
+                (
+                    12 + area,
+                    [Piece(0, (9 + rank) * 4 + area, 0, cls.QUARTER, 4, (0, 1))],
                 )
                 for area in range(4)
             ]

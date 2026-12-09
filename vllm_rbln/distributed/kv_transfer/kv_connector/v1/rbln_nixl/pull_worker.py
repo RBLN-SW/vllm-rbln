@@ -54,12 +54,17 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         ):
             return
         engine_id = meta.remote.engine_id
-        # Upstream's `start_load_kv` hands a read here only for an engine that
-        # still holds its agent, and re-handshakes one released since then.
-        assert engine_id in self._remote_agents, (
-            f"RBLN NIXL pull: request {req_id} reached the read path for engine "
-            f"{engine_id}, which holds no agent"
-        )
+        # Upstream's read settles these before reading anything: it fails a
+        # read from a peer whose local metadata went invalid, and handshakes a
+        # peer that registered again or holds no agent -- one a heartbeat
+        # dropped after its handshake queued the read, say.
+        if (
+            engine_id in self._invalid_remote_engines
+            or engine_id not in self._remote_agents
+            or self._remote_registration_generations.get(engine_id, 0)
+            < meta.remote.registration_generation
+        ):
+            return super()._read_blocks_for_req(req_id, meta)
         # Keep the engine off the staleness sweep: upstream does this on the
         # read path this one replaces, and a swept producer loses the state
         # mid-transfer.

@@ -14,10 +14,10 @@
 
 """GatedDeltaNet (Qwen3.5 `linear_attention`) state on RBLN.
 
-A layer's state is a `MambaSpec` block declared as a full-attention KV page, so
-the layers sharing a buffer are one graph input with one chiplet cut. The
-kernels read a state prefix of each local page and preserve the trailing
-padding. A padding row uses null block 0.
+A layer's state is a `MambaSpec` block declared as a full-attention KV page
+viewed by key head, so the layers sharing a buffer are one graph input. The
+kernels read a state prefix of each page and preserve the trailing padding. A
+padding row uses null block 0.
 
 The builder addresses the block a row loads (its last computed token's) and
 the block it stores to (its last scheduled token's) by the group's block table.
@@ -35,10 +35,6 @@ from dataclasses import dataclass, field
 import torch
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-from vllm.v1.attention.backends.registry import (
-    MambaAttentionBackendEnum,
-    register_backend,
-)
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
 import vllm_rbln.utils as rbln_utils
@@ -101,7 +97,6 @@ class RBLNGDNAttentionMetadata(GDNAttentionMetadata):
         return self.num_prefills > 0
 
 
-@register_backend(MambaAttentionBackendEnum.GDN_ATTN, is_mamba=True)
 class RBLNGDNAttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -136,11 +131,8 @@ class RBLNGDNAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         )
         return self._padded(blocks[:, 0], batch)
 
-    def stage(  # type: ignore[override]
-        self,
-        metadata: RBLNGDNAttentionMetadata,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
+    def stage(self, metadata: RBLNGDNAttentionMetadata) -> None:  # type: ignore[override]
+        group_shared = self._group_shared
         metadata.has_initial_state = self._stage(
             metadata.has_initial_state, "has_initial_state", group_shared
         )
@@ -161,17 +153,17 @@ class RBLNGDNAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
 
     def build(  # type: ignore[override]
         self,
+        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
+        fast_build: bool = False,
+        *,
         batch_pad: int,
         is_prefill: bool,
         skip_attn_masks: bool = False,
         back_pad: torch.Tensor | None = None,
-        is_prompt_sorted: bool = False,
         num_accepted: torch.Tensor | None = None,
         state_load_pos: torch.Tensor | None = None,
         mm_prefix_row_ends: torch.Tensor | None = None,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
         defer_staging: bool = False,
     ) -> RBLNGDNAttentionMetadata:
         """Under MTP `state_load_pos` is the last position of a row's previous
@@ -186,7 +178,8 @@ class RBLNGDNAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         if back_pad is not None:
             valid_lens = query_lens - back_pad[:num_reqs]
         context_lens_tensor = m.seq_lens[:num_reqs] - valid_lens
-        first_positions = positions[query_start_loc[:num_reqs]]
+        assert m.positions is not None
+        first_positions = m.positions[query_start_loc[:num_reqs]]
 
         if is_prefill:
             assert num_reqs == 1, "RBLN prefills one request per step"
@@ -243,5 +236,5 @@ class RBLNGDNAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
             else self._padded(num_accepted, batch_size),
         )
         if not defer_staging:
-            self.stage(metadata, group_shared)
+            self.stage(metadata)
         return metadata

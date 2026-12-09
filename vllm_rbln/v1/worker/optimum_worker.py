@@ -26,7 +26,10 @@ from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
 )
-from vllm.distributed.ec_transfer import ensure_ec_transfer_initialized
+from vllm.distributed.ec_transfer import (
+    ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
+)
 from vllm.lora.request import LoRARequest
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
@@ -322,6 +325,8 @@ class RBLNOptimumWorker(WorkerBase):
 
     def shutdown(self) -> None:
         logger.info("v1 optimum_worker shutdown called")
+        if ensure_ec_transfer_shutdown is not None:
+            ensure_ec_transfer_shutdown()
         runner = getattr(self, "model_runner", None)
         metrics = getattr(runner, "_metrics_ctx", None)
         if metrics is not None:

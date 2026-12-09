@@ -366,6 +366,7 @@ class TestSync:
             ),
             additional_config={"prefill_chunk_size": prefill_chunk_size},
             speculative_config=None,
+            ec_transfer_config=None,
         )
         observed = []
 
@@ -454,6 +455,7 @@ class TestSync:
             ),
             additional_config={},
             speculative_config=None,
+            ec_transfer_config=None,
         )
         observed = []
 

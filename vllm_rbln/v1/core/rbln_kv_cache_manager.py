@@ -31,7 +31,7 @@ from vllm.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
-from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator, replay_boundaries
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -50,8 +50,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_rbln.logger import init_logger
-from vllm_rbln.platform import use_device_tensor
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec, window_splits_block
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -317,9 +316,6 @@ class RBLNKVCacheManager(KVCacheManager):
            in ``_SUB_BLOCK_ELIGIBLE_SPECS``).
         2. Every group must have block_size > sub_block_size and
            block_size % sub_block_size == 0.
-        3. Without device tensors, no sliding-window group may hold a window
-           smaller than its block that divides it, since the runtime KV copy
-           cannot address that group's window-sized kernel blocks.
         """
         if sub_block_size <= 0:
             return False
@@ -327,12 +323,6 @@ class RBLNKVCacheManager(KVCacheManager):
             for spec in iter_layer_specs(group.kv_cache_spec):
                 # The shift kernel overwrites the prefix with the latest window.
                 if isinstance(spec, RBLNSlidingWindowSpec):
-                    return False
-                if (
-                    not use_device_tensor()
-                    and isinstance(spec, SlidingWindowSpec)
-                    and window_splits_block(spec)
-                ):
                     return False
                 if not isinstance(spec, _SUB_BLOCK_ELIGIBLE_SPECS):
                     return False
@@ -423,7 +413,7 @@ class RBLNKVCacheManager(KVCacheManager):
         create copy ops) or ``release_sub_block_match`` (to free the
         source-block references it holds).
         """
-        if request.skip_reading_prefix_cache:
+        if not self.prefix_cache_lookup_enabled(request):
             return None
         # An upstream hit ends on a block of every group, so each copy lands at
         # the start of a block allocated for this request.
@@ -432,12 +422,12 @@ class RBLNKVCacheManager(KVCacheManager):
         sub_block_size = self.sub_block_size
         sub_hashes = self._get_or_compute_sub_hashes(request).hashes
         start = num_computed_tokens // sub_block_size
-        # NOTE: Upstream guarantees num_computed_tokens <= num_tokens - 1,
-        # because at least the last token must be recomputed for logits.
-        # We enforce the same condition here.
+        # The bound upstream's full-block lookup takes: the last token is
+        # recomputed for logits, and a prompt-logprobs request reads no further
+        # than its first scored row.
         end = start + (
             min(
-                request.num_tokens - 1 - num_computed_tokens,
+                request.get_max_cache_hit_length() - num_computed_tokens,
                 self._max_extension_tokens,
             )
             // sub_block_size
@@ -574,12 +564,28 @@ class RBLNKVCacheManager(KVCacheManager):
         return result
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        # The hybrid coordinator rounds down to its block-aligned hit length,
-        # which leaves a group with smaller blocks nothing to index for a
-        # sub-block hit; the base coordinator caches every full block.
-        if self.enable_caching:
-            KVCacheCoordinator.cache_blocks(
-                self.coordinator, request, num_computed_tokens
+        # The hybrid coordinator's `get_num_cacheable_tokens` rounds down to its
+        # block-aligned hit length, which leaves a group with smaller blocks
+        # nothing to index for a sub-block hit. Upstream's `cache_blocks` with
+        # the base rule, which caches every full block.
+        if not self.enable_caching:
+            return
+        coordinator = self.coordinator
+        boundaries = replay_boundaries(
+            request.num_prompt_tokens,
+            coordinator.scheduler_block_size,
+            use_eagle=bool(coordinator.drop_eagle_group_ids),
+        )
+        for group_id, manager in enumerate(coordinator.single_type_managers):
+            if not manager.enable_caching:
+                continue
+            manager.cache_blocks(
+                request,
+                KVCacheCoordinator.get_num_cacheable_tokens(
+                    coordinator, num_computed_tokens, group_id
+                ),
+                retention_interval=coordinator.retention_interval,
+                replay_boundaries=boundaries,
             )
 
     def schedule_sub_block_indexing(self, request: Request) -> None:

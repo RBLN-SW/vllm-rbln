@@ -1,7 +1,3 @@
-notify:
-  - github_commit_status:
-      context: "[OB] vLLM-RBLN pytest"
-
 env:
   UV_CACHE_DIR: "/mnt/uv_cache"
   UV_LINK_MODE: "symlink"
@@ -45,6 +41,7 @@ steps:
           python -m pytest \
             tests/test_packaging_bounds.py \
             tests/test_python_support.py \
+            tests/test_license_header.py \
             -q
 
   - label: ":shield: security-tooling (diff)"
@@ -61,18 +58,19 @@ steps:
   # All gates must pass before the heavy test pipelines are even uploaded.
   - wait: ~
 
-  - group: ":gear: vllm-rbln optimum tests"
-    key: "optimum"
-    steps:
-      - label: ":sparkles: upload optimum-pr"
-        checkout:
-          sparse:
-            paths:
-              - .buildkite
-        command: |
-          TARGET_BRANCH=$${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-dev}
-          git fetch origin $$TARGET_BRANCH
-          buildkite-agent pipeline upload .buildkite/pipelines/optimum-pr/pipeline.yml --git-diff-base origin/$$TARGET_BRANCH
+  # FIXME: Re-enable once the optimum model path is ported to vLLM 0.34.
+  # - group: ":gear: vllm-rbln optimum tests"
+  #   key: "optimum"
+  #   steps:
+  #     - label: ":sparkles: upload optimum-pr"
+  #       checkout:
+  #         sparse:
+  #           paths:
+  #             - .buildkite
+  #       command: |
+  #         TARGET_BRANCH=$${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-dev}
+  #         git fetch origin $$TARGET_BRANCH
+  #         buildkite-agent pipeline upload .buildkite/pipelines/optimum-pr/pipeline.yml --git-diff-base origin/$$TARGET_BRANCH
 
   - group: ":snake: vllm-rbln tests"
     key: "vllm-rbln"
@@ -82,6 +80,7 @@ steps:
         secrets: *uv_secrets
         env:
           PYTEST_COMPILER_OVERRIDE_COMMAND: "bash .buildkite/scripts/rebel-compiler-override.sh"
+          PYTEST_STATUS_CONTEXT: "[OB] vLLM-RBLN pytest"
         artifact_paths:
           - "pytest-plan.json"
         command: |

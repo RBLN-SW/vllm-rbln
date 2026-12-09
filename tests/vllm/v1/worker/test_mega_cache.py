@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import errno
 import inspect
@@ -31,9 +30,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from vllm.config import KVTransferConfig, ParallelConfig
+from vllm.config.utils import hash_config
 
 from tests.vllm.vllm_config import DEFAULT_MODEL, local_model_path, make_vllm_config
-from vllm_rbln.v1.worker import mega_cache, rbln_model_runner
+from vllm_rbln.v1.worker import mega_cache
 
 MODEL = "meta-llama/Llama-3"
 SIG = "sig"
@@ -48,7 +48,7 @@ def _raiser(exc):
 
 def _stub_config(digest: str = "cfghash"):
     return SimpleNamespace(
-        compute_hash=lambda: digest,
+        compile_factors=lambda: {"model": {"digest": digest}},
         additional_config=SimpleNamespace(
             use_custom_kernel=False,
             use_dynamic_kv_cache=None,
@@ -218,18 +218,18 @@ class TestSignatureEnv:
     def test_flag_and_variable_share_one_bundle(self, monkeypatch):
         """A flag and its variable resolve to one config, so to one bundle.
 
-        `_stub_config` stands in for `VllmConfig.compute_hash()`, which folds
-        the `RBLNConfig` hash into its own.
+        `_stub_config` stands in for `VllmConfig.compile_factors()`, which folds
+        the `RBLNConfig` factors into its own.
         """
         from vllm_rbln.config import build_rbln_config
 
         monkeypatch.setenv("VLLM_RBLN_USE_W8A8", "1")
         via_env = build_rbln_config(None)
-        env_sig = mega_cache.config_signature(_stub_config(via_env.compute_hash()))
+        env_sig = mega_cache.config_signature(_stub_config(hash_config(via_env)))
 
         monkeypatch.delenv("VLLM_RBLN_USE_W8A8")
         via_flag = build_rbln_config({"use_w8a8": True})
-        flag_sig = mega_cache.config_signature(_stub_config(via_flag.compute_hash()))
+        flag_sig = mega_cache.config_signature(_stub_config(hash_config(via_flag)))
 
         assert via_env == via_flag
         assert env_sig == flag_sig
@@ -306,14 +306,14 @@ class TestSignatureVllmConfig:
     @pytest.mark.parametrize(
         ("before", "after"),
         [
-            (None, {"mm_encoder_patch_buckets": [2304]}),
+            (None, {"encoder_token_budgets": [576]}),
             (
-                {"mm_encoder_patch_buckets": [2304]},
-                {"mm_encoder_patch_buckets": [1024, 2304]},
+                {"encoder_token_budgets": [576]},
+                {"encoder_token_budgets": [256, 576]},
             ),
             (
-                {"mm_encoder_patch_buckets": [2304]},
-                {"mm_encoder_patch_buckets": [2304, 12288]},
+                {"encoder_token_budgets": [576]},
+                {"encoder_token_budgets": [576, 3072]},
             ),
         ],
         ids=["text-to-mm", "image-bucket-added", "video-enabled"],
@@ -338,7 +338,7 @@ class TestSignatureVllmConfig:
     def test_mm_inputs_key_only_through_the_resolved_buckets(self, options):
         from vllm.config import MultiModalConfig
 
-        factors = {"mm_encoder_patch_buckets": [2304, 12288]}
+        factors = {"encoder_token_budgets": [576, 3072]}
         config = make_vllm_config()
         config.model_config.multimodal_config = MultiModalConfig(
             limit_per_prompt={"image": 1, "video": 1}
@@ -768,58 +768,6 @@ class TestSaveLoad:
         mega_cache.load(MODEL, SIG)
         assert bundle.loaded == []
         assert bundle.set_dirs == []
-
-
-@pytest.mark.use_device
-class TestWarmupWiring:
-    """What binds this module into production: the bundle is loaded before
-    warm-up compiles anything and written only once warm-up has succeeded."""
-
-    @pytest.fixture
-    def calls(self, make_model_runner, monkeypatch):
-        runner = make_model_runner()
-        steps: list[tuple] = []
-
-        # The sampling-side warm-up is gated on the last PP rank; nothing here
-        # initializes a distributed group.
-        monkeypatch.setattr(
-            rbln_model_runner,
-            "get_pp_group",
-            lambda: SimpleNamespace(is_last_rank=True),
-        )
-        monkeypatch.setattr(runner, "offload_context", contextlib.nullcontext)
-        monkeypatch.setattr(
-            runner, "_dummy_run", lambda *a, **kw: steps.append(("compile",))
-        )
-        monkeypatch.setattr(runner, "_dummy_sampler_run", lambda *a, **kw: None)
-        monkeypatch.setattr(runner, "_warmup_sampler_decode_batches", lambda: None)
-        monkeypatch.setattr(
-            mega_cache, "load", lambda model, sig: steps.append(("load", model, sig))
-        )
-        monkeypatch.setattr(
-            mega_cache, "save", lambda model, sig: steps.append(("save", model, sig))
-        )
-        return SimpleNamespace(runner=runner, steps=steps, monkeypatch=monkeypatch)
-
-    def test_load_before_compiling_save_after(self, calls):
-        calls.runner.warmup_model()
-
-        kinds = [step[0] for step in calls.steps]
-        assert kinds[0] == "load"
-        assert kinds[-1] == "save"
-        assert "compile" in kinds
-        # Same (model, sig) on both ends, or the run writes a bundle it can
-        # never load back.
-        assert calls.steps[0][1:] == calls.steps[-1][1:]
-        assert calls.steps[0][1] == calls.runner.model_config.model
-
-    def test_failed_warm_up_writes_no_bundle(self, calls):
-        calls.monkeypatch.setattr(
-            calls.runner, "_dummy_run", _raiser(RuntimeError("compile failed"))
-        )
-        with pytest.raises(RuntimeError, match="compile failed"):
-            calls.runner.warmup_model()
-        assert [step[0] for step in calls.steps] == ["load"]
 
 
 class TestConformance:

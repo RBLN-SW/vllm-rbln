@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        MLAPrefillSelectorConfig,
+    )
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
     from vllm_rbln.config import ModelImpl
@@ -56,16 +60,6 @@ def _configure_logging(config: "LoggingConfig | None" = None) -> None:
 # No logging callback exists for a separate namespace. This must precede
 # argument parsing and cover both model paths, before the patch registry runs.
 vllm_logger._configure_vllm_root_logger = _configure_logging
-
-# Assigned by `_apply_model_impl`, which this module calls once at the bottom
-# and `register_ops` calls again once the arguments name the model path. Read it
-# through `use_device_tensor()`: a copy bound at import keeps the import-time guess.
-USE_DEVICE_TENSOR: bool = False
-
-
-def use_device_tensor() -> bool:
-    return USE_DEVICE_TENSOR
-
 
 # RBLN default for an unset max_num_seqs (upstream vLLM defaults to 256).
 RBLN_DEFAULT_MAX_NUM_SEQS = 1
@@ -157,6 +151,20 @@ class RblnPlatform(Platform):
         return selected_backend.get_path()
 
     @classmethod
+    def get_mla_prefill_backend_cls(
+        cls, mla_selector_config: "MLAPrefillSelectorConfig"
+    ) -> "type[MLAPrefillBackend]":
+        from vllm_rbln.v1.attention.backends.mla.flashattn_mla import (
+            RBLNMLAPrefillBackend,
+        )
+
+        return RBLNMLAPrefillBackend
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: "VllmConfig") -> str:
+        return "vllm_rbln.v1.core.kv_cache_config_builder.RBLNKVCacheConfigBuilder"
+
+    @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         # No NPU mounted (e.g., CPU-only compile worker): fall back to the env var
         # the compiler CI sets - RBLN_FORCE_NPU_NAME (RBLN_TARGET_SOC = legacy).
@@ -230,33 +238,6 @@ class RblnPlatform(Platform):
         EngineArgs._rbln_max_num_seqs_patched = True
 
     @classmethod
-    def _use_v1_model_runner(cls) -> None:
-        """Fix runner selection before either model path builds its config.
-
-        Upstream has no platform hook for this property. The registry only
-        reaches the vllm model path, while both RBLN runners need V1 semantics.
-        """
-        from vllm.config import VllmConfig
-        from vllm.platforms import current_platform
-
-        if not isinstance(current_platform, cls):
-            return
-        if getattr(VllmConfig, "_rbln_runner_patched", False):
-            return
-
-        original_getter = vars(VllmConfig)["use_v2_model_runner"].fget
-
-        def use_v2_model_runner(config):
-            if original_getter(config):
-                logger.warning_once(
-                    "RBLN uses its own model runner; V2 selection is ignored."
-                )
-            return False
-
-        VllmConfig.use_v2_model_runner = property(use_v2_model_runner)
-        VllmConfig._rbln_runner_patched = True
-
-    @classmethod
     def _capture_model_impl(cls) -> None:
         """Adopt the model path as soon as the arguments name it.
 
@@ -282,6 +263,19 @@ class RblnPlatform(Platform):
             model_impl = resolve_model_impl(
                 self.additional_config, self.model_impl, engine_args=self
             )
+            if (
+                model_impl == "vllm"
+                and (legacy := envs.VLLM_RBLN_USE_DEVICE_TENSOR) is not None
+            ):
+                if legacy.lower() not in ("true", "1"):
+                    raise ValueError(
+                        "The vllm model path no longer supports host-tensor execution. "
+                        "Unset VLLM_RBLN_USE_DEVICE_TENSOR to run with device tensors."
+                    )
+                logger.warning_once(
+                    "VLLM_RBLN_USE_DEVICE_TENSOR is deprecated. Unset it: "
+                    "the vllm model path always uses device tensors."
+                )
             # Upstream reads this field too, and there `transformers` means its
             # own Transformers backend, which refuses several of the models
             # optimum-rbln supports. Hand the default back so that resolution is
@@ -345,7 +339,6 @@ class RblnPlatform(Platform):
     def pre_register_and_update(
         cls, parser: "FlexibleArgumentParser | None" = None
     ) -> None:
-        cls._use_v1_model_runner()
         # Early enough that vLLM has read neither the device-control env var nor
         # max_num_seqs, which is still None here.
         cls._adopt_deprecated_device_control_env_var()
@@ -426,6 +419,8 @@ class RblnPlatform(Platform):
         from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
         from vllm_rbln.v1.kv_cache import (
+            RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
             RBLNMambaManager,
             RBLNMambaSpec,
             RBLNSlidingWindowManager,
@@ -436,6 +431,11 @@ class RblnPlatform(Platform):
             RBLNSlidingWindowSpec,
             RBLNSlidingWindowManager,
             uniform_type_base_spec=RBLNSlidingWindowSpec,
+        )
+        KVCacheSpecRegistry.register(
+            RBLNDeepseekV4WindowSpec,
+            RBLNDeepseekV4WindowManager,
+            uniform_type_base_spec=RBLNDeepseekV4WindowSpec,
         )
         KVCacheSpecRegistry.register(
             RBLNMambaSpec, RBLNMambaManager, uniform_type_base_spec=MambaSpec
@@ -464,15 +464,8 @@ class RblnPlatform(Platform):
 
     @classmethod
     def get_nixl_supported_devices(cls) -> dict[str, tuple[str, ...]]:
-        # kv_buffer_device "cpu" is the host-bounce path; "rbln" is the D2D
-        # path (upstream NixlConnectorWorker.__init__ rejects kv_buffer_device
-        # values not listed here). Listed under both device_types because
-        # device_type is "rbln" only on the vllm model path, and only
-        # with VLLM_RBLN_USE_DEVICE_TENSOR set.
-        return {
-            "cpu": ("cpu", "rbln"),
-            "rbln": ("rbln", "cpu"),
-        }
+        # Map each execution device type to its supported NIXL KV buffer devices.
+        return {"rbln": ("rbln", "cpu")}
 
     @classmethod
     def get_nixl_memory_type(cls) -> str | None:
@@ -509,15 +502,15 @@ def _apply_model_impl(model_impl: "ModelImpl", *, publish: bool = True) -> None:
     a guess while the deprecated variable still selects the path, and
     `register_ops` reads the variable as proof that someone resolved it.
     """
-    global USE_DEVICE_TENSOR, _MODEL_IMPL
+    global _MODEL_IMPL
 
     _MODEL_IMPL = model_impl
     if publish:
         os.environ[envs.RESOLVED_MODEL_IMPL_ENV] = model_impl
-    USE_DEVICE_TENSOR = model_impl == "vllm" and envs.VLLM_RBLN_USE_DEVICE_TENSOR
-    RblnPlatform.device_name = "rbln" if USE_DEVICE_TENSOR else "cpu"
-    RblnPlatform.device_type = "rbln" if USE_DEVICE_TENSOR else "cpu"
-    RblnPlatform.dist_backend = "rbln-ccl" if USE_DEVICE_TENSOR else ""
+    on_rbln = model_impl == "vllm"
+    RblnPlatform.device_name = "rbln" if on_rbln else "cpu"
+    RblnPlatform.device_type = "rbln" if on_rbln else "cpu"
+    RblnPlatform.dist_backend = "rbln-ccl" if on_rbln else ""
 
 
 _apply_model_impl(envs.model_impl_from_env(), publish=False)  # type: ignore[arg-type]
