@@ -309,8 +309,8 @@ def test_construction_swaps_in_the_rbln_layers(monkeypatch):
         assert type(mla.mla_attn) is RBLNMLAAttention
     assert type(indexer) is model_module.Indexer
     assert built == [indexer]
-    # The reference's key norm is fp32; upstream's LayerNorm now takes the
-    # model dtype.
+    # The reference's key norm is fp32; upstream's LayerNorm takes the model
+    # dtype.
     assert indexer.k_norm.weight.dtype == torch.float32
     assert indexer.k_norm.bias.dtype == torch.float32
 
@@ -352,32 +352,6 @@ def test_model_loads_where_triton_is_not_installed():
     )
 
     assert child.returncode == 0, child.stderr
-
-
-def test_axk2_registers_its_mla_convertor(monkeypatch):
-    """MLA-ness is decided at config time from a model_type tuple upstream owns.
-
-    The registration hands vLLM a convertor for "axk2" instead of patching the
-    base method, so nothing outside this package has to know the model."""
-    from vllm.transformers_utils.config import _CONFIG_REGISTRY
-    from vllm.transformers_utils.model_arch_config_convertor import (
-        MODEL_ARCH_CONFIG_CONVERTORS,
-    )
-
-    from vllm_rbln.patches.axk2 import register_axk2
-    from vllm_rbln.patches.model_arch_config import KvLoraRankMLAConvertor
-
-    # The registration may already have run in this process, and re-running it
-    # has to stay harmless; only the registry writes are undone per test.
-    monkeypatch.delitem(_CONFIG_REGISTRY, "axk2", raising=False)
-    monkeypatch.delitem(MODEL_ARCH_CONFIG_CONVERTORS, "axk2", raising=False)
-
-    register_axk2()
-
-    convertor_cls = MODEL_ARCH_CONFIG_CONVERTORS["axk2"]
-    assert convertor_cls is KvLoraRankMLAConvertor
-    config = SimpleNamespace(model_type="axk2", kv_lora_rank=512)
-    assert convertor_cls(config, config).is_deepseek_mla()
 
 
 def test_the_indexer_ropes_the_leading_channels_and_scales_the_head_weights(

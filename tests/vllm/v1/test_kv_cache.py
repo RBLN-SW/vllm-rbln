@@ -36,6 +36,218 @@ from vllm_rbln.v1.kv_cache import (
 )
 
 
+class TestDeepseekV4Window:
+    """The paged SWA / compressor caches: upstream's sliding-window manager on a pool
+    of their own."""
+
+    def _spec(self, *, slots=9, block_size=4, window=8):
+        from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
+
+        return RBLNDeepseekV4WindowSpec(
+            num_state_slots=slots,
+            blocks_per_request=4,
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float32,
+            sliding_window=window,
+        )
+
+    def _manager(self, *, slots=9, attention_blocks=64):
+        from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowManager
+
+        attention = BlockPool(attention_blocks, False, 4)
+        manager = RBLNDeepseekV4WindowManager(
+            self._spec(slots=slots),
+            block_pool=attention,
+            enable_caching=False,
+            kv_cache_group_id=0,
+            scheduler_block_size=4,
+        )
+        return manager, attention
+
+    def test_spec_is_a_single_latent_window(self):
+        spec = self._spec()
+        assert spec.page_size_bytes == 4 * 8 * 4  # block_size * head_size * f32, no V
+        assert spec.max_requests == 2  # (9 - 1 null) // 4
+        assert spec.max_memory_usage_bytes(None) == 4 * spec.page_size_bytes
+
+    def test_blocks_come_from_the_own_pool(self):
+        manager, attention = self._manager()
+        assert manager.block_pool is not attention
+        free = attention.get_num_free_blocks()
+        blocks = manager.allocate_new_blocks("a", 12, 12)
+        assert len(blocks) == 3
+        assert attention.get_num_free_blocks() == free
+        assert manager.block_pool.get_num_free_blocks() == 8 - 3
+
+    def test_blocks_out_of_the_window_return_to_the_pool(self):
+        manager, _ = self._manager()
+        manager.allocate_new_blocks("a", 20, 20)
+        assert manager.block_pool.get_num_free_blocks() == 8 - 5
+        # 20 tokens computed, window 8: positions >= 13 stay, blocks 0-2 go back
+        manager.remove_skipped_blocks("a", 20)
+        assert manager.block_pool.get_num_free_blocks() == 8 - 2
+        null = manager.block_pool.null_block
+        assert manager.req_to_blocks["a"][:3] == [null] * 3
+
+    def test_a_full_pool_reports_the_attention_pool_full(self):
+        manager, attention = self._manager(slots=3)
+        args: tuple = ("a", 8, [], 0, 0, 8)
+        assert manager.get_num_blocks_to_allocate(*args) == 0
+        manager.allocate_new_blocks("b", 8, 8)
+        free = attention.get_num_free_blocks()
+        assert manager.get_num_blocks_to_allocate(*args) > free
+
+    def test_platform_registers_the_window_manager(self):
+        from vllm_rbln.platform import RblnPlatform
+        from vllm_rbln.v1.kv_cache import (
+            RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
+        )
+
+        RblnPlatform.register_custom_kv_cache_specs(None)
+        assert (
+            KVCacheSpecRegistry.get_manager_class(self._spec())
+            is RBLNDeepseekV4WindowManager
+        )
+        assert isinstance(self._spec(), RBLNDeepseekV4WindowSpec)
+
+    def _cache_manager(self, *, prefix_unit=None, retention=0, slots=1025, lookahead=0):
+        from dataclasses import replace
+
+        from vllm.v1.core.kv_cache_manager import KVCacheManager
+        from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+        from vllm.v1.kv_cache_interface import (
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            MLAAttentionSpec,
+        )
+
+        from vllm_rbln.platform import RblnPlatform
+
+        register_all_kvcache_specs(None)
+        RblnPlatform.register_custom_kv_cache_specs(None)
+        groups = [
+            KVCacheGroupSpec(
+                [f"compressed-{ratio}"],
+                MLAAttentionSpec(
+                    block_size=size,
+                    num_kv_heads=1,
+                    head_size=8,
+                    dtype=torch.uint8,
+                    tokens_per_state=ratio,
+                ),
+            )
+            for size, ratio in [(2048, 4), (8192, 128)]
+        ]
+        groups.extend(
+            KVCacheGroupSpec(
+                [f"window-{size}"],
+                replace(
+                    self._spec(slots=slots, block_size=size, window=window),
+                    prefix_match_unit=prefix_unit,
+                ),
+            )
+            for size, window in [(64, 16), (128, 256)]
+        )
+        config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups,
+            prefix_cache_retention_interval=retention,
+        )
+        return KVCacheManager(
+            config,
+            32768,
+            8192,
+            64,
+            enable_caching=True,
+            max_in_flight_tokens=512,
+            num_prefill_lookahead=lookahead,
+        )
+
+    @pytest.mark.parametrize("prefix_unit", [None, 512, 8192])
+    @pytest.mark.parametrize("prompt_length", [129, 8192, 8193, 18001])
+    def test_a_window_hit_reuses_a_partial_compressed_page(
+        self, prefix_unit, prompt_length
+    ):
+        manager = self._cache_manager(prefix_unit=prefix_unit)
+        prompt = list(range(prompt_length))
+        first = make_request("first", prompt, 64)
+        while first.num_computed_tokens < len(prompt):
+            count = min(512, len(prompt) - first.num_computed_tokens)
+            assert manager.allocate_slots(first, count) is not None
+            first.num_computed_tokens += count
+        manager.free(first)
+
+        sibling = make_request("sibling", prompt, 64)
+        blocks, hit, _ = manager.get_computed_blocks(sibling)
+        unit = prefix_unit or 128
+        assert hit == (prompt_length - 1) // unit * unit
+        assert (
+            manager.allocate_slots(
+                sibling,
+                1,
+                num_new_computed_tokens=hit,
+                new_computed_blocks=blocks,
+            )
+            is not None
+        )
+        copies, retained = manager.take_kv_cache_block_copies()
+        expected_copies = sum(hit % size != 0 for size in (2048, 8192))
+        assert len(copies) == expected_copies
+        assert len(retained) == 2 * expected_copies
+
+    @pytest.mark.parametrize("retention", [128, 512, 1024, 2048, 8192])
+    @pytest.mark.parametrize("decode", [False, True])
+    @pytest.mark.parametrize("lookahead", [0, 1])
+    def test_retention_preserves_interior_and_generated_prefixes(
+        self, retention, decode, lookahead
+    ):
+        manager = self._cache_manager(retention=retention, lookahead=lookahead)
+        tokens = list(range(20001))
+        first = make_request(
+            "first",
+            tokens[:17001] if decode else tokens,
+            64,
+            num_hash_lookahead_tokens=lookahead,
+        )
+        while first.num_computed_tokens < first.num_tokens:
+            count = min(512, first.num_tokens - first.num_computed_tokens)
+            assert manager.allocate_slots(first, count) is not None
+            first.num_computed_tokens += count
+        if decode:
+            for token in tokens[17001:]:
+                first.append_output_token_ids(token)
+                assert manager.allocate_slots(first, 1) is not None
+                first.num_computed_tokens += 1
+        manager.free(first)
+
+        for boundary in range(retention, len(tokens) - 1, retention):
+            sibling = make_request(
+                "sibling",
+                tokens[: boundary + lookahead] + [-1] * 129,
+                64,
+                num_hash_lookahead_tokens=lookahead,
+            )
+            _, hit, _ = manager.get_computed_blocks(sibling)
+            assert hit == boundary
+            if lookahead:
+                changed = make_request(
+                    "changed",
+                    tokens[:boundary] + [-1] * 129,
+                    64,
+                    num_hash_lookahead_tokens=lookahead,
+                )
+                assert manager.get_computed_blocks(changed)[1] < boundary
+
+    @pytest.mark.parametrize("retention", [64, 192, -128])
+    def test_retention_must_align_with_window_hits(self, retention):
+        with pytest.raises(ValueError, match="retention"):
+            self._cache_manager(retention=retention)
+
+
 def _spec(*, block_size=16, sliding_window=16):
     return RBLNSlidingWindowSpec(
         block_size=block_size,

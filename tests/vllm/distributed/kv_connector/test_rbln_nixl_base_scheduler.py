@@ -181,8 +181,8 @@ def _scheduler(*, use_host_buffer=False, cls=RblnNixlPullConnectorScheduler):
     sched.decoder_kv_blocks_ttl = 480
     sched.kv_recompute_threshold = 64
     sched._has_mamba = False
-    # vllm 0.34 state: no group replays a bounded prefix, and the handshake
-    # payload has not been republished since registration.
+    # Upstream's __init__ state: no group replays a bounded prefix, and the
+    # handshake payload has not been republished since registration.
     sched._bounded_replay = False
     sched._registration_generation = 0
     sched.vllm_config.scheduler_config.max_num_batched_tokens = 512

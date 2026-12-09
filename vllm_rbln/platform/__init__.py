@@ -419,6 +419,8 @@ class RblnPlatform(Platform):
         from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
         from vllm_rbln.v1.kv_cache import (
+            RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
             RBLNMambaManager,
             RBLNMambaSpec,
             RBLNSlidingWindowManager,
@@ -429,6 +431,11 @@ class RblnPlatform(Platform):
             RBLNSlidingWindowSpec,
             RBLNSlidingWindowManager,
             uniform_type_base_spec=RBLNSlidingWindowSpec,
+        )
+        KVCacheSpecRegistry.register(
+            RBLNDeepseekV4WindowSpec,
+            RBLNDeepseekV4WindowManager,
+            uniform_type_base_spec=RBLNDeepseekV4WindowSpec,
         )
         KVCacheSpecRegistry.register(
             RBLNMambaSpec, RBLNMambaManager, uniform_type_base_spec=MambaSpec

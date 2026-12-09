@@ -16,7 +16,6 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 import torch
 
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
@@ -24,10 +23,6 @@ from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
 )
 
 
-@pytest.mark.skipif(
-    not hasattr(torch.ops.rbln_custom_ops, "group_quant_linear"),
-    reason="the locked rebel-compiler does not ship group_quant_linear yet",
-)
 def test_gate_up_preserves_each_weight_scale_and_bf16_input():
     method = RBLNModelOptNvFp4LinearMethod(
         SimpleNamespace(group_size=16, quant_method="NVFP4")

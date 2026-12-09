@@ -101,7 +101,7 @@ class LogitBiasState:
             if not rows.size:
                 return ()
             values = np.concatenate([self.logit_bias[s] for s in idx_mapping_np])
-            # The bias takes the logits' dtype first, as the RBLN sampler's did.
+            # The bias takes the logits' dtype before it is added.
             return (
                 self._to_device(rows),
                 self._to_device(token_ids),

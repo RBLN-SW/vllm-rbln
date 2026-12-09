@@ -729,6 +729,28 @@ class TestRejectedConfigs:
         assert config.cache_config.mamba_cache_mode == "none"
         assert config.cache_config.mamba_block_size == config.model_config.max_model_len
 
+    def test_inkling_prefix_caching_ends_a_step_on_every_block(self, reconfigure):
+        # Its short-convolution ring is stored a block, by the step ending there.
+        def inkling(prefix_caching=True, chunks=None, threshold=0):
+            def mutate(config):
+                config.model_config.hf_text_config.sconv_kernel_size = 4
+                config.cache_config.enable_prefix_caching = prefix_caching
+                config.scheduler_config.long_prefill_token_threshold = threshold
+                rbln_config = config.additional_config
+                config.additional_config = replace(
+                    rbln_config,
+                    prefill_chunk_size=chunks or rbln_config.prefill_chunk_size,
+                )
+
+            return mutate
+
+        reconfigure(inkling())
+        reconfigure(inkling(threshold=64))
+        reconfigure(inkling(prefix_caching=False, threshold=96))
+        for refused in (inkling(chunks=[96]), inkling(threshold=96)):
+            with pytest.raises(ValueError, match="every block boundary"):
+                reconfigure(refused)
+
     @pytest.mark.parametrize("gemma4_mtp", [True, False])
     def test_gemma4_mtp_keeps_the_last_block_of_a_prefix_hit(
         self, reconfigure, gemma4_mtp
@@ -817,6 +839,92 @@ class TestRejectedConfigs:
 
             with pytest.raises(ValueError, match="single rank"):
                 reconfigure(widened)
+
+    @pytest.fixture
+    def nemotron_h(self):
+        """The hook sees a Mamba-2 model, Nemotron-H, with 32 heads."""
+
+        def mutate(config):
+            model_config = config.model_config
+            text_config = model_config.hf_text_config
+            text_config.model_type = "nemotron_h"
+            text_config.mamba_num_heads = 32
+            # 32 x 8 x a token's K and V: a state fills a full-attention page
+            # at block_size 256.
+            text_config.ssm_state_size = 8
+            text_config.mamba_head_dim = (
+                2
+                * model_config.get_num_kv_heads(config.parallel_config)
+                * model_config.get_head_size()
+            )
+            config.cache_config.block_size = 256
+
+        return mutate
+
+    def test_mamba2_models_run_on_a_single_rank(self, reconfigure, nemotron_h):
+        reconfigure(nemotron_h)
+        for parallel in (
+            dict(tensor_parallel_size=2),
+            dict(pipeline_parallel_size=2),
+            dict(data_parallel_size=2),
+        ):
+
+            def widened(config, parallel=parallel):
+                nemotron_h(config)
+                _ranks(**parallel)(config)
+
+            with pytest.raises(ValueError, match="single rank"):
+                reconfigure(widened)
+
+    @pytest.mark.parametrize(
+        "dtype, cache_dtype", [(torch.bfloat16, "float16"), (torch.float16, "auto")]
+    )
+    def test_mamba2_models_refuse_another_16_bit_kv_cache(
+        self, reconfigure, nemotron_h, dtype, cache_dtype
+    ):
+        def other_16_bit_cache(config):
+            nemotron_h(config)
+            config.model_config.dtype = dtype
+            config.cache_config.cache_dtype = cache_dtype
+
+        with pytest.raises(ValueError, match="kv-cache-dtype"):
+            reconfigure(other_16_bit_cache)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_mamba2_state_takes_an_fp8_page_as_its_bytes(
+        self, reconfigure, nemotron_h, dtype
+    ):
+        def fp8_cache(block_scale):
+            def mutate(config):
+                nemotron_h(config)
+                config.model_config.dtype = dtype
+                config.cache_config.cache_dtype = "fp8"
+                config.cache_config.block_size *= block_scale
+
+            return mutate
+
+        with pytest.raises(ValueError, match="must fit in a full-attention"):
+            reconfigure(fp8_cache(1))
+        assert reconfigure(fp8_cache(2)).cache_config.cache_dtype == "fp8"
+
+    def test_mamba2_models_take_16_bit_activations(self, reconfigure, nemotron_h):
+        def fp32(cache_dtype, enforced):
+            def mutate(config):
+                nemotron_h(config)
+                config.cache_config.cache_dtype = cache_dtype
+                config.cache_config.block_size *= 2
+                if enforced:
+                    config.additional_config = replace(
+                        config.additional_config, enforce_model_fp32=True
+                    )
+                else:
+                    config.model_config.dtype = torch.float32
+
+            return mutate
+
+        for cache_dtype, enforced in (("auto", True), ("fp8", True), ("fp8", False)):
+            with pytest.raises(ValueError, match="Mamba-2 kernels take 16-bit"):
+                reconfigure(fp32(cache_dtype, enforced))
 
     @pytest.mark.parametrize("model", ["gdn", "glm5_next"])
     def test_recurrent_state_models_speculate_with_their_mtp_head_only(
@@ -913,7 +1021,7 @@ class TestRejectedConfigs:
             return mutate
 
         for cache_dtype, enforced in (("auto", True), ("fp8", True), ("fp8", False)):
-            with pytest.raises(ValueError, match="GatedDeltaNet kernels take 16-bit"):
+            with pytest.raises(ValueError, match="kernels take 16-bit activations"):
                 reconfigure(fp32(cache_dtype, enforced))
 
     def test_every_gdn_prefill_chunk_size_is_a_multiple_of_128(self, reconfigure, gdn):

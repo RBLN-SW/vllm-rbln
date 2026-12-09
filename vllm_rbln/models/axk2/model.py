@@ -148,7 +148,7 @@ def use_rbln_layers(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
         if indexer is None:
             continue
         indexer.__class__ = Indexer
-        # Upstream's LayerNorm now defaults its weight to the model dtype; the
+        # Upstream's LayerNorm defaults its weight to the model dtype; the
         # checkpoint's and the reference's key norm are fp32 (vllm#57172).
         indexer.k_norm = LayerNorm(indexer.head_dim, eps=1e-6, dtype=torch.float32)
         use_rbln_key_cache(indexer, vllm_config)

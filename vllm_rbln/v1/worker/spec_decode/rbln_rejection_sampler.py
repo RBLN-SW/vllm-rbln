@@ -93,12 +93,9 @@ def rbln_rejection_sample(
     """
     if cidx is not None:
         assert lanes is not None and bonus_logits is not None
-        # Joined, so a single request still has more than one row.
+        # One plan covers the target rows, then the bonus rows.
         logits = torch.cat([target_logits, bonus_logits])
-        rows, vocab_size = logits.shape
-        logits = apply_fused_penalty(
-            logits, cidx, lanes, rows, vocab_size, cidx.shape[1]
-        )
+        logits = apply_fused_penalty(logits, cidx, lanes)
         num_targets = target_logits.shape[0]
         target_logits, bonus_logits = logits[:num_targets], logits[num_targets:]
     target_logits = target_logits / temperature.unsqueeze(-1)
@@ -512,9 +509,8 @@ class RBLNRejectionSampler(RejectionSampler):
         # Random bonus sampling needs the largest workspace: first.
         fused = sampler._fused
         if fused is not None:
-            shape = torch.Size((batch * (k + 1), vocab_size))
-            for chunks in reversed(fused.k_buckets(shape)):
-                plan = fused.identity_plan(shape, device, chunks)
+            for chunks in reversed(fused.k_buckets(vocab_size)):
+                plan = fused.identity_plan(batch * (k + 1), device, chunks)
                 run(top_k, top_p, bonus_temperature, plan)
                 run(greedy_top_k, None, None, plan)
         filters = ((None, None), (None, top_p), (top_k, None), (top_k, top_p))

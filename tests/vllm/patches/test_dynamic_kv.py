@@ -18,6 +18,7 @@ answers, and re-checking that the resized pool can hold one request."""
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 import vllm_rbln.patches.dynamic_kv as dk
 from vllm_rbln.patches.dynamic_kv import (
@@ -41,14 +42,16 @@ class TestOverrideBranch:
     @staticmethod
     def _config(dynamic=None):
         return SimpleNamespace(
-            cache_config=SimpleNamespace(num_gpu_blocks_override=26, num_gpu_blocks=26),
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=26, num_gpu_blocks=26, block_size=16
+            ),
             additional_config=SimpleNamespace(use_dynamic_kv_cache=dynamic),
             kv_transfer_config=None,
         )
 
     def test_the_override_skips_the_workers(self, monkeypatch):
         calls: list = []
-        kv_cache_config = SimpleNamespace(num_blocks=26)
+        kv_cache_config = SimpleNamespace(num_blocks=26, kv_cache_groups=[])
         monkeypatch.setattr(
             dk,
             "engine_core_original_initialize_kv_caches",
@@ -62,7 +65,7 @@ class TestOverrideBranch:
 
     def test_an_unsupported_config_skips_the_workers(self, monkeypatch):
         calls: list = []
-        kv_cache_config = SimpleNamespace(num_blocks=26)
+        kv_cache_config = SimpleNamespace(num_blocks=26, kv_cache_groups=[])
         monkeypatch.setattr(
             dk,
             "engine_core_original_initialize_kv_caches",
@@ -73,7 +76,7 @@ class TestOverrideBranch:
         )
         config = SimpleNamespace(
             cache_config=SimpleNamespace(
-                num_gpu_blocks_override=None, num_gpu_blocks=26
+                num_gpu_blocks_override=None, num_gpu_blocks=26, block_size=16
             ),
             additional_config=SimpleNamespace(use_dynamic_kv_cache=None),
             kv_transfer_config=None,
@@ -85,7 +88,7 @@ class TestOverrideBranch:
 
     def test_off_skips_the_workers_without_a_reason(self, monkeypatch, caplog):
         calls: list = []
-        kv_cache_config = SimpleNamespace(num_blocks=26)
+        kv_cache_config = SimpleNamespace(num_blocks=26, kv_cache_groups=[])
         monkeypatch.setattr(
             dk,
             "engine_core_original_initialize_kv_caches",
@@ -99,6 +102,44 @@ class TestOverrideBranch:
         assert out is kv_cache_config
         assert calls == []
         assert caplog.records == []
+
+
+@pytest.mark.parametrize("with_paged_group", [False, True])
+def test_prefix_windows_do_not_change_frontend_token_block_size(
+    monkeypatch, with_paged_group
+):
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
+
+    state = RBLNDeepseekV4WindowSpec(
+        num_state_slots=3,
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        sliding_window=4,
+        blocks_per_request=1,
+    )
+    groups = [SimpleNamespace(kv_cache_spec=state)]
+    if with_paged_group:
+        groups.append(
+            SimpleNamespace(
+                kv_cache_spec=FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32
+                )
+            )
+        )
+    kv_config = SimpleNamespace(kv_cache_groups=groups)
+    config = TestOverrideBranch._config(dynamic=False)
+
+    def initialize(engine, config):
+        config.cache_config.block_size = 4
+        return kv_config
+
+    monkeypatch.setattr(dk, "engine_core_original_initialize_kv_caches", initialize)
+    assert dk.patched_initialize_kv_caches(None, config) is kv_config
+    assert config.cache_config.block_size == 16
 
 
 class TestKvCacheReadyNotification:
@@ -135,7 +176,7 @@ class TestKvCacheReadyNotification:
         monkeypatch.setattr(dk, "get_kv_cache_capacity", lambda cfg, kv: (0, 1.0))
         config = SimpleNamespace(
             cache_config=SimpleNamespace(
-                num_gpu_blocks_override=override, num_gpu_blocks=26
+                num_gpu_blocks_override=override, num_gpu_blocks=26, block_size=16
             ),
             model_config=SimpleNamespace(max_model_len=4096),
             additional_config=SimpleNamespace(use_dynamic_kv_cache=dynamic),
@@ -195,6 +236,10 @@ class TestResolveRankNumBlocks:
 
     def test_the_minimum_across_ranks_wins(self):
         assert resolve_rank_num_blocks([304, 274, 280, 274]) == 274
+
+    def test_fixed_only_ranks_do_not_limit_the_paged_pool(self):
+        assert resolve_rank_num_blocks([float("inf"), 274, 280]) == 274
+        assert resolve_rank_num_blocks([float("inf"), float("inf")]) is None
 
     def test_a_mixed_answer_is_one_ranks_failure(self):
         with pytest.raises(RuntimeError, match="some ranks"):

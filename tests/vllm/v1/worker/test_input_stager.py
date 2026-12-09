@@ -57,6 +57,7 @@ class TestInputLayout:
         assert layout.shape == (4, 8)
 
 
+@pytest.mark.use_device
 class TestStage:
     def test_copies_complete_pinned_host_buffers(self, monkeypatch):
         stager = _stager()

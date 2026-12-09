@@ -223,7 +223,7 @@ class RBLNEncoderGraphManager:
         """Each item's embeddings on the host, its runs' rows joined; None for
         precomputed embeddings, which upstream's EncoderRunner hands to
         `embed_multimodal` instead."""
-        if "pixel_values" not in mm_kwargs and "pixel_values_videos" not in mm_kwargs:
+        if not any(key in mm_kwargs for key in self.model.rbln_encoder_input_keys):
             return None
         encoder = self.encoder
         assert encoder is not None

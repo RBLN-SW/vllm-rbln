@@ -1063,7 +1063,7 @@ def build_worker(
         self._dst_pairs = {}
         self._recving_transfers = defaultdict(list)
         self._engine_ttl = 0.0
-        # And the state vllm 0.34 added there: registration fills the first two,
+        # And the rest of upstream's state: registration fills the first two,
         # a failed read the other three.
         self.region_group_ids = []
         self._head_sharded_draft_regions = set()

@@ -393,6 +393,7 @@ def _build_with_token_budgets(
     limits=None,
     segment_frames=4,
     is_first_rank=True,
+    prefill_chunk_size=512,
 ):
     import vllm_rbln.models.minimax_m3.model as m3
     from vllm_rbln.config import RBLNConfig
@@ -435,49 +436,48 @@ def _build_with_token_budgets(
             get_multimodal_config=lambda: mm_config,
         ),
         quant_config=None,
-        additional_config=RBLNConfig(encoder_token_budgets=budgets),
+        additional_config=RBLNConfig(
+            encoder_token_budgets=budgets, prefill_chunk_size=prefill_chunk_size
+        ),
     )
     model = cls(vllm_config=vllm_config)
-    # The encoder's patch buckets: each token budget times the merge area.
-    merge = info.get_image_processor().merge_size
-    model.mm_encoder_patch_buckets = [
-        b * merge**2 for b in cls.get_rbln_encoder_token_budgets(vllm_config)
-    ]
-    return model
+    return model, cls.get_rbln_encoder_token_budgets(vllm_config)
 
 
 @pytest.mark.parametrize(
-    ("configured", "merge_size", "buckets"),
+    ("configured", "merge_size", "budgets"),
     [
-        # Unset: one bucket, the largest image under a 672 px long side (48 x 48).
-        ([], 2, [2304]),
-        ([576, 256], 2, [1024, 2304]),
-        ([256, 600], 2, [1024, 2400]),
-        ([16, 600], 3, [144, 5400]),
+        # Unset: 128, 256 and 512 output tokens, then the largest image under a
+        # 672 px long side (48 x 48 patches).
+        ([], 2, [128, 256, 512, 576]),
+        ([576, 256], 2, [256, 576]),
+        ([256, 600], 2, [256, 600]),
+        ([16, 600], 3, [16, 600]),
     ],
 )
-def test_token_budgets_resolve_to_patch_buckets(
-    monkeypatch, configured, merge_size, buckets
+def test_token_budgets_resolve_in_output_tokens(
+    monkeypatch, configured, merge_size, budgets
 ):
     info = _image_info(merge_size=merge_size, max_long_side_pixel=672)
-    model = _build_with_token_budgets(monkeypatch, configured, info=info)
+    _, resolved = _build_with_token_budgets(monkeypatch, configured, info=info)
 
-    assert model.mm_encoder_patch_buckets == buckets
+    assert resolved == budgets
 
 
 @pytest.mark.parametrize(
-    ("limits", "buckets"),
+    ("limits", "budgets"),
     [
         # A video segment: 4 temporal patches of a frame under the video
         # processor's 672 px long side (576 tokens each).
-        ({"image": 0, "video": 1}, [9216]),
-        ({"image": 1, "video": 1}, [2304, 9216]),
+        ({"image": 0, "video": 1}, [128, 256, 512, 2304]),
+        # The image bound is a budget of its own below the segment bound.
+        ({"image": 1, "video": 1}, [128, 256, 512, 576, 2304]),
     ],
 )
-def test_default_buckets_cover_enabled_modalities(monkeypatch, limits, buckets):
-    model = _build_with_token_budgets(monkeypatch, [], limits=limits)
+def test_default_budgets_cover_enabled_modalities(monkeypatch, limits, budgets):
+    _, resolved = _build_with_token_budgets(monkeypatch, [], limits=limits)
 
-    assert model.mm_encoder_patch_buckets == buckets
+    assert resolved == budgets
 
 
 def test_token_budgets_must_hold_a_video_segment(monkeypatch):
@@ -487,13 +487,38 @@ def test_token_budgets_must_hold_a_video_segment(monkeypatch):
         )
 
 
-def test_default_buckets_deduplicate_equal_modality_bounds(monkeypatch):
+def test_default_budgets_deduplicate_equal_modality_bounds(monkeypatch):
     info = _image_info(max_long_side_pixel=672)
     monkeypatch.setattr(info, "get_max_video_frame_tokens", lambda: 144)
-    model = _build_with_token_budgets(
+    _, budgets = _build_with_token_budgets(
         monkeypatch, [], info=info, limits={"image": 1, "video": 1}
     )
-    assert model.mm_encoder_patch_buckets == [2304]
+    assert budgets == [128, 256, 512, 576]
+
+
+@pytest.mark.parametrize(
+    ("prefill_chunk_size", "max_side", "budgets"),
+    [
+        # 128, 256 and 512 output tokens, then the largest image.
+        (128, 672, [128, 256, 512, 576]),
+        # A longer prefill chunk extends the budgets to its own length, but
+        # only below the largest image.
+        (1024, 672, [128, 256, 512, 576]),
+        (1024, 1344, [128, 256, 512, 1024, 2304]),
+        ([512, 1536], 1344, [128, 256, 512, 1024, 1536, 2304]),
+        # A small image bound keeps only the budgets below it.
+        (512, 448, [128, 256]),
+        (512, 224, [64]),
+    ],
+)
+def test_unset_token_budgets_reach_the_prefill_chunk_and_the_largest_image(
+    monkeypatch, prefill_chunk_size, max_side, budgets
+):
+    _, resolved = _build_with_token_budgets(
+        monkeypatch, [], max_side=max_side, prefill_chunk_size=prefill_chunk_size
+    )
+
+    assert resolved == budgets
 
 
 @pytest.mark.parametrize("image_limit", [0, 1])
@@ -512,10 +537,10 @@ def test_unsegmented_video_is_rejected_at_startup(
 
 
 def test_image_only_allows_no_frame_limit(monkeypatch):
-    model = _build_with_token_budgets(
+    _, budgets = _build_with_token_budgets(
         monkeypatch, [], limits={"image": 1, "video": 0}, segment_frames=None
     )
-    assert model.mm_encoder_patch_buckets == [2304]
+    assert budgets == [128, 256, 512, 576]
 
 
 @pytest.mark.parametrize(
@@ -523,15 +548,15 @@ def test_image_only_allows_no_frame_limit(monkeypatch):
     [({"image": 1, "video": 1}, False), ({"image": 0, "video": 0}, True)],
     ids=["later-pp-rank", "text-only"],
 )
-def test_a_rank_without_an_encoder_has_no_patch_buckets(
+def test_a_rank_without_an_encoder_has_no_vision_tower(
     monkeypatch, limits, is_first_rank
 ):
-    model = _build_with_token_budgets(
+    model, budgets = _build_with_token_budgets(
         monkeypatch, [], limits=limits, is_first_rank=is_first_rank
     )
     assert model.vision_tower is None
     # A later stage's budgets follow the config alone; text-only has none.
-    assert (model.mm_encoder_patch_buckets == []) == (limits["image"] == 0)
+    assert (budgets == []) == (limits["image"] == 0)
 
 
 def test_token_budgets_must_hold_an_image(monkeypatch):
@@ -660,8 +685,8 @@ def test_image_bound_covers_the_real_resize(monkeypatch, kwargs, size):
     info = _image_info(**kwargs)
     outputs = info.get_image_processor()(Image.new("RGB", size), return_tensors="pt")
     patches = int(outputs["image_grid_thw"].prod())
-    model = _build_with_token_budgets(monkeypatch, [], info=info)
-    assert model.mm_encoder_patch_buckets[-1] >= patches
+    _, budgets = _build_with_token_budgets(monkeypatch, [], info=info)
+    assert budgets[-1] >= patches // 4
     assert info.get_max_image_tokens() >= patches // 4
 
     monkeypatch.setattr(
@@ -708,13 +733,13 @@ def test_video_bound_covers_the_real_resize(monkeypatch, kwargs, size):
         == t * h * w // 4
     )
 
-    model = _build_with_token_budgets(
+    _, budgets = _build_with_token_budgets(
         monkeypatch, [], info=info, limits={"image": 0, "video": 1}
     )
-    assert model.mm_encoder_patch_buckets[-1] >= 4 * h * w
+    assert budgets[-1] >= h * w
 
 
-def test_patch_bucket_accepts_a_non_square_image(monkeypatch):
+def test_a_token_budget_accepts_a_non_square_image(monkeypatch):
     from PIL import Image
 
     info = _image_info(max_long_side_pixel=784)
@@ -722,8 +747,8 @@ def test_patch_bucket_accepts_a_non_square_image(monkeypatch):
         Image.new("RGB", (784, 560)), return_tensors="pt"
     )
     assert int(outputs["image_grid_thw"].prod()) == 2240
-    model = _build_with_token_budgets(monkeypatch, [552, 560, 784], info=info)
-    assert model.mm_encoder_patch_buckets == [2208, 2240, 3136]
+    _, budgets = _build_with_token_budgets(monkeypatch, [552, 560, 784], info=info)
+    assert budgets == [552, 560, 784]
 
 
 @pytest.mark.parametrize(

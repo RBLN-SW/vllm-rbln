@@ -42,7 +42,13 @@ from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -109,6 +115,7 @@ from vllm_rbln.v1.worker.block_table import BlockTables
 from vllm_rbln.v1.worker.bucketing import get_bucketing_manager
 from vllm_rbln.v1.worker.dp_utils import (
     BatchDescriptor,
+    BatchRoute,
     DPStatus,
     ShapeConfig,
     coordinate_batch_across_dp,
@@ -339,6 +346,9 @@ class RBLNModelRunner:
 
         # Set in initialize_kv_cache, as is kv_cache_config.
         self.kv_caches: KVCaches | None = None
+        # Fixed-capacity caches, kept across a dynamic-KV resize.
+        self.fixed_kv_cache_tensors: dict[str, torch.Tensor] = {}
+        self.aux_kv_cache_specs: dict[str, RBLNBlockAuxSpec] = {}
         # Indexed by KV cache group id.
         self.attn_groups: list[list[AttentionGroup]] = []
         self.kernel_block_sizes: list[int] = []
@@ -441,6 +451,9 @@ class RBLNModelRunner:
             if aux_hidden_states is None:
                 return hidden_states
             assert combine_hidden_states is not None
+            # The draft's fc runs in the target's graph: in the draft's first
+            # pass, the one-token step does not compile at decode batch 1.
+            # TODO(rebel-compiler): move it back once that compiles.
             aux = combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
             return hidden_states, aux.reshape(-1, aux.shape[-1])
 
@@ -512,6 +525,7 @@ class RBLNModelRunner:
             self.attn_groups,
             self.kernel_block_sizes,
             self.device,
+            self.fixed_kv_cache_tensors,
         )
         forward_context = self.vllm_config.compilation_config.static_forward_context
         aux_specs: dict[str, RBLNBlockAuxSpec] = {
@@ -521,6 +535,7 @@ class RBLNModelRunner:
         }
         if self.strict_kv_producer:
             aux_specs = {n: s for n, s in aux_specs.items() if not s.verify_only}
+        self.aux_kv_cache_specs = aux_specs
         if aux_specs and has_kv_transfer_group():
             connectors = list(iter_kv_connectors(get_kv_transfer_group()))
             if unsupported := [
@@ -747,6 +762,13 @@ class RBLNModelRunner:
     def warmup_model(self) -> None:
         logger.info("Compiling and warming up the model.")
         extra_hash_factors: dict[str, object] = {}
+        if self.fixed_kv_cache_tensors and self.cache_config.enable_prefix_caching:
+            # Prefix caching enlarges these static inputs, but vLLM omits the
+            # flag from its hash.
+            extra_hash_factors["fixed_kv_cache_sizes"] = {
+                name: tensor.numel()
+                for name, tensor in self.fixed_kv_cache_tensors.items()
+            }
         manager = self.model_state.encoder_graph_manager
         if manager is not None:
             extra_hash_factors["encoder_token_budgets"] = manager.token_budgets
@@ -925,12 +947,19 @@ class RBLNModelRunner:
                     # A block's tokens are its second-to-last axis, or its only
                     # one in the DSA indexer's scale cache.
                     token_axis = max(cache.dim() - 3, 0)
-                    dsts.append(
-                        cache.select(axis, dst).narrow(token_axis, 0, num_tokens)
-                    )
-                    srcs.append(
-                        cache.select(axis, src).narrow(token_axis, 0, num_tokens)
-                    )
+                    rows = self._cache_rows(group, name, num_tokens)
+                    dsts.append(cache.select(axis, dst).narrow(token_axis, 0, rows))
+                    srcs.append(cache.select(axis, src).narrow(token_axis, 0, rows))
+            if num_tokens is None:
+                continue
+            # A sub-block hit's block-aux rows, which the whole-block copies
+            # below take anyway: a row a block, its tokens the first axis.
+            for name, aux in self.aux_kv_cache_specs.items():
+                if aux.prefix_cacheable and aux.owner in group.layer_names:
+                    cache = self.kv_caches.caches[self.kv_caches.positions[name]]
+                    rows = self._cache_rows(group, aux.owner, num_tokens)
+                    dsts.append(cache[dst].narrow(0, 0, rows))
+                    srcs.append(cache[src].narrow(0, 0, rows))
         # A block-aux cache, a row a block, is in no group: a whole-block copy
         # takes its row too, as a recurrent state's conv ring.
         grouped = {
@@ -946,6 +975,18 @@ class RBLNModelRunner:
                     dsts.append(cache[copy.dst_block_id])
                     srcs.append(cache[copy.src_block_id])
         torch._foreach_copy_(dsts, srcs)
+
+    @staticmethod
+    def _cache_rows(group, layer_name: str, num_tokens: int) -> int:
+        """The rows of `layer_name`'s block that hold `num_tokens` tokens: a
+        compressed MLA cache (DeepSeek-V4) holds one a `tokens_per_state`."""
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = spec.kv_cache_specs[layer_name]
+        if not isinstance(spec, MLAAttentionSpec):
+            return num_tokens
+        assert num_tokens % spec.tokens_per_state == 0, (num_tokens, spec)
+        return num_tokens // spec.tokens_per_state
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput
@@ -1014,13 +1055,13 @@ class RBLNModelRunner:
         *,
         is_idle: bool = False,
         pinned_num_tokens_padded: int | None = None,
-    ) -> tuple[BatchDescriptor | None, torch.Tensor | None]:
+    ) -> tuple[BatchDescriptor | None, torch.Tensor | None, BatchRoute]:
         """This step's padded batch, agreed with the other DP ranks in one CPU
         all-reduce (see dp_utils.py), and the token counts the ranks reported.
         None when every DP rank is idle."""
         num_tokens = num_reqs * query_len
         if self.dp_size == 1:
-            batch_desc, _ = determine_batch_execution_and_padding(
+            batch_desc, route = determine_batch_execution_and_padding(
                 cfg=self.shape_config,
                 num_reqs=num_reqs,
                 num_tokens=num_tokens,
@@ -1028,7 +1069,7 @@ class RBLNModelRunner:
                 status=None,
                 pinned_num_tokens_padded=pinned_num_tokens_padded,
             )
-            return batch_desc, None
+            return batch_desc, None, route
         batch_desc, route, self.dp_status = coordinate_batch_across_dp(
             cfg=self.shape_config,
             dp_size=self.dp_size,
@@ -1049,7 +1090,7 @@ class RBLNModelRunner:
             query_len,
             batch_desc,
         )
-        return batch_desc, self.dp_status.num_tokens_across_dp
+        return batch_desc, self.dp_status.num_tokens_across_dp, route
 
     def prepare_inputs(
         self, batch_req_state: "BatchReqState", batch_desc: BatchDescriptor
@@ -1291,7 +1332,7 @@ class RBLNModelRunner:
                     self.ec_connector.no_forward(scheduler_output).ec_connector_output,
                 )
             batch_req_state = self.gather_batch_req_state(scheduler_output)
-            batch_desc, num_tokens_across_dp = (
+            batch_desc, num_tokens_across_dp, _ = (
                 self._determine_batch_execution_and_padding(
                     len(batch_req_state.req_ids),
                     batch_req_state.query_len,
@@ -1315,22 +1356,30 @@ class RBLNModelRunner:
         else:
             num_reqs = len(scheduler_output.num_scheduled_tokens)
             query_len = scheduler_output.total_num_scheduled_tokens // num_reqs
-            decode = query_len in self.decode_query_lens
-            batch_desc, num_tokens_across_dp = (
+            use_decode_graph = (
+                bool(self.decode_query_lens)
+                if dp_idle
+                else (query_len in self.decode_query_lens)
+            )
+            batch_desc, num_tokens_across_dp, _ = (
                 self._determine_batch_execution_and_padding(
                     num_reqs,
                     query_len,
-                    not decode,
+                    not use_decode_graph,
                     is_idle=dp_idle,
                     pinned_num_tokens_padded=pinned_num_tokens_padded,
                 )
             )
             if batch_desc is None:
                 return None
-            # An idle DP rank runs the query length the busy ranks agreed on.
-            num_tokens = num_reqs * batch_desc.query_len
+            query_len = batch_desc.query_len
+            # An idle rank reports one token. Its decode graph may need more.
+            if dp_idle and use_decode_graph and query_len not in self.decode_query_lens:
+                query_len = self.decode_query_lens[0]
+            num_tokens = num_reqs * query_len
             input_batch = self._pad(
-                InputBatch.make_dummy(num_reqs, num_tokens, decode), batch_desc
+                InputBatch.make_dummy(num_reqs, num_tokens, use_decode_graph),
+                batch_desc,
             )
             block_tables = self.prepare_dummy_attn(input_batch)
             model_inputs = self.model_state.prepare_dummy_inputs(num_reqs, num_tokens)

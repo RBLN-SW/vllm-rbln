@@ -58,10 +58,7 @@ from vllm_rbln.v1.worker.states import RequestState
 
 
 def unsupported_sampling_params(params: SamplingParams) -> list[str]:
-    """The parameters of `params` the sampler cannot honor yet.
-
-    TODO(vllm-rbln): shrink as the sampler grows.
-    """
+    """The parameters of `params` the sampler cannot honor yet."""
     unsupported = {
         "prompt_logprobs": params.prompt_logprobs is not None,
         "prompt_logprob_token_ids": params.prompt_logprob_token_ids is not None,

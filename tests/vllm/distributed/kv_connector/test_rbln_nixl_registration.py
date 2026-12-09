@@ -1787,7 +1787,7 @@ class TestPublishHandshakeMetadata:
             attn_backend_name="RBLN",
             physical_blocks_per_logical_kv_block=1,
             region_names=names,
-            # Fields vllm 0.34 added, at values other than their defaults.
+            # The fields below, at values other than their defaults.
             region_members=[[name] for name in names],
             layer_group_ids=dict.fromkeys(names, 0),
             ple_block_len=64,

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 from typing import Any
 
@@ -21,12 +21,16 @@ import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
+    KVCacheTensor,
     MambaSpec,
     SlidingWindowSpec,
     get_mamba_prefill_checkpoint_position,
@@ -46,6 +50,234 @@ def register_kv_cache(
         raise ValueError(f"Duplicate layer name: {name}")
 
     context[name] = cache
+
+
+@dataclass(frozen=True, kw_only=True)
+class RBLNDeepseekV4WindowSpec(SlidingWindowSpec):
+    num_state_slots: int
+    blocks_per_request: int
+    prefix_match_unit: int | None = None
+    head_size_v: int = 0
+    dcp_sharded: bool = False
+    max_tp_shards: int | None = 1
+
+    @property
+    def max_requests(self) -> int:
+        return (self.num_state_slots - 1) // self.blocks_per_request
+
+    def max_memory_usage_bytes(self, vllm_config) -> int:
+        return self.blocks_per_request * self.page_size_bytes
+
+
+class RBLNFixedKVCacheTensor(KVCacheTensor):
+    """A cache allocation whose capacity does not grow with the attention pool."""
+
+
+class RBLNDeepseekV4WindowManager(SlidingWindowManager):
+    def __init__(self, kv_cache_spec, *, block_pool, **kwargs):
+        self.attention_pool = block_pool
+        pool = BlockPool(
+            num_gpu_blocks=kv_cache_spec.num_state_slots,
+            enable_caching=kwargs["enable_caching"],
+            hash_block_size=block_pool.hash_block_size,
+        )
+        super().__init__(kv_cache_spec, block_pool=pool, **kwargs)
+
+    def get_num_blocks_to_allocate(self, *args, **kwargs) -> int:
+        needed = super().get_num_blocks_to_allocate(*args, **kwargs)
+        if needed > self.block_pool.get_num_free_blocks():
+            # Signal this pool's exhaustion through the shared-pool admission check.
+            return self.attention_pool.get_num_free_blocks() + 1
+        return 0
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes,
+        max_length,
+        kv_cache_group_ids,
+        block_pool,
+        kv_cache_spec,
+        drop_eagle_block,
+        alignment_tokens,
+        dcp_world_size=1,
+        pcp_world_size=1,
+    ):
+        # Window pages are reused whole; only compressed pages need partial CoW.
+        alignment_tokens = max(
+            alignment_tokens,
+            kv_cache_spec.prefix_match_unit or kv_cache_spec.block_size,
+        )
+        return super().find_longest_cache_hit(
+            block_hashes,
+            max_length,
+            kv_cache_group_ids,
+            block_pool,
+            kv_cache_spec,
+            drop_eagle_block,
+            alignment_tokens,
+            dcp_world_size,
+            pcp_world_size,
+        )
+
+
+class RBLNDeepseekV4CacheCoordinator(HybridKVCacheCoordinator):
+    """Use lookahead hashes instead of dropping a whole replay block."""
+
+    def __init__(self, kv_cache_config, *args, num_prefill_lookahead=0, **kwargs):
+        # The request hasher hashes this lookahead even with EAGLE block drop
+        # off, so the block pool must expect it.
+        kwargs["num_hash_lookahead_tokens"] = num_prefill_lookahead
+        self.num_hash_lookahead_tokens = num_prefill_lookahead
+        # Upstream validates retention against the compressed-page LCM. DSV4
+        # can resume at whole-window boundaries inside those pages instead.
+        super().__init__(
+            replace(kv_cache_config, prefix_cache_retention_interval=0),
+            *args,
+            num_prefill_lookahead=num_prefill_lookahead,
+            **kwargs,
+        )
+        self.kv_cache_config = kv_cache_config
+        self.enable_partial_hash_hits = (
+            kwargs.get("allow_partial_hash_hits", True)
+            and self.hash_block_size < self.scheduler_block_size
+        )
+        self.prefix_match_unit = max(
+            manager.kv_cache_spec.prefix_match_unit or manager.block_size
+            for manager in self.single_type_managers
+            if isinstance(manager, RBLNDeepseekV4WindowManager)
+        )
+        if not self.enable_partial_hash_hits:
+            self.prefix_match_unit = self.scheduler_block_size
+        retention = kv_cache_config.prefix_cache_retention_interval
+        if retention is None or retention < 0 or retention % self.prefix_match_unit:
+            raise ValueError(
+                f"DeepSeek-V4 prefix_cache_retention_interval ({retention}) must "
+                f"be non-negative and a multiple of {self.prefix_match_unit}."
+            )
+        self.retention_interval = retention
+        for manager in self.single_type_managers:
+            manager.cache_hit_alignment_tokens = self.prefix_match_unit
+        self._partial_hit_tokens: dict[str, int] = {}
+        self.partial_block_copies: dict[int, tuple[int, int]] = {}
+
+    def get_replay_boundaries(self, request: Request) -> tuple[int, int]:
+        return (
+            max(0, request.num_prompt_tokens - max(1, self.num_hash_lookahead_tokens))
+            // self.prefix_match_unit
+            * self.prefix_match_unit,
+            request.num_prompt_tokens
+            // self.prefix_match_unit
+            * self.prefix_match_unit,
+        )
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        num_tokens = min(
+            num_computed_tokens, len(request.block_hashes) * self.hash_block_size
+        )
+        previous_full_blocks = {
+            manager.kv_cache_group_id: manager.num_cached_block.get(
+                request.request_id, 0
+            )
+            for manager in self.single_type_managers
+            if self.retention_interval
+            and not isinstance(manager, RBLNDeepseekV4WindowManager)
+        }
+        # vLLM's replay_boundaries() is a module function that assumes EAGLE
+        # block drop; DSV4 replays at lookahead-hashed window boundaries.
+        replay_boundaries = self.get_replay_boundaries(request)
+        for group_id, manager in enumerate(self.single_type_managers):
+            if manager.enable_caching:
+                manager.cache_blocks(
+                    request,
+                    self.get_num_cacheable_tokens(num_tokens, group_id),
+                    retention_interval=self.retention_interval,
+                    replay_boundaries=replay_boundaries,
+                )
+        if not self.enable_partial_hash_hits:
+            return
+        boundaries = sorted(
+            {
+                boundary // self.prefix_match_unit * self.prefix_match_unit
+                for boundary in (
+                    *self.get_replay_boundaries(request),
+                    request.shared_prefix_boundary,
+                )
+                if 0 < boundary <= request.num_prompt_tokens
+            },
+            reverse=True,
+        )
+        # Append-only compressed pages can serve each retained window boundary.
+        # Re-register the aliases after partial-to-full page promotion.
+        for manager in self.single_type_managers:
+            if isinstance(manager, RBLNDeepseekV4WindowManager):
+                continue
+            blocks = manager.req_to_blocks[request.request_id]
+            retained_boundaries = boundaries
+            if self.retention_interval:
+                start = (
+                    previous_full_blocks[manager.kv_cache_group_id] * manager.block_size
+                )
+                periodic = range(
+                    (start // self.retention_interval + 1) * self.retention_interval,
+                    num_tokens + 1,
+                    self.retention_interval,
+                )
+                retained_boundaries = sorted(
+                    set(boundaries).union(periodic), reverse=True
+                )
+            for boundary in retained_boundaries:
+                if 0 < boundary <= num_tokens and boundary % manager.block_size:
+                    self.block_pool.cache_partial_block(
+                        request,
+                        blocks[boundary // manager.block_size],
+                        boundary,
+                        manager.kv_cache_group_id,
+                        manager.block_size,
+                    )
+
+    def allocate_new_computed_blocks(
+        self,
+        request_id,
+        new_computed_blocks,
+        num_local_computed_tokens,
+        num_external_computed_tokens,
+        skip_zeroing_group_ids=(),
+    ) -> None:
+        super().allocate_new_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            skip_zeroing_group_ids,
+        )
+        if any(
+            blocks and num_local_computed_tokens % manager.block_size
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+            if not isinstance(manager, RBLNDeepseekV4WindowManager)
+        ):
+            self._partial_hit_tokens[request_id] = num_local_computed_tokens
+
+    def allocate_new_blocks(
+        self,
+        request_id,
+        num_tokens,
+        num_tokens_main_model,
+        num_encoder_tokens=0,
+    ):
+        result = super().allocate_new_blocks(
+            request_id, num_tokens, num_tokens_main_model, num_encoder_tokens
+        )
+        if (hit := self._partial_hit_tokens.pop(request_id, None)) is not None:
+            for group_id, manager in enumerate(self.single_type_managers):
+                if isinstance(manager, RBLNDeepseekV4WindowManager):
+                    continue
+                if tail := hit % manager.block_size:
+                    destination = manager.req_to_blocks[request_id][
+                        hit // manager.block_size
+                    ]
+                    self.partial_block_copies[destination.block_id] = (group_id, tail)
+        return result
 
 
 def window_splits_block(spec: SlidingWindowSpec) -> bool:

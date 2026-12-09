@@ -15,14 +15,32 @@
 """Upstream's quantization hooks, pointed at the RBLN methods in
 model_executor/layers/quantization: register_quantization_config replaces a
 whole config, LINEAR_METHOD_BUILDERS a ModelOpt linear algo, and the OOT
-entries of the linear kernel lists an FP8 block or wNa16 kernel."""
+entries of the linear kernel lists an FP8 block, NVFP4 or wNa16 kernel."""
 
+import torch
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization import register_quantization_config
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (  # noqa: E501
+    CompressedTensorsW8A8Fp8MoEMethod,
+)
 from vllm.model_executor.layers.quantization.modelopt import LINEAR_METHOD_BUILDERS
 from vllm.platforms import current_platform
 
 from vllm_rbln.logger import init_logger
-from vllm_rbln.model_executor.layers.quantization.fp8 import RBLNFp8Config
+from vllm_rbln.model_executor.layers.quantization.deepseek_v4 import (
+    RBLNDeepseekV4FP8Config,
+)
+from vllm_rbln.model_executor.layers.quantization.fp8 import (
+    RBLNCompressedTensorsW8A8Fp8MoEMethod,
+    RBLNFp8Config,
+)
+from vllm_rbln.model_executor.layers.quantization.inkling2 import (
+    RBLNInkling2QuantConfig,
+)
 from vllm_rbln.model_executor.layers.quantization.modelopt_fp8 import (
     RBLNModelOptFp8LinearMethod,
 )
@@ -31,6 +49,7 @@ from vllm_rbln.model_executor.layers.quantization.modelopt_mxfp8 import (
 )
 from vllm_rbln.model_executor.layers.quantization.mxfp4 import RBLNGptOssMxfp4Config
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+    RBLNCompressedTensorsW4A4Nvfp4MoEMethod,
     RBLNModelOptMixedPrecisionConfig,
     RBLNModelOptNvFp4Config,
     RBLNModelOptNvFp4LinearMethod,
@@ -83,6 +102,64 @@ def register_rbln_modelopt_fp4_config() -> None:
 )
 def register_rbln_gpt_oss_mxfp4_config() -> None:
     register_quantization_config("gpt_oss_mxfp4")(RBLNGptOssMxfp4Config)
+
+
+@add_registration(
+    reason=(
+        "Override the built-in deepseek_v4_fp8 config so the block-FP8 "
+        "linears keep their "
+        "fp8 weights with a folded bf16 scale (W8A16) and the MXFP4 "
+        "experts run through the RBLN op."
+    )
+)
+def register_rbln_deepseek_v4_fp8_config() -> None:
+    register_quantization_config("deepseek_v4_fp8")(RBLNDeepseekV4FP8Config)
+
+
+@add_registration(
+    reason=(
+        "vLLM before 0.35 does not ship Inkling2's quantization method, which "
+        "reads the checkpoint's per-tensor fp8 and NVFP4 split."
+    )
+)
+def register_rbln_inkling2_quant_config() -> None:
+    # TODO(vllm>=0.35): upstream registers "inkling2"; replace it as the others.
+    register_quantization_config("inkling2")(RBLNInkling2QuantConfig)
+
+
+class RBLNCompressedTensorsConfig(CompressedTensorsConfig):
+    """compressed-tensors config for RBLN."""
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if isinstance(layer, RoutedExperts):
+            self._add_fused_moe_to_target_scheme_map()
+            scheme = self.get_scheme_dict(layer, f"{prefix}.0.gate_proj")
+            if scheme is not None and self._is_nvfp4_format(scheme.get("weights")):
+                input_quant = scheme.get("input_activations")
+                if input_quant is None or self._is_nvfp4_format(input_quant):
+                    return RBLNCompressedTensorsW4A4Nvfp4MoEMethod(
+                        layer.moe_config, use_a16=input_quant is None
+                    )
+        method = super().get_quant_method(layer, prefix)
+        if isinstance(method, CompressedTensorsW8A8Fp8MoEMethod) and method.block_quant:
+            return RBLNCompressedTensorsW8A8Fp8MoEMethod(
+                method.weight_quant, method.input_quant, layer.moe_config
+            )
+        return method
+
+
+@add_registration(
+    reason=(
+        "Upstream's compressed-tensors fp8 and NVFP4 MoE methods pick among "
+        "CUDA/ROCm kernels and have no RBLN backend, so block-fp8 and NVFP4 experts "
+        "fail at load. Override the built-in compressed-tensors config so they run "
+        "through the RBLN custom_moe op; every other scheme keeps upstream's method."
+    )
+)
+def register_rbln_compressed_tensors_config() -> None:
+    register_quantization_config("compressed-tensors")(RBLNCompressedTensorsConfig)
 
 
 @add_registration(
@@ -152,6 +229,19 @@ def _register_fp8_block_kernel() -> None:
             block_kernels.insert(0, kernel_cls)
 
 
+def _register_nvfp4_linear_kernel() -> None:
+    from vllm.model_executor.kernels import linear
+    from vllm.platforms import PlatformEnum
+
+    from vllm_rbln.model_executor.kernels.linear.nvfp4.rbln import (
+        RBLNNvFp4LinearKernel,
+    )
+
+    kernels = linear._POSSIBLE_NVFP4_KERNELS.setdefault(PlatformEnum.OOT, [])
+    if RBLNNvFp4LinearKernel not in kernels:
+        kernels.insert(0, RBLNNvFp4LinearKernel)
+
+
 def _register_unpacked_wna16_linear_kernel() -> None:
     from vllm.model_executor.kernels import linear
     from vllm.platforms import PlatformEnum
@@ -173,10 +263,12 @@ def _register_unpacked_wna16_linear_kernel() -> None:
 @add_registration(
     reason=(
         "vLLM picks a linear kernel from a per-platform list, "
-        "_POSSIBLE_FP8_BLOCK_KERNELS for block FP8 and _POSSIBLE_KERNELS for "
-        "mixed precision; the RBLN kernels go first under PlatformEnum.OOT."
+        "_POSSIBLE_FP8_BLOCK_KERNELS for block FP8, _POSSIBLE_NVFP4_KERNELS for "
+        "NVFP4 and _POSSIBLE_KERNELS for mixed precision; the RBLN kernels go "
+        "first under PlatformEnum.OOT."
     )
 )
 def register_rbln_linear_kernels() -> None:
     _register_fp8_block_kernel()
     _register_unpacked_wna16_linear_kernel()
+    _register_nvfp4_linear_kernel()

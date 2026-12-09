@@ -78,27 +78,6 @@ def test_almost_equal_accepts_what_the_npu_runs_actually_reported(spec_gap):
         )
 
 
-def test_almost_equal_takes_a_wider_gap_when_given_one():
-    """The Qwen3.5 MTP e2e divergence: the reference rated the pair a literal tie
-    and the spec run 0.1875 apart, past the default gap and inside MTP's."""
-    tie = -4.3295
-    lhs = [([RUNNER_UP], "", [{RUNNER_UP: tie, LEADING: tie}])]
-    rhs = [([LEADING], "", [{LEADING: tie, RUNNER_UP: tie - 0.1875}])]
-
-    with pytest.raises(AssertionError, match="not a near-tie"):
-        check_outputs_almost_equal(
-            outputs_0_lst=lhs, outputs_1_lst=rhs, name_0="reference", name_1="spec"
-        )
-    with pytest.warns(NearTieWarning):
-        check_outputs_almost_equal(
-            outputs_0_lst=lhs,
-            outputs_1_lst=rhs,
-            name_0="reference",
-            name_1="spec",
-            max_logprob_gap=0.25,
-        )
-
-
 def test_equal_rejects_it(eagle_divergence):
     lhs, rhs = eagle_divergence
     with pytest.raises(AssertionError):

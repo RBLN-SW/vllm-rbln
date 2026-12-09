@@ -154,12 +154,19 @@ def _runs_gated_delta_net(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _runs_mamba2(vllm_config: "VllmConfig") -> bool:
+    text_config = vllm_config.model_config.hf_text_config
+    return text_config.model_type == "nemotron_h" and not vllm_config.is_mm_encoder_only
+
+
 def _keeps_recurrent_state(vllm_config: "VllmConfig") -> bool:
     """A language model with a recurrent state a request beside its KV cache:
-    GLM-5.3's KDA layers or GatedDeltaNet ones."""
+    GLM-5.3's KDA layers, GatedDeltaNet ones or Mamba-2 ones."""
     text_config = vllm_config.model_config.hf_text_config
-    return text_config.model_type == "glm5_next_text" or _runs_gated_delta_net(
-        vllm_config
+    return (
+        text_config.model_type == "glm5_next_text"
+        or _runs_gated_delta_net(vllm_config)
+        or _runs_mamba2(vllm_config)
     )
 
 
@@ -276,7 +283,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "not supported on RBLN. Use a pre-quantized checkpoint."
         )
 
-    from vllm_rbln.v1.core.utils import has_dsa_indexer
+    from vllm_rbln.v1.core.utils import has_dsa_indexer, has_short_conv_ring
 
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
     # Upstream ignores the knob on a model without an indexer.
@@ -358,6 +365,59 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 f"so its {state_bytes} bytes must fit in a full-attention layer's "
                 f"page ({token_bytes} bytes a token): set --block-size to at least "
                 f"{state_bytes / token_bytes:g}; got {cache_config.block_size}."
+            )
+
+    uses_mamba2 = _runs_mamba2(vllm_config)
+    if uses_mamba2:
+        if rbln_config.use_custom_kernel:
+            raise ValueError(
+                "Mamba-2 models do not take --rbln-use-custom-kernel on the RBLN "
+                "vLLM path yet: its attention kernels read the KV cache in another "
+                "layout than the state, which shares that cache's blocks."
+            )
+        if (
+            parallel_config.tensor_parallel_size > 1
+            or parallel_config.pipeline_parallel_size > 1
+            or parallel_config.data_parallel_size > 1
+        ):
+            raise ValueError(
+                "Nemotron-H runs on a single rank on the RBLN vLLM path for now; "
+                f"got tensor_parallel_size={parallel_config.tensor_parallel_size}, "
+                f"pipeline_parallel_size={parallel_config.pipeline_parallel_size}, "
+                f"data_parallel_size={parallel_config.data_parallel_size}."
+            )
+        cache_config = vllm_config.cache_config
+        kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
+        if get_dtype_size(kv_dtype) != 1 and not (
+            kv_dtype == model_config.dtype == torch.bfloat16
+        ):
+            raise ValueError(
+                "A Mamba-2 state is kept in a full-attention KV block on RBLN, in "
+                "bfloat16 with bfloat16 activations or as an fp8 page's bytes; got "
+                f"--kv-cache-dtype {cache_config.cache_dtype} for dtype "
+                f"{model_config.dtype}."
+            )
+        hf_config = model_config.hf_text_config
+        token_bytes = (
+            2
+            * model_config.get_num_kv_heads(parallel_config)
+            * model_config.get_head_size()
+            * get_dtype_size(kv_dtype)
+        )
+        state_bytes = (
+            hf_config.mamba_num_heads
+            // parallel_config.tensor_parallel_size
+            * hf_config.ssm_state_size
+            * hf_config.mamba_head_dim
+            * 2
+        )
+        if cache_config.block_size * token_bytes < state_bytes:
+            raise ValueError(
+                "A Mamba-2 state takes a block of the attention pool on RBLN, so a "
+                f"rank's {state_bytes} bytes of it must fit in a full-attention "
+                f"layer's page ({token_bytes} bytes a token): set --block-size to "
+                f"at least {state_bytes / token_bytes:g}; got "
+                f"{cache_config.block_size}."
             )
 
     if vllm_config.is_mm_encoder_only and (
@@ -502,9 +562,10 @@ def _validate(vllm_config: "VllmConfig") -> None:
         raise ValueError(
             f"prefill_chunk_size={chunks} exceeds {max_num_scheduled_tokens=}."
         )
-    if uses_gdn and any(chunk % 128 for chunk in chunks):
+    if (uses_gdn or uses_mamba2) and any(chunk % 128 for chunk in chunks):
         raise ValueError(
-            "The RBLN GatedDeltaNet prefill kernel runs in 128-token chunks; got "
+            "The RBLN GatedDeltaNet and Mamba-2 prefill kernels run in 128-token "
+            "chunks; got "
             f"prefill_chunk_size={chunks}. Each has to be a multiple of 128 "
             "(--rbln-prefill-chunk-size, or --max-num-batched-tokens without it)."
         )
@@ -572,6 +633,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 "multiple of the prefill chunk on RBLN; got "
                 f"--prefix-match-unit {unit}, --block-size {block_size}, "
                 f"prefill_chunk_size={chunks}."
+            )
+    if cache_config.enable_prefix_caching and has_short_conv_ring(model_config):
+        threshold = scheduler_config.long_prefill_token_threshold
+        chunk = min(max(chunks), threshold) if threshold > 0 else max(chunks)
+        if block_size % chunk:
+            raise ValueError(
+                "Prefix caching on Inkling resumes the short-convolution ring that "
+                "the step ending a KV block stored there, so prefill steps have to "
+                f"end on every block boundary; got --block-size {block_size}, "
+                f"prefill_chunk_size={chunks}, "
+                f"long_prefill_token_threshold={threshold}."
             )
 
     if envs.VLLM_RBLN_COMPILE_ONLY and envs.VLLM_DISABLE_COMPILE_CACHE:
@@ -694,10 +766,12 @@ def _override(vllm_config: "VllmConfig") -> None:
 
     logger.info("Using model_config.dtype for RBLN: %s", model_config.dtype)
 
-    if _runs_gated_delta_net(vllm_config) and model_config.dtype.itemsize != 2:
+    if (
+        _runs_gated_delta_net(vllm_config) or _runs_mamba2(vllm_config)
+    ) and model_config.dtype.itemsize != 2:
         raise ValueError(
-            "The GatedDeltaNet kernels take 16-bit activations on RBLN; got dtype "
-            f"{model_config.dtype}."
+            "The GatedDeltaNet and Mamba-2 kernels take 16-bit activations on RBLN; "
+            f"got dtype {model_config.dtype}."
         )
     if (
         _keeps_recurrent_state(vllm_config)

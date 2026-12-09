@@ -159,8 +159,8 @@ def test_decode_batch_size_pp1_is_identity():
 
 
 class TestSpecDecodePropagationHelpers:
-    # Pure helper extracted from the scheduler + runner non-last-rank token
-    # propagation: num_base_tokens.
+    # num_base_tokens: a step's scheduled tokens minus its drafts, which
+    # step_is_prefill reads.
 
     def test_num_base_tokens(self):
         num_sched = {"A": 4, "B": 1}
@@ -225,7 +225,9 @@ class TestSubBlockSizeInUse:
             block_size=1024,
             prefill_chunk_sizes=[512],
             kv_cache_config=object(),
-            model_config=SimpleNamespace(),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(), hf_config=SimpleNamespace()
+            ),
             cache_dtype="auto",
             attention_config=AttentionConfig(),
         )
@@ -258,6 +260,17 @@ class TestSubBlockSizeInUse:
     def test_none_when_the_config_is_ineligible(self, eligible):
         eligible(False)
         assert self._call() is None
+
+    def test_a_short_conv_ring_takes_whole_blocks(self, eligible):
+        # Inkling keeps the ring a block, from the last step that ended in it.
+        eligible(True)
+        inkling = SimpleNamespace(
+            hf_text_config=SimpleNamespace(sconv_kernel_size=4),
+            hf_config=SimpleNamespace(),
+        )
+        assert self._call(model_config=inkling) is None
+        with pytest.raises(ValueError, match="short-convolution ring"):
+            self._call(model_config=inkling, sub_block_size=512)
 
     @pytest.mark.parametrize(
         ("off", "named"),
