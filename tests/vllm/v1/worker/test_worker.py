@@ -483,7 +483,9 @@ def test_an_encoder_only_instance_runs_the_encoder_runner(
     for name in ("RBLNModelRunner", "RBLNMMEncoderModelRunner"):
         monkeypatch.setattr(wm, name, lambda *args, name=name: name)
 
-    worker.init_device()
+    with torch._dynamo.config.patch(recompile_limit=8):
+        worker.init_device()
+        assert torch._dynamo.config.recompile_limit == 64
 
     assert worker.model_runner == (
         "RBLNMMEncoderModelRunner" if encoder_only else "RBLNModelRunner"
@@ -1415,7 +1417,8 @@ def test_the_foreign_dram_is_read_before_the_ccl_backend_comes_up(
     monkeypatch.setattr(wm, "DynamicKvSizer", lambda *args: calls.append(args[2]))
     monkeypatch.setattr(wm, "report_usage_stats", lambda config: None)
 
-    worker.init_device()
+    with torch._dynamo.config.patch(recompile_limit=8):
+        worker.init_device()
 
     assert calls == ["read", "ccl", 7]
 

@@ -17,9 +17,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 
-from vllm_rbln.model_executor.models.optimum.base import (
-    ModelInputForRBLN,
-)
+from vllm_rbln.model_executor.models.optimum.model_input import ModelInputForRBLN
 from vllm_rbln.utils.optimum.predicates import is_qwen3_reranker
 from vllm_rbln.utils.optimum.registry import (
     _RBLN_MULTIMODAL_MODELS,

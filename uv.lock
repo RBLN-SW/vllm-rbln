@@ -1499,8 +1499,8 @@ wheels = [
 
 [[package]]
 name = "optimum-rbln"
-version = "0.13.0a0+vllm034"
-source = { git = "https://github.com/rebel-eunji/optimum-rbln.git?rev=d238fb6bf7db1a13a66b3cc353eecac02bf65014#d238fb6bf7db1a13a66b3cc353eecac02bf65014" }
+version = "0.13.0a5"
+source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "accelerate" },
     { name = "diffusers" },
@@ -1512,6 +1512,10 @@ dependencies = [
     { name = "torchvision", marker = "platform_python_implementation == 'CPython'" },
     { name = "transformers" },
     { name = "typing-extensions" },
+]
+sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/optimum-rbln/0.13.0a5/optimum_rbln-0.13.0a5.tar.gz", hash = "sha256:df490c70abe96dd55f181b2e31533657928032a34028f67f320794546a91a7c5" }
+wheels = [
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/optimum-rbln/0.13.0a5/optimum_rbln-0.13.0a5-py3-none-any.whl", hash = "sha256:ac808238f8351a2e33a2579aaaca53a10b9e99e75e73d65b332c989a7782cfe1" },
 ]
 
 [[package]]
@@ -2667,7 +2671,7 @@ wheels = [
 
 [[package]]
 name = "transformers"
-version = "5.22.2"
+version = "5.18.0"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -2680,9 +2684,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.22.2/transformers-5.22.2.tar.gz", hash = "sha256:55f57e5cbd7c0b500b7a706daa0ecd76567b56ca139e6e02ef0bba0437e3a763" }
+sdist = { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.18.0/transformers-5.18.0.tar.gz", hash = "sha256:d89c206e42e841af7cd314b3d2b21c03e977d819cdb4aef65ada048769a644df" }
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.22.2/transformers-5.22.2-py3-none-any.whl", hash = "sha256:829c2820aff91730b8ec45a4b8ff4be07f586a140b68a9073998b36fa35297dc" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/transformers/5.18.0/transformers-5.18.0-py3-none-any.whl", hash = "sha256:d79e5a515a572ee3deb33eb0d578be47d91e70c75d54cf21bf6eede6edef14a9" },
 ]
 
 [[package]]
@@ -2954,7 +2958,7 @@ requires-dist = [
     { name = "huggingface-hub", marker = "extra == 'dev'" },
     { name = "nixl-rbln", marker = "extra == 'kv-connectors'", specifier = ">=0.13.0.dev0,<0.13.1" },
     { name = "numba", specifier = "==0.65.0" },
-    { name = "optimum-rbln", git = "https://github.com/rebel-eunji/optimum-rbln.git?rev=d238fb6bf7db1a13a66b3cc353eecac02bf65014" },
+    { name = "optimum-rbln", specifier = ">=0.13.0a5,<0.13.1" },
     { name = "packaging", marker = "extra == 'dev'" },
     { name = "pynvml", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },

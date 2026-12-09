@@ -25,7 +25,7 @@ import types
 import torch
 from optimum.rbln import RBLNGemma4VisionModelConfig
 
-from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.model_input import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
     MultimodalHybridAttentionStateManager,
 )

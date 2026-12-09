@@ -447,7 +447,10 @@ def test_a_step_inside_its_prefill_runs_neither_the_logits_nor_the_sampler(
         ran.append("logits")
         return hidden_states
 
-    def sampler(logits, input_batch):
+    def sampler(logits, *, idx_mapping_np, pos_np, num_sampled_np):
+        assert idx_mapping_np.tolist() == [0]
+        assert pos_np.tolist() == [3]
+        assert num_sampled_np.tolist() == [1]
         ran.append("sampler")
         return SimpleNamespace(num_sampled=None, num_rejected=None)
 

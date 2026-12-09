@@ -20,14 +20,18 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config.reasoning import ReasoningConfig
 from vllm.config.watermarking import WatermarkConfig
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.watermarking.factory import create_watermarker
 
-from tests.vllm.v1.worker.sample.utils import make_input_batch, make_reasoning_config
+from tests.vllm.v1.worker.sample.utils import (
+    make_reasoning_config,
+    make_sampling_kwargs,
+)
 from tests.vllm.v1.worker.utils import ForceTarget
 from vllm_rbln.v1.worker.sample.logit_bias import LogitBiasState
 from vllm_rbln.v1.worker.sample.sampler import Sampler, unsupported_sampling_params
@@ -72,14 +76,16 @@ def _greedy(
     """Sample slot 0 as a decode does: by default at its last known token."""
     if num_computed is None:
         num_computed = int(sampler.req_states.total_len.np[0]) - 1
-    out = sampler(torch.tensor([logits]), make_input_batch([num_computed], [1], [3]))
+    out = sampler(
+        torch.tensor([logits]), **make_sampling_kwargs([num_computed], [1], [3])
+    )
     return out.sampled_token_ids.item()
 
 
 def test_greedy_takes_the_argmax_of_the_logits_as_given():
     logits = torch.tensor([[0, 3, 1, 0, 0, 0, 0, 0], [5, 0, 0, 0, 0, 0, 0, 9]])
     out = _sampler(SamplingParams(temperature=0.0), SamplingParams(temperature=0.0))(
-        logits.to(torch.bfloat16), make_input_batch([3, 3], [1, 1], [3, 3])
+        logits.to(torch.bfloat16), **make_sampling_kwargs([3, 3], [1, 1], [3, 3])
     )
     assert out.sampled_token_ids.tolist() == [[1], [7]]
 
@@ -89,7 +95,8 @@ def test_a_step_ending_inside_the_prefill_samples_nothing():
     # Row 0 ends at 4 of a 10-token prefill; row 1 finishes its prefill;
     # row 2 decodes.
     out = _sampler(greedy, greedy, greedy)(
-        torch.zeros(3, VOCAB), make_input_batch([0, 6, 10], [4, 4, 1], [10, 10, 10])
+        torch.zeros(3, VOCAB),
+        **make_sampling_kwargs([0, 6, 10], [4, 4, 1], [10, 10, 10]),
     )
     assert out.num_sampled.tolist() == [0, 1, 1]
 
@@ -100,7 +107,7 @@ def test_a_seed_fixes_the_sample():
         sampler = _sampler(params)
         return [
             sampler(
-                torch.zeros(1, VOCAB), make_input_batch([3], [1], [3])
+                torch.zeros(1, VOCAB), **make_sampling_kwargs([3], [1], [3])
             ).sampled_token_ids.item()
             for _ in range(16)
         ]
@@ -113,7 +120,7 @@ def test_top_k_keeps_only_the_highest_logit():
     logits = torch.tensor([[0.0, 1.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0]])
     sampler = _sampler(SamplingParams(temperature=1.0, top_k=1))
     sampled = {
-        sampler(logits, make_input_batch([3], [1], [3])).sampled_token_ids.item()
+        sampler(logits, **make_sampling_kwargs([3], [1], [3])).sampled_token_ids.item()
         for _ in range(16)
     }
     assert sampled == {2}
@@ -131,7 +138,8 @@ def test_top_k_and_top_p_take_no_triton_kernel(
     params = SamplingParams(temperature=1.0, top_k=top_k, top_p=top_p)
     sampler = _sampler(params, sampler_cls=sampler_cls)
     assert (
-        sampler(logits, make_input_batch([3], [1], [3])).sampled_token_ids.item() == 2
+        sampler(logits, **make_sampling_kwargs([3], [1], [3])).sampled_token_ids.item()
+        == 2
     )
 
 
@@ -165,6 +173,36 @@ def test_min_tokens_holds_back_the_stop_tokens_until_long_enough():
     # 2 and 3, the third at 4.
     assert _greedy(_sampler(params), LOGITS, num_computed=3) == 2
     assert _greedy(_sampler(params), LOGITS, num_computed=4) == 1
+
+
+def test_min_tokens_restores_only_stop_tokens_allowed_by_the_grammar():
+    structured = SamplingParams(
+        **GREEDY,
+        min_tokens=2,
+        stop_token_ids=[1, 2],
+        structured_outputs=StructuredOutputsParams(choice=["x"]),
+    )
+    plain = SamplingParams(**GREEDY, min_tokens=2, stop_token_ids=[1, 2])
+    sampler = _sampler(structured, structured, plain)
+    (logit_bias,) = (
+        p for p in sampler.logits_processors if isinstance(p, LogitBiasState)
+    )
+    logits = torch.full((3, VOCAB), -torch.inf)
+    logits[:, 1] = 2.0
+    logits[1, 3] = 1.0
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0, 1] = 2.0
+    expected[1, 3] = 1.0
+
+    slots = np.arange(3)
+    positions = np.full(3, 2)
+    torch.testing.assert_close(
+        logit_bias.apply(logits.clone(), slots, positions), expected
+    )
+
+    sampler.add_request(0, plain)
+    expected[0, 1] = -torch.inf
+    torch.testing.assert_close(logit_bias.apply(logits, slots, positions), expected)
 
 
 def test_the_stop_token_copies_follow_the_step_and_the_request():
@@ -218,7 +256,7 @@ def test_min_p_keeps_only_the_tokens_near_the_top():
 
 def test_logprobs_hold_the_sampled_and_the_top_tokens():
     out = _sampler(SamplingParams(**GREEDY, logprobs=2))(
-        torch.tensor([LOGITS]), make_input_batch([3], [1], [3])
+        torch.tensor([LOGITS]), **make_sampling_kwargs([3], [1], [3])
     )
     lp = out.logprobs_tensors
     assert lp.logprob_token_ids.tolist() == [[1, 1, 2]]
@@ -239,7 +277,7 @@ def test_the_logprobs_dims_are_read_once_a_batch_until_a_request_is_added():
     sampler.sampling_states.max_num_logprobs = max_num_logprobs
 
     def step():
-        return sampler(torch.tensor([LOGITS]), make_input_batch([3], [1], [3]))
+        return sampler(torch.tensor([LOGITS]), **make_sampling_kwargs([3], [1], [3]))
 
     assert step().logprobs_tensors is None
     assert step().logprobs_tensors is None
@@ -252,7 +290,9 @@ def test_the_logprobs_dims_are_read_once_a_batch_until_a_request_is_added():
 
 def test_logprob_token_ids_replace_the_top_tokens():
     params = SamplingParams(**GREEDY, logprobs=2, logprob_token_ids=[6])
-    out = _sampler(params)(torch.tensor([LOGITS]), make_input_batch([3], [1], [3]))
+    out = _sampler(params)(
+        torch.tensor([LOGITS]), **make_sampling_kwargs([3], [1], [3])
+    )
     lp = out.logprobs_tensors
     assert lp.logprob_token_ids[0, :2].tolist() == [1, 6]
     assert lp.logprobs[0, 2] == float("-inf")
@@ -291,7 +331,7 @@ def test_the_sampling_mask_holds_the_tokens_top_k_keeps():
     sampler = _sampler(
         SamplingParams(temperature=1.0, top_k=2), return_sampling_mask=True
     )
-    out = sampler(torch.tensor([LOGITS]), make_input_batch([3], [1], [3]))
+    out = sampler(torch.tensor([LOGITS]), **make_sampling_kwargs([3], [1], [3]))
     masks = out.sampling_mask_tensors.tolists(out.num_sampled.numpy())
     assert masks.token_ids.tolist() == [1, 2]
 
@@ -316,7 +356,7 @@ def test_a_custom_processor_changes_only_the_requests_it_took():
     sampler = _sampler(forced, greedy, output=(5,), custom_logits_processors=[custom])
     logits = torch.zeros(2, VOCAB)
     logits[:, 1] = 3.0
-    out = sampler(logits, make_input_batch([3, 3], [1, 1], [3, 3]))
+    out = sampler(logits, **make_sampling_kwargs([3, 3], [1, 1], [3, 3]))
     assert out.sampled_token_ids.tolist() == [[6], [1]]
     ctx = custom.ctx
     assert ctx is not None
@@ -338,7 +378,7 @@ def test_a_custom_processor_changes_only_the_requests_it_took():
 def test_logprobs_mode_picks_the_scores(mode, expected):
     params = SamplingParams(temperature=0.5, logprobs=1)
     out = _sampler(params, logprobs_mode=mode)(
-        torch.tensor([LOGITS]), make_input_batch([3], [1], [3])
+        torch.tensor([LOGITS]), **make_sampling_kwargs([3], [1], [3])
     )
     lp = out.logprobs_tensors
     # Column 1 is the top token, 1, whatever was sampled.
@@ -351,7 +391,7 @@ def test_a_row_that_samples_nothing_keeps_no_token_in_the_sampling_mask():
     sampler = _sampler(params, params, return_sampling_mask=True)
     # Row 0 ends inside its 10-token prefill; row 1 decodes.
     out = sampler(
-        torch.tensor([LOGITS, LOGITS]), make_input_batch([0, 3], [4, 1], [10, 3])
+        torch.tensor([LOGITS, LOGITS]), **make_sampling_kwargs([0, 3], [4, 1], [10, 3])
     )
     assert out.sampling_mask_tensors.counts.tolist() == [0, 2]
 
@@ -395,5 +435,5 @@ def test_nans_are_counted_per_row_before_sampling(monkeypatch):
     sampler = _sampler(SamplingParams(**GREEDY), SamplingParams(**GREEDY))
     logits = torch.tensor([LOGITS, LOGITS])
     logits[1, [3, 5]] = float("nan")
-    out = sampler(logits, make_input_batch([3, 3], [1, 1], [3, 3]))
+    out = sampler(logits, **make_sampling_kwargs([3, 3], [1, 1], [3, 3]))
     assert out.num_nans.tolist() == [0, 2]
