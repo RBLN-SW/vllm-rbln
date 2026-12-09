@@ -71,11 +71,8 @@ class RBLNBaseMambaAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         )
         return self._padded(blocks[:, 0], batch)
 
-    def stage(  # type: ignore[override]
-        self,
-        metadata: Any,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
+    def stage(self, metadata: Any) -> None:  # type: ignore[override]
+        group_shared = self._group_shared
         metadata.has_initial_state = self._stage(
             metadata.has_initial_state, "has_initial_state", group_shared
         )
@@ -96,7 +93,6 @@ class RBLNBaseMambaAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
     def _compute_common_metadata(
         self,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
         batch_pad: int,
         is_prefill: bool,
         back_pad: torch.Tensor | None = None,
@@ -112,7 +108,8 @@ class RBLNBaseMambaAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         if back_pad is not None:
             valid_lens = query_lens - back_pad[:num_reqs]
         context_lens_tensor = m.seq_lens[:num_reqs] - valid_lens
-        first_positions = positions[query_start_loc[:num_reqs]]
+        assert m.positions is not None
+        first_positions = m.positions[query_start_loc[:num_reqs]]
 
         if is_prefill:
             assert num_reqs == 1, "RBLN prefills one request per step"
@@ -147,15 +144,10 @@ class RBLNBaseMambaAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
             num_reqs=num_reqs,
             has_initial_states_p=None,
             query_start_loc_p=None,
-            num_computed_tokens_p=None,
             state_indices_tensor_p=None,
             state_indices_tensor_d=None,
             query_start_loc_d=None,
             num_accepted_tokens=None,
-            block_idx_last_scheduled_token=None,
-            block_idx_first_scheduled_token_p=None,
-            block_idx_last_computed_token=None,
-            block_idx_last_scheduled_token_prev_step=None,
             seq_lens=m.seq_lens[:num_reqs],
             batch_size=batch_size,
             has_initial_state=self._padded(context_lens_tensor > 0, batch_size),

@@ -21,12 +21,13 @@ from vllm.model_executor.models.llava_next import (
     LlavaNextImagePixelInputs,
 )
 
-from .base import ModelInputForRBLN, version_error
+from .base import version_error
 from .model_base import (
     RBLNOptimumDecoderMixin,
     RBLNOptimumModelBase,
     RBLNOptimumMultimodalMixin,
 )
+from .model_input import ModelInputForRBLN
 
 logger = init_logger(__name__)
 
@@ -49,7 +50,7 @@ class RBLNOptimumLlavaNextForConditionalGeneration(
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=getattr(
                 self.model.rbln_config.language_model, "use_multiple_decoder", False
             ),

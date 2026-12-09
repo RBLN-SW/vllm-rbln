@@ -30,6 +30,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW8A8Fp8MoEMethod,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.fp8 import (
+    Fp8MoEMethod as UpstreamFp8MoEMethod,
+)
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     all_close_1d,
     per_tensor_dequantize,
@@ -472,3 +475,13 @@ def _block_fp8_moe(
         )
 
     return final_hidden_states.reshape(orig_shape)
+
+
+class RBLNFp8Config(Fp8Config):
+    """Upstream's `Fp8Config`, with the RBLN `Fp8MoEMethod` for MoE layers."""
+
+    def get_quant_method(self, layer, prefix):
+        method = super().get_quant_method(layer, prefix)
+        if type(method) is UpstreamFp8MoEMethod:
+            return Fp8MoEMethod(self, layer)
+        return method

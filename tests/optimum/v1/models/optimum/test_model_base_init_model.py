@@ -237,7 +237,8 @@ def test_compilation_uses_the_inputs_that_were_hashed(monkeypatch, tmp_path):
 def test_hub_compilation_pins_weight_loading_to_the_hashed_commit(
     monkeypatch, tmp_path
 ):
-    config = LlamaConfig(_commit_hash="b" * 40)
+    config = LlamaConfig()
+    config._commit_hash = "b" * 40
     commit = "a" * 40
     passed = _init_model_with(
         monkeypatch,

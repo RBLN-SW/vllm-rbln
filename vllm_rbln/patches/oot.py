@@ -27,52 +27,6 @@ def _register_oot(base_cls, rbln_cls) -> None:
     )
 
 
-def _register_fp8_block_kernel() -> None:
-    from vllm.model_executor.kernels import linear
-    from vllm.platforms import PlatformEnum
-
-    from vllm_rbln.model_executor.kernels.linear.block_fp8 import (
-        RBLNW8A8BlockFp8LinearKernel,
-        RBLNW8A16BlockFp8LinearKernel,
-    )
-
-    block_kernels = linear._POSSIBLE_FP8_BLOCK_KERNELS.setdefault(PlatformEnum.OOT, [])
-    for kernel_cls in (RBLNW8A16BlockFp8LinearKernel, RBLNW8A8BlockFp8LinearKernel):
-        if kernel_cls not in block_kernels:
-            block_kernels.insert(0, kernel_cls)
-
-
-def _register_nvfp4_linear_kernel() -> None:
-    from vllm.model_executor.kernels import linear
-    from vllm.platforms import PlatformEnum
-
-    from vllm_rbln.model_executor.kernels.linear.nvfp4.rbln import (
-        RBLNNvFp4LinearKernel,
-    )
-
-    kernels = linear._POSSIBLE_NVFP4_KERNELS.setdefault(PlatformEnum.OOT, [])
-    if RBLNNvFp4LinearKernel not in kernels:
-        kernels.insert(0, RBLNNvFp4LinearKernel)
-
-
-def _register_unpacked_wna16_linear_kernel() -> None:
-    from vllm.model_executor.kernels import linear
-    from vllm.platforms import PlatformEnum
-
-    from vllm_rbln.model_executor.kernels.linear.mixed_precision.unpacked_wna16 import (
-        RBLNUnpackedwNa16LinearKernel,
-    )
-
-    kernels = linear._POSSIBLE_KERNELS.setdefault(PlatformEnum.OOT, [])
-    if RBLNUnpackedwNa16LinearKernel not in kernels:
-        kernels.insert(0, RBLNUnpackedwNa16LinearKernel)
-
-        logger.debug(
-            "Registered RBLN unpacked wna16 linear kernel for OOT platform: %s",
-            RBLNUnpackedwNa16LinearKernel.__name__,
-        )
-
-
 @add_registration(reason="Register RBLN OOT implementations.")
 def register_rbln_oot_implementations() -> None:
     from vllm_rbln.model_executor.layers.fused_moe.runner.moe_runner import (
@@ -124,6 +78,3 @@ def register_rbln_oot_implementations() -> None:
     _register_oot(MRotaryEmbedding, RBLNMRotaryEmbedding)
     _register_oot(QwenGatedDeltaNetAttention, RBLNQwenGatedDeltaNetAttention)
     _register_oot(MambaMixer2, RBLNMambaMixer2)
-    _register_fp8_block_kernel()
-    _register_unpacked_wna16_linear_kernel()
-    _register_nvfp4_linear_kernel()

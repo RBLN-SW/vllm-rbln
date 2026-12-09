@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
 import json
 import types
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from vllm.sequence import IntermediateTensors
@@ -25,7 +25,8 @@ import vllm_rbln.envs as envs
 import vllm_rbln.patches.metrics as pm
 import vllm_rbln.v1.metrics.performance as wm
 from vllm_rbln.patches import registry
-from vllm_rbln.v1.worker.dp_utils import BatchDescriptor
+from vllm_rbln.v1.worker.async_utils import AsyncOutput
+from vllm_rbln.v1.worker.dp_utils import BatchDescriptor, BatchRoute
 
 MS = 0.001
 
@@ -45,11 +46,10 @@ class _Clock:
 class _Runner:
     """Stands in for the runner attributes the wrappers read."""
 
-    def __init__(self, **attrs) -> None:
-        self.is_prefill = False
-        self.is_intermediate_chunked_prefill = False
+    def __init__(self, *, async_scheduling: bool = True, **attrs) -> None:
         self.max_num_tokens = 128
-        self.model_executable: Any = None
+        self.scheduler_config = types.SimpleNamespace(async_scheduling=async_scheduling)
+        self.model_forward: Any = None
         self.__dict__.update(attrs)
 
 
@@ -68,11 +68,24 @@ def ctx(monkeypatch):
     return wm.PerformanceContext("runner")
 
 
+@pytest.fixture
+def device_waits(monkeypatch, clock):
+    """torch.rbln.synchronize, as a 5 ms wait the test can count."""
+    waits: list[str] = []
+
+    def synchronize():
+        waits.append("sync")
+        clock.advance(5 * MS)
+
+    monkeypatch.setattr(pm.torch.rbln, "synchronize", synchronize, raising=False)
+    return waits
+
+
 def run_pass(ctx, clock, *, phase, before=0.0, model=0.0, sample=None, after=0.0):
     """Drive one pass the way the patched runner methods do.
 
-    ``sample=None`` is a pass whose sampler never ran: an intermediate chunked prefill,
-    or a non-last PP rank.
+    ``sample=None`` is a pass whose sampler never ran: a step that samples nothing,
+    or a stage before the last.
     """
     ctx.start_pass()
     clock.advance(before)
@@ -87,11 +100,47 @@ def run_pass(ctx, clock, *, phase, before=0.0, model=0.0, sample=None, after=0.0
 
 
 def _desc(num_tokens_padded):
-    """The descriptor as the metrics patch reads it: only the padded token
-    dimension decides the phase."""
+    """A decode batch descriptor with the specified padded token count."""
     return BatchDescriptor(
         num_reqs_padded=4, query_len=1, num_tokens_padded=num_tokens_padded
     )
+
+
+def _async_output(read=lambda: None):
+    """An AsyncOutput whose sampled-token read is `read`."""
+    output = AsyncOutput.__new__(AsyncOutput)
+    output.sampled_token_ids = read
+    return output
+
+
+def _input_batch(*, num_sampled, window_offsets=None):
+    return types.SimpleNamespace(
+        num_sampled_np=np.array(num_sampled), window_offsets_np=window_offsets
+    )
+
+
+def _decode_pass(monkeypatch, *, sample_ms=0.0, clock=None):
+    """Stub the runner methods one decode pass calls."""
+    monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: None)
+    monkeypatch.setattr(
+        pm,
+        "_determine_batch_execution_and_padding",
+        lambda self, *a, **k: (_desc(64), None, BatchRoute.AGREED),
+    )
+
+    def sample(self, *args):
+        if clock is not None:
+            clock.advance(sample_ms)
+        return "sampled"
+
+    monkeypatch.setattr(pm, "_sample", sample)
+
+
+def _run_decode_pass(runner):
+    pm.execute_model(runner, "scheduler_output")
+    pm.determine_batch_execution_and_padding(runner, 1, 1, False)
+    pm.sample(runner, "hidden", _input_batch(num_sampled=[1]), None)
+    return pm.sample_tokens(runner, None)
 
 
 class TestMetrics:
@@ -366,30 +415,59 @@ class TestRenderMetrics:
 
 class TestPhase:
     @pytest.mark.parametrize(
-        "is_prefill, num_tokens_padded, expected",
+        "is_prefill, route, num_tokens_padded, expected",
         [
-            (True, None, wm.Phase.PREFILL),
-            (True, 128, wm.Phase.PREFILL),
-            # num_tokens_padded is the MoE pad dimension: matching the prefill dim
-            # means this decode ran the prefill-sized graph.
-            (False, 128, wm.Phase.PADDED_DECODE),
-            (False, 64, wm.Phase.DECODE),
-            # Without DP the runner computes no padding at all.
-            (False, None, wm.Phase.DECODE),
+            (True, BatchRoute.LOCAL, None, wm.Phase.PREFILL),
+            (True, BatchRoute.ANY_PREFILL, 128, wm.Phase.PREFILL),
+            (False, BatchRoute.ANY_PREFILL, 128, wm.Phase.PADDED_DECODE),
+            (False, BatchRoute.AGREED, 64, wm.Phase.DECODE),
+            (False, BatchRoute.LOCAL, None, wm.Phase.DECODE),
         ],
     )
-    def test_phase_follows_the_padded_token_count(
-        self, monkeypatch, is_prefill, num_tokens_padded, expected
+    def test_phase_follows_the_batch_route(
+        self, monkeypatch, is_prefill, route, num_tokens_padded, expected
     ):
-        padding = (_desc(num_tokens_padded), None, None)
+        padding = (_desc(num_tokens_padded), None, route)
         monkeypatch.setattr(
-            pm, "_determine_batch_execution_and_padding", lambda self, *a: padding
+            pm, "_determine_batch_execution_and_padding", lambda self, *a, **k: padding
         )
-        runner = _Runner(is_prefill=is_prefill, max_num_tokens=128)
+        runner = _Runner()
         ctx = wm.get_performance_context(runner)
         ctx.start_pass()
 
-        assert pm.determine_batch_execution_and_padding(runner, 1, 1) == padding
+        assert (
+            pm.determine_batch_execution_and_padding(runner, 1, 1, is_prefill)
+            == padding
+        )
+        assert ctx._phase is expected
+
+    @pytest.mark.parametrize(
+        "route, expected",
+        [
+            (BatchRoute.UNSPECIALIZED, wm.Phase.DECODE),
+            (BatchRoute.ANY_PREFILL, wm.Phase.PADDED_DECODE),
+        ],
+    )
+    def test_dp_routes_with_the_same_padding_have_different_phases(
+        self, monkeypatch, route, expected
+    ):
+        from vllm_rbln.v1.worker import model_runner
+
+        monkeypatch.setattr(
+            model_runner,
+            "coordinate_batch_across_dp",
+            lambda **kwargs: (
+                _desc(128),
+                route,
+                types.SimpleNamespace(num_tokens_across_dp=None),
+            ),
+        )
+        runner = _Runner(dp_size=2, dp_rank=0, shape_config=object(), dp_status=None)
+        ctx = wm.get_performance_context(runner)
+        ctx.start_pass()
+
+        pm.determine_batch_execution_and_padding(runner, 4, 1, False)
+
         assert ctx._phase is expected
 
     def test_phase_is_not_marked_outside_a_pass(self, monkeypatch):
@@ -397,103 +475,59 @@ class TestPhase:
         monkeypatch.setattr(
             pm,
             "_determine_batch_execution_and_padding",
-            lambda self, *a: (_desc(128), None, None),
+            lambda self, *a, **k: (_desc(128), None, BatchRoute.ANY_PREFILL),
         )
         runner = _Runner()
         ctx = wm.get_performance_context(runner)
 
-        pm.determine_batch_execution_and_padding(runner, 1, 1)
+        pm.determine_batch_execution_and_padding(runner, 1, 1, False)
         assert ctx._phase is None
 
 
 class TestPassBoundary:
-    def test_deferred_output_leaves_the_pass_open(self, monkeypatch):
+    def test_a_dummy_run_opens_no_pass(self, monkeypatch):
+        # Warm-up and an idle DP rank's dummy batch run through execute_model.
         monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: None)
         runner = _Runner()
 
-        assert pm.execute_model(runner) is None
+        pm.execute_model(runner, "scheduler_output", dummy_run=True)
+        assert not wm.get_performance_context(runner).in_pass
+
+    @pytest.mark.parametrize(
+        "output", [None, IntermediateTensors({})], ids=["last-stage", "hand-off"]
+    )
+    def test_a_forward_leaves_the_pass_open_for_sample_tokens(
+        self, monkeypatch, output
+    ):
+        monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: output)
+        runner = _Runner()
+
+        assert pm.execute_model(runner, "scheduler_output") is output
         assert wm.get_performance_context(runner).in_pass
 
-    def test_early_output_ends_the_pass(self, monkeypatch):
+    def test_a_step_without_a_forward_ends_the_pass(self, monkeypatch):
         # The engine calls sample_tokens only after a None, so nobody else would end it.
         monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: "output")
         runner = _Runner()
 
-        assert pm.execute_model(runner) == "output"
+        assert pm.execute_model(runner, "scheduler_output") == "output"
         assert not wm.get_performance_context(runner).in_pass
 
-    def test_hand_off_output_leaves_the_pass_open(self, monkeypatch):
-        # The hand-off follows, so the pass stays open for its wall.
-        monkeypatch.setattr(
-            pm, "_execute_model", lambda self, *a, **k: IntermediateTensors({})
-        )
+    def test_the_pooler_ends_the_pass(self, monkeypatch):
+        monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: None)
+        monkeypatch.setattr(pm, "_pool", lambda self: "pooled")
         runner = _Runner()
 
-        out = pm.execute_model(runner)
-
-        assert isinstance(out, IntermediateTensors)
-        assert wm.get_performance_context(runner).in_pass
-
-    def test_hand_off_folds_the_send_into_the_pass(self, monkeypatch, clock):
-        def fake_forward(self, *a, **k):
-            ctx = wm.get_performance_context(self)
-            ctx.mark_phase(wm.Phase.DECODE)
-            clock.advance(1 * MS)  # dispatch cost
-            ctx.add_graph_time(1 * MS)
-            return IntermediateTensors({})
-
-        monkeypatch.setattr(pm, "_execute_model", fake_forward)
-        monkeypatch.setattr(
-            pm, "_send_handoff", lambda self, *a, **k: clock.advance(4 * MS)
-        )
-        runner = _Runner()
-        worker = types.SimpleNamespace(model_runner=runner)
-
-        pm.execute_model(runner)
-        pm.send_handoff(worker, {})
-
-        ctx = wm.get_performance_context(runner)
-        assert not ctx.in_pass
-        assert ctx._graph[wm.Phase.DECODE].latencies == pytest.approx([5 * MS])
-        assert ctx._e2e[wm.Phase.DECODE].latencies == pytest.approx([5 * MS])
-
-    def test_raising_hand_off_records_nothing(self, monkeypatch, clock):
-        def fake_forward(self, *a, **k):
-            ctx = wm.get_performance_context(self)
-            ctx.mark_phase(wm.Phase.DECODE)
-            ctx.add_graph_time(1 * MS)
-            return IntermediateTensors({})
-
-        def boom(self, *a, **k):
-            raise RuntimeError("boom")
-
-        monkeypatch.setattr(pm, "_execute_model", fake_forward)
-        monkeypatch.setattr(pm, "_send_handoff", boom)
-        runner = _Runner()
-
-        pm.execute_model(runner)
-        with pytest.raises(RuntimeError, match="boom"):
-            pm.send_handoff(types.SimpleNamespace(model_runner=runner), {})
-
-        ctx = wm.get_performance_context(runner)
-        assert ctx.in_pass  # left open, like any raising pass
-        assert not ctx._e2e and not ctx._graph
+        pm.execute_model(runner, "scheduler_output")
+        assert pm.pool(runner) == "pooled"
+        assert not wm.get_performance_context(runner).in_pass
 
     def test_whole_pass_records_one_sample_per_section(self, monkeypatch):
-        monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: None)
-        monkeypatch.setattr(pm, "_sample_tokens", lambda self, *a, **k: "out")
-        monkeypatch.setattr(pm, "_sample", lambda self, *a, **k: "sampled")
-        monkeypatch.setattr(
-            pm,
-            "_determine_batch_execution_and_padding",
-            lambda self, *a: (_desc(64), None, None),
-        )
+        _decode_pass(monkeypatch)
+        monkeypatch.setattr(pm, "_sample_tokens", lambda self, *a: _async_output())
         runner = _Runner()
 
-        pm.execute_model(runner)
-        pm.determine_batch_execution_and_padding(runner, 1, 1)
-        pm.sample(runner)
-        assert pm.sample_tokens(runner) == "out"
+        _run_decode_pass(runner)
 
         ctx = wm.get_performance_context(runner)
         assert not ctx.in_pass
@@ -507,194 +541,200 @@ class TestPassBoundary:
         monkeypatch.setattr(pm, "_execute_model", boom)
         runner = _Runner()
         with pytest.raises(RuntimeError, match="boom"):
-            pm.execute_model(runner)
+            pm.execute_model(runner, "scheduler_output")
         ctx = wm.get_performance_context(runner)
         assert ctx.in_pass  # left open: there is no abort path by design
 
         clock.advance(50 * MS)  # time the failed pass must not claim
-        monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: None)
-        monkeypatch.setattr(
-            pm,
-            "_determine_batch_execution_and_padding",
-            lambda self, *a: (_desc(64), None, None),
-        )
-        monkeypatch.setattr(pm, "_sample", lambda self, *a, **k: "sampled")
+        _decode_pass(monkeypatch)
 
-        def sample_tokens(self, *args, **kwargs):
+        def sample_tokens(self, *args):
             clock.advance(2 * MS)
-            return "out"
+            return _async_output()
 
         monkeypatch.setattr(pm, "_sample_tokens", sample_tokens)
-
-        pm.execute_model(runner)
-        pm.determine_batch_execution_and_padding(runner, 1, 1)
-        pm.sample(runner)
-        pm.sample_tokens(runner)
+        _run_decode_pass(runner)
 
         # One record, timed from the second start_pass -- none of the 50ms before it.
         recorded = ctx._e2e[wm.Phase.DECODE]
-        assert recorded.call_count == 1
         assert recorded.latencies == pytest.approx([2 * MS])
 
     def test_graph_time_from_a_failed_pass_does_not_leak(self, monkeypatch, clock):
         """A pass that raised after its forward must not lend its time to the next."""
-        monkeypatch.setattr(pm, "_execute_model", lambda self, *a, **k: None)
-        monkeypatch.setattr(
-            pm,
-            "_determine_batch_execution_and_padding",
-            lambda self, *a: (_desc(64), None, None),
-        )
-
-        def sample_for(ms):
-            def _sample(self, *args, **kwargs):
-                clock.advance(ms)
-                return "sampled"
-
-            return _sample
 
         def boom(self, *args, **kwargs):
             raise RuntimeError("boom")
 
-        monkeypatch.setattr(pm, "_sample", sample_for(7 * MS))
+        _decode_pass(monkeypatch, sample_ms=7 * MS, clock=clock)
         monkeypatch.setattr(pm, "_sample_tokens", boom)
         runner = _Runner()
-        pm.execute_model(runner)
-        pm.determine_batch_execution_and_padding(runner, 1, 1)
-        pm.sample(runner)  # 7ms of graph time on a pass that is about to fail
         with pytest.raises(RuntimeError, match="boom"):
-            pm.sample_tokens(runner)
+            _run_decode_pass(runner)
 
-        monkeypatch.setattr(pm, "_sample", sample_for(1 * MS))
-        monkeypatch.setattr(pm, "_sample_tokens", lambda self, *a, **k: "out")
-        pm.execute_model(runner)
-        pm.determine_batch_execution_and_padding(runner, 1, 1)
-        pm.sample(runner)
-        pm.sample_tokens(runner)
+        _decode_pass(monkeypatch, sample_ms=1 * MS, clock=clock)
+        monkeypatch.setattr(pm, "_sample_tokens", lambda self, *a: _async_output())
+        _run_decode_pass(runner)
 
         graph = wm.get_performance_context(runner)._graph[wm.Phase.DECODE]
         assert graph.latencies == pytest.approx([1 * MS])
 
 
-class TestSamplerTiming:
-    def test_sampler_call_adds_graph_time(self, monkeypatch):
-        monkeypatch.setattr(pm, "_sample", lambda self, *a, **k: "sampled")
+class TestStepEnd:
+    """What sample_tokens waits for before it closes the pass: the read the V1
+    runner made, and nothing it did not."""
+
+    def _end_pass(self, monkeypatch, runner, output):
+        monkeypatch.setattr(pm, "_sample_tokens", lambda self, *a: output)
+        ctx = wm.get_performance_context(runner)
+        ctx.start_pass()
+        ctx.mark_phase(wm.Phase.DECODE)
+        ctx.add_graph_time(1 * MS)
+        assert pm.sample_tokens(runner, None) is output
+        assert not ctx.in_pass
+        return ctx._graph[wm.Phase.DECODE].latencies
+
+    def test_without_async_scheduling_the_read_of_the_tokens_ends_the_step(
+        self, monkeypatch, clock, device_waits
+    ):
+        reads = []
+
+        def read():
+            reads.append("read")
+            clock.advance(4 * MS)
+
+        graph = self._end_pass(
+            monkeypatch, _Runner(async_scheduling=False), _async_output(read)
+        )
+        assert reads == ["read"] and not device_waits
+        assert graph == pytest.approx([5 * MS])
+
+    def test_with_async_scheduling_the_read_stays_in_the_next_step(
+        self, monkeypatch, clock, device_waits
+    ):
+        reads = []
+        graph = self._end_pass(
+            monkeypatch,
+            _Runner(async_scheduling=True),
+            _async_output(lambda: reads.append("read")),
+        )
+        assert not reads and not device_waits
+        assert graph == pytest.approx([1 * MS])
+
+    def test_a_stage_before_the_last_waits_for_its_compute(
+        self, monkeypatch, clock, device_waits
+    ):
+        # Its hand-off is sent asynchronously, so nothing else waits on the forward.
+        graph = self._end_pass(monkeypatch, _Runner(), "kv-connector-output")
+        assert device_waits == ["sync"]
+        assert graph == pytest.approx([6 * MS])
+
+    def test_no_wait_outside_a_pass(self, monkeypatch, device_waits):
+        reads = []
+        output = _async_output(lambda: reads.append("read"))
+        monkeypatch.setattr(pm, "_sample_tokens", lambda self, *a: output)
+
+        pm.sample_tokens(_Runner(async_scheduling=False), None)
+        assert not reads and not device_waits
+
+
+class TestSample:
+    @pytest.mark.parametrize(
+        "batch, waits",
+        [
+            pytest.param(_input_batch(num_sampled=[1, 0]), [], id="samples"),
+            pytest.param(_input_batch(num_sampled=[0, 0]), ["sync"], id="no-sample"),
+            # A verification window runs the sampler even with nothing sampled yet.
+            pytest.param(
+                _input_batch(num_sampled=[0], window_offsets=np.array([0])),
+                [],
+                id="verifies",
+            ),
+        ],
+    )
+    def test_only_a_step_that_samples_nothing_waits_for_the_forward(
+        self, monkeypatch, clock, device_waits, batch, waits
+    ):
+        def sample(self, *args):
+            clock.advance(1 * MS)
+            return "sampled"
+
+        monkeypatch.setattr(pm, "_sample", sample)
         runner = _Runner()
         ctx = wm.get_performance_context(runner)
         ctx.start_pass()
 
-        assert pm.sample(runner) == "sampled"
-        assert ctx._graph_latency is not None
+        assert pm.sample(runner, "hidden", batch, None) == "sampled"
+        assert device_waits == waits
+        assert ctx._graph_latency == pytest.approx((1 + 5 * len(waits)) * MS)
 
-    def test_intermediate_chunked_prefill_is_not_timed(self, monkeypatch):
-        # Returns a placeholder without running the sampler.
-        monkeypatch.setattr(pm, "_sample", lambda self, *a, **k: "placeholder")
-        runner = _Runner(is_intermediate_chunked_prefill=True)
-        ctx = wm.get_performance_context(runner)
-        ctx.start_pass()
+    @pytest.mark.parametrize(
+        "num_sampled, early", [([0, 0], True), ([1, 0], False)], ids=["no", "yes"]
+    )
+    def test_the_wait_matches_the_runners_own_early_return(self, num_sampled, early):
+        # The wrapper repeats sample()'s condition; the runner must agree with it.
+        class LogitsRan(Exception):
+            pass
 
-        assert pm.sample(runner) == "placeholder"
-        assert ctx._graph_latency is None
+        def compute_logits(hidden_states):
+            raise LogitsRan
 
+        runner = types.SimpleNamespace(
+            compute_logits=compute_logits,
+            _sample_hidden_states=lambda batch, hidden_states: hidden_states,
+        )
+        batch = types.SimpleNamespace(
+            num_sampled_np=np.array(num_sampled), window_offsets_np=None, num_reqs=2
+        )
+        if early:
+            pm._sample(runner, torch.zeros(2, 4), batch, None)
+        else:
+            with pytest.raises(LogitsRan):
+                pm._sample(runner, torch.zeros(2, 4), batch, None)
 
-class TestDraftSync:
-    @pytest.fixture
-    def calls(self, monkeypatch, clock):
-        order: list[str] = []
+    def test_the_sampler_is_not_timed_outside_a_pass(self, monkeypatch, device_waits):
+        monkeypatch.setattr(pm, "_sample", lambda self, *a: "sampled")
+        runner = _Runner()
 
-        def synchronize():
-            order.append("sync")
+        pm.sample(runner, "hidden", _input_batch(num_sampled=[0]), None)
+        assert not device_waits
+        assert wm.get_performance_context(runner)._graph_latency is None
+
+    def test_the_read_a_speculator_drafts_from_is_graph_time(self, monkeypatch, clock):
+        def postprocess(self, *args):
             clock.advance(3 * MS)
 
-        def propose(self, *args, **kwargs):
-            order.append("draft")
-            clock.advance(5 * MS)
-            return "drafts"
-
-        monkeypatch.setattr(pm.torch.rbln, "synchronize", synchronize, raising=False)
-        monkeypatch.setattr(pm, "_propose_draft_token_ids", propose)
-        return order
-
-    @staticmethod
-    def _runner(use_eagle):
-        spec = types.SimpleNamespace(use_eagle=lambda: use_eagle)
-        return _Runner(speculative_config=spec)
-
-    def test_eagle_counts_the_wait_but_not_the_drafter(self, calls):
-        runner = self._runner(use_eagle=True)
+        monkeypatch.setattr(pm, "_postprocess_sampled", postprocess)
+        runner = _Runner()
         ctx = wm.get_performance_context(runner)
         ctx.start_pass()
 
-        assert pm.propose_draft_token_ids(runner) == "drafts"
-        assert calls == ["sync", "draft"]
+        pm.postprocess_sampled(runner, "input_batch", "async_output", "num_sampled")
         assert ctx._graph_latency == pytest.approx(3 * MS)
 
-    @pytest.mark.parametrize(
-        "in_pass, use_eagle",
-        [
-            pytest.param(False, True, id="outside-a-pass"),
-            pytest.param(True, False, id="drafts-after-bookkeeping"),
-        ],
-    )
-    def test_no_sync(self, calls, in_pass, use_eagle):
-        runner = self._runner(use_eagle)
-        ctx = wm.get_performance_context(runner)
-        if in_pass:
-            ctx.start_pass()
 
-        pm.propose_draft_token_ids(runner)
-        assert calls == ["draft"]
-        assert ctx._graph_latency is None
-
-
-class TestModelExecutable:
-    @pytest.mark.parametrize(
-        "intermediate, expected",
-        [
-            pytest.param(True, 6 * MS, id="intermediate-chunk"),
-            pytest.param(False, 1 * MS, id="other-pass"),
-        ],
-    )
-    def test_only_an_intermediate_chunk_waits_for_the_device(
-        self, monkeypatch, clock, intermediate, expected
-    ):
-        # The call returns at submission; the wait carries the device time.
-        def fake_load_model(self, *args, **kwargs):
-            self.model_executable = lambda: clock.advance(1 * MS)
-
-        monkeypatch.setattr(pm, "_load_model", fake_load_model)
-        monkeypatch.setattr(torch.rbln, "synchronize", lambda: clock.advance(5 * MS))
-        runner = _Runner(is_intermediate_chunked_prefill=intermediate)
-        pm.load_model(runner)
-        ctx = wm.get_performance_context(runner)
-
-        runner.model_executable()  # warm-up
-        assert clock.now == pytest.approx(1 * MS)
-
-        ctx.start_pass()
-        runner.model_executable()
-        assert ctx._graph_latency == pytest.approx(expected)
-
-    def test_the_executable_is_timed_only_inside_a_pass(self, monkeypatch):
+class TestModelForward:
+    def test_the_forward_is_timed_only_inside_a_pass(self, monkeypatch, clock):
         calls: list[dict] = []
 
-        def fake_load_model(self, *args, **kwargs):
-            def executable(**kwargs):
+        def fake_load_model(self):
+            def model_forward(**kwargs):
                 calls.append(kwargs)
-                return "logits"
+                clock.advance(1 * MS)
+                return "hidden"
 
-            self.model_executable = executable
+            self.model_forward = model_forward
 
         monkeypatch.setattr(pm, "_load_model", fake_load_model)
         runner = _Runner()
         pm.load_model(runner)
         ctx = wm.get_performance_context(runner)
 
-        assert runner.model_executable(step=1) == "logits"  # warm-up
+        assert runner.model_forward(step=1) == "hidden"  # warm-up
         assert ctx._graph_latency is None
 
         ctx.start_pass()
-        runner.model_executable(step=2)
-        assert ctx._graph_latency is not None
+        runner.model_forward(step=2)
+        assert ctx._graph_latency == pytest.approx(1 * MS)
         assert calls == [{"step": 1}, {"step": 2}]
 
     @pytest.mark.parametrize(
@@ -713,14 +753,14 @@ class TestModelExecutable:
     ):
         accumulated_us = before
 
-        def fake_load_model(self, *args, **kwargs):
-            def executable():
+        def fake_load_model(self):
+            def model_forward():
                 nonlocal accumulated_us
                 for elapsed_us in run_times_us:
                     accumulated_us = (accumulated_us or 0) + elapsed_us
-                return "logits"
+                return "hidden"
 
-            self.model_executable = executable
+            self.model_forward = model_forward
 
         monkeypatch.setattr(pm, "_load_model", fake_load_model)
         monkeypatch.setattr(
@@ -732,128 +772,57 @@ class TestModelExecutable:
 
         ctx.start_pass()
         ctx.mark_phase(wm.Phase.DECODE)
-        assert runner.model_executable() == "logits"
+        assert runner.model_forward() == "hidden"
         ctx.end_pass()
         assert ctx._host_op[wm.Phase.DECODE].latencies == pytest.approx(expected)
 
 
-class TestMmEncoder:
-    @staticmethod
-    def _encoder(clock, *, latency):
-        def encoder(pixel_values):
-            clock.advance(latency)
-            return pixel_values
+class TestEncoder:
+    @pytest.fixture
+    def manager(self, monkeypatch, clock):
+        def fake_compile(self, compile_fn):
+            def encoder(pixel_values):
+                clock.advance(2 * MS)  # submission; the device wait follows
+                return pixel_values
 
-        return encoder
+            self.encoder = encoder
 
-    def test_a_call_is_a_sample_per_input_shape_only_while_recording(
-        self, ctx, clock, monkeypatch
+        monkeypatch.setattr(pm, "_compile_encoder", fake_compile)
+        manager = types.SimpleNamespace(encoder=None)
+        pm.compile_encoder(manager, lambda module: module)
+        return manager
+
+    def test_each_run_is_a_sample_per_staged_shape_only_while_recording(
+        self, ctx, monkeypatch, manager, device_waits
     ):
         monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
-        encoder = self._encoder(clock, latency=7 * MS)
 
-        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)  # warm-up
+        manager.encoder(torch.zeros(4, 3))  # warm-up
         ctx.start_pass()
-        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)
+        manager.encoder(torch.zeros(4, 3))
         ctx.end_pass()
         ctx.start_pass()
-        pm.run_mm_encoder(encoder, [torch.zeros(8, 3)], 1)
+        manager.encoder(torch.zeros(8, 3))
         ctx.end_pass()
-        pm.run_mm_encoder(encoder, [torch.zeros(16, 3)], 1)
+        manager.encoder(torch.zeros(16, 3))
         monkeypatch.setattr(pm, "_ACTIVE_CTX", None)
-        pm.run_mm_encoder(encoder, [torch.zeros(32, 3)], 1)
+        manager.encoder(torch.zeros(32, 3))
 
+        # The run's 2 ms and the 5 ms its CPU copy would wait.
         assert {k: m.latencies for k, m in ctx._encoder.items()} == {
             "4x3": [pytest.approx(7 * MS)],
             "8x3": [pytest.approx(7 * MS)],
         }
-
-    @pytest.mark.parametrize("model_name", ["glm", "minimax"])
-    def test_model_handoff_records_each_image_through_its_existing_cpu_copy(
-        self, ctx, clock, monkeypatch, model_name
-    ):
-        import vllm_rbln.utils as utils
-        from vllm_rbln.model_executor.models.glm5_next import (
-            RBLNGlm5NextForConditionalGeneration,
-        )
-        from vllm_rbln.model_executor.models.minimax_m3 import (
-            RBLNMiniMaxM3SparseForConditionalGeneration,
-        )
-
-        cls, tower = {
-            "glm": (RBLNGlm5NextForConditionalGeneration, "visual"),
-            "minimax": (RBLNMiniMaxM3SparseForConditionalGeneration, "vision_tower"),
-        }[model_name]
-        model = cls.__new__(cls)
-        torch.nn.Module.__init__(model)
-        model.mm_embeds_dtype = torch.bfloat16
-        vision_model = types.SimpleNamespace(vision_segment_max_frames=None)
-        setattr(
-            model,
-            tower,
-            types.SimpleNamespace(spatial_merge_size=1, vision_model=vision_model),
-        )
-        # MiniMax-M3 also passes the modality.
-        model._encoder_inputs = lambda encoder, pixels, grid, *modality: [pixels]
-        events = []
-
-        class PendingOutput:
-            def __init__(self, pixels):
-                self.pixels = pixels
-
-            def __getitem__(self, index):
-                events.append("slice")
-                return PendingOutput(self.pixels[index])
-
-            def cpu(self):
-                events.append("cpu")
-                # Completion and transfer occur at the model's existing CPU copy.
-                clock.advance(30 * MS)
-                return self.pixels.clone()
-
-            def to(self, *, device, dtype):
-                assert device == "cpu"
-                events.append("to")
-                clock.advance(35 * MS)
-                return self.pixels.to(dtype=dtype)
-
-        def encoder(pixels):
-            events.append("encoder")
-            clock.advance(1 * MS)
-            return PendingOutput(pixels)
-
-        model._mm_encoder = utils.BufferedVisionEncoder(
-            encoder,
-            specs_by_bucket={},
-            device="cpu",
-            dtype=torch.bfloat16,
-        )
-        monkeypatch.setattr(utils, "run_mm_encoder", pm.run_mm_encoder)
-        monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
-        pixels = torch.arange(9).view(3, 3)
-        ctx.start_pass()
-        outputs = model.embed_multimodal(
-            pixel_values=pixels, image_grid_thw=torch.tensor([[1, 1, 1], [1, 1, 2]])
-        )
-        ctx.end_pass()
-
-        assert events == ["encoder", "slice", "to"] * 2
-        torch.testing.assert_close(outputs[0], pixels[:1].to(torch.bfloat16))
-        torch.testing.assert_close(outputs[1], pixels[1:].to(torch.bfloat16))
-        assert {shape: m.latencies for shape, m in ctx._encoder.items()} == {
-            "1x3": [pytest.approx(36 * MS)],
-            "2x3": [pytest.approx(36 * MS)],
-        }
+        assert device_waits == ["sync", "sync"]
 
     def test_encoder_time_is_in_e2e_and_separate_from_model_time(
-        self, ctx, clock, monkeypatch, tmp_path
+        self, ctx, clock, monkeypatch, manager, device_waits, tmp_path
     ):
         monkeypatch.setattr(envs, "VLLM_RBLN_METRICS_DIR", str(tmp_path))
         monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
-        encoder = self._encoder(clock, latency=7 * MS)
         ctx.start_pass()
         ctx.mark_phase(wm.Phase.PREFILL)
-        pm.run_mm_encoder(encoder, [torch.zeros(4, 3)], 1)
+        manager.encoder(torch.zeros(4, 3))
         clock.advance(2 * MS)
         ctx.add_graph_time(2 * MS)
         ctx.end_pass()
@@ -865,46 +834,6 @@ class TestMmEncoder:
             2
         )
         assert sections["E2E (PREFILL)"]["mean_latency_ms"] == pytest.approx(9)
-
-
-class TestTimedRegion:
-    """Spec decode's device wait sits in the postprocess gather, an inline region:
-    timed_region must fold exactly that one into the graph sum, and only while a
-    pass is open."""
-
-    def _in_pass(self, ctx, clock, monkeypatch):
-        monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
-        ctx.start_pass()
-
-    def test_graph_region_adds_graph_time(self, ctx, clock, monkeypatch):
-        self._in_pass(ctx, clock, monkeypatch)
-        with pm.timed_region("rbln_model_runner: postprocess"):
-            clock.advance(3 * MS)
-        assert ctx._graph_latency == pytest.approx(3 * MS)
-
-    def test_other_regions_do_not_touch_graph_time(self, ctx, clock, monkeypatch):
-        self._in_pass(ctx, clock, monkeypatch)
-        with pm.timed_region("rbln_model_runner: preprocess"):
-            clock.advance(3 * MS)
-        assert ctx._graph_latency is None
-
-    def test_no_pass_open_is_a_no_op(self, ctx, clock, monkeypatch):
-        monkeypatch.setattr(pm, "_ACTIVE_CTX", ctx)
-        with pm.timed_region("rbln_model_runner: postprocess"):
-            clock.advance(3 * MS)
-        assert ctx._graph_latency is None
-
-    def test_no_active_ctx_is_a_no_op(self, clock, monkeypatch):
-        monkeypatch.setattr(pm, "_ACTIVE_CTX", None)
-        with pm.timed_region("rbln_model_runner: postprocess"):
-            clock.advance(3 * MS)
-
-    def test_the_region_literal_matches_the_runner_source(self):
-        # timed_region matches execute_model's region by its literal name, so a
-        # rename in the runner would silently drop the spec-decode device wait
-        # from the graph sum. Pin the string to the source it must match.
-        source = inspect.getsource(pm._execute_model)
-        assert f'"{pm._GRAPH_REGION}"' in source
 
 
 class TestShutdown:
@@ -961,7 +890,7 @@ class TestDescriptors:
             for d in registry.get_registered_patch_descriptors()
             if d.owner_module == "vllm_rbln.patches.metrics"
         ]
-        assert len(ours) == 13
+        assert len(ours) == 11
         for descriptor in ours:
             owner, attr = registry._resolve_patch_target_owner(descriptor.target)
             assert hasattr(owner, attr), descriptor.target

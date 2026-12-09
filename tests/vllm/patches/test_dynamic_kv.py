@@ -110,7 +110,7 @@ def test_prefix_windows_do_not_change_frontend_token_block_size(
 ):
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-    from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
     state = RBLNDeepseekV4WindowSpec(
         num_state_slots=3,

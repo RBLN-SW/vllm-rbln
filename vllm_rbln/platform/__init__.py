@@ -25,13 +25,16 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        MLAPrefillSelectorConfig,
+    )
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
     from vllm_rbln.config import ModelImpl
 else:
     VllmConfig = None
 
-import rebel
 import vllm.logger as vllm_logger
 from torch._dynamo import register_backend
 from vllm.logger import init_logger
@@ -147,7 +150,25 @@ class RblnPlatform(Platform):
         return selected_backend.get_path()
 
     @classmethod
+    def get_mla_prefill_backend_cls(
+        cls, mla_selector_config: "MLAPrefillSelectorConfig"
+    ) -> "type[MLAPrefillBackend]":
+        from vllm_rbln.v1.attention.backends.mla.flashattn_mla import (
+            RBLNMLAPrefillBackend,
+        )
+
+        return RBLNMLAPrefillBackend
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: "VllmConfig") -> str:
+        return "vllm_rbln.v1.core.kv_cache_config_builder.RBLNKVCacheConfigBuilder"
+
+    @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
+        # rebel is imported where it is used, so that the config hooks of this
+        # package (vllm_impl) import in a process without rebel-compiler.
+        import rebel
+
         # No NPU mounted (e.g., CPU-only compile worker): fall back to the env var
         # the compiler CI sets - RBLN_FORCE_NPU_NAME (RBLN_TARGET_SOC = legacy).
         device_name = (
@@ -179,6 +200,8 @@ class RblnPlatform(Platform):
 
     @classmethod
     def manual_seed_all(cls, seed: int) -> None:
+        import rebel
+
         rebel.manual_seed(seed)
 
     @classmethod
@@ -218,33 +241,6 @@ class RblnPlatform(Platform):
 
         EngineArgs.get_batch_defaults = classmethod(get_batch_defaults)
         EngineArgs._rbln_max_num_seqs_patched = True
-
-    @classmethod
-    def _use_v1_model_runner(cls) -> None:
-        """Fix runner selection before either model path builds its config.
-
-        Upstream has no platform hook for this property. The registry only
-        reaches the vllm model path, while both RBLN runners need V1 semantics.
-        """
-        from vllm.config import VllmConfig
-        from vllm.platforms import current_platform
-
-        if not isinstance(current_platform, cls):
-            return
-        if getattr(VllmConfig, "_rbln_runner_patched", False):
-            return
-
-        original_getter = vars(VllmConfig)["use_v2_model_runner"].fget
-
-        def use_v2_model_runner(config):
-            if original_getter(config):
-                logger.warning_once(
-                    "RBLN uses its own model runner; V2 selection is ignored."
-                )
-            return False
-
-        VllmConfig.use_v2_model_runner = property(use_v2_model_runner)
-        VllmConfig._rbln_runner_patched = True
 
     @classmethod
     def _capture_model_impl(cls) -> None:
@@ -348,7 +344,6 @@ class RblnPlatform(Platform):
     def pre_register_and_update(
         cls, parser: "FlexibleArgumentParser | None" = None
     ) -> None:
-        cls._use_v1_model_runner()
         # Early enough that vLLM has read neither the device-control env var nor
         # max_num_seqs, which is still None here.
         cls._adopt_deprecated_device_control_env_var()
@@ -428,11 +423,9 @@ class RblnPlatform(Platform):
         from vllm.v1.kv_cache_interface import MambaSpec
         from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
-        from vllm_rbln.v1.attention.backends.deepseek_v4 import (
-            RBLNDeepseekV4WindowSpec,
-        )
         from vllm_rbln.v1.kv_cache import (
             RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
             RBLNMambaManager,
             RBLNMambaSpec,
             RBLNSlidingWindowManager,

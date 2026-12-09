@@ -62,6 +62,13 @@ def connect(monkeypatch, instance_id):
         monkeypatch.setattr(
             cpu_worker, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0)
         )
+        ec_config = ECTransferConfig(
+            ec_connector="RblnECCPUConnector",
+            ec_role=ec_role,
+            ec_connector_extra_config={"ec_cpu_bytes": 8 * HIDDEN * 2},
+        )
+        # What a producer records at startup, and what a consumer never reads.
+        ec_config.mm_encoder_output_widths = {"image": HIDDEN}
         vllm_config = SimpleNamespace(
             instance_id=instance_id,
             use_v2_model_runner=False,
@@ -77,11 +84,7 @@ def connect(monkeypatch, instance_id):
                 hf_config=SimpleNamespace(),
                 get_inputs_embeds_size=lambda: HIDDEN,
             ),
-            ec_transfer_config=ECTransferConfig(
-                ec_connector="RblnECCPUConnector",
-                ec_role=ec_role,
-                ec_connector_extra_config={"ec_cpu_bytes": 8 * HIDDEN * 2},
-            ),
+            ec_transfer_config=ec_config,
         )
         connector = RblnECCPUConnector(vllm_config, role)
         connectors.append(connector)
@@ -134,6 +137,7 @@ def _remote_request(features):
             "peer_host": feature.identifier,
             "peer_port": 1234,
             "size_bytes": feature.mm_position.length * HIDDEN * 2,
+            "shape": [feature.mm_position.length, HIDDEN],
         }
         for feature in features
     }
@@ -171,8 +175,7 @@ def test_nixl_without_ec_enable_nixl(connect, monkeypatch, ec_role, nixl):
 def test_a_saved_output_loads_back_as_is(connect):
     producer, consumer = connect(ec_role="ec_producer"), connect(ec_role="ec_consumer")
     embeds = torch.arange(3 * HIDDEN, dtype=torch.bfloat16).reshape(3, HIDDEN)
-    # One block per placeholder, which can outnumber the embeddings.
-    block_ids = [5, 2, 3, 7]
+    block_ids = [5, 2, 3]
     encoder_cache: dict[str, torch.Tensor] = {}
 
     saved = _step(
@@ -182,11 +185,11 @@ def test_a_saved_output_loads_back_as_is(connect):
     )
     loaded = _step(
         consumer,
-        ECCPUConnectorMetadata(loads={"img": (9, block_ids)}),
+        ECCPUConnectorMetadata(loads={"img": (9, block_ids, (3, HIDDEN))}),
         lambda: consumer.start_load_caches(encoder_cache),
     )
 
-    assert torch.equal(encoder_cache["img"][:3], embeds)
+    assert torch.equal(encoder_cache["img"], embeds)
     assert saved == ECCPUWorkerMetadata(completed_saves=["img"])
     assert loaded == ECCPUWorkerMetadata(completed_loads=[9])
     assert producer.build_connector_worker_meta() is None
@@ -217,7 +220,7 @@ def test_a_cached_output_is_saved_at_step_entry(connect):
     cache: dict[str, torch.Tensor] = {}
     _step(
         consumer,
-        ECCPUConnectorMetadata(loads={"img": (1, [0, 1, 2])}),
+        ECCPUConnectorMetadata(loads={"img": (1, [0, 1, 2], (3, HIDDEN))}),
         lambda: consumer.start_load_caches(cache),
     )
 
@@ -289,7 +292,9 @@ def test_a_runner_hit_is_republished_after_shared_memory_eviction(connect):
     cache: dict[str, torch.Tensor] = {}
     _step(
         consumer,
-        ECCPUConnectorMetadata(loads={mm_hash: (1, metadata.saves[mm_hash])}),
+        ECCPUConnectorMetadata(
+            loads={mm_hash: (1, metadata.saves[mm_hash], (3, HIDDEN))}
+        ),
         lambda: consumer.start_load_caches(cache),
     )
     assert torch.equal(cache[mm_hash], embeds)
@@ -399,7 +404,7 @@ def test_consumer_defers_a_runner_hit_evicted_during_scheduling(ec_consumer):
     manager.free(other)
     cpu_cache = scheduler.ec_connector.connector_scheduler._cache
     first_hash = request.mm_features[0].identifier
-    cpu_cache.alloc(first_hash, 2)
+    cpu_cache.alloc(first_hash, 2, (2, HIDDEN))
     cpu_cache.mark_ready(first_hash)
     scheduler.add_request(request)
 
@@ -427,3 +432,25 @@ def test_an_output_in_another_dtype_is_refused(connect):
 def test_the_vllm_path_registers_the_connector():
     cls = ECConnectorFactory._registry["RblnECCPUConnector"]()
     assert cls is RblnECCPUConnector
+
+
+def test_a_runner_hit_restarts_the_remote_wait_budget(ec_consumer):
+    # A wait that already ran out before the runner hit must not carry over to
+    # the fetch that follows the hit's eviction.
+    scheduler, transport = ec_consumer
+    request = _remote_request([image_at(0, 3)])
+    key = (request.request_id, request.mm_features[0].identifier)
+    scheduler.ec_connector.connector_scheduler._deferred_since[key] = 0.0
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 0)
+    manager.free(request)
+    assert not scheduler._ec_transfer_pending(request, 0)
+
+    replacement = make_request(
+        "replacement", list(range(24)), 16, mm_features=[image_at(8, 8)]
+    )
+    assert manager.can_allocate(replacement, 0, 16, 0)
+    manager.allocate(replacement, 0)
+
+    assert scheduler._ec_transfer_pending(request, 0)
+    assert transport.connect.call_count == 1

@@ -12,19 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The post-step draft fetch waits for a request that can verify drafts.
-
-A stub engine only -- the guard reads `scheduler.running` and the three flags
-`post_step` already branches on, so no config, checkpoint or device is needed.
-"""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
 
 import pytest
+import vllm.v1.engine.core as engine_core
+from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    get_encoder_output_width,
+)
 from vllm.v1.engine.core import EngineCore
 
+from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.patches.engine_core import patched_post_step
 
 PREFILLING = SimpleNamespace(is_prefill_chunk=True, num_output_tokens=0)
@@ -187,3 +187,23 @@ def test_the_guard_is_per_step_not_sticky():
     engine.scheduler.running.append(DECODING)
     patched_post_step(engine, model_executed=True)
     assert engine.model_executor.calls == 1
+
+
+def test_an_ec_producer_sizes_transfers_without_encoding():
+    config = make_vllm_config(
+        model="Qwen/Qwen3.5-4B",
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="RblnECCPUConnector", ec_role="ec_producer"
+        ),
+    )
+
+    def encode_on_the_workers(*args, **kwargs):
+        raise AssertionError("the width was measured by an encode")
+
+    # The engine's own reference, as EngineCore calls it before the KV cache.
+    engine_core.measure_encoder_output_widths(config, encode_on_the_workers)
+
+    width = config.model_config.get_inputs_embeds_size()
+    # What the EC CPU scheduler reads to size an item's transfer.
+    assert get_encoder_output_width(config, "image") == width
+    assert get_encoder_output_width(config, "video") == width

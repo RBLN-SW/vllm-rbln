@@ -77,15 +77,3 @@ class TestBackendConformance:
         finally:
             backends.program_input_bindings.reset(token)
         assert bindings == ({id(runtime): ()} if capture else {})
-
-    def test_rebel_backend_importable_and_callable(self):
-        # backends.py imports this at module load; the drift alarm if rebel
-        # moves or renames its torch.compile backend.
-        from rebel.core.torch_compile import rbln_backend as rebel_backend
-
-        assert callable(rebel_backend)
-
-    def test_rbln_backend_exposed_and_callable(self):
-        # The package re-exports backends.rbln_backend as the Dynamo backend.
-        assert callable(rbln_backend)
-        assert backends.rbln_backend is rbln_backend

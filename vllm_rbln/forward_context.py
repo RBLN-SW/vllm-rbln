@@ -24,6 +24,7 @@ from vllm.forward_context import (
     DPMetadata,
     batchsize_logging_interval,
     create_forward_context,
+    get_forward_context,
     override_forward_context,
     track_batchsize,
 )
@@ -147,3 +148,12 @@ def set_forward_context(
                         ),
                         forward_stats,
                     )
+
+
+def is_prefill_step() -> bool:
+    """The step's prefill/decode classification, read off the attention metadata
+    the runner put in the forward context (one per layer; every layer agrees)."""
+    attn_metadata = get_forward_context().attn_metadata
+    if isinstance(attn_metadata, dict):
+        attn_metadata = next(iter(attn_metadata.values()))
+    return attn_metadata.is_prefill

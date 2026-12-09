@@ -16,12 +16,12 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.models.mllama4 import Llama4ImagePatchInputs
 
-from .base import ModelInputForRBLN
 from .model_base import (
     RBLNOptimumDecoderMixin,
     RBLNOptimumModelBase,
     RBLNOptimumMultimodalMixin,
 )
+from .model_input import ModelInputForRBLN
 
 
 class RBLNOptimumLlama4ForConditionalGeneration(
@@ -38,7 +38,7 @@ class RBLNOptimumLlama4ForConditionalGeneration(
         language_config = self.model.rbln_config.language_model
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=language_config.use_multiple_decoder,
             default_batch_size=self.scheduler_config.max_num_seqs,
             decoder_batch_sizes=language_config.decoder_batch_sizes,
