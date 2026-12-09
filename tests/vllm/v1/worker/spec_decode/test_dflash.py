@@ -220,16 +220,40 @@ def _draft_config(**kwargs):
     return SimpleNamespace(**config)
 
 
-def test_a_drafter_the_block_mask_cannot_serve_is_refused():
+def _draft(*modules, causal=(False,)):
+    draft = nn.Sequential(*modules)
+    draft.get_draft_attn_causal = lambda: list(causal)
+    return draft
+
+
+def test_a_drafter_mixing_causal_and_non_causal_layers_is_refused(monkeypatch):
+    monkeypatch.setattr(
+        dflash_module,
+        "load_dflash_model",
+        lambda target, config: _draft(causal=(True, False)),
+    )
     speculator = _speculator()
-    speculator.speculative_config = SimpleNamespace(
-        draft_model_config=SimpleNamespace(
-            hf_config=_draft_config(dflash_config={"causal": True})
-        )
+    speculator.vllm_config = None
+
+    with pytest.raises(NotImplementedError, match="mixing causal"):
+        speculator.load_draft_model(nn.Module(), set())
+
+
+def test_a_causal_sliding_drafter_on_the_shift_kernel_cache_is_refused(monkeypatch):
+    from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+
+    spec = object.__new__(RBLNSlidingWindowSpec)
+    group = SimpleNamespace(layer_names=["d"], kv_cache_spec=spec)
+    monkeypatch.setattr(
+        dflash_module.DraftModelSpeculator,
+        "set_attn",
+        lambda self, attn_groups, *args, **kwargs: setattr(
+            self, "attn_groups", attn_groups
+        ),
     )
 
-    with pytest.raises(NotImplementedError, match="non-causal"):
-        speculator.load_draft_model(nn.Module(), set())
+    with pytest.raises(NotImplementedError, match="paged sliding-window"):
+        _speculator().set_attn([[group]])
 
 
 def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
@@ -279,6 +303,7 @@ def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
     speculator.d2t = None
     speculator.mask_token_id = 0
     speculator.attn_groups = [[group]]
+    speculator.causal = False
     speculator.model = SimpleNamespace(sliding_layers={sliding: 2})
     speculator.block_tables = SimpleNamespace(
         get_dummy_block_tables=lambda num_reqs: ()
@@ -304,6 +329,50 @@ def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
     ]
 
 
+def test_a_causal_drafter_keeps_the_builders_metadata(monkeypatch):
+    # The block is a prefill chunk to a causal drafter: no mask replaces the
+    # builder's, sliding-window layers included.
+    metadata = SimpleNamespace(attn_masks=None)
+    group = SimpleNamespace(layer_names=[LAYER], get_metadata_builder=lambda: None)
+    seen = {}
+    monkeypatch.setattr(
+        dflash_module, "build_attn_metadata", lambda *args: {LAYER: metadata}
+    )
+    monkeypatch.setattr(dflash_module, "stage_attn_metadata", lambda *args: None)
+
+    @contextlib.contextmanager
+    def context(attn_metadata, *args, **kwargs):
+        seen.update(attn_metadata)
+        yield
+
+    monkeypatch.setattr(dflash_module, "set_forward_context", context)
+    monkeypatch.setattr(
+        dflash_module, "build_kv_cache_forward_context_kwargs", lambda bases: {}
+    )
+    speculator = _speculator(k=1)
+    speculator.vllm_config = None
+    speculator.device = "cpu"
+    speculator.d2t = None
+    speculator.mask_token_id = 0
+    speculator.attn_groups = [[group]]
+    speculator.causal = True
+    speculator.model = SimpleNamespace(sliding_layers={})
+    speculator.block_tables = SimpleNamespace(
+        get_dummy_block_tables=lambda num_reqs: ()
+    )
+    speculator.kv_caches = lambda: SimpleNamespace(bases=None)
+    speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
+    speculator.input_stager = SimpleNamespace(
+        stage=lambda **kw: SimpleNamespace(input_ids=None, positions=None)
+    )
+    speculator.query_pass = lambda *args: torch.zeros(1, dtype=torch.int64)
+
+    speculator._run_query_pass(np.array([0]), np.array([4]), np.array([9]), True)
+
+    assert seen[LAYER] is metadata
+    assert metadata.attn_masks is None
+
+
 def test_a_query_pass_runs_at_the_bucket_and_keeps_the_real_rows(monkeypatch):
     # Three requests at bucket 4: each block is the sampled token then mask
     # tokens at consecutive positions, the graph argmaxes the mask rows only,
@@ -322,6 +391,7 @@ def test_a_query_pass_runs_at_the_bucket_and_keeps_the_real_rows(monkeypatch):
     speculator.d2t = None
     speculator.mask_token_id = 5
     speculator.attn_groups = []
+    speculator.causal = False
     speculator.model = SimpleNamespace(sliding_layers={})
     speculator.block_tables = SimpleNamespace(gather_block_tables=lambda *args: ())
     speculator.kv_caches = lambda: SimpleNamespace(bases=None)
@@ -357,7 +427,7 @@ def test_a_drafter_with_fused_moe_is_refused(monkeypatch):
     monkeypatch.setattr(
         dflash_module,
         "load_dflash_model",
-        lambda target, config: nn.Sequential(FakeMoERunner()),
+        lambda target, config: _draft(FakeMoERunner()),
     )
     speculator = _speculator()
     speculator.speculative_config = SimpleNamespace(
@@ -383,7 +453,7 @@ def _loader(monkeypatch, *, sink=None, neox=(True, True)):
     layer.self_attn = nn.Module()
     layer.self_attn.attention_sink_bias = sink
     layer.self_attn.rotary_emb = FakeRope(neox[1])
-    draft = nn.Module()
+    draft = _draft()
     draft.model = nn.Module()
     draft.model.layers = nn.ModuleList([layer])
     monkeypatch.setattr(dflash_module, "load_dflash_model", lambda t, c: draft)
@@ -494,6 +564,9 @@ def test_a_sliding_draft_layer_is_declared_full_with_its_window_kept(monkeypatch
     assert attn.sliding_window is None and attn.impl.sliding_window is None
 
 
-def test_a_causal_sliding_draft_layer_is_refused(monkeypatch):
-    with pytest.raises(NotImplementedError, match="causal sliding"):
-        _build_draft(monkeypatch, causal=True)
+def test_a_causal_sliding_draft_layer_keeps_its_window(monkeypatch):
+    model = _build_draft(monkeypatch, causal=True)
+
+    assert model.sliding_layers == {}
+    attn = model.model.layers[0].self_attn.attn
+    assert attn.sliding_window == 8 and attn.impl.sliding_window == 8

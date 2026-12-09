@@ -1571,11 +1571,17 @@ class TestDynamicKvUnsupportedReason:
         use_custom_kernel=False,
         use_dynamic_kv_cache=None,
         speculative_method=None,
+        draft_causal=False,
         block_size=16,
         max_model_len=32,
         kv_transfer_config=None,
         is_mm_encoder_only=False,
     ):
+        draft = SimpleNamespace(
+            num_hidden_layers=1,
+            layer_types=None,
+            dflash_config={"causal": draft_causal},
+        )
         return SimpleNamespace(
             additional_config=RBLNConfig(
                 use_custom_kernel=use_custom_kernel,
@@ -1584,7 +1590,10 @@ class TestDynamicKvUnsupportedReason:
             speculative_config=(
                 None
                 if speculative_method is None
-                else SimpleNamespace(method=speculative_method)
+                else SimpleNamespace(
+                    method=speculative_method,
+                    draft_model_config=SimpleNamespace(hf_config=draft),
+                )
             ),
             cache_config=SimpleNamespace(block_size=block_size),
             model_config=SimpleNamespace(max_model_len=max_model_len),
@@ -1615,20 +1624,27 @@ class TestDynamicKvUnsupportedReason:
         ("config_overrides", "expected"),
         [
             ({"block_size": 32}, "block_size == max_model_len"),
-            ({"speculative_method": "dflash"}, "DFlash drafter is non-causal"),
+            ({"speculative_method": "dflash"}, "drafter is non-causal"),
+            ({"speculative_method": "dspark"}, "drafter is non-causal"),
         ],
-        ids=["normal-attention", "dflash-drafter"],
+        ids=["normal-attention", "dflash-drafter", "dspark-drafter"],
     )
     def test_non_paged_attention_is_unsupported(self, config_overrides, expected):
         reason = dynamic_kv_unsupported_reason(self._cfg(**config_overrides))
         assert reason is not None
         assert expected in reason
 
-    def test_a_causal_drafter_is_supported(self):
-        assert (
-            dynamic_kv_unsupported_reason(self._cfg(speculative_method="eagle3"))
-            is None
-        )
+    @pytest.mark.parametrize(
+        "config_overrides",
+        [
+            {"speculative_method": "eagle3"},
+            {"speculative_method": "dflash", "draft_causal": True},
+            {"speculative_method": "dspark", "draft_causal": True},
+        ],
+        ids=["eagle3", "causal-dflash", "causal-dspark"],
+    )
+    def test_a_causal_drafter_is_supported(self, config_overrides):
+        assert dynamic_kv_unsupported_reason(self._cfg(**config_overrides)) is None
 
     def test_an_unlisted_kv_transfer_connector_is_unsupported(self):
         # The worker drives the registration behind the resize, so the set is

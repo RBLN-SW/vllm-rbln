@@ -18,8 +18,9 @@ One forward drafts every token: each request's query is its sampled token and
 `num_speculative_tokens` mask tokens, each mask predicting one draft. The draft
 never runs over the context; each draft layer's context K/V is projected from
 the target's combined hidden states (its `fc` runs in the target's graph) and
-copied into the draft's KV cache before the query pass, which attends to the
-whole block (non-causal) through a host-built mask. Drafting is greedy.
+copied into the draft's KV cache before the query pass. A non-causal drafter
+attends to the whole block through a host-built mask; a causal one runs the
+target's kernels, sliding-window ones included. Drafting is greedy.
 """
 
 from collections.abc import Callable, Sequence
@@ -31,7 +32,6 @@ import numpy as np
 import torch
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 
@@ -40,6 +40,7 @@ from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
 )
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 from vllm_rbln.v1.worker.attn_utils import (
     build_attn_metadata,
     map_to_kernel_block_table,
@@ -54,15 +55,16 @@ class DFlashSpeculator(DraftModelSpeculator):
     def load_draft_model(
         self, target_model: torch.nn.Module, target_attn_layer_names: set[str]
     ) -> torch.nn.Module:
-        hf_config = self.speculative_config.draft_model_config.hf_config
-        if not dflash_has_any_non_causal(hf_config):
-            # The causal kernels take no mask, the only place the block lives.
-            raise NotImplementedError(
-                "The DFlash drafter must be non-causal on RBLN: the draft pass "
-                "carries its block geometry in an explicit mask, which the "
-                "causal kernels do not take."
-            )
         model = load_dflash_model(target_model, self.vllm_config)
+        causal = set(model.get_draft_attn_causal())
+        if len(causal) > 1:
+            # Every impl takes its causality from the draft config's one flag.
+            raise NotImplementedError(
+                "A DFlash drafter mixing causal and non-causal layers is not "
+                "supported on RBLN: its attention is causal for every layer or "
+                "for none."
+            )
+        (self.causal,) = causal
         if any(isinstance(module, MoERunner) for module in model.modules()):
             raise NotImplementedError(
                 "The DFlash drafter cannot carry fused MoE on RBLN: the draft "
@@ -93,9 +95,22 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         return model
 
+    def set_attn(self, attn_groups: list, *args: Any, **kwargs: Any) -> None:
+        super().set_attn(attn_groups, *args, **kwargs)
+        if any(
+            isinstance(attn_group.kv_cache_spec, RBLNSlidingWindowSpec)
+            for groups in self.attn_groups
+            for attn_group in groups
+        ):
+            raise NotImplementedError(
+                "A causal sliding-window DFlash drafter needs REBEL CR13's paged "
+                "sliding-window cache: the context K/V is written at absolute "
+                "slots, which the shift kernel's cache does not keep."
+            )
+
     def compile_graphs(self, compile_graph: Callable[[Any], Any]) -> None:
         hf_config = self.speculative_config.draft_model_config.hf_config
-        self.num_query_per_req = 1 + self.num_speculative_steps
+        self.num_query_per_req = self._query_len()
         self.mask_token_id = get_parallel_drafting_token_id(hf_config)
         self.max_num_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         # One draft block of one request, or a whole step's context.
@@ -109,19 +124,13 @@ class DFlashSpeculator(DraftModelSpeculator):
             1, self.max_num_tokens, dtype=torch.int64, device=self.device
         )
         model = self.model
-        maps_vocab_on_host = self.d2t is not None
 
         def query_pass(input_ids, positions, token_indices):
             hidden_states = model(input_ids=input_ids, positions=positions)
             hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])[
                 token_indices
             ]
-            logits = (
-                model.logits_processor(model.lm_head, hidden_states)
-                if maps_vocab_on_host
-                else model.compute_logits(hidden_states)
-            )
-            return torch.ops.rbln.argmax(logits)
+            return self._draft_tokens(input_ids, hidden_states)
 
         def project_context_kv(states, positions):
             return model.project_context_kv(states, positions)
@@ -130,6 +139,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Outside the query pass: a compiled store would give the cache its own
         # view configuration, alternating with the query pass's every step.
         self.project_context_kv = compile_graph(project_context_kv)
+
+    def _query_len(self) -> int:
+        """A request's query: its sampled token, then a mask token a draft."""
+        return 1 + self.num_speculative_steps
+
+    def _draft_tokens(
+        self, input_ids: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """In the query pass, the drafts of the predicting rows' states, in the
+        draft vocabulary when the host maps it to the target's."""
+        model = self.model
+        logits = (
+            model.logits_processor(model.lm_head, hidden_states)
+            if self.d2t is not None
+            else model.compute_logits(hidden_states)
+        )
+        return torch.ops.rbln.argmax(logits)
 
     def propose(
         self,
@@ -333,7 +359,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         kv_caches = self.kv_caches()
         assert kv_caches is not None
-        # The builders' own masks are causal; each is replaced by the block's.
+        # The builders' own metadata is causal: a causal drafter's block is a
+        # prefill chunk to it, and a non-causal one's masks are the block's.
         attn_metadata = build_attn_metadata(
             input_batch,
             block_tables,
@@ -341,15 +368,18 @@ class DFlashSpeculator(DraftModelSpeculator):
             kv_caches,
             {"skip_attn_masks": True},
         )
-        mask = self._block_mask(block_starts, num_reqs_padded)
-        for groups in self.attn_groups:
-            for attn_group in groups:
-                attn_metadata[attn_group.layer_names[0]].attn_masks = mask
-        # The mask rows, the ones the target verifies.
-        mask_rows = (
+        if not self.causal:
+            mask = self._block_mask(block_starts, num_reqs_padded)
+            for groups in self.attn_groups:
+                for attn_group in groups:
+                    attn_metadata[attn_group.layer_names[0]].attn_masks = mask
+        # The rows that predict a draft: each block's last
+        # `num_speculative_steps`.
+        num_steps = self.num_speculative_steps
+        draft_rows = (
             np.arange(num_reqs_padded)[:, None] * query_len
-            + 1
-            + np.arange(query_len - 1)
+            + (query_len - num_steps)
+            + np.arange(num_steps)
         ).reshape(-1)
         staged = self.input_stager.stage(
             input_ids=torch.from_numpy(token_ids),
@@ -387,9 +417,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             token_ids = self.query_pass(
                 staged.input_ids,
                 staged.positions,
-                torch.from_numpy(mask_rows).to(self.device),
+                torch.from_numpy(draft_rows).to(self.device),
             )
-        return self._to_target_ids(token_ids, num_reqs * (query_len - 1))
+        return self._to_target_ids(token_ids, num_reqs * num_steps)
 
     def _block_mask(
         self,

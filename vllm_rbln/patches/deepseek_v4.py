@@ -140,10 +140,11 @@ def _build_deepseek_v4_prefix_block_sizes():
     target="vllm.v1.engine.core.get_kv_cache_configs",
     reason=(
         "Core turns the available memory into a block count by one divisor, but "
-        "the DeepSeek-V4 windows hold a fixed slot count whatever the paged "
-        "block count, and a PP rank may hold windows alone. Charge the windows "
-        "first, so auto-fit, the admission check and the block count see only "
-        "the paged memory, and place a windows-only rank at the paged count."
+        "the DeepSeek-V4 windows and the RBLN draft windows hold a fixed slot "
+        "count whatever the paged block count, and a PP rank may hold windows "
+        "alone. Charge the windows first, so auto-fit, the admission check and "
+        "the block count see only the paged memory, and place a windows-only "
+        "rank at the paged count."
     ),
     build=True,
 )
@@ -151,10 +152,7 @@ def _build_deepseek_v4_kv_cache_configs():
     from vllm.v1.core import kv_cache_planning
     from vllm.v1.engine import core
 
-    from vllm_rbln.v1.core.kv_cache_config_builder import (
-        fixed_pool_bytes,
-        window_pool_pages,
-    )
+    from vllm_rbln.v1.core.kv_cache_config_builder import fixed_pool_bytes
     from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
     original = core.get_kv_cache_configs
@@ -163,7 +161,7 @@ def _build_deepseek_v4_kv_cache_configs():
     def get_kv_cache_configs(
         vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups
     ):
-        if window_pool_pages(global_kv_cache_groups) is None:
+        if not fixed_pool_bytes(global_kv_cache_groups):
             return original(
                 vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups
             )
@@ -175,7 +173,7 @@ def _build_deepseek_v4_kv_cache_configs():
             paged_memory = memory - fixed_pool_bytes(groups)
             if paged_memory < 0:
                 raise ValueError(
-                    f"DeepSeek-V4 window caches need {fixed_pool_bytes(groups)} "
+                    f"The window caches need {fixed_pool_bytes(groups)} "
                     f"bytes, but only {memory} are available for the KV cache."
                 )
             # A projection keeps every group, those of no layer here as well.

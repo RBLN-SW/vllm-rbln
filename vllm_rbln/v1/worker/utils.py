@@ -359,12 +359,18 @@ def dynamic_kv_unsupported_reason(vllm_config: VllmConfig) -> str | None:
             "RBLN_USE_CUSTOM_KERNEL is on, and the rbln_triton_ops kernels take "
             "no dynamic KV input"
         )
+    # A model module imported here, from patches/, would bind unpatched names.
+    from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
+
     speculative = vllm_config.speculative_config
-    if speculative is not None and speculative.method == "dflash":
-        # `use_non_causal` lives on the draft config only; the RBLN drafter is
-        # non-causal by requirement.
+    if (
+        speculative is not None
+        and speculative.method in ("dflash", "dspark")
+        and dflash_has_any_non_causal(speculative.draft_model_config.hf_config)
+    ):
+        # `use_non_causal` lives on the draft config only.
         return (
-            "the DFlash drafter is non-causal, and its attention kernel does "
+            "the drafter is non-causal, and its attention kernel does "
             "not accept a dynamic KV input"
         )
     if vllm_config.cache_config.block_size == vllm_config.model_config.max_model_len:
@@ -472,18 +478,30 @@ def rescale_kv_cache_config(cfg: KVCacheConfig, num_blocks: int) -> None:
     if old_num_blocks <= 0:
         raise ValueError(f"cannot rescale a KV cache config of {old_num_blocks} blocks")
     cfg.num_blocks = num_blocks
-    if any(isinstance(t, RBLNFixedKVCacheTensor) for t in cfg.kv_cache_tensors):
-        # A layer a region (the builder's window-pool layout): only the paged
-        # regions scale, and the offsets follow them.
-        offset = 0
+    fixed = {
+        name
+        for kv_tensor in cfg.kv_cache_tensors
+        if isinstance(kv_tensor, RBLNFixedKVCacheTensor)
+        for name in kv_tensor.layers
+    }
+    if fixed:
+        # Only the paged extents scale; a position moves by the growth of the
+        # paged extents before it (the builder's window and draft layouts).
+        paged = {
+            extent
+            for name, extent in kv_cache_extents(cfg).items()
+            if name not in fixed
+        }
+
+        def moved(position: int) -> int:
+            grown = sum(n for start, n in paged if start + n <= position)
+            return position + grown // old_num_blocks * (num_blocks - old_num_blocks)
+
         for kv_tensor in cfg.kv_cache_tensors:
-            assert len(kv_tensor.layers) == 1, kv_tensor
+            kv_tensor.offset = moved(kv_tensor.offset)
+            kv_tensor.size = moved(kv_tensor.size)
             if not isinstance(kv_tensor, RBLNFixedKVCacheTensor):
                 kv_tensor.layer_stride = kv_tensor.block_stride * num_blocks
-            kv_tensor.offset = offset
-            offset += kv_tensor.layer_stride
-        for kv_tensor in cfg.kv_cache_tensors:
-            kv_tensor.size = offset
         return
     for kv_tensor in cfg.kv_cache_tensors:
         kv_tensor.size = (kv_tensor.size * num_blocks) // old_num_blocks

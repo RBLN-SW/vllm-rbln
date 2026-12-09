@@ -12,18 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import defaultdict
+from dataclasses import replace
+
 from vllm.config import VllmConfig
-from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.kv_cache_planning import (
+    DefaultKVCacheConfigBuilder,
+    _pool_bytes_per_block_from_builder,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
+    KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec, RBLNFixedKVCacheTensor
+from vllm_rbln.v1.kv_cache import (
+    RBLNDeepseekV4WindowSpec,
+    RBLNDraftWindowSpec,
+    RBLNFixedKVCacheTensor,
+)
 
 
 def window_pool_pages(
@@ -56,11 +67,22 @@ def window_pool_pages(
 def fixed_pool_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
     """The bytes of the fixed-capacity caches, which no block count scales."""
     pages = window_pool_pages(kv_cache_groups) or []
-    return sum(page * slots for _, page, slots in pages if slots is not None)
+    return sum(page * slots for _, page, slots in pages if slots is not None) + sum(
+        len(group.layer_names)
+        * group.kv_cache_spec.page_size_bytes
+        * group.kv_cache_spec.num_state_slots
+        for group in kv_cache_groups
+        if isinstance(group.kv_cache_spec, RBLNDraftWindowSpec)
+    )
 
 
 class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
-    """Upstream's placement, except in two layouts upstream cannot express.
+    """Upstream's grouping and placement, except in three layouts upstream
+    cannot express.
+
+    Causal sliding-window drafts (`RBLNDraftWindowSpec`): grouped apart from
+    the target, whose pages they would otherwise resize, and placed after the
+    target's pages, a region of the draft pool's slots a layer.
 
     Recurrent states that the model groups onto MLA latent blocks (GLM-5.3's
     KDA): each state group's i-th layer shares the i-th MLA latent cache, and
@@ -76,9 +98,49 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self, vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
     ) -> int | None:
         pages = window_pool_pages(kv_cache_groups)
-        if pages is None:
+        if pages is not None:
+            return sum(page for _, page, slots in pages if slots is None)
+        paged = [
+            group
+            for group in kv_cache_groups
+            if not isinstance(group.kv_cache_spec, RBLNDraftWindowSpec)
+        ]
+        if len(paged) == len(kv_cache_groups):
             return None
-        return sum(page for _, page, slots in pages if slots is None)
+        return _pool_bytes_per_block_from_builder(self, vllm_config, paged)
+
+    def get_kv_cache_groups(
+        self, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+    ) -> list[KVCacheGroupSpec]:
+        drafts = [
+            name
+            for name, spec in kv_cache_spec.items()
+            if isinstance(spec, RBLNDraftWindowSpec)
+        ]
+        if not drafts:
+            return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+        target = {
+            name: spec for name, spec in kv_cache_spec.items() if name not in drafts
+        }
+        groups = super().get_kv_cache_groups(vllm_config, target)
+        # Upstream's grouping updates the specs it is given in place.
+        kv_cache_spec.update(target)
+        names_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
+        for name in drafts:
+            spec = kv_cache_spec[name]
+            blocks = spec.max_admission_blocks_per_request(
+                max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+                max_model_len=vllm_config.model_config.max_model_len,
+            )
+            spec = replace(
+                spec,
+                num_state_slots=vllm_config.scheduler_config.max_num_seqs * blocks + 1,
+            )
+            kv_cache_spec[name] = spec
+            names_by_spec[spec].append(name)
+        return groups + [
+            KVCacheGroupSpec(names, spec) for spec, names in names_by_spec.items()
+        ]
 
     def get_kv_cache_config_from_groups(
         self,
@@ -89,6 +151,41 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if (pages := window_pool_pages(kv_cache_groups)) is not None:
             return self._window_pool_config(
                 vllm_config, kv_cache_groups, pages, num_blocks
+            )
+        drafts = [
+            group
+            for group in kv_cache_groups
+            if isinstance(group.kv_cache_spec, RBLNDraftWindowSpec)
+        ]
+        if drafts:
+            config = self.get_kv_cache_config_from_groups(
+                vllm_config,
+                [group for group in kv_cache_groups if group not in drafts],
+                num_blocks,
+            )
+            regions = [
+                (name, group.kv_cache_spec)
+                for group in drafts
+                for name in group.layer_names
+            ]
+            offset = max((t.size for t in config.kv_cache_tensors), default=0)
+            size = offset + sum(
+                spec.page_size_bytes * spec.num_state_slots for _, spec in regions
+            )
+            tensors = [replace(t, size=size) for t in config.kv_cache_tensors]
+            for name, spec in regions:
+                tensors.append(
+                    RBLNFixedKVCacheTensor(
+                        size=size,
+                        layers=[name],
+                        layer_stride=spec.page_size_bytes * spec.num_state_slots,
+                        block_stride=spec.page_size_bytes,
+                        offset=offset,
+                    )
+                )
+                offset += spec.page_size_bytes * spec.num_state_slots
+            return replace(
+                config, kv_cache_tensors=tensors, kv_cache_groups=kv_cache_groups
             )
         attn_groups = [
             group

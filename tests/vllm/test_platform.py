@@ -1161,9 +1161,12 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="only the architectures it has"):
             reconfigure(unported)
 
-    def test_a_draft_architecture_without_an_rbln_model_class(self, reconfigure):
+    @pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dflash", "dspark"])
+    def test_a_draft_architecture_without_an_rbln_model_class(
+        self, reconfigure, method
+    ):
         def mutate(config):
-            config.speculative_config = _spec(method="eagle3")
+            config.speculative_config = _spec(method=method)
             hf_config = config.speculative_config.draft_model_config.hf_config
             hf_config.architectures = ["UnportedForCausalLM"]
 
@@ -1945,13 +1948,13 @@ def test_executor_backend_warning_preserves_selection(reconfigure, caplog, backe
 
 
 class TestDflashTokenBudget:
-    """DFlash reserves no drafting slots, so the auto-computed budget is the
+    """DFlash and DSpark reserve no drafting slots, so the auto-computed budget is the
     whole of `max_num_batched_tokens`; anything else was set explicitly, and no
     other prefill chunk lands on a KV block boundary."""
 
-    def _mutate(self, scheduled):
+    def _mutate(self, scheduled, method="dflash"):
         def mutate(config: VllmConfig) -> None:
-            config.speculative_config = _spec(method="dflash")
+            config.speculative_config = _spec(method=method)
             config.scheduler_config.max_num_scheduled_tokens = scheduled
 
         return mutate
@@ -1961,11 +1964,12 @@ class TestDflashTokenBudget:
         config = reconfigure(self._mutate(budget))
         assert config.scheduler_config.max_num_scheduled_tokens == budget
 
+    @pytest.mark.parametrize("method", ["dflash", "dspark"])
     @pytest.mark.parametrize("delta", [-1, -8, 1])
-    def test_any_other_budget_is_refused(self, reconfigure, configured, delta):
+    def test_any_other_budget_is_refused(self, reconfigure, configured, delta, method):
         budget = configured.scheduler_config.max_num_batched_tokens
         with pytest.raises(ValueError, match="auto-computed"):
-            reconfigure(self._mutate(budget + delta))
+            reconfigure(self._mutate(budget + delta, method))
 
     def test_only_dflash_is_gated(self, reconfigure, configured):
         def mutate(config: VllmConfig) -> None:

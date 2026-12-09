@@ -69,11 +69,30 @@ class RBLNDeepseekV4WindowSpec(SlidingWindowSpec):
         return self.blocks_per_request * self.page_size_bytes
 
 
+@dataclass(frozen=True, kw_only=True)
+class RBLNDraftWindowSpec(SlidingWindowSpec):
+    """A causal sliding-window draft cache on a bounded pool of its own.
+
+    Aliasing a target of another geometry, its view cuts the target's pages
+    over the chiplets differently, and a paged region of its own would hold a
+    page for every paged block while its window keeps a few a request. The KV
+    cache config builder sets the slot count, after vLLM retains extra tokens.
+    """
+
+    num_state_slots: int = 0
+
+    def max_memory_usage_bytes(self, vllm_config) -> int:
+        # Nothing from the paged pool, which admission sizes.
+        return 0
+
+
 class RBLNFixedKVCacheTensor(KVCacheTensor):
     """A cache allocation whose capacity does not grow with the attention pool."""
 
 
-class RBLNDeepseekV4WindowManager(SlidingWindowManager):
+class RBLNBoundedWindowManager(SlidingWindowManager):
+    """A sliding window on a pool of its spec's `num_state_slots` blocks."""
+
     def __init__(self, kv_cache_spec, *, block_pool, **kwargs):
         self.attention_pool = block_pool
         pool = BlockPool(
@@ -90,6 +109,8 @@ class RBLNDeepseekV4WindowManager(SlidingWindowManager):
             return self.attention_pool.get_num_free_blocks() + 1
         return 0
 
+
+class RBLNDeepseekV4WindowManager(RBLNBoundedWindowManager):
     @classmethod
     def find_longest_cache_hit(
         cls,

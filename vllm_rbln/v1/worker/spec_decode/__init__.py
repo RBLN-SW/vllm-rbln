@@ -43,6 +43,9 @@ _RBLN_SPECULATORS = {
     f"{_UPSTREAM}.dflash.config.DFlashSpeculatorConfig": (
         f"{_RBLN}.dflash.speculator.DFlashSpeculator"
     ),
+    f"{_UPSTREAM}.dspark.config.DSparkSpeculatorConfig": (
+        f"{_RBLN}.dspark.speculator.DSparkSpeculator"
+    ),
     f"{_UPSTREAM}.ngram.config.NgramSpeculatorConfig": (
         f"{_RBLN}.ngram.speculator.NgramSpeculator"
     ),
