@@ -2415,7 +2415,7 @@ wheels = [
 
 [[package]]
 name = "rebel-compiler"
-version = "0.13.0.dev150+g0f1bb567.prod"
+version = "0.13.0.dev219+g90394468"
 source = { registry = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/simple/" }
 dependencies = [
     { name = "attrs" },
@@ -2434,10 +2434,10 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:2d01bfabda961da5dd933141a5e05f36" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:6a4550c3442ad0517bf4f3f90a9c980f" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:d53087e024d1c2729384b22a15e3290b" },
-    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev150+g0f1bb567.prod/rebel_compiler-0.13.0.dev150+g0f1bb567.prod-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:8e2fe3fb21047d1009c675e1ece7cb60" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev219+g90394468/rebel_compiler-0.13.0.dev219+g90394468-cp311-cp311-manylinux_2_34_x86_64.whl", hash = "md5:f4fb83f7ad0226badfd7b947f98f846a" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev219+g90394468/rebel_compiler-0.13.0.dev219+g90394468-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "md5:f711073454056d65abe361f1c2b149ad" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev219+g90394468/rebel_compiler-0.13.0.dev219+g90394468-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "md5:5a404d6c13f57b046120df8fd0d2a718" },
+    { url = "https://nexus.mgmt.rbln.in/repository/pypi-group-nightly/packages/rebel-compiler/0.13.0.dev219+g90394468/rebel_compiler-0.13.0.dev219+g90394468-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "md5:64cb82b917b60c059e98f79fd6385997" },
 ]
 
 [[package]]
