@@ -104,7 +104,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.core.utils import (
     decode_batch_size,
-    is_prefill_only,
+    is_pooling,
     is_strict_kv_producer,
 )
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
@@ -248,16 +248,17 @@ class RBLNModelRunner:
 
         spec = vllm_config.speculative_config
         self.num_speculative_steps = spec.num_speculative_tokens if spec else 0
+        # A producer only prefills, its last prompt token included, so it runs
+        # no decode step and compiles no decode graph.
         self.strict_kv_producer = is_strict_kv_producer(vllm_config)
-        # An engine that only prefills, its last prompt token included, runs no
-        # decode step and compiles no decode graph.
-        self.prefill_only = is_prefill_only(vllm_config)
+        # Nor does a pooling model: its requests end with their prompt.
+        self.is_pooling_model = is_pooling(vllm_config)
         # A decode step runs a token a request, or, verifying drafts, a window
         # of the drafts and the bonus row. EAGLE and MTP run the window on every
         # decode step, drafts or not; DFlash keeps its one-token graph.
         self.decode_query_lens = (
             []
-            if self.prefill_only
+            if self.strict_kv_producer or self.is_pooling_model
             else [self.num_speculative_steps + 1]
             if spec is not None and spec.method in ("eagle", "eagle3", "mtp")
             else sorted({1, self.num_speculative_steps + 1})
@@ -313,7 +314,6 @@ class RBLNModelRunner:
                 ),
                 **sampler_kwargs,
             )
-        self.is_pooling_model = self.model_config.runner_type == "pooling"
         # Built with the model, on the last stage, as upstream.
         self.pooling_runner: RBLNPoolingRunner | None = None
         self.speculator: BaseSpeculator | None = None
@@ -558,7 +558,7 @@ class RBLNModelRunner:
                     {n: s for n, s in aux_specs.items() if not s.verify_only}
                 )
         self.model_state.initialize_kv_cache(kv_cache_config)
-        if self.model_state.fixed_decode_window and not self.prefill_only:
+        if self.model_state.fixed_decode_window and not self.strict_kv_producer:
             self.decode_query_lens = [self.num_speculative_steps + 1]
         specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
         self.block_tables = BlockTables(
@@ -1017,7 +1017,8 @@ class RBLNModelRunner:
             is_prefilling_np
             & (num_scheduled_tokens == 1)
             & (num_computed_prefill_tokens_np > 0)
-            & (not self.prefill_only)
+            & (not self.strict_kv_producer)
+            & (not self.is_pooling_model)
         )
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         draft_tokens = [spec_tokens.get(r, []) for r in req_ids]

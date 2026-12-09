@@ -60,8 +60,9 @@ from vllm_rbln.v1.core.rbln_kv_cache_manager import (
 from vllm_rbln.v1.core.utils import (
     DecodeBatchBudget,
     has_short_conv_ring,
+    is_pooling,
     is_prefill,
-    is_prefill_only,
+    is_strict_kv_producer,
     should_defer_spec_step,
     sub_block_size_in_use,
 )
@@ -256,7 +257,8 @@ class RBLNScheduler(Scheduler):
         # ceil(demand / pp) to spread decodes across microbatches. pp == 1 makes
         # the soft cap a no-op. See v1/core/utils.py.
         self._pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
-        self._prefill_only = is_prefill_only(self.vllm_config)
+        self._strict_kv_producer = is_strict_kv_producer(self.vllm_config)
+        self._is_pooling = is_pooling(self.vllm_config)
 
         self._prefill_chunk_size = rbln_config.max_prefill_chunk_size
         self._is_mm_prefix_lm = self.vllm_config.model_config.is_mm_prefix_lm
@@ -353,7 +355,9 @@ class RBLNScheduler(Scheduler):
         num_running_decodes = sum(
             1
             for r in self.running
-            if not is_prefill(r, prefill_only=self._prefill_only)
+            if not is_prefill(
+                r, strict_kv_producer=self._strict_kv_producer, pooling=self._is_pooling
+            )
         )
         num_ready_remote_kv = len(self.finished_recving_kv_req_ids)
         return num_running_decodes + num_ready_remote_kv
@@ -459,7 +463,11 @@ class RBLNScheduler(Scheduler):
         req_index = (
             len(self.running) - 1
             if self.running
-            and is_prefill(self.running[-1], prefill_only=self._prefill_only)
+            and is_prefill(
+                self.running[-1],
+                strict_kv_producer=self._strict_kv_producer,
+                pooling=self._is_pooling,
+            )
             else 0
         )
         while req_index < len(self.running) and token_budget > 0:
@@ -695,7 +703,8 @@ class RBLNScheduler(Scheduler):
                 scheduled_running_reqs
                 and is_prefill(
                     scheduled_running_reqs[0],
-                    prefill_only=self._prefill_only,
+                    strict_kv_producer=self._strict_kv_producer,
+                    pooling=self._is_pooling,
                 )
             )
         ):
@@ -912,7 +921,11 @@ class RBLNScheduler(Scheduler):
                     num_new_tokens = min(num_new_tokens, prefill_token_budget)
                     assert num_new_tokens > 0
 
-                    if is_prefill(request, prefill_only=self._prefill_only) and (
+                    if is_prefill(
+                        request,
+                        strict_kv_producer=self._strict_kv_producer,
+                        pooling=self._is_pooling,
+                    ) and (
                         len(scheduled_new_reqs) > 0 or len(scheduled_resumed_reqs) > 0
                     ):
                         # NOTE(RBLN): Only a request that will run as a LOCAL prefill
@@ -1154,7 +1167,11 @@ class RBLNScheduler(Scheduler):
                         duplicate_encoder_inputs,
                     )
 
-                if not is_prefill(request, prefill_only=self._prefill_only):
+                if not is_prefill(
+                    request,
+                    strict_kv_producer=self._strict_kv_producer,
+                    pooling=self._is_pooling,
+                ):
                     # NOTE(RBLN): A decode-ready request joins the decode batch
                     # here, regardless of how it became decode-ready -- a FULL
                     # remote-KV match promoted from WAITING_FOR_REMOTE_KVS, a full
