@@ -34,10 +34,36 @@ logger = init_logger(__name__)
 # the last one built, so this assumes one engine per process, as a server has.
 _vllm_config: "VllmConfig | None" = None
 
+_ec_connector_registered = False
+
+
+def register_ec_connector() -> None:
+    """Register RblnECCPUConnector, which the vllm model path registers too.
+
+    That path registers it from its patch registry, which this path does not
+    apply, so each registers it only in its own processes. Like the registry,
+    ``register_ops`` covers a process that inherits the path and
+    ``patch_upstream`` the one that resolves it.
+    """
+    from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
+
+    global _ec_connector_registered
+    # Upstream refuses a second registration of a name, and a process that
+    # builds a second engine reaches patch_upstream again.
+    if _ec_connector_registered:
+        return
+    ECConnectorFactory.register_connector(
+        "RblnECCPUConnector",
+        "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector",
+        "RblnECCPUConnector",
+    )
+    _ec_connector_registered = True
+
 
 def patch_upstream() -> None:
     from vllm.v1.sample.ops import topk_topp_sampler
 
+    register_ec_connector()
     # Upstream selects Triton filtering without a platform dispatch hook.
     # The optimum path does not apply the vllm path's patch registry.
     topk_topp_sampler.apply_top_k_top_p = topk_topp_sampler.apply_top_k_top_p_pytorch
@@ -82,9 +108,6 @@ def validate_request(
 
 def check_and_update(vllm_config: "VllmConfig") -> None:
     from vllm_rbln.config import build_optimum_rbln_config
-    from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
-        resolve_nixl_read_grants,
-    )
     from vllm_rbln.utils.optimum.configuration import sync_vllm_and_optimum
     from vllm_rbln.utils.optimum.predicates import (
         forces_fp32_dtype,
@@ -98,9 +121,6 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
 
     global _vllm_config
 
-    if getattr(vllm_config, "ec_transfer_config", None) is not None:
-        raise ValueError("--ec-transfer-config is not supported by Optimum V2.")
-
     assert vllm_config.speculative_config is None, (
         "Speculative decoding is not supported on the optimum model impl. "
         "Set --model-impl vllm to use it."
@@ -109,8 +129,19 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
         raise ValueError(
             "--kv-sharing-fast-prefill is not supported on the optimum model impl."
         )
-    # Only an EC producer loads the encoder alone.
     ec_config = vllm_config.ec_transfer_config
+    if ec_config is not None:
+        if ec_config.ec_connector != "RblnECCPUConnector":
+            raise ValueError(
+                "The optimum model impl supports only the RblnECCPUConnector "
+                f"EC connector, not {ec_config.ec_connector!r}."
+            )
+        if ec_config.ec_role == "ec_both":
+            raise ValueError(
+                "ec_role 'ec_both' is not supported on the optimum model impl. "
+                "Run an 'ec_producer' and an 'ec_consumer' instead."
+            )
+    # Only an EC producer loads the encoder alone.
     if vllm_config.is_mm_encoder_only and not (
         ec_config is not None and ec_config.is_encode_only
     ):
@@ -134,8 +165,6 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
             "watermark_config needs the eager sampler on RBLN. Pass "
             "--no-rbln-use-custom-sampler."
         )
-
-    resolve_nixl_read_grants(vllm_config.ec_transfer_config, enable_by_default=True)
 
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config

@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 Rebellions Inc. All rights reserved.
 #
-# EC Disaggregated Benchmark with RblnECNixlConnector
+# EC disaggregation benchmark on the optimum model path.
 #
-# Launches encoders, llm, proxy, waits for readiness, runs benchmark.
+# Launches the producers, the consumer and upstream vLLM's EPD proxy, waits for
+# them to be ready, and runs the benchmark through the proxy.
 #
 # Usage:
 #   bash examples/optimum/ec_disagg/run_ec_disagg_benchmark.sh
 #
 # Override any variable via env:
-#   NUM_ENCODERS=4 NUM_PROMPTS=10 bash examples/optimum/ec_disagg/run_ec_disagg_benchmark.sh
+#   NUM_PRODUCERS=4 NUM_PROMPTS=10 bash examples/optimum/ec_disagg/run_ec_disagg_benchmark.sh
 #
 set -euo pipefail
 
@@ -26,23 +27,19 @@ fi
 # Configuration
 ###############################################################################
 MODEL="${MODEL:-Qwen3-VL-8B-Instruct}"
-NUM_ENCODERS="${NUM_ENCODERS:-2}"
+NUM_PRODUCERS="${NUM_PRODUCERS:-2}"
 NUM_PROMPTS="${NUM_PROMPTS:-4}"
 REQUEST_RATE="${REQUEST_RATE:-0.5}"
 BENCH_NUM_WARMUPS="${BENCH_NUM_WARMUPS:-0}"
 
 # Ports
-ENCODER_BASE_PORT="${ENCODER_BASE_PORT:-8100}"
-LLM_PORT="${LLM_PORT:-9200}"
-PROXY_PORT="${PROXY_PORT:-1900}"
+PRODUCER_BASE_PORT="${PRODUCER_BASE_PORT:-8100}"
+CONSUMER_PORT="${CONSUMER_PORT:-8200}"
+PROXY_PORT="${PROXY_PORT:-8000}"
 
-# ZMQ PULL port (llm binds, encoders connect)
-LLM_PULL_PORT="${LLM_PULL_PORT:-16100}"
-LLM_HOST="${LLM_HOST:-127.0.0.1}"
-
-# Devices (using free devices 20-29)
-ENCODER_BASE_DEVICE="${ENCODER_BASE_DEVICE:-16}"
-LLM_DEVICES="${LLM_DEVICES:-24,25,26,27,28,29,30,31}"
+# Devices: one per producer from PRODUCER_BASE_DEVICE on.
+PRODUCER_BASE_DEVICE="${PRODUCER_BASE_DEVICE:-8}"
+CONSUMER_DEVICES="${CONSUMER_DEVICES:-0,1,2,3,4,5,6,7}"
 
 # Logging
 LOG_PATH="${LOG_PATH:-./logs/ec_disagg}"
@@ -104,13 +101,11 @@ trap cleanup INT TERM
 ###############################################################################
 cat <<EOF
 ============================================================
-  EC Disaggregated Benchmark (RblnECNixlConnector)
+  EC Disaggregated Benchmark (RblnECCPUConnector)
 ============================================================
   Model:        $MODEL
-  Connector:    RblnECNixlConnector (ZMQ PUSH/PULL + NIXL)
-  Encoders:     $NUM_ENCODERS on devices $ENCODER_BASE_DEVICE..$((ENCODER_BASE_DEVICE + NUM_ENCODERS - 1))
-  LLM:          port $LLM_PORT, devices $LLM_DEVICES
-  PULL port:    $LLM_HOST:$LLM_PULL_PORT
+  Producers:    $NUM_PRODUCERS on devices $PRODUCER_BASE_DEVICE..$((PRODUCER_BASE_DEVICE + NUM_PRODUCERS - 1))
+  Consumer:     port $CONSUMER_PORT, devices $CONSUMER_DEVICES
   Proxy:        port $PROXY_PORT
   Prompts:      $NUM_PROMPTS @ ${REQUEST_RATE} req/s
   Logs:         $LOG_PATH/
@@ -118,61 +113,51 @@ cat <<EOF
 EOF
 
 ###############################################################################
-# 1. Start llm FIRST (binds PULL socket)
+# 1. Start the consumer
 ###############################################################################
 echo ""
-echo "[1/4] Starting llm (must be up before encoders)..."
+echo "[1/4] Starting the consumer..."
 
-LLM_LOG="$LOG_PATH/llm_${START_TIME}.log"
-LLM_DEVICES=$LLM_DEVICES \
-PULL_HOST="0.0.0.0" \
-PULL_PORT=$LLM_PULL_PORT \
-    bash "$SCRIPT_DIR/serve_ec_llm.sh" \
-        "$MODEL" "$LLM_PORT" \
-    > "$LLM_LOG" 2>&1 &
+CONSUMER_LOG="$LOG_PATH/consumer_${START_TIME}.log"
+RBLN_VISIBLE_DEVICES=$CONSUMER_DEVICES \
+    bash "$SCRIPT_DIR/serve_ec_consumer.sh" "$MODEL" "$CONSUMER_PORT" \
+    > "$CONSUMER_LOG" 2>&1 &
 PIDS+=($!)
 
-wait_for_server "$LLM_PORT" "llm"
-
 ###############################################################################
-# 2. Start encoders (connect to llm's PULL port)
+# 2. Start the producers
 ###############################################################################
 echo ""
-echo "[2/4] Starting $NUM_ENCODERS encoder(s)..."
+echo "[2/4] Starting $NUM_PRODUCERS producer(s)..."
 
-ENCODER_LOG="$LOG_PATH/encoder_${START_TIME}.log"
-NUM_ENCODERS=$NUM_ENCODERS \
-BASE_DEVICE=$ENCODER_BASE_DEVICE \
-LLM_HOST=$LLM_HOST \
-LLM_PULL_PORT=$LLM_PULL_PORT \
-    bash "$SCRIPT_DIR/serve_ec_encoder.sh" \
-        "$MODEL" "$ENCODER_BASE_PORT" \
-    > "$ENCODER_LOG" 2>&1 &
-PIDS+=($!)
+PRODUCER_URLS=""
+for i in $(seq 0 $((NUM_PRODUCERS - 1))); do
+    PRODUCER_LOG="$LOG_PATH/producer${i}_${START_TIME}.log"
+    RBLN_VISIBLE_DEVICES=$((PRODUCER_BASE_DEVICE + i)) \
+        bash "$SCRIPT_DIR/serve_ec_producer.sh" \
+            "$MODEL" $((PRODUCER_BASE_PORT + i)) \
+        > "$PRODUCER_LOG" 2>&1 &
+    PIDS+=($!)
+    [ -n "$PRODUCER_URLS" ] && PRODUCER_URLS+=","
+    PRODUCER_URLS+="http://127.0.0.1:$((PRODUCER_BASE_PORT + i))"
+done
 
-for i in $(seq 0 $((NUM_ENCODERS - 1))); do
-    wait_for_server $((ENCODER_BASE_PORT + i)) "encoder $i"
+wait_for_server "$CONSUMER_PORT" "consumer"
+for i in $(seq 0 $((NUM_PRODUCERS - 1))); do
+    wait_for_server $((PRODUCER_BASE_PORT + i)) "producer $i"
 done
 
 ###############################################################################
-# 3. Start proxy
+# 3. Start the proxy
 ###############################################################################
 echo ""
-echo "[3/4] Starting proxy..."
-
-# Build encode-servers-urls
-ENCODE_URLS=""
-for i in $(seq 0 $((NUM_ENCODERS - 1))); do
-    [ -n "$ENCODE_URLS" ] && ENCODE_URLS+=","
-    ENCODE_URLS+="http://127.0.0.1:$((ENCODER_BASE_PORT + i))"
-done
+echo "[3/4] Starting the proxy..."
 
 PROXY_LOG="$LOG_PATH/proxy_${START_TIME}.log"
-python "$SCRIPT_DIR/client_ec_disaggregated.py" \
-    --host 0.0.0.0 \
-    --port "$PROXY_PORT" \
-    --encode-servers-urls "$ENCODE_URLS" \
-    --decode-servers-urls "http://127.0.0.1:$LLM_PORT" \
+PRODUCER_URLS=$PRODUCER_URLS \
+CONSUMER_URLS="http://127.0.0.1:$CONSUMER_PORT" \
+PROXY_PORT=$PROXY_PORT \
+    bash "$SCRIPT_DIR/serve_ec_proxy.sh" \
     > "$PROXY_LOG" 2>&1 &
 PIDS+=($!)
 
@@ -220,7 +205,7 @@ else
     echo "============================================================"
     echo "  BENCH_SKIP=1 — services running; drive externally."
     echo "  Proxy:     http://127.0.0.1:$PROXY_PORT"
-    echo "  Logs:      $LOG_PATH/{llm,encoder,proxy}_${START_TIME}.log"
+    echo "  Logs:      $LOG_PATH/*_${START_TIME}.log"
     echo "  Ctrl+C or \`kill $$\` to stop."
     echo "============================================================"
     # Block until signal; trap invokes cleanup().

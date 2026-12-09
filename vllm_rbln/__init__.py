@@ -37,7 +37,6 @@ def register_model():
 
 
 def register_ops():
-    import vllm_rbln.distributed.ec_transfer.ec_connector.factory  # noqa
     from vllm_rbln import envs
     from vllm_rbln.platform import RblnPlatform
 
@@ -56,3 +55,7 @@ def register_ops():
 
         apply_registrations()
         apply_registered_patches()
+    elif envs.INHERITED_MODEL_IMPL == "optimum":
+        from vllm_rbln.platform.optimum_impl import register_ec_connector
+
+        register_ec_connector()

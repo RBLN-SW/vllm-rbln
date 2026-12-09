@@ -21,8 +21,8 @@ from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.request import RequestStatus
 
-from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_optimum_ec_cpu_connector import (  # noqa: E501
-    RblnOptimumECCPUConnector,
+from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
+    RblnECCPUConnector,
 )
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
@@ -120,7 +120,7 @@ def test_a_queued_free_is_dropped_when_a_new_request_uses_the_image():
 
 
 def _ec_connector(ec_role: str) -> Mock:
-    connector = Mock(spec=RblnOptimumECCPUConnector)
+    connector = Mock(spec=RblnECCPUConnector)
     connector.is_producer = ec_role == "ec_producer"
     connector.is_consumer = ec_role == "ec_consumer"
     connector.ensure_cache_available.return_value = True

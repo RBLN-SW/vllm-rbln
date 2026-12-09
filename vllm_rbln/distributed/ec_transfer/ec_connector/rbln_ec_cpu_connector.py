@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Upstream's ECCPUConnector on the vllm model path.
+"""Upstream's ECCPUConnector on both model paths.
 
-The RBLN runner encodes and gathers on the host, so the shared region and the
+Both RBLN runners encode and gather on the host, so the shared region and the
 encoder cache are both host memory: a save or a load is a plain copy, done when
 the call returns and reported on the same step.
 """
@@ -91,19 +91,26 @@ class RblnECCPUWorker(ECCPUWorker):
         if block_ids is None:
             return
         src = encoder_cache[mm_hash]
-        # One byte row per region block; a load views them back in the model dtype.
-        rows = src.view(torch.int8)
+        block_size = self._region.block_size_bytes
+        total_bytes = src.numel() * src.element_size()
+        # A load views the bytes back in the model dtype.
         assert (
-            src.dtype == self._dtype
-            and rows.dim() == 2
-            and rows.shape[1] == self._region.block_size_bytes
-            and rows.shape[0] <= len(block_ids)
+            src.dtype == self._dtype and total_bytes <= len(block_ids) * block_size
         ), (
             f"EC: the encoder output of mm_hash={mm_hash} ({src.dtype}, "
-            f"shape={list(src.shape)}) does not fit {len(block_ids)} rows of "
-            f"{self._region.block_size_bytes} bytes in {self._dtype}."
+            f"shape={list(src.shape)}) does not fit {len(block_ids)} blocks of "
+            f"{block_size} bytes in {self._dtype}."
         )
-        self._region.blocks[block_ids[: rows.shape[0]]] = rows
+        # As upstream, one byte stream across the blocks, which a load reads
+        # back by the announced shape: an output row may span blocks.
+        data = src.reshape(-1).view(torch.int8)
+        num_full, tail = divmod(total_bytes, block_size)
+        if num_full:
+            self._region.blocks[block_ids[:num_full]] = data[
+                : num_full * block_size
+            ].view(num_full, block_size)
+        if tail:
+            self._region.blocks[block_ids[num_full], :tail] = data[-tail:]
         self._completed_saves.append(mm_hash)
 
     def start_load_caches(

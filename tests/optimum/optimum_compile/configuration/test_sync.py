@@ -96,11 +96,58 @@ class TestSync:
         with pytest.raises(ValueError, match="only for an EC producer"):
             check_and_update(cfg)
 
-    def test_platform_rejects_ec_transfer(self):
+    @pytest.mark.parametrize(
+        ("ec_connector", "ec_role", "match"),
+        [
+            ("ECExampleConnector", "ec_consumer", "only the RblnECCPUConnector"),
+            ("RblnECCPUConnector", "ec_both", "'ec_both' is not supported"),
+        ],
+    )
+    def test_platform_rejects_an_unsupported_ec_transfer(
+        self, ec_connector, ec_role, match
+    ):
+        from vllm.config import CacheConfig, ECTransferConfig
+
         from vllm_rbln.platform.optimum_impl import check_and_update
 
-        cfg = SimpleNamespace(ec_transfer_config=SimpleNamespace())
-        with pytest.raises(ValueError, match="--ec-transfer-config is not supported"):
+        cfg = SimpleNamespace(
+            ec_transfer_config=ECTransferConfig(
+                ec_connector=ec_connector, ec_role=ec_role
+            ),
+            speculative_config=None,
+            cache_config=CacheConfig(),
+            is_mm_encoder_only=False,
+        )
+        with pytest.raises(ValueError, match=match):
+            check_and_update(cfg)
+
+    @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+    def test_platform_admits_the_optimum_ec_connector(self, monkeypatch, ec_role):
+        from vllm.config import CacheConfig, ECTransferConfig
+
+        import vllm_rbln.config
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        class Admitted(Exception):
+            pass
+
+        def build_optimum_rbln_config(_):
+            raise Admitted
+
+        # The EC checks precede the config build, the first step past them.
+        monkeypatch.setattr(
+            vllm_rbln.config, "build_optimum_rbln_config", build_optimum_rbln_config
+        )
+        cfg = SimpleNamespace(
+            ec_transfer_config=ECTransferConfig(
+                ec_connector="RblnECCPUConnector", ec_role=ec_role
+            ),
+            speculative_config=None,
+            cache_config=CacheConfig(),
+            is_mm_encoder_only=ec_role == "ec_producer",
+            additional_config=None,
+        )
+        with pytest.raises(Admitted):
             check_and_update(cfg)
 
     @pytest.mark.parametrize("block_source", ["vllm", "optimum"])

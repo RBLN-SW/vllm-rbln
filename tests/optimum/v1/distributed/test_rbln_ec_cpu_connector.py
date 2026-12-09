@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import subprocess
+import sys
 import uuid
 from types import SimpleNamespace
 
@@ -25,8 +28,8 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 
-from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_optimum_ec_cpu_connector import (  # noqa: E501
-    RblnOptimumECCPUConnector,
+from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
+    RblnECCPUConnector,
 )
 
 HIDDEN = 4
@@ -59,12 +62,12 @@ def connect(monkeypatch):
                 get_inputs_embeds_size=lambda: HIDDEN,
             ),
             ec_transfer_config=ECTransferConfig(
-                ec_connector="RblnOptimumECCPUConnector",
+                ec_connector="RblnECCPUConnector",
                 ec_role=ec_role,
                 ec_connector_extra_config={"ec_cpu_bytes": 8 * HIDDEN * 2},
             ),
         )
-        connector = RblnOptimumECCPUConnector(vllm_config, ECConnectorRole.WORKER)
+        connector = RblnECCPUConnector(vllm_config, ECConnectorRole.WORKER)
         connectors.append(connector)
         return connector
 
@@ -103,8 +106,39 @@ def test_an_output_wider_than_a_block_loads_back_as_is(connect, width):
     assert torch.equal(encoder_cache["img"], embeds)
 
 
-def test_the_factory_registers_the_connector():
-    import vllm_rbln.distributed.ec_transfer.ec_connector.factory  # noqa: F401
+def test_the_optimum_model_path_registers_the_connector(monkeypatch):
+    from vllm.v1.sample.ops import topk_topp_sampler
 
-    cls = ECConnectorFactory._registry["RblnOptimumECCPUConnector"]()
-    assert cls is RblnOptimumECCPUConnector
+    from vllm_rbln.platform import optimum_impl
+
+    monkeypatch.setattr(ECConnectorFactory, "_registry", {})
+    monkeypatch.setattr(optimum_impl, "_ec_connector_registered", False)
+    # Restores what patch_upstream swaps besides.
+    monkeypatch.setattr(
+        topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
+    )
+    # Once from register_ops, then from a second engine's patch_upstream.
+    optimum_impl.register_ec_connector()
+    optimum_impl.patch_upstream()
+
+    cls = ECConnectorFactory._registry["RblnECCPUConnector"]()
+    assert cls is RblnECCPUConnector
+
+
+def test_register_ops_registers_the_connector_on_an_inherited_optimum_path():
+    from vllm_rbln import envs
+
+    probe = (
+        "import vllm_rbln;"
+        "vllm_rbln.register_ops();"
+        "from vllm.distributed.ec_transfer.ec_connector.factory import "
+        "ECConnectorFactory;"
+        "print(ECConnectorFactory._registry['RblnECCPUConnector']().__name__)"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_RBLN")}
+    env[envs.RESOLVED_MODEL_IMPL_ENV] = "optimum"
+    out = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, env=env
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().endswith("RblnECCPUConnector"), out.stdout

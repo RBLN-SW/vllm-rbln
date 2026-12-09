@@ -50,8 +50,8 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.config import OptimumRBLNConfig
-from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_optimum_ec_cpu_connector import (  # noqa: E501
-    RblnOptimumECCPUConnector,
+from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
+    RblnECCPUConnector,
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
@@ -720,7 +720,7 @@ class RBLNOptimumScheduler(Scheduler):
         connector = self.ec_connector
         if connector is None or not request.mm_features:
             return False
-        assert isinstance(connector, RblnOptimumECCPUConnector)
+        assert isinstance(connector, RblnECCPUConnector)
         # An output the worker holds needs no transfer.
         return not connector.ensure_cache_available(
             request, num_computed_tokens, local_cache_hashes=self._worker_mm_hashes
@@ -753,7 +753,7 @@ class RBLNOptimumScheduler(Scheduler):
 
     def _update_ec_state_after_admit(self, request: Request) -> None:
         connector = self.ec_connector
-        assert isinstance(connector, RblnOptimumECCPUConnector)
+        assert isinstance(connector, RblnECCPUConnector)
         for i, feature in enumerate(request.mm_features):
             if feature.identifier in self._worker_mm_hashes:
                 # A producer still saves it; a consumer loads nothing.
