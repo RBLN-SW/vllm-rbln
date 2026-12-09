@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -41,6 +41,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.outputs import ECConnectorOutput
 
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
@@ -131,6 +132,23 @@ def make_runner(config: SimpleNamespace) -> RBLNOptimumModelRunner:
         config.model_config, "logits_processors", None
     )
     return RBLNOptimumModelRunner(config, torch.device("cpu"))
+
+
+class _ECConnector:
+    """Upstream's runner wrapper; entering a step loads `loads` into the cache."""
+
+    def __init__(self, encoder_cache, loads=None):
+        self.encoder_cache = encoder_cache
+        self.loads = loads or {}
+        self.output = ECConnectorOutput(finished_recving={"loaded"})
+
+    @contextmanager
+    def maybe_get_output(self, scheduler_output):
+        self.encoder_cache.encoder_outputs.update(self.loads)
+        yield self.output
+
+    def no_forward(self, scheduler_output):
+        return SimpleNamespace(ec_connector_output=self.output)
 
 
 @pytest.mark.parametrize(
@@ -1015,6 +1033,10 @@ def test_worker_pools_after_optimum_prefill(
         ),
         additional_config=OptimumRBLNConfig(attn_block_size=8, use_custom_sampler=True),
     )
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_model_runner.get_ec_connector",
+        lambda vllm_config, encoder_cache: _ECConnector(encoder_cache),
+    )
     runner = make_runner(config)
     with set_current_vllm_config(config):
         model = Model(config)
@@ -1060,6 +1082,7 @@ def test_worker_pools_after_optimum_prefill(
 
     assert result is not None
     assert result.req_ids == ["r0"]
+    assert result.ec_connector_output is runner.ec_connector.output
     expected = (
         torch.tensor([6.0])
         if task == "embed"
@@ -1259,6 +1282,91 @@ def test_multimodal_generation_prepares_inputs_in_decode_graph_order(
     assert runner.sample_tokens(None).sampled_token_ids == [[3], [3]]
     expected_calls = 1 if cached_tokens else len(set(modalities))
     assert model.embed_multimodal.call_count == expected_calls
+
+
+def test_ec_connector_loads_encoder_outputs_before_prefill(monkeypatch):
+    class Model(torch.nn.Module, RBLNOptimumMultimodalMixin):
+        supports_mrope = False
+
+        def __init__(self):
+            super().__init__()
+            self.embed_multimodal = Mock()
+
+        def get_language_model(self):
+            return SimpleNamespace(rbln_config=SimpleNamespace())
+
+        def build_prefill_forward_inputs(self, model_input):
+            self.prefill_inputs = model_input
+            return model_input
+
+        def forward(self, model_input):
+            logits = torch.zeros(model_input.padded_batch_size, 1, 8)
+            logits[:, :, 3] = 1
+            return logits
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            get_vocab_size=lambda: 8,
+            get_hidden_size=lambda: 2,
+            uses_mrope=False,
+            rswa_window=None,
+            dtype=torch.float32,
+        ),
+        cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        additional_config=OptimumRBLNConfig(
+            attn_block_size=8, use_custom_sampler=False
+        ),
+    )
+    loaded = torch.full((1, 2), 7.0)
+    monkeypatch.setattr(
+        "vllm_rbln.v1.worker.optimum_model_runner.get_ec_connector",
+        lambda vllm_config, encoder_cache: _ECConnector(
+            encoder_cache, {"image": loaded}
+        ),
+    )
+    runner = make_runner(config)
+    model = Model()
+    runner.load_model(model=model)
+    prompt = [1, 2, 3]
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="r0",
+            prompt_token_ids=prompt,
+            mm_features=[
+                MultiModalFeatureSpec(
+                    data=MultiModalKwargsItem.dummy(),
+                    modality="image",
+                    identifier="image",
+                    mm_position=PlaceholderRange(offset=1, length=1),
+                )
+            ],
+            sampling_params=SamplingParams(temperature=0),
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=prompt,
+        )
+    ]
+    output.cache_slot_id_dict = {"r0": 0}
+    output.block_table_dict = {"r0": torch.tensor([0, 0], dtype=torch.int16)}
+    output.num_scheduled_tokens = {"r0": len(prompt)}
+    output.total_num_scheduled_tokens = len(prompt)
+
+    assert runner.execute_model(output) is None
+    model.embed_multimodal.assert_not_called()
+    assert [embed.tolist() for embed in model.prefill_inputs.mm_embeds] == [
+        loaded.tolist()
+    ]
+    result = runner.sample_tokens(None)
+    assert result.sampled_token_ids == [[3]]
+    assert result.ec_connector_output is runner.ec_connector.output
+
+    idle = runner.execute_model(RBLNSchedulerOutput.make_empty())
+    assert idle.ec_connector_output is runner.ec_connector.output
 
 
 @pytest.mark.parametrize(
