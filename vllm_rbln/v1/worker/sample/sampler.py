@@ -43,7 +43,6 @@ from vllm.v1.worker.gpu.sample.output import (
     SamplingMaskTensors,
 )
 
-from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.sample.bad_words import BadWordsState
 from vllm_rbln.v1.worker.sample.logit_bias import LogitBiasState
 from vllm_rbln.v1.worker.sample.logprob import (
@@ -188,29 +187,26 @@ class Sampler:
         self._logprobs_dims_key, self._logprobs_dims = key, dims
         return dims
 
-    def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
-        """[rows, vocab] logits in batch order, on the device and in the model's
-        dtype, as the logits graph returns them: `rows` is the compiled batch
-        size, the requests first and padding after."""
-        num_reqs = input_batch.num_reqs
-        idx_mapping_np = input_batch.idx_mapping_np
-        # The position of the token each row samples from.
-        pos_np = (
-            input_batch.num_computed_tokens_np + input_batch.num_scheduled_tokens - 1
-        )
-
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos_np: np.ndarray,
+        num_sampled_np: np.ndarray,
+    ) -> SamplerOutput:
+        """Sample request-ordered logits with padding after the live requests."""
+        num_reqs = len(idx_mapping_np)
+        unpadded_logits = logits[:num_reqs]
         # Counted before sampling, so before penalties and temperature.
         num_nans = (
-            torch.isnan(logits[:num_reqs]).sum(dim=-1, dtype=torch.int32)
+            torch.isnan(unpadded_logits).sum(dim=-1, dtype=torch.int32)
             if self.compute_nans
             else None
         )
 
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
         raw_scores = (
-            None
-            if logprobs_dims is None
-            else self.raw_logprob_scores(logits[:num_reqs])
+            None if logprobs_dims is None else self.raw_logprob_scores(unpadded_logits)
         )
 
         sampled, processed_logits = self.sample(logits, idx_mapping_np, pos_np)
@@ -240,22 +236,20 @@ class Sampler:
         else:
             logprobs_tensors = None
 
-        num_sampled = input_batch.num_sampled_np
-
         sampling_mask_tensors = None
         if self.return_sampling_mask:
             # Size by the validated top_k batch max; wider supports use the bitmask.
             max_num_kept = int(np.max(self.sampling_states.top_k[idx_mapping_np]))
             sampling_mask_tensors = sampling_mask_from_logits(
-                processed_logits[:num_reqs], num_sampled, max_num_kept
+                processed_logits[:num_reqs], num_sampled_np, max_num_kept
             )
 
         return SamplerOutput(
             sampled_token_ids=sampled.view(-1, 1),
             logprobs_tensors=logprobs_tensors,
             num_nans=num_nans,
-            num_sampled=torch.from_numpy(num_sampled),
-            num_rejected=torch.zeros_like(torch.from_numpy(num_sampled)),
+            num_sampled=torch.from_numpy(num_sampled_np),
+            num_rejected=torch.zeros_like(torch.from_numpy(num_sampled_np)),
             sampling_mask_tensors=sampling_mask_tensors,
         )
 

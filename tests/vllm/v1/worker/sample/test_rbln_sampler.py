@@ -22,18 +22,18 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
 from tests.vllm.v1.worker.sample import utils
 from tests.vllm.v1.worker.sample.utils import (
     assert_samples_match,
-    decode_batch,
+    decode_sampling_kwargs,
     evenly_spaced_token_ids,
     expected_probs,
     logits_from_weights,
-    make_input_batch,
     make_reasoning_config,
     make_sampler,
+    make_sampling_kwargs,
 )
 from tests.vllm.v1.worker.utils import ForceTarget
 from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
@@ -62,8 +62,15 @@ def _sampler(*params: SamplingParams, **kwargs) -> RBLNSampler:
 
 
 def _sample(sampler: RBLNSampler, logits: torch.Tensor, num_reqs: int) -> list[int]:
-    batch = make_input_batch([3] * num_reqs, [1] * num_reqs, [3] * num_reqs)
-    return sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu().tolist()
+    sampling_kwargs = make_sampling_kwargs(
+        [3] * num_reqs, [1] * num_reqs, [3] * num_reqs
+    )
+    return (
+        sampler(logits.clone(), **sampling_kwargs)
+        .sampled_token_ids.view(-1)
+        .cpu()
+        .tolist()
+    )
 
 
 def test_greedy_takes_the_argmax(logits):
@@ -165,6 +172,27 @@ def _fused_sampler(
         req_states.all_token_ids.np[i, :4] = 10 * i + 1
     req_states.prompt_len.np[:] = 3
     return sampler
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_sampling_with_min_tokens_preserves_the_last_grammar_candidate(fused):
+    structured = SamplingParams(
+        temperature=0.0,
+        min_tokens=2,
+        stop_token_ids=[1, 2],
+        structured_outputs=StructuredOutputsParams(choice=["x"]),
+        logit_bias={1: 2.0, 2: 8.0},
+        **PENALTIES,
+    )
+    sampler = _graphs_only(
+        _fused_sampler(structured, SamplingParams(temperature=0.0), fused=fused)
+    )
+    logits = torch.full((NUM_REQS, FUSED_VOCAB), -torch.inf, dtype=torch.bfloat16)
+    logits[0, 1] = 4.0
+    logits[1, 11] = 5.0
+    logits[2:].zero_()
+
+    assert _sample(sampler, logits.to("rbln"), num_reqs=2) == [1, 11]
 
 
 def test_fused_greedy_samples_as_the_eager_processing():
@@ -324,9 +352,11 @@ def test_trace_replay_overwrites_the_token_the_graph_sampled(logits):
 def test_raw_logprobs_read_the_logits_before_the_graph_divides_them(logits):
     params = SamplingParams(temperature=0.5, logprobs=1)
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS))
-    batch = make_input_batch([3] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
+    sampling_kwargs = make_sampling_kwargs(
+        [3] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS
+    )
     expected = logits.float().cpu().log_softmax(dim=-1).amax(dim=-1)
-    out = sampler(logits.clone(), batch)
+    out = sampler(logits.clone(), **sampling_kwargs)
     logprobs = out.logprobs_tensors.logprobs[:, 1].cpu()
     torch.testing.assert_close(logprobs, expected)
 
@@ -396,10 +426,12 @@ def test_all_greedy_batch_takes_the_argmax_op(dtype):
         raise AssertionError("an all-greedy batch reached the top-k/top-p op")
 
     sampler._top_k_top_p = no_op
-    batch = decode_batch(sampler)
+    sampling_kwargs = decode_sampling_kwargs(sampler)
     logits = row.expand(ROWS, -1).contiguous().to("rbln")
     for _ in range(2):
-        samples = sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu()
+        samples = (
+            sampler(logits.clone(), **sampling_kwargs).sampled_token_ids.view(-1).cpu()
+        )
         assert (samples == WEIGHTED[20]).all(), samples.unique().tolist()
 
 
@@ -422,12 +454,12 @@ def sample(
     sampler = make_sampler(
         params, device="rbln", sampler_cls=RBLNSampler, **request_kwargs
     )
-    batch = decode_batch(sampler)
+    sampling_kwargs = decode_sampling_kwargs(sampler)
     logits = logits.contiguous().to("rbln")
     # A fresh copy per launch, since the sampler scales `logits` in place.
     return torch.stack(
         [
-            sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu()
+            sampler(logits.clone(), **sampling_kwargs).sampled_token_ids.view(-1).cpu()
             for _ in range(launches)
         ]
     )
@@ -879,6 +911,10 @@ def test_a_spent_thinking_budget_forces_the_reasoning_end_before_the_graph(logit
     req_states.all_token_ids.np[:, :6] = [0, 0, 0, 6, 4, 4]
     req_states.prompt_len.np[:] = 3
     req_states.total_len.np[:] = 6
-    batch = make_input_batch([5] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
-    sampled = sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu()
+    sampling_kwargs = make_sampling_kwargs(
+        [5] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS
+    )
+    sampled = (
+        sampler(logits.clone(), **sampling_kwargs).sampled_token_ids.view(-1).cpu()
+    )
     assert sampled.tolist() == [7] * NUM_REQS

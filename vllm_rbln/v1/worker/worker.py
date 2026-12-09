@@ -182,6 +182,7 @@ class RBLNWorker(WorkerBase):
             current_platform.dist_backend,
         )
         set_random_seed(self.model_config.seed)
+        torch._dynamo.config.recompile_limit = 64
         runner_cls = (
             RBLNMMEncoderModelRunner
             if self.vllm_config.is_mm_encoder_only

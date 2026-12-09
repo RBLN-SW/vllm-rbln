@@ -27,6 +27,8 @@ from vllm_rbln.config import build_optimum_rbln_config
 from vllm_rbln.model_executor.models.optimum.model_base import KVCacheBlockAdapter
 from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
 
+pytestmark = pytest.mark.usefixtures("skip_sync_vllm_and_optimum", "set_npu_env_var")
+
 
 @pytest.mark.parametrize(
     "prefix_caching, override, expected_blocks",

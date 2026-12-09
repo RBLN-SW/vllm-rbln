@@ -39,7 +39,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 
-from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.model_input import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumModelBase
 from vllm_rbln.model_executor.models.optimum.qwen3 import (
     RBLNOptimumQwen3ForSequenceClassification,

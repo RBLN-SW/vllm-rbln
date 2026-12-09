@@ -36,6 +36,7 @@ class LogitBiasState:
         self.logit_bias = [np.zeros(0, dtype=np.float32)] * max_num_reqs
         self.min_lens = np.zeros(max_num_reqs, dtype=np.int64)
         self.stop_token_ids = [empty] * max_num_reqs
+        self.restore_when_all_masked = np.zeros(max_num_reqs, dtype=bool)
 
         # Using any of the above.
         self.use_logit_bias = np.zeros(max_num_reqs, dtype=bool)
@@ -60,6 +61,9 @@ class LogitBiasState:
         if min_tokens == 0 or not stop_token_ids:
             stop_token_ids = set()
         self.stop_token_ids[req_idx] = np.array(sorted(stop_token_ids), np.int64)
+        self.restore_when_all_masked[req_idx] = (
+            bool(stop_token_ids) and sampling_params.structured_outputs is not None
+        )
 
         use_logit_bias = bool(allowed_token_ids or logit_bias or stop_token_ids)
         self.use_logit_bias[req_idx] = use_logit_bias
@@ -127,12 +131,26 @@ class LogitBiasState:
             neg_inf = torch.tensor(
                 float("-inf"), dtype=logits.dtype, device=self.device
             )
-            return self._to_device(rows), self._to_device(token_ids), neg_inf
+            entries = self._to_device(rows), self._to_device(token_ids), neg_inf
+            restore = self.restore_when_all_masked[idx_mapping_np[rows]]
+            if restore.any():
+                return (*entries, self._to_device(restore))
+            return entries
 
         key = batch + too_short.tobytes() + dtype
         if entries := self._on_device("stop", key, stop):
-            rows_dev, token_ids_dev, neg_inf = entries
-            logits.index_put_((rows_dev, token_ids_dev), neg_inf)
+            rows_dev, token_ids_dev, neg_inf, *restore = entries
+            index = (rows_dev, token_ids_dev)
+            stop_logits = logits[index] if restore else None
+            logits.index_put_(index, neg_inf)
+            if stop_logits is not None:
+                (restore_rows,) = restore
+                # Tokens already excluded by the grammar stay masked.
+                all_masked = logits.amax(dim=-1)[rows_dev] == neg_inf
+                restore_tokens = restore_rows & all_masked & stop_logits.isfinite()
+                logits.index_put_(
+                    index, torch.where(restore_tokens, stop_logits, neg_inf)
+                )
         return logits
 
     def _on_device(

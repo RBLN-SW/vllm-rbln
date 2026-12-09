@@ -29,11 +29,11 @@ from vllm_rbln.v1.worker.states import RequestState
 VOCAB_SIZE = 163840
 
 
-def make_input_batch(
+def make_sampling_kwargs(
     num_computed: list[int], num_scheduled: list[int], prefill_len: list[int]
-) -> InputBatch:
+) -> dict[str, np.ndarray]:
     n = len(num_computed)
-    return InputBatch(
+    batch = InputBatch(
         req_ids=[str(i) for i in range(n)],
         num_reqs=n,
         num_reqs_after_padding=n,
@@ -55,6 +55,11 @@ def make_input_batch(
         cu_num_logits_np=None,
         draft_sampled_np=None,
     )
+    return {
+        "idx_mapping_np": batch.idx_mapping_np,
+        "pos_np": batch.logit_positions_np,
+        "num_sampled_np": batch.num_sampled_np,
+    }
 
 
 def make_reasoning_config(start: list[int], end: list[int], natural_end: list[int]):
@@ -89,11 +94,11 @@ def make_sampler(
     return sampler
 
 
-def decode_batch(sampler: Sampler) -> InputBatch:
+def decode_sampling_kwargs(sampler: Sampler) -> dict[str, np.ndarray]:
     """Every slot samples its next token, after its history."""
     req_states = sampler.req_states
     n = len(req_states.total_len.np)
-    return make_input_batch(
+    return make_sampling_kwargs(
         (req_states.total_len.np - 1).tolist(),
         [1] * n,
         req_states.prompt_len.np.tolist(),

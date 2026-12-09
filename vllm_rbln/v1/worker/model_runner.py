@@ -1253,7 +1253,12 @@ class RBLNModelRunner:
             assert self.rejection_sampler is not None
             sampler_output = self.rejection_sampler(logits, input_batch)
         else:
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = self.sampler(
+                logits,
+                idx_mapping_np=input_batch.idx_mapping_np,
+                pos_np=input_batch.logit_positions_np,
+                num_sampled_np=input_batch.num_sampled_np,
+            )
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     def postprocess_sampled(
