@@ -19,13 +19,14 @@ right before temperature, softmax and top-k / top-p (or argmax).
 
 Key components:
 
-- `vllm_rbln.v1.sample.ops.fused_penalty` holds the per-request host state
-  (`FusedPenaltyState`), which turns a step's sampling metadata into a
-  `FusedPenaltyPlan`, and the device-side math (`apply_fused_penalty`).
-- `RBLNSampler` asks for a plan each step, hands upstream
-  `apply_logits_processors` the metadata without penalties and logit bias, and
-  passes the plan to `sample()`. Its `warm_up()` compiles the fused graphs with
-  the rest of the sampler.
+- `vllm_rbln.v1.worker.sample.fused_penalty` holds the per-request host state
+  (`FusedPenaltyState`), which turns a step's requests, their penalty and
+  logit-bias parameters and their tokens into a `FusedPenaltyPlan`, and the
+  device-side math (`apply_fused_penalty`).
+- `RBLNSampler.sample()` asks for a plan each step, runs the remaining logits
+  processors eagerly without the penalties and the logit bias, and hands the
+  plan to the fused sampling graph. Its `warm_up()` compiles the fused graphs
+  with the rest of the sampler.
 
 ## Enabling
 
@@ -60,7 +61,7 @@ with any other argmax-invariant logits processor keeps the existing path.
  ------------------------------------------------   ------------------------------
  model forward ---------------------------------->   logits [batch, vocab]
                                                               |
- RBLNSampler.forward                                          |
+ RBLNSampler.sample                                           |
    FusedPenaltyState.plan()                                   |
      for each request in the batch:                           |
        new request    -> write its prompt (rep only),         |

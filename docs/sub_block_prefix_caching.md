@@ -212,7 +212,10 @@ window, once the page size is unified) have no such limit: upstream aligns their
 hit to the scheduler block, their least common multiple, which can leave the
 group with the smaller blocks several whole blocks short of what is cached.
 While upstream's EAGLE block drop is on, the extension keeps the limit. The
-cap at `num_tokens - 1` ensures the scheduler always schedules at least one
+drop is off by default: upstream hashes a block together with the token that
+follows it, which already proves the boundary token, and drops blocks only
+where it does not hash that way, such as under
+`disable_lookahead_block_hashes`. The cap at `num_tokens - 1` ensures the scheduler always schedules at least one
 token for computation (upstream requires the last token to be recomputed to
 produce logits).
 
@@ -329,17 +332,13 @@ This is a consequence of position-chained hashing: if some other block holds
 `h_k`, that block also holds `h_0..h_{k-1}`.
 So we emit one event covering the fresh suffix.
 
-### Single-group only (for now)
+### One event stream per KV cache group
 
-Events are gated to single-group configs, matching upstream's current
-restriction (`need_disable_hybrid_kv_cache_manager` in `vllm/config/vllm.py`
-trips when events are enabled).  Our per-group dedup would otherwise emit
-the same bare hash from each group and consumers couldn't disambiguate.
-
-Upstream vLLM is lifting this: `vllm-project/vllm@cc07dad789` (#37688) drops
-the gate and adds `group_idx` to `BlockStored` / `BlockRemoved`.  Once that
-feature is released, we can lift our assert and pass `group_idx` in our
-emissions.
+The dedup above is per KV cache group, so the same bare hash can be stored and
+removed once in each group. As upstream does (#37688), every `BlockStored` and
+`BlockRemoved` carries the group's `group_idx`, and `BlockStored` also carries
+the group's spec kind and sliding window, so a consumer can tell the groups
+apart.
 
 ### No in-process consumer
 

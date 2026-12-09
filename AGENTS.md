@@ -68,7 +68,7 @@ The model runner is shaped after upstream's Model Runner V2 (`vllm/v1/worker/gpu
 - Behavior that belongs to a kind of model goes in its `ModelState` (`v1/worker/model_states/`) or its speculator (`v1/worker/spec_decode/`), not in a branch of the runner.
 - A model lives in `vllm_rbln/models/<name>/model.py`: subclass upstream's class and swap in the RBLN layers after `super().__init__`. `vllm_rbln/models/` does not import `vllm_rbln/patches/`, and `model_executor/models/` holds the optimum path only.
 - Reuse upstream by inheriting from it or by borrowing its methods. When the upstream implementation is built around the GPU — CUDA graphs, device-side Triton kernels, a flat `[tokens, hidden]` layout, shapes that change every step, streams and events — write the RBLN implementation instead of bending upstream's or patching it, and keep upstream's names and interface so the two stay comparable.
-- A feature the runner does not support yet is refused in `refuse_unported`, one RBLN does not support at all in `platform/vllm_impl._validate`. Both fail at start-up with a clear error; neither silently ignores a setting.
+- A setting RBLN does not support is refused at start-up in `platform/vllm_impl._validate`, a request parameter in `unsupported_sampling_params`. Both fail with a clear error; neither silently ignores what was asked for.
 
 ### Adding a model
 
