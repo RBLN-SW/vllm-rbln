@@ -24,22 +24,21 @@ from vllm_rbln import envs
 from vllm_rbln.v1.worker.utils import kv_cache_extents
 
 
-@pytest.mark.parametrize(
-    "pp, pool_start, same_phase_layers", [(4, 11, (12, 16)), (8, 10, (10, 14))]
-)
-@pytest.mark.parametrize("shards", [1, 2, 4])
-@pytest.mark.parametrize("mtp", [False, True])
-def test_short_pp_stages_align_kda_groups_and_cache_pools(
-    monkeypatch, pp, pool_start, same_phase_layers, shards, mtp
-):
+@pytest.fixture(autouse=True)
+def _full_cache_layout(monkeypatch):
+    # The synthetic cache specs already include every layer, independently of
+    # the suite's model-construction limit.
     monkeypatch.setattr(envs, "VLLM_RBLN_NUM_HIDDEN_LAYERS", 0)
-    layer_types = ["dsa" if i % 4 == 3 else "kda" for i in range(45)]
+
+
+def _config_and_specs(*, pp, shards, layers, mtp, mode="none"):
+    layer_types = ["dsa" if i % 4 == 3 else "kda" for i in range(layers)]
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 model_type="glm5_next_text", layer_types=layer_types
             ),
-            get_total_num_hidden_layers=lambda: 45,
+            get_total_num_hidden_layers=lambda: layers,
         ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -49,9 +48,9 @@ def test_short_pp_stages_align_kda_groups_and_cache_pools(
         ),
     )
     specs = {}
-    for layer in range(45 + int(mtp)):
+    for layer in range(layers + int(mtp)):
         prefix = f"model.layers.{layer}.self_attn.attn."
-        if layer % 4 == 3 or layer == 45:
+        if layer % 4 == 3 or layer == layers:
             for slot, head_size, tokens_per_state in ((0, 512, 1), (1, 128, 4)):
                 specs[prefix + str(slot)] = MLAAttentionSpec(
                     block_size=1024,
@@ -63,11 +62,86 @@ def test_short_pp_stages_align_kda_groups_and_cache_pools(
         else:
             for shard in range(shards):
                 specs[prefix + str(shard)] = MambaSpec(
-                    block_size=16384,
+                    block_size=16384 if mode == "none" else 1024,
                     shapes=((1024, 512),),
                     dtypes=(torch.uint8,),
+                    mamba_cache_mode=mode,
                 )
+    return config, specs
 
+
+@pytest.mark.parametrize(
+    "layers, pp, shards", [(4, 1, 1), (45, 1, 1), (45, 4, 2), (45, 8, 1)]
+)
+@pytest.mark.parametrize("with_transfer", [False, True])
+@pytest.mark.parametrize("mtp", [False, True])
+def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
+    layers, pp, shards, with_transfer, mtp
+):
+    config, original = _config_and_specs(pp=pp, layers=layers, shards=shards, mtp=mtp)
+    config.kv_transfer_config = object() if with_transfer else None
+    specs = {}
+    pairs = {}
+    for name, spec in original.items():
+        specs[name] = spec
+        if isinstance(spec, MambaSpec) and name.endswith(f".{shards - 1}"):
+            prefix = name.rsplit(".", 1)[0]
+            for shard in range(shards):
+                high = f"{prefix}.{shard}"
+                low = f"{prefix}.{2 * shards + 1 + shard}"
+                specs[low] = specs[high]
+                pairs[high] = low
+
+    # PP workers may contribute specs in a different registration order.
+    low_names = set(pairs.values())
+    reordered = dict(sorted(specs.items(), key=lambda item: item[0] in low_names))
+    reordered_groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, reordered)
+    groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
+    assert [g.layer_names for g in groups] == [g.layer_names for g in reordered_groups]
+    group_of = {n: i for i, group in enumerate(groups) for n in group.layer_names}
+    for high, low in pairs.items():
+        assert group_of[high] != group_of[low]
+    if (layers, pp, shards) == (45, 1, 1):
+        for phase in range(3):
+            for slot in (0, 3):
+                names = [
+                    f"model.layers.{layer}.self_attn.attn.{slot}"
+                    for layer in range(8 + phase, 44, 4)
+                ]
+                assert len({group_of[name] for name in names}) == 1
+        if not mtp:
+            assert (
+                group_of["model.layers.0.self_attn.attn.3"]
+                == group_of["model.layers.44.self_attn.attn.0"]
+            )
+    for rank in range(pp):
+        start, end = get_pp_indices(layers, rank, pp)
+        if rank == pp - 1:
+            end += int(mtp)
+        local = {n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end}
+        projected = kv_cache_utils._project_kv_cache_groups_to_worker(groups, local)
+        extents = kv_cache_extents(
+            kv_cache_utils.get_kv_cache_config_from_groups(config, projected, 1 << 30)
+        )
+        mla = {
+            extents[n]
+            for n, s in local.items()
+            if type(s) is MLAAttentionSpec and s.tokens_per_state == 1
+        }
+        for high, low in pairs.items():
+            if high in local:
+                assert {extents[high], extents[low]} <= mla
+
+
+@pytest.mark.parametrize(
+    "pp, pool_start, same_phase_layers", [(4, 11, (12, 16)), (8, 10, (10, 14))]
+)
+@pytest.mark.parametrize("shards", [1, 2, 4])
+@pytest.mark.parametrize("mtp", [False, True])
+def test_short_pp_stages_align_kda_groups_and_cache_pools(
+    pp, pool_start, same_phase_layers, shards, mtp
+):
+    config, specs = _config_and_specs(pp=pp, shards=shards, layers=45, mtp=mtp)
     groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
     assert groups is not None
     group_ids = {
@@ -109,3 +183,117 @@ def test_short_pp_stages_align_kda_groups_and_cache_pools(
                         extents[f"model.layers.{layer}.self_attn.attn.{shard}"]
                         == extent
                     )
+
+
+@pytest.mark.parametrize("shards, isolated_periods", [(1, 9), (2, 7), (4, 3)])
+def test_residual_overflow_leaves_maximal_isolated_periods(shards, isolated_periods):
+    config, specs = _config_and_specs(pp=1, shards=shards, layers=45, mtp=False)
+    config.cache_config.num_gpu_blocks_override = None
+    for name, spec in list(specs.items()):
+        if isinstance(spec, MambaSpec):
+            prefix, slot = name.rsplit(".", 1)
+            specs[f"{prefix}.{int(slot) + 2 * shards + 1}"] = spec
+
+    groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
+    original = kv_cache_utils._get_kv_cache_groups_glm5_next.__wrapped__(config, specs)
+    cache = kv_cache_utils.get_kv_cache_config_from_groups(config, groups, 1 << 30)
+    before = kv_cache_utils.get_kv_cache_config_from_groups(config, original, 1 << 30)
+    assert [g.kv_cache_spec for g in groups] == [g.kv_cache_spec for g in original]
+    assert cache.num_blocks == before.num_blocks
+    extents = kv_cache_extents(cache)
+    assert set(extents.values()) == set(kv_cache_extents(before).values())
+    # Each isolated pool leaves one slot unused with these shard counts.
+    # The available padding bounds the number of isolated four-layer periods.
+    state_groups = sum(isinstance(g.kv_cache_spec, MambaSpec) for g in groups)
+    assert isolated_periods == 11 * state_groups - 34 * 2 * shards
+    for start in range(44 - 4 * isolated_periods, 44, 4):
+        period_names = {
+            name for name in specs if start <= int(name.split(".")[2]) < start + 4
+        }
+        period_pools = {extents[name] for name in period_names}
+        outside_pools = {extents[name] for name in specs.keys() - period_names}
+        assert period_pools.isdisjoint(outside_pools), start
+
+
+@pytest.mark.parametrize("mode", ["none", "align"])
+@pytest.mark.parametrize("pp", [1, 4])
+@pytest.mark.parametrize("residual", [False, True])
+def test_regrouping_preserves_allocations_and_prefix_cache_hits(mode, pp, residual):
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.request import Request
+
+    config, specs = _config_and_specs(pp=pp, shards=1, layers=45, mtp=False, mode=mode)
+    if residual:
+        for name, spec in list(specs.items()):
+            if isinstance(spec, MambaSpec):
+                specs[name.rsplit(".", 1)[0] + ".3"] = spec
+    changed = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
+    original = kv_cache_utils._get_kv_cache_groups_glm5_next.__wrapped__(config, specs)
+    assert [g.layer_names for g in changed] != [g.layer_names for g in original]
+    register_all_kvcache_specs(config)
+    kv_cache_utils.init_none_hash(sha256)
+    hasher = kv_cache_utils.get_request_block_hasher(1024, sha256)
+    traces = []
+    for groups in (original, changed):
+        caches = []
+        for rank in range(pp):
+            start, end = get_pp_indices(45, rank, pp)
+            worker = {
+                n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end
+            }
+            projected = kv_cache_utils._project_kv_cache_groups_to_worker(
+                groups, worker
+            )
+            caches.append(
+                kv_cache_utils.get_kv_cache_config_from_groups(
+                    config, projected, 1 << 30
+                )
+            )
+        cache = kv_cache_utils.generate_scheduler_kv_cache_config(caches)
+        manager = KVCacheManager(
+            cache,
+            max_model_len=16384,
+            scheduler_block_size=16384 if mode == "none" else 1024,
+            hash_block_size=1024,
+            enable_caching=mode == "align",
+        )
+        trace, active = [], []
+        for i, length in enumerate([2048, 2064, 8192, 8208, 15360, 15376, 22, 38]):
+            manager.coordinator.new_step_starts()
+            request = Request(
+                str(i),
+                [i // 2 + 10] * length,
+                SamplingParams(max_tokens=32),
+                None,
+                block_hasher=hasher,
+            )
+            computed, hit, boundary = manager.get_computed_blocks(request)
+            allocated = manager.allocate_slots(
+                request,
+                length - hit,
+                num_new_computed_tokens=hit,
+                new_computed_blocks=computed,
+            )
+            assert allocated is not None
+            request.num_computed_tokens = length
+            manager.cache_blocks(request, length)
+            trace.append(
+                (
+                    hit,
+                    boundary,
+                    allocated.get_block_ids(),
+                    manager.block_pool.get_num_free_blocks(),
+                )
+            )
+            active.append(request)
+            if i % 2 == 1:
+                for finished in reversed(active):
+                    manager.free(finished)
+                active.clear()
+        traces.append(trace)
+    assert traces[0] == traces[1]
+    if mode == "align":
+        assert any(row[0] > 0 for row in traces[1])
