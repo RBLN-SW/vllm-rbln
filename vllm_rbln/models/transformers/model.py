@@ -15,18 +15,13 @@
 """Models upstream serves through its Transformers modeling backend: the HF
 module with vLLM's linears, embeddings and attention in place of its own.
 
-Upstream hangs a vLLM `Attention` on each HF attention module, so those are
-made RBLN's here. Its forward takes one flat request and drops the batch axis
-on the way out; the RBLN runner batches [num_reqs, query_len], so the forward
-here keeps it. Two things make Dynamo trace HF's modules with their weights
-as graph inputs, where the RBLN backend wants constants; `_unsliced` and
-`_specialize` undo them, and `tests/vllm/models/test_transformers.py` counts.
+Upstream hangs a vLLM `Attention` on each HF attention module; here those are
+RBLN's. Upstream's forward takes one flat request and drops the batch axis on
+the way out; the runner batches [num_reqs, query_len], so the forward here
+keeps it. The RBLN backend takes weights as graph constants, which Dynamo
+gives only for a module it specializes; `specialize` makes HF's tree one it
+does, and `tests/vllm/models/test_transformers.py` counts the weights.
 """
-
-import ast
-import inspect
-import sys
-import textwrap
 
 import torch
 from torch import nn
@@ -38,72 +33,31 @@ from vllm.sequence import IntermediateTensors
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
 
 
-class _StripLayerSlice(ast.NodeTransformer):
-    """`self.layers[: n]` -> `self.layers`."""
+def specialize(root: nn.Module) -> None:
+    """Make Dynamo trace every module under `root` specialized, its weights as
+    graph constants rather than inputs.
 
-    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-        self.generic_visit(node)
-        value = node.value
-        if (
-            isinstance(node.slice, ast.Slice)
-            and isinstance(value, ast.Attribute)
-            and value.attr == "layers"
-            and isinstance(value.value, ast.Name)
-            and value.value.id == "self"
-        ):
-            return value
-        return node
-
-
-_UNSLICED: dict[type[nn.Module], type[nn.Module]] = {}
-
-
-def _unsliced(cls: type[nn.Module]) -> type[nn.Module]:
-    """`cls` with the layer-list slice taken out of its forward.
-
-    HF's decoders run `self.layers[: self.config.num_hidden_layers]`, and a
-    slice of a ModuleList is a new module each call: Dynamo then traces the
-    list and every layer under it unspecialized, their weights as graph
-    inputs rather than constants, which the RBLN backend takes as constants."""
-    if cls in _UNSLICED:
-        return _UNSLICED[cls]
-    source = textwrap.dedent(inspect.getsource(cls.forward))
-    tree = _StripLayerSlice().visit(ast.parse(source))
-    ast.fix_missing_locations(tree)
-    function = tree.body[0]
-    assert isinstance(function, ast.FunctionDef)
-    # The docstring decorator refuses a bare function; it adds nothing here.
-    function.decorator_list = [
-        d
-        for d in function.decorator_list
-        if getattr(d, "id", getattr(getattr(d, "func", None), "id", None))
-        != "auto_docstring"
-    ]
-    namespace = dict(vars(sys.modules[cls.__module__]))
-    exec(compile(tree, inspect.getsourcefile(cls) or "<hf>", "exec"), namespace)
-    _UNSLICED[cls] = type(cls.__name__, (cls,), {"forward": namespace["forward"]})
-    return _UNSLICED[cls]
-
-
-def _specialize(model: nn.Module) -> None:
-    """Move each forward upstream's fusers bound on an instance onto a class.
-
-    Dynamo takes a module whose instance holds its own `forward` as dynamic
-    and lifts its tensors to graph inputs; on a class, the module traces as
-    the native models do, with its weights as graph constants."""
+    Dynamo unspecializes a module whose instance carries its own `forward`,
+    which upstream's fusers bind on each instance, and a ModuleList that the
+    forward slices, as HF's `self.layers[: num_hidden_layers]` does, since the
+    slice is a new module each call. The forward moves onto a class shared by
+    the instances it was bound to, so a rolled region still sees one class;
+    the list is shadowed by a plain one, which slices to a plain one."""
     classes: dict[tuple[type, object], type] = {}
-    for module in model.modules():
-        bound = module.__dict__.get("forward")
-        if bound is None:
-            continue
-        func = bound.__func__
-        key = (type(module), func)
-        if key not in classes:
-            classes[key] = type(
-                type(module).__name__, (type(module),), {"forward": func}
-            )
-        del module.forward
-        module.__class__ = classes[key]
+    for module in root.modules():
+        forward = module.__dict__.pop("forward", None)
+        if forward is not None:
+            key = (type(module), forward.__func__)
+            if key not in classes:
+                classes[key] = type(
+                    type(module).__name__,
+                    (type(module),),
+                    {"forward": forward.__func__},
+                )
+            module.__class__ = classes[key]
+        for name, child in module.named_children():
+            if type(child) is nn.ModuleList:
+                object.__setattr__(module, name, list(child))
 
 
 class TransformersForCausalLM(transformers.TransformersForCausalLM):
@@ -112,8 +66,7 @@ class TransformersForCausalLM(transformers.TransformersForCausalLM):
         for module in self.model.modules():
             if type(module) is Attention:
                 module.__class__ = RBLNAttention
-        _specialize(self.model)
-        self.model.__class__ = _unsliced(type(self.model))
+        specialize(self.model)
         # The runner marks the decoder layers of the module naming its range.
         self.model.start_layer, self.model.end_layer = self._pp_indices()
 

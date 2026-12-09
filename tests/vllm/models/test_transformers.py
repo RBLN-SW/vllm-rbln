@@ -27,8 +27,7 @@ from transformers.models.smollm3.modeling_smollm3 import SmolLM3Model
 from vllm_rbln.compilation.compiler import compile
 from vllm_rbln.models.transformers.model import (
     TransformersForCausalLM,
-    _specialize,
-    _unsliced,
+    specialize,
 )
 
 
@@ -79,19 +78,18 @@ def _weight_inputs(model) -> int:
     )
 
 
-def test_the_layer_list_slice_is_taken_out_of_the_hf_forward(hf_model):
+def test_the_sliced_layer_list_traces_with_its_weights_as_constants(hf_model):
     assert _weight_inputs(hf_model) > 0
-    hf_model.__class__ = _unsliced(type(hf_model))
+    specialize(hf_model)
     assert _weight_inputs(hf_model) == 0
+    assert "layers.1.mlp.up_proj.weight" in hf_model.state_dict()
 
 
 def test_a_forward_bound_on_an_instance_is_moved_onto_its_class(hf_model):
-    hf_model.__class__ = _unsliced(type(hf_model))
     norms = [layer.input_layernorm for layer in hf_model.layers]
     for norm in norms:
         norm.forward = types.MethodType(type(norm).forward, norm)
-    assert _weight_inputs(hf_model) > 0
-    _specialize(hf_model)
+    specialize(hf_model)
     assert _weight_inputs(hf_model) == 0
     # One class for both, as a rolled region needs.
     assert type(norms[0]) is type(norms[1])
