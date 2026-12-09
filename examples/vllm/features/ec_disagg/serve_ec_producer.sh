@@ -8,6 +8,10 @@
 # Usage (same host as the consumer's default devices):
 #   RBLN_DEVICES=4 bash serve_ec_producer.sh [MODEL] [PORT]
 #
+# Without an NPU for the encoder, start it on a dummy device: the encoder then
+# runs on the host CPU, uncompiled, which is far slower than on an NPU.
+#   RBLN_DUMMY_DEVICE=1 bash serve_ec_producer.sh [MODEL] [PORT]
+#
 # MODEL must be the same string on the producer and the consumer: it is part of
 # the compatibility hash the two compare. A consumer on another host needs
 # VLLM_EC_SIDE_CHANNEL_HOST set to an address of this host it can reach;

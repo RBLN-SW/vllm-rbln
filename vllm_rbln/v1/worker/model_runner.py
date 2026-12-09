@@ -143,7 +143,10 @@ from vllm_rbln.v1.worker.spec_decode.speculator import (
 )
 from vllm_rbln.v1.worker.states import RequestState
 from vllm_rbln.v1.worker.structured_outputs import StructuredOutputsWorker
-from vllm_rbln.v1.worker.utils import copy_host_device_kv_blocks
+from vllm_rbln.v1.worker.utils import (
+    copy_host_device_kv_blocks,
+    mm_encoder_on_host,
+)
 
 logger = init_logger(__name__)
 
@@ -377,6 +380,12 @@ class RBLNModelRunner:
 
     def load_model(self) -> None:
         logger.info("Starting to load model %s...", self.model_config.model)
+        if mm_encoder_on_host(self.vllm_config):
+            # NOTE(RBLN): no NPU. Build and load the model on the host: on a
+            # dummy rbln device the buffers a module computes at construction
+            # are undefined.
+            logger.info("No NPU is visible: the encoder runs on the host CPU.")
+            self.vllm_config.load_config.device = "cpu"
         with self.offload_context():
             self.model = get_model_loader(self.vllm_config.load_config).load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config
@@ -470,6 +479,11 @@ class RBLNModelRunner:
             check_rbln_multimodal(self.vllm_config, self.model)
 
             def compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
+                if mm_encoder_on_host(self.vllm_config):
+                    # NOTE(RBLN): no NPU to compile for. load_model put the
+                    # weights on the host; leave the encoder uncompiled so it
+                    # runs eagerly on the CPU.
+                    return encoder
                 # The encoder's outputs leave its graph for the encoder cache.
                 return compile_graph(encoder, use_direct_dispatch=False, dtype="")
 

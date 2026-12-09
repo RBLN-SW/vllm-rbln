@@ -174,6 +174,7 @@ def test_upstream_s_encoder_runner_takes_the_encoder_graph_manager(
             dtype=torch.bfloat16, get_inputs_embeds_size=lambda: 8, uses_mrope=False
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=2),
+        is_mm_encoder_only=False,
     )
 
     state = DefaultModelState(vllm_config, model, EncoderCache(), torch.device("cpu"))
@@ -183,6 +184,36 @@ def test_upstream_s_encoder_runner_takes_the_encoder_graph_manager(
     assert state.encoder_runner.cudagraph_manager is manager
     if built:
         assert manager.token_budgets == [16, 32]
+
+
+@pytest.mark.parametrize("on_host, staged_on", [(True, "cpu"), (False, "meta")])
+def test_an_encoder_without_an_npu_stages_its_inputs_on_the_host(
+    monkeypatch, on_host, staged_on
+):
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    import vllm_rbln.v1.worker.model_states.interface as interface
+    from vllm_rbln.v1.worker.model_states.default import DefaultModelState
+
+    monkeypatch.setattr(
+        interface, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
+    )
+    monkeypatch.setattr(interface, "mm_encoder_on_host", lambda config: on_host)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, get_inputs_embeds_size=lambda: 8, uses_mrope=False
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=2),
+    )
+
+    # "meta" stands in for the NPU the instance would otherwise stage on.
+    state = DefaultModelState(
+        vllm_config, EncoderGraphModel([16]), EncoderCache(), torch.device("meta")
+    )
+
+    manager = state.encoder_graph_manager
+    assert manager is not None
+    assert manager.input_buffers.device == torch.device(staged_on)
 
 
 def test_a_range_a_prefix_hit_resumed_reads_to_its_end(monkeypatch):

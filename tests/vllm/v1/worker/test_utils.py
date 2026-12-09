@@ -56,6 +56,7 @@ from vllm_rbln.v1.worker.utils import (
     get_rbln_owned_card_indices,
     get_rbln_planned_affinity_cpu_count,
     get_rbln_visible_card_indices,
+    mm_encoder_on_host,
     rbln_device_dram_total_bytes,
     read_rbln_card_dram_used_bytes,
     rescale_kv_cache_config,
@@ -1812,3 +1813,24 @@ class TestRescaleKvCacheConfig:
     def test_a_zero_block_config_is_refused(self):
         with pytest.raises(ValueError, match="cannot rescale"):
             rescale_kv_cache_config(self._cfg(0), 5)
+
+
+@pytest.mark.parametrize(
+    "encoder_only, num_npus, on_host",
+    [
+        (True, 0, True),
+        # An NPU is there to compile for.
+        (True, 1, False),
+        # The language model has no host path.
+        (False, 0, False),
+    ],
+)
+def test_an_encoder_only_instance_without_an_npu_runs_on_the_host(
+    monkeypatch, encoder_only, num_npus, on_host
+):
+    monkeypatch.setattr(
+        torch.rbln, "physical_device_count", lambda: num_npus, raising=False
+    )
+    config = SimpleNamespace(is_mm_encoder_only=encoder_only)
+
+    assert mm_encoder_on_host(config) is on_host
