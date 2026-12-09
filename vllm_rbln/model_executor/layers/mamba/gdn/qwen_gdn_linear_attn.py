@@ -139,22 +139,25 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         heads_k = self.num_k_heads // self.tp_size
         ratio = self.num_v_heads // self.num_k_heads
-        # What a state's 16-bit cells round away, a state cache row a state block
-        # ([Hk, R, Dv / 64, Dk, 64], the kernels' own form). The kernels read a
-        # state as cell + residual and store both, so a decay or an update below
-        # a cell's last bit is not dropped at every step of a long sequence.
-        self.residual = RBLNGDNBlockAuxCache(
-            f"{prefix}.residual",
-            owner=prefix,
-            block_shape=(
-                heads_k,
-                ratio,
-                self.head_v_dim // STATE_LANES,
-                self.head_k_dim,
-                STATE_LANES,
-            ),
-            dtype=model_config.dtype,
-        )
+        # A float32 state (mamba_ssm_cache_dtype) is its 16-bit cell plus what the
+        # cell rounds away, a state cache row a state block ([Hk, R, Dv / 64, Dk,
+        # 64], the kernels' own form): the kernels read cell + residual and store
+        # both, so a decay or an update below a cell's last bit is not dropped at
+        # every step of a long sequence. A 16-bit state is the cell alone.
+        self.residual = None
+        if rbln_state_dtype(model_config, vllm_config.cache_config) == "float32":
+            self.residual = RBLNGDNBlockAuxCache(
+                f"{prefix}.residual",
+                owner=prefix,
+                block_shape=(
+                    heads_k,
+                    ratio,
+                    self.head_v_dim // STATE_LANES,
+                    self.head_k_dim,
+                    STATE_LANES,
+                ),
+                dtype=model_config.dtype,
+            )
         # gdn_verify's draft buffer, [Hk, 2R + 1, K, D] a state block: a step's
         # drafts as (k, v, g, beta) records, which the next step replays. A
         # prefix resuming at a block boundary has none to replay.
@@ -254,11 +257,13 @@ class RBLNQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         g = g.reshape(batch, seq_len, num_k_heads, ratio)
         beta, g = (x.permute(0, 2, 3, 1) for x in (beta, g))
         # The residual moves with its state: the same blocks read and written.
-        residual = {
-            "residual": self.residual.inputs(),
-            "residual_index": metadata.load_blocks,
-            "residual_store_index": metadata.store_blocks,
-        }
+        residual = {}
+        if self.residual is not None:
+            residual = {
+                "residual": self.residual.inputs(),
+                "residual_index": metadata.load_blocks,
+                "residual_store_index": metadata.store_blocks,
+            }
         if metadata.is_prefill:
             # Padded tokens must neither decay the state nor write to it.
             assert metadata.valid_mask is not None

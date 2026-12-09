@@ -23,6 +23,9 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.forward_context import set_forward_context
+from vllm_rbln.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    rbln_state_dtype,
+)
 from vllm_rbln.model_executor.layers.mamba.mamba_mixer2 import RBLNMambaMixer2
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
 from vllm_rbln.v1.attention.backends.mamba2_attn import (
@@ -64,7 +67,8 @@ def _gated_norm(weight):
 
 def _layer(ring_x, ring_bc):
     torch.manual_seed(0)
-    # The states' rounding residual, a state cache row a block beside the rings.
+    # A float32 state's rounding residual, a state cache row a block beside the
+    # rings (_run drops it for a 16-bit state).
     residual = torch.zeros(
         ring_x.shape[0],
         GROUPS,
@@ -157,6 +161,8 @@ def _run(layer, vllm_config, builder, state, hidden, common, positions, prefill,
     layer.conv_ssm_forward = MethodType(RBLNMambaMixer2.conv_ssm_forward, layer)
     layer.model_config = vllm_config.model_config
     layer.cache_config = vllm_config.cache_config
+    if rbln_state_dtype(layer.model_config, layer.cache_config) != "float32":
+        layer.residual = None
     with set_forward_context(
         {PREFIX: metadata},
         vllm_config,

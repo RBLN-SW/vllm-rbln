@@ -92,22 +92,26 @@ class RBLNMambaMixer2(MambaMixer2):
             block_shape=(width, 2, group_channels // CONV_LANES, CONV_LANES),
             dtype=model_config.dtype,
         )
-        # What a state's 16-bit cells round away, a state cache row a state block
-        # ([groups, heads a group, P / 64, N, 64], the kernels' own form). The
-        # kernels read a state as cell + residual and store both, so a decay or
-        # an update below a cell's last bit is not dropped at every step.
-        self.residual = RBLNMamba2BlockAuxCache(
-            f"{self.prefix}.residual",
-            owner=self.prefix,
-            block_shape=(
-                self.local_groups,
-                self.local_heads // self.local_groups,
-                self.head_dim // STATE_LANES,
-                self.ssm_state_size,
-                STATE_LANES,
-            ),
-            dtype=model_config.dtype,
-        )
+        # A float32 state (mamba_ssm_cache_dtype, Nemotron-H's default) is its
+        # 16-bit cell plus what the cell rounds away, a state cache row a state
+        # block ([groups, heads a group, P / 64, N, 64], the kernels' own form):
+        # the kernels read cell + residual and store both, so a decay or an update
+        # below a cell's last bit is not dropped at every step. A 16-bit state is
+        # the cell alone.
+        self.residual = None
+        if rbln_state_dtype(model_config, self.cache_config) == "float32":
+            self.residual = RBLNMamba2BlockAuxCache(
+                f"{self.prefix}.residual",
+                owner=self.prefix,
+                block_shape=(
+                    self.local_groups,
+                    self.local_heads // self.local_groups,
+                    self.head_dim // STATE_LANES,
+                    self.ssm_state_size,
+                    STATE_LANES,
+                ),
+                dtype=model_config.dtype,
+            )
         self.drafts = None
         if self.num_spec:
             self.drafts = RBLNMamba2BlockAuxCache(
@@ -245,11 +249,13 @@ class RBLNMambaMixer2(MambaMixer2):
         state = resolve_kv_cache(metadata, self.prefix)
         state_dtype = rbln_state_dtype(self.model_config, self.cache_config)
         # The residual moves with its state: the same blocks read and written.
-        residual = {
-            "residual": self.residual.inputs(),
-            "residual_index": metadata.load_blocks,
-            "residual_store_index": metadata.store_blocks,
-        }
+        residual = {}
+        if self.residual is not None:
+            residual = {
+                "residual": self.residual.inputs(),
+                "residual_index": metadata.load_blocks,
+                "residual_store_index": metadata.store_blocks,
+            }
         if metadata.is_prefill:
             assert metadata.valid_mask is not None
             valid_mask = metadata.valid_mask[..., :seq_len]
