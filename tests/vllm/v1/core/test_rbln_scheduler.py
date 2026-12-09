@@ -2310,8 +2310,8 @@ class TestAdmissionCoversFirstDecodeStep:
 
         assert not sched.requests
 
-    @classmethod
-    def _step(cls, sched):
+    @staticmethod
+    def _step(sched):
         out = sched.schedule()
         output = make_model_runner_output(out)
         # A partial prefill samples nothing; a full prompt or a decode samples
@@ -2322,12 +2322,141 @@ class TestAdmissionCoversFirstDecodeStep:
         ]
         output.sampled_token_ids = [[7] if s else [] for s in sampled]
         sched.update_from_output(out, output)
-        sched.update_draft_token_ids(
-            DraftTokenIds(
-                output.req_ids,
-                [[7] * cls.NUM_SPEC_TOKENS if s else [] for s in sampled],
+        if sched.num_spec_tokens:
+            sched.update_draft_token_ids(
+                DraftTokenIds(
+                    output.req_ids,
+                    [[7] * sched.num_spec_tokens if s else [] for s in sampled],
+                )
             )
+
+    @pytest.fixture
+    def hybrid_connector(self, monkeypatch):
+        from vllm.v1.core.sched import scheduler as upstream_scheduler
+
+        from tests.vllm.v1.core.utils import MockKVConnector
+
+        # Match LMCache's hybrid request-finish interface in the test connector.
+        monkeypatch.setattr(upstream_scheduler, "SupportsHMA", MockKVConnector)
+        monkeypatch.setattr(
+            MockKVConnector,
+            "request_finished_all_groups",
+            lambda self, request, block_ids: (False, None),
+            raising=False,
         )
+
+    @pytest.mark.usefixtures("hybrid_connector")
+    @pytest.mark.parametrize("num_speculative_tokens", [None, 3])
+    def test_remote_sliding_window_prefill_waits_for_kv_capacity(
+        self, num_speculative_tokens
+    ):
+        num_blocks = 19
+        sched = create_rbln_scheduler(
+            block_size=2 * self.BLOCK,
+            max_num_batched_tokens=8,
+            max_model_len=96,
+            max_num_seqs=2,
+            num_blocks=num_blocks,
+            num_speculative_tokens=num_speculative_tokens,
+            use_kv_connector=MockKVConfig(matched_tokens=32),
+            kv_cache_config=make_kv_cache_config(
+                [full_attention_spec(2 * self.BLOCK)]
+                + [sliding_window_spec(self.BLOCK, 8)] * 5,
+                num_blocks,
+            ),
+        )
+        decode = make_request("decode", [1] * 8, 2 * self.BLOCK, max_tokens=5)
+        advance_to_decode(sched, decode)
+        assert sched.kv_cache_manager.block_pool.get_num_free_blocks() == 12
+
+        # The final chunk crosses both block boundaries and needs 13 blocks.
+        request = make_request("remote", [2] * 66, 2 * self.BLOCK, max_tokens=2)
+        request.kv_transfer_params = {"do_remote_prefill": True}
+        sched.add_request(request)
+
+        self._step(sched)
+        assert request.status == RequestStatus.WAITING
+        self._run(sched)
+
+        assert not sched.requests
+        assert request.num_preemptions == 0
+
+    @pytest.mark.usefixtures("hybrid_connector")
+    @pytest.mark.parametrize(
+        ("external_tokens", "resuming"),
+        [(0, False), (32, False), (0, True)],
+        ids=["local", "mixed", "resume"],
+    )
+    def test_sliding_window_prefix_hit_waits_for_kv_capacity(
+        self, monkeypatch, external_tokens, resuming
+    ):
+        from vllm.config import SpeculativeConfig
+
+        monkeypatch.setattr(SpeculativeConfig, "use_eagle", lambda self: True)
+        num_blocks = 26
+        kv_cache_config = make_kv_cache_config(
+            [full_attention_spec(32)] + [sliding_window_spec(16, 8)] * 5,
+            num_blocks,
+        )
+        kv_cache_config.kv_cache_groups[0].is_eagle_group = True
+        sched = create_rbln_scheduler(
+            block_size=32,
+            hash_block_size=16,
+            max_num_batched_tokens=8,
+            max_model_len=128,
+            max_num_seqs=3,
+            num_blocks=num_blocks,
+            num_speculative_tokens=3,
+            enable_prefix_caching=True,
+            additional_config={"enable_sub_block_cache": False},
+            use_kv_connector=(
+                MockKVConfig(matched_tokens=external_tokens)
+                if external_tokens
+                else None
+            ),
+            kv_cache_config=kv_cache_config,
+        )
+        prefix = [1] * 64
+        request = make_request("prefix-hit", prefix + [2] * 34, 16, max_tokens=2)
+        if resuming:
+            sched.add_request(request)
+            for _ in range(12):
+                self._step(sched)
+            assert request.num_computed_tokens == 96
+            sched.running.remove(request)
+            sched._preempt_request(request, 0.0)
+            sched.waiting.remove_request(request)
+        else:
+            sched.add_request(make_request("seed", prefix, 16, max_tokens=1))
+            self._run(sched)
+
+        decode_prompt = [3] * 32 if resuming else prefix[:32]
+        decode = make_request("decode", decode_prompt, 16, max_tokens=12)
+        sched.add_request(decode)
+        for _ in range(4):
+            self._step(sched)
+
+        # EAGLE drops one full-attention block from the cached prefix.
+        if external_tokens:
+            request.kv_transfer_params = {"do_remote_prefill": True}
+        _, local_tokens, _ = sched.kv_cache_manager.get_computed_blocks(request)
+        assert local_tokens == (64 if resuming else 32)
+        assert sched.kv_cache_manager.block_pool.get_num_free_blocks() == 13
+        if resuming:
+            sched.waiting.prepend_request(request)
+        else:
+            sched.add_request(request)
+
+        self._step(sched)
+        if external_tokens:
+            assert request.num_external_computed_tokens == external_tokens
+        first_step_status = request.status
+        self._run(sched)
+
+        assert request.num_preemptions == int(resuming)
+        assert not sched.requests
+        expected_status = RequestStatus.PREEMPTED if resuming else RequestStatus.WAITING
+        assert first_step_status == expected_status
 
     @pytest.mark.usefixtures("cr13")
     # Both prompts take two chunks. 32: the last chunk's lookahead needs a third
