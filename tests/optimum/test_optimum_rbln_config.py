@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.config.utils import hash_config
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -242,17 +243,17 @@ def test_the_former_prefix_block_size_key_is_accepted():
 
 def test_only_compile_fields_change_the_hash():
     """A field the sync derives cannot key the artifact it was derived from."""
-    base = OptimumRBLNConfig().compute_hash()
-    assert OptimumRBLNConfig(attn_block_size=64).compute_hash() == base
-    assert OptimumRBLNConfig(artifact_path="/tmp/x").compute_hash() == base
-    assert OptimumRBLNConfig(precompiled=True).compute_hash() == base
-    assert OptimumRBLNConfig(num_blocks_synced=True).compute_hash() == base
-    assert OptimumRBLNConfig(use_custom_sampler=False).compute_hash() == base
-    assert OptimumRBLNConfig(prefill_chunk_size=512).compute_hash() != base
-    assert OptimumRBLNConfig(prefill_chunk_size=512).compute_hash() == (
-        OptimumRBLNConfig(prefill_chunk_size=[512]).compute_hash()
+    base = hash_config(OptimumRBLNConfig())
+    assert hash_config(OptimumRBLNConfig(attn_block_size=64)) == base
+    assert hash_config(OptimumRBLNConfig(artifact_path="/tmp/x")) == base
+    assert hash_config(OptimumRBLNConfig(precompiled=True)) == base
+    assert hash_config(OptimumRBLNConfig(num_blocks_synced=True)) == base
+    assert hash_config(OptimumRBLNConfig(use_custom_sampler=False)) == base
+    assert hash_config(OptimumRBLNConfig(prefill_chunk_size=512)) != base
+    assert hash_config(OptimumRBLNConfig(prefill_chunk_size=512)) == (
+        hash_config(OptimumRBLNConfig(prefill_chunk_size=[512]))
     )
-    assert OptimumRBLNConfig(sub_block_size=256).compute_hash() != base
+    assert hash_config(OptimumRBLNConfig(sub_block_size=256)) != base
 
 
 def test_coexists_with_additional_config(parser):
