@@ -143,6 +143,37 @@ class RBLNDeepseekV4WindowBackend(_RBLNDeepseekV4CacheBackend):
         return "RBLN_DEEPSEEK_V4_WINDOW"
 
 
+class RBLNDeepseekV4StateBackend(RBLNDeepseekV4WindowBackend):
+    """Compressor state: [num_blocks, block_size, planes, head_dim].
+
+    The last axis is the compressor's head dim, which the compiler cuts over
+    the chiplets (a chiplet holds its channels of every plane).
+    """
+
+    @staticmethod
+    def get_name() -> str:
+        return "RBLN_DEEPSEEK_V4_STATE"
+
+    @classmethod
+    def get_kv_cache_shape(
+        cls,
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        return (num_blocks, block_size, num_kv_heads, head_size)
+
+    @staticmethod
+    def get_kv_cache_stride_order(
+        include_num_layers_dimension: bool = False,
+    ) -> tuple[int, ...]:
+        if include_num_layers_dimension:
+            return (0, 1, 2, 3, 4)
+        return (0, 1, 2, 3)
+
+
 class RBLNDeepseekV4CSABackend(_RBLNDeepseekV4CacheBackend):
     """CSA compressed KV / indexer key cache (ratio 4)."""
 
