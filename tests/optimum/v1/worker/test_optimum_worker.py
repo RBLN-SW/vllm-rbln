@@ -267,14 +267,7 @@ class TestInitHostThreads:
             # writes _init_host_threads makes straight to os.environ.
             monkeypatch.setenv(var, "0")
             monkeypatch.delenv(var)
-        monkeypatch.setattr(
-            optimum_worker,
-            "numba",
-            SimpleNamespace(
-                set_num_threads=lambda n: None,
-                get_num_threads=torch.get_num_threads,
-            ),
-        )
+        monkeypatch.setattr(optimum_worker, "sync_numba_threads", lambda: None)
         monkeypatch.setattr(
             optimum_worker.os, "sched_getaffinity", lambda pid: set(range(126))
         )

@@ -17,7 +17,6 @@ from contextlib import nullcontext
 from types import NoneType
 from typing import Any
 
-import numba
 import torch
 import torch.distributed
 import torch.nn as nn
@@ -53,6 +52,7 @@ from vllm_rbln.v1.worker.utils import (
     get_default_num_threads,
     get_num_local_ranks,
     set_omp_num_threads,
+    sync_numba_threads,
 )
 
 logger = init_logger(__name__)
@@ -137,8 +137,7 @@ class RBLNOptimumWorker(WorkerBase):
 
         # Sync numba and torch thread settings to avoid recompilation
         # caused by global state mismatch between the two runtimes
-        numba.set_num_threads(torch.get_num_threads())
-        torch.set_num_threads(numba.get_num_threads())
+        sync_numba_threads()
 
     def init_device(self) -> None:
         self._init_host_threads()
