@@ -42,7 +42,7 @@ def kda_state_band(vllm_config: VllmConfig) -> tuple[int, int] | None:
     )
 
 
-KDA_STATE, KDA_CONV, KDA_DRAFT = "state", "conv", "draft"
+KDA_STATE, KDA_CONV, KDA_DRAFT, KDA_RESIDUAL = "state", "conv", "draft", "residual"
 
 
 def kda_rank_groups(vllm_config: VllmConfig, tp_size: int) -> int:
@@ -62,6 +62,7 @@ def kda_cache_name(prefix: str, role: str, group: int, rank_groups: int) -> str:
         KDA_STATE: group,
         KDA_CONV: rank_groups,
         KDA_DRAFT: rank_groups + 1 + group,
+        KDA_RESIDUAL: 2 * rank_groups + 1 + group,
     }[role]
     return f"{prefix}.attn.{index}"
 
@@ -74,7 +75,9 @@ def kda_cache_role(name: str, rank_groups: int) -> tuple[str, str, int]:
         return prefix, KDA_STATE, k
     if k == rank_groups:
         return prefix, KDA_CONV, 0
-    return prefix, KDA_DRAFT, k - rank_groups - 1
+    if k <= 2 * rank_groups:
+        return prefix, KDA_DRAFT, k - rank_groups - 1
+    return prefix, KDA_RESIDUAL, k - 2 * rank_groups - 1
 
 
 @dataclass

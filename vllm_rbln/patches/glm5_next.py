@@ -130,15 +130,6 @@ def _build_glm5_next_phase_groups():
         config = vllm_config.model_config.hf_text_config
         if config.model_type not in ("glm5_next", "glm5_next_text"):
             return groups
-        if vllm_config.kv_transfer_config is not None:
-            return groups
-
-        layer_types = config.layer_types
-        period = next(
-            p
-            for p in range(1, len(layer_types) + 1)
-            if all(kind == layer_types[i % p] for i, kind in enumerate(layer_types))
-        )
         states = sorted(
             (
                 extract_layer_index(name.rsplit(".", 1)[0]),
@@ -148,9 +139,25 @@ def _build_glm5_next_phase_groups():
             for name, spec in kv_cache_spec.items()
             if isinstance(spec, MambaSpec)
         )
-        phases = sorted({(layer % period, shard) for layer, shard, _ in states})
         state_groups = [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
+        # Residual slots follow the convolution and draft slots. Keep a stable
+        # independent-ID fallback when there are too few groups for every phase.
+        slots = {slot for _, slot, _ in states}
+        residual_slots = slots - set(range(len(slots)))
+        if residual_slots:
+            ordered = [name for _, _, name in states]
+            for i, group in enumerate(state_groups):
+                group.layer_names = ordered[i :: len(state_groups)]
+        elif vllm_config.kv_transfer_config is not None:
+            return groups
 
+        layer_types = config.layer_types
+        period = next(
+            p
+            for p in range(1, len(layer_types) + 1)
+            if all(kind == layer_types[i % p] for i, kind in enumerate(layer_types))
+        )
+        phases = sorted({(layer % period, shard) for layer, shard, _ in states})
         if len(phases) > len(state_groups):
             return groups
 
@@ -170,18 +177,29 @@ def _build_glm5_next_phase_groups():
                 end = max(end, max(mla_layers) + 1, states[-1][0] + 1)
             capacity = sum(start <= layer < end for layer in mla_layers)
             local: list[list[str]] = [[] for _ in state_groups]
-            overflow = []
-            for layer, shard, name in states:
+            by_phase: list[list[tuple[int, int, str]]] = [[] for _ in phases]
+            for layer, slot, name in states:
                 if start <= layer < end:
-                    group_id = phase_ids[layer % period, shard]
-                    if len(local[group_id]) < capacity:
-                        local[group_id].append(name)
-                    else:
-                        overflow.append(name)
+                    by_phase[phase_ids[layer % period, slot]].append(
+                        (layer, slot, name)
+                    )
+            overflow = []
+            for group_id, ((_, slot), members) in enumerate(zip(phases, by_phase)):
+                excess = max(0, len(members) - capacity)
+                # High spills the last layers. Low spills the preceding layers
+                # so a tail layer never puts both planes in the overflow group.
+                first = capacity - excess if slot in residual_slots else capacity
+                if first < 0:
+                    return groups
+                overflow.extend(members[first : first + excess])
+                local[group_id] = [
+                    name for _, _, name in members[:first] + members[first + excess :]
+                ]
 
             extra_groups = len(state_groups) - len(phases)
-            assert not overflow or extra_groups > 0
-            for i, name in enumerate(overflow):
+            if overflow and not extra_groups:
+                return groups
+            for i, (_, _, name) in enumerate(sorted(overflow)):
                 local[len(phases) + i % extra_groups].append(name)
             assert all(len(group) <= capacity for group in local)
             for selected, stage_names in zip(names, local):
