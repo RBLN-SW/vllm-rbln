@@ -73,15 +73,13 @@ steps:
 
   - group: ":snake: vllm-rbln tests"
     key: "vllm-rbln"
-    notify:
-    - github_commit_status:
-        context: "[OB] vLLM-RBLN pytest"
     steps:
       - label: ":sparkles: upload vllm-rbln-pr"
         image: "${DEVTOOLS_DOCKER_IMAGE}"
         secrets: *uv_secrets
         env:
           PYTEST_COMPILER_OVERRIDE_COMMAND: "bash .buildkite/scripts/rebel-compiler-override.sh"
+          PYTEST_STATUS_CONTEXT: "[OB] vLLM-RBLN pytest"
         artifact_paths:
           - "pytest-plan.json"
         command: |
