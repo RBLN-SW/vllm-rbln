@@ -247,8 +247,6 @@ class RBLNDeepseekV4AuxCache(_RBLNDeepseekV4Cache):
 
 
 _TID2EID_LANES = 64
-# Channels of a device lane block: the unit the compressor projections are ordered by.
-_LANES = 64
 
 
 class RBLNDeepseekV4Compressor(nn.Module):
@@ -284,8 +282,6 @@ class RBLNDeepseekV4Compressor(nn.Module):
         )
         self.norm = RMSNorm(head_dim, config.rms_norm_eps)
         self.rope = rope
-        # Set once the loaded rows are reordered (finalize_channel_order).
-        self._lane_block_first = False
         self.state_cache = RBLNDeepseekV4WindowCache(
             prefix=f"{prefix}.state.{state_slot}",
             segment=self.coff * compress_ratio,
@@ -295,36 +291,10 @@ class RBLNDeepseekV4Compressor(nn.Module):
             block_size=max(64, self.coff * compress_ratio),
         )
 
-    def finalize_channel_order(self) -> None:
-        """Reorder the loaded projection rows and ``ape`` lane-block first.
-
-        The checkpoint order of the fused output is [kv | score], each ``coff``
-        planes of ``head_dim`` channels. The compressor op takes kv and score with
-        the 64-lane block outermost ([head_dim / 64, coff, 64]), and the fused
-        output keeps that block outermost too ([head_dim / 64, kv | score, coff,
-        64]): the compiler then cuts the projection, the state and the kernel
-        over the chiplets on the same lane blocks. With a plane outermost the
-        chiplets would take whole planes, a cut the compressor kernel lacks.
-        """
-        if self._lane_block_first:
-            return
-        blocks = self.head_dim // _LANES
-        weight = self.fused_wkv_wgate.weight
-        rows = torch.arange(weight.shape[0], device=weight.device)
-        rows = rows.reshape(2, self.coff, blocks, _LANES).permute(2, 0, 1, 3)
-        weight.data.copy_(weight.data[rows.reshape(-1)])
-        cols = torch.arange(self.ape.shape[1], device=self.ape.device)
-        cols = cols.reshape(self.coff, blocks, _LANES).permute(1, 0, 2)
-        self.ape.data.copy_(self.ape.data[:, cols.reshape(-1)])
-        self._lane_block_first = True
-
     def forward(self, x: torch.Tensor, seq_idx: torch.Tensor) -> torch.Tensor:
         """x [B, L, H] -> [B, ceil(L / r), head_dim] candidates (normed, RoPE'd)."""
         kv_score, _ = self.fused_wkv_wgate(x.float())
-        # [head_dim / 64, kv | score, coff * 64]: see finalize_channel_order.
-        halves = kv_score.reshape(*kv_score.shape[:-1], -1, 2, self.coff * _LANES)
-        kv = halves[..., 0, :].flatten(-2)
-        score = halves[..., 1, :].flatten(-2)
+        kv, score = kv_score.chunk(2, dim=-1)
         state, state_block_table, query_len, _ = self.state_cache.inputs()
         pooled = torch.ops.rbln_custom_ops.deepseek_v4_compressor(
             kv.float().contiguous(),
@@ -908,9 +878,6 @@ def _load_deepseek_v4_weights(
             continue
         layer.finalize_hc_scales()
         layer.attn.finalize_wo_a()
-        for child in layer.modules():
-            if isinstance(child, RBLNDeepseekV4Compressor):
-                child.finalize_channel_order()
     return loaded_params
 
 
