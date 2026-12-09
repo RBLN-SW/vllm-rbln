@@ -186,15 +186,17 @@ def _build_glm5_next_phase_groups():
             overflow = []
             for group_id, ((_, slot), members) in enumerate(zip(phases, by_phase)):
                 excess = max(0, len(members) - capacity)
-                # High spills the last layers. Low spills the preceding layers
-                # so a tail layer never puts both planes in the overflow group.
-                first = capacity - excess if slot in residual_slots else capacity
-                if first < 0:
+                if excess > capacity:
                     return groups
-                overflow.extend(members[first : first + excess])
-                local[group_id] = [
-                    name for _, _, name in members[:first] + members[first + excess :]
-                ]
+                retained, spilled = members[:capacity], members[capacity:]
+                if slot in residual_slots and excess:
+                    # Move residual overflow to the front and put the tail in
+                    # its place. Interior layers keep matching high/low pools,
+                    # and a tail's two planes still have distinct block tables.
+                    retained = members[capacity:] + members[excess:capacity]
+                    spilled = members[:excess]
+                overflow.extend(spilled)
+                local[group_id] = [name for _, _, name in retained]
 
             extra_groups = len(state_groups) - len(phases)
             if overflow and not extra_groups:
