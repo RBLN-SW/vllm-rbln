@@ -453,7 +453,7 @@ def test_kda_states_carry_their_boundary_over_a_transfer(monkeypatch):
     context = config.compilation_config.static_forward_context
     specs = [
         context[f"model.layers.0.self_attn.attn.{j}"].get_kv_cache_spec(config)
-        for j in (0, 1)
+        for j in (0, 1, 5, 6)
     ]
     assert all(type(spec) is RBLNMambaSpec for spec in specs)
 
@@ -470,7 +470,7 @@ def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
         for spec in (module.get_aux_cache_spec(config),)
     }
     assert flags == {
-        # KDA: two state groups, then the conv ring and a draft cache per group.
+        # KDA conv ring and verify-only drafts.
         "model.layers.0.self_attn.attn.2": (True, False),
         "model.layers.0.self_attn.attn.3": (False, True),
         "model.layers.0.self_attn.attn.4": (False, True),
