@@ -25,6 +25,7 @@ import torch
 from torch import nn
 from transformers import Gemma4VisionConfig, Gemma4VisionModel
 from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.model_executor.models.gemma4 import Gemma4Attention
 from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
@@ -866,3 +867,69 @@ def test_a_moe_layer_routes_on_the_residual_and_scales_its_output():
     torch.testing.assert_close(seen["router_input"], attn)
     torch.testing.assert_close(seen["experts_input"], 11.0 * attn)
     torch.testing.assert_close(out, (attn + 17.0 * moe) * 0.5)
+
+
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_each_expert_down_projection_takes_its_per_expert_scale(
+    monkeypatch, scale_first
+):
+    from vllm.model_executor.models import gemma4 as upstream_gemma4
+
+    loaded = {}
+
+    def upstream_load_weights(self, weights):
+        loaded.update(weights)
+        return set(loaded)
+
+    monkeypatch.setattr(
+        upstream_gemma4.Gemma4ForCausalLM, "load_weights", upstream_load_weights
+    )
+    monkeypatch.setattr(gemma4, "split_gate_up_weights", lambda model: set())
+    prefix = "model.language_model.layers.0."
+    down = torch.ones(2, 3, 4)
+    scale = torch.tensor([2.0, 5.0])
+    weights = [(prefix + "router.per_expert_scale", scale)]
+    weights.insert(0 if not scale_first else 1, (prefix + "experts.down_proj", down))
+    weights.append(("model.language_model.norm.weight", torch.ones(3)))
+
+    model = object.__new__(gemma4.Gemma4ForCausalLM)
+    # The top-level language model, the one that folds the scales.
+    model.__dict__["prepares_weights"] = True
+    gemma4.Gemma4ForCausalLM.load_weights(model, iter(weights))
+
+    torch.testing.assert_close(loaded[prefix + "experts.down_proj"][0], down[0] * 2)
+    torch.testing.assert_close(loaded[prefix + "experts.down_proj"][1], down[1] * 5)
+    assert "model.language_model.norm.weight" in loaded
+
+
+class _Layers(list):
+    """`model_arch_config` as the hook reads it: indexable per layer."""
+
+    @property
+    def total_num_hidden_layers(self) -> int:
+        return len(self)
+
+
+def _head_sizes_config() -> SimpleNamespace:
+    """One sliding (256) and one full (512) layer, Gemma4's head sizes."""
+    layers = _Layers([SimpleNamespace(head_size=256), SimpleNamespace(head_size=512)])
+    model_config = SimpleNamespace(
+        model_arch_config=layers,
+        hf_text_config=SimpleNamespace(
+            layer_types=["sliding_attention", "full_attention"]
+        ),
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        attention_config=SimpleNamespace(backend=None, flash_attn_version=None),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+    )
+
+
+@pytest.mark.parametrize(
+    "arch", ["Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"]
+)
+def test_the_attention_backend_is_left_to_the_platform(arch):
+    config = _head_sizes_config()
+    MODELS_CONFIG_MAP[arch].verify_and_update_config(config)
+    assert config.attention_config.backend is None

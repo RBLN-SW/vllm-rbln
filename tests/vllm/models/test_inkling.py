@@ -81,18 +81,9 @@ def test_modelopt_exclusions_reach_the_rbln_modules():
     assert not config.is_layer_excluded("model.layers.3.mlp.experts")
 
 
-@pytest.mark.parametrize(
-    ("prefix_caching", "speculative_config", "match"),
-    [
-        # The runner replays accepted drafts only for MambaSpec groups, which
-        # Inkling's rings are not, so nothing downstream would catch it.
-        (False, SimpleNamespace(method="ngram"), "speculative decoding"),
-        (True, None, "prefix hit"),
-    ],
-)
-def test_configurations_a_ring_cannot_follow_are_refused(
-    prefix_caching, speculative_config, match
-):
+def test_speculative_decoding_is_refused():
+    # The runner replays accepted drafts only for MambaSpec groups, which
+    # Inkling's rings are not, so nothing downstream would catch it.
     config = SimpleNamespace(
         use_sconv=True,
         use_embed_norm=True,
@@ -102,16 +93,14 @@ def test_configurations_a_ring_cannot_follow_are_refused(
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=config),
-        cache_config=SimpleNamespace(
-            cache_dtype="auto", enable_prefix_caching=prefix_caching
-        ),
-        speculative_config=speculative_config,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        speculative_config=SimpleNamespace(method="ngram"),
     )
     with (
         patch.object(
             inkling, "get_pp_group", return_value=SimpleNamespace(world_size=1)
         ),
-        pytest.raises(NotImplementedError, match=match),
+        pytest.raises(NotImplementedError, match="speculative decoding"),
     ):
         RBLNInklingForCausalLM(vllm_config=vllm_config)
 

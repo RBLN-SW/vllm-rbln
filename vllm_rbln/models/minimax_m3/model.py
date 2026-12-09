@@ -111,6 +111,7 @@ from vllm_rbln.models.minimax_m3.attention import (
     RBLNMiniMaxM3SparseBackend,
 )
 from vllm_rbln.models.vision import GridThwEncoderItems, RotaryTable
+from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
 from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
 from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
@@ -1202,9 +1203,11 @@ class MiniMaxM3SparseForConditionalGeneration(
     # The encoder graph manager's.
     @classmethod
     def get_rbln_encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:
-        """Unset, the processor's largest image, and its largest video
-        segment: as many frames at the largest as a segment holds. A set list
-        must reach both."""
+        """Unset, powers of two from the default prefill chunk counted in
+        patches up to the longest prefill chunk, none above the largest input,
+        then the processor's largest image and its largest video segment (as
+        many frames at the largest as a segment holds). A set list must reach
+        both."""
         model_config = vllm_config.model_config
         mm_config = model_config.get_multimodal_config()
         limits = {m: mm_config.get_limit_per_prompt(m) > 0 for m in ("image", "video")}
@@ -1217,9 +1220,20 @@ class MiniMaxM3SparseForConditionalGeneration(
         if limits["video"]:
             frames = model_config.hf_config.vision_config.vision_segment_max_frames
             bounds.add(frames * info.get_max_video_frame_tokens())
-        budgets = sorted(vllm_config.additional_config.encoder_token_budgets)
+        rbln_config = vllm_config.additional_config
+        budgets = sorted(rbln_config.encoder_token_budgets)
         if not budgets:
-            return sorted(bounds)
+            merge = info.get_image_processor().merge_size
+            top = max(
+                RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS, rbln_config.max_prefill_chunk_size
+            )
+            budgets = [RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS // merge**2]
+            while budgets[-1] * 2 < top:
+                budgets.append(budgets[-1] * 2)
+            budgets.append(top)
+            # Each modality's own bound is a budget: an image and a video
+            # segment differ.
+            return sorted({b for b in budgets if b < max(bounds)} | bounds)
         if budgets[-1] < max(bounds):
             raise ValueError(
                 f"encoder_token_budgets {budgets} must reach {max(bounds)} output "

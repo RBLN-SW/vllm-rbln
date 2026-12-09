@@ -16,12 +16,15 @@
 
 # Architecture -> "<module>:<class>" of the RBLN model class that serves it.
 SUPPORTED_MODELS: dict[str, str] = {
+    "AfmoeForCausalLM": "vllm_rbln.models.afmoe.model:AfmoeForCausalLM",
     "AXK2ForCausalLM": "vllm_rbln.models.axk2.model:AXK2ForCausalLM",
     "AXK3ForCausalLM": "vllm_rbln.models.axk3.model:AXK3ForCausalLM",
     "DeepSeekMTPModel": "vllm_rbln.models.deepseek_mtp.model:DeepSeekMTP",
     # Upstream serves V3.2's MTP draft with DeepSeek's off CUDA and ROCm.
     "DeepseekV32MTPModel": "vllm_rbln.models.deepseek_mtp.model:DeepSeekMTP",
     "DeepseekV3ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
+    "DeepseekV4ForCausalLM": "vllm_rbln.models.deepseek_v4.model:RBLNDeepseekV4ForCausalLM",
+    "DeepSeekV4MTPModel": "vllm_rbln.models.deepseek_v4.model:RBLNDeepseekV4MTP",
     # Upstream serves V3.2 with the V3 class off CUDA and ROCm.
     "DeepseekV32ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
     "DFlashDraftModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
@@ -45,6 +48,8 @@ SUPPORTED_MODELS: dict[str, str] = {
     "GptOssForCausalLM": "vllm_rbln.models.gpt_oss.model:GptOssForCausalLM",
     "InklingForCausalLM": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
     "InklingForConditionalGeneration": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
+    "Inkling2ForConditionalGeneration": "vllm_rbln.models.inkling2.model:RBLNInkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration": "vllm_rbln.models.inkling2.model:RBLNInkling2ForConditionalGeneration",
     "LlamaForCausalLM": "vllm_rbln.models.llama.model:LlamaForCausalLM",
     "MiniMaxM2ForCausalLM": "vllm_rbln.models.minimax_m2.model:MiniMaxM2ForCausalLM",
     "MiniMaxM3SparseForCausalLM": "vllm_rbln.models.minimax_m3.model:RBLNMiniMaxM3SparseForCausalLM",
@@ -55,6 +60,10 @@ SUPPORTED_MODELS: dict[str, str] = {
     # Upstream serves Muse-Glimmer's DFlash assistant with the generic draft.
     "MuseGlimmerAssistantModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
     "DFlashMuseGlimmerAssistantModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
+    "NemotronHForCausalLM": "vllm_rbln.models.nemotron_h.model:NemotronHForCausalLM",
+    "NemotronHMTPModel": "vllm_rbln.models.nemotron_h.model:NemotronHMTP",
+    "Nemotron3_5TranscribeForConditionalGeneration": "vllm_rbln.models.nemotron_h.model:Nemotron3_5TranscribeForConditionalGeneration",
+    "Nemotron3_5TranscribeMTPModel": "vllm_rbln.models.nemotron_h.model:Nemotron3_5TranscribeMTP",
     "OPTForCausalLM": "vllm_rbln.models.opt.model:OPTForCausalLM",
     "Qwen2ForCausalLM": "vllm_rbln.models.qwen2.model:Qwen2ForCausalLM",
     "Qwen2MoeForCausalLM": "vllm_rbln.models.qwen2_moe.model:Qwen2MoeForCausalLM",

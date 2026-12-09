@@ -382,6 +382,22 @@ class TestQlenAsymRoute:
 class TestAgreedRoute:
     # The normal path: busy ranks share a query_len, so the shape is the bucket that
     # fits the busiest rank and the token dimension is that bucket x query_len.
+    def test_idle_prefill_flag_does_not_force_padded_decode(self):
+        desc, route = _determine(
+            _cfg(LADDER),
+            num_reqs=1,
+            num_tokens=2,
+            status=_status(
+                num_tokens=[2, 1],
+                num_reqs=[1, 1],
+                is_prefill=[False, True],
+                is_idle=[False, True],
+            ),
+        )
+        assert route is BatchRoute.AGREED
+        assert desc.num_reqs_padded == 1
+        assert desc.query_len == desc.num_tokens_padded == 2
+
     def test_bucket_from_the_busiest_rank(self):
         desc, route = _determine(
             _cfg(),
@@ -718,6 +734,21 @@ class TestDetermineDraftBatch:
         )
         assert across.tolist() == [16, 16]
 
+    def test_idle_prefill_flag_does_not_pad_the_first_draft_pass(self):
+        desc, across = self._determine(
+            _status(
+                num_tokens=[2, 1],
+                num_reqs=[1, 1],
+                is_prefill=[False, True],
+                is_idle=[False, True],
+            ),
+            num_reqs=1,
+            num_tokens=2,
+        )
+        assert desc.num_reqs_padded == 1
+        assert desc.num_tokens_padded == 2
+        assert across.tolist() == [2, 1]
+
     def test_a_prefilling_rank_forces_the_top_bucket(self):
         # A peer prefilling makes the per-rank request counts unusable, so the
         # padding falls back to the largest bucket and the full token budget.
@@ -978,6 +1009,21 @@ class TestCoordinateBatchAcrossDp:
         assert status.num_reqs == (1, 1)
         assert status.is_prefill == (True, False)
         assert status.num_tokens_across_dp.tolist() == [512, 1]
+
+    def test_idle_rank_reports_no_prefill_and_keeps_its_local_shape(self, monkeypatch):
+        desc, route, status = self._coordinate(
+            monkeypatch,
+            peer=self._peer(512, 1, prefill=True),
+            num_reqs=1,
+            num_tokens=1,
+            is_prefill=True,
+            is_idle=True,
+        )
+        assert status.is_prefill == (False, True)
+        assert status.is_idle == (True, False)
+        assert status.num_tokens_across_dp.tolist() == [1, 512]
+        assert route is BatchRoute.ANY_PREFILL
+        assert desc.num_reqs_padded == 1
 
     def test_an_idle_rank_adopts_the_busy_shape(self, monkeypatch):
         # The idle bit reaching the decision is what keeps this rank's minimal

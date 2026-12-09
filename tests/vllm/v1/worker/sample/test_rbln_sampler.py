@@ -25,13 +25,14 @@ import torch
 from vllm.sampling_params import SamplingParams
 
 from tests.vllm.v1.worker.sample import utils
-from tests.vllm.v1.worker.sample.test_sampler import _batch, _reasoning_config
 from tests.vllm.v1.worker.sample.utils import (
     assert_samples_match,
     decode_batch,
     evenly_spaced_token_ids,
     expected_probs,
     logits_from_weights,
+    make_input_batch,
+    make_reasoning_config,
     make_sampler,
 )
 from tests.vllm.v1.worker.utils import ForceTarget
@@ -61,7 +62,7 @@ def _sampler(*params: SamplingParams, **kwargs) -> RBLNSampler:
 
 
 def _sample(sampler: RBLNSampler, logits: torch.Tensor, num_reqs: int) -> list[int]:
-    batch = _batch([3] * num_reqs, [1] * num_reqs, [3] * num_reqs)
+    batch = make_input_batch([3] * num_reqs, [1] * num_reqs, [3] * num_reqs)
     return sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu().tolist()
 
 
@@ -275,13 +276,20 @@ def test_a_row_without_min_p_keeps_its_draw_beside_a_min_p_row():
     assert sampler._min_p.call_count == 16
 
 
-def test_an_unaligned_vocab_keeps_min_p_and_warm_up_off_the_fused_graphs(logits):
-    # 64 is not a multiple of the fused graphs' 128.
+def test_an_unaligned_vocab_keeps_min_p_and_warm_up_off_the_fused_graphs():
+    vocab = 96  # not a multiple of the fused graphs' 64-token chunk
+    host = torch.full((NUM_REQS, vocab), -4.0)
+    host[torch.arange(NUM_REQS), torch.tensor([3, 17, 40, 95])] = 8.0
+    logits = host.to(torch.bfloat16).to("rbln")
     params = SamplingParams(temperature=1.0, min_p=0.5, **PENALTIES)
-    sampler = _graphs_only(_sampler(*[params] * NUM_REQS, fused_sampling=True))
+    req_states = RequestState(NUM_REQS, 16, vocab, torch.device("rbln"))
+    sampler = RBLNSampler(NUM_REQS, vocab, "rbln", req_states, fused_sampling=True)
+    for i in range(NUM_REQS):
+        sampler.add_request(i, params)
+    sampler = _graphs_only(sampler)
     sampler._min_p = MagicMock(wraps=sampler._min_p)
     sampler.warm_up(logits.clone())
-    assert _sample(sampler, logits, NUM_REQS) == [3, 17, 40, 63]
+    assert _sample(sampler, logits, NUM_REQS) == [3, 17, 40, 95]
     sampler._min_p.assert_not_called()
     assert not sampler._fused_graphs
 
@@ -293,7 +301,7 @@ def test_warm_up_compiles_the_fused_graphs_of_every_chunk_bucket():
     req_states = RequestState(NUM_REQS, 16, vocab, torch.device("rbln"))
     sampler = RBLNSampler(NUM_REQS, vocab, "rbln", req_states, fused_sampling=True)
     logits = torch.zeros(NUM_REQS, vocab, dtype=torch.bfloat16).to("rbln")
-    buckets = sampler._fused.k_buckets(logits.shape)
+    buckets = sampler._fused.k_buckets(vocab)
     assert len(buckets) > 1
 
     sampler.warm_up(logits)
@@ -316,7 +324,7 @@ def test_trace_replay_overwrites_the_token_the_graph_sampled(logits):
 def test_raw_logprobs_read_the_logits_before_the_graph_divides_them(logits):
     params = SamplingParams(temperature=0.5, logprobs=1)
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS))
-    batch = _batch([3] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
+    batch = make_input_batch([3] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
     expected = logits.float().cpu().log_softmax(dim=-1).amax(dim=-1)
     out = sampler(logits.clone(), batch)
     logprobs = out.logprobs_tensors.logprobs[:, 1].cpu()
@@ -864,13 +872,13 @@ def test_sample_only_the_winner(params, structured, mixed, dtype):
 
 def test_a_spent_thinking_budget_forces_the_reasoning_end_before_the_graph(logits):
     # Two reasoning tokens after the start marker 6 spend a budget of 2.
-    config = _reasoning_config(start=[6], end=[7, 5], natural_end=[3])
+    config = make_reasoning_config(start=[6], end=[7, 5], natural_end=[3])
     params = SamplingParams(temperature=0.0, thinking_token_budget=2)
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS, reasoning_config=config))
     req_states = sampler.req_states
     req_states.all_token_ids.np[:, :6] = [0, 0, 0, 6, 4, 4]
     req_states.prompt_len.np[:] = 3
     req_states.total_len.np[:] = 6
-    batch = _batch([5] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
+    batch = make_input_batch([5] * NUM_REQS, [1] * NUM_REQS, [3] * NUM_REQS)
     sampled = sampler(logits.clone(), batch).sampled_token_ids.view(-1).cpu()
     assert sampled.tolist() == [7] * NUM_REQS

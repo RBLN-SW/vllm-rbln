@@ -45,6 +45,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_rbln import envs
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
 from vllm_rbln.v1.worker.kv_placement import ChipletMemory, Unit
 
 logger = init_logger(__name__)
@@ -469,6 +470,19 @@ def rescale_kv_cache_config(cfg: KVCacheConfig, num_blocks: int) -> None:
     if old_num_blocks <= 0:
         raise ValueError(f"cannot rescale a KV cache config of {old_num_blocks} blocks")
     cfg.num_blocks = num_blocks
+    if any(isinstance(t, RBLNFixedKVCacheTensor) for t in cfg.kv_cache_tensors):
+        # A layer a region (the builder's window-pool layout): only the paged
+        # regions scale, and the offsets follow them.
+        offset = 0
+        for kv_tensor in cfg.kv_cache_tensors:
+            assert len(kv_tensor.layers) == 1, kv_tensor
+            if not isinstance(kv_tensor, RBLNFixedKVCacheTensor):
+                kv_tensor.layer_stride = kv_tensor.block_stride * num_blocks
+            kv_tensor.offset = offset
+            offset += kv_tensor.layer_stride
+        for kv_tensor in cfg.kv_cache_tensors:
+            kv_tensor.size = offset
+        return
     for kv_tensor in cfg.kv_cache_tensors:
         kv_tensor.size = (kv_tensor.size * num_blocks) // old_num_blocks
         kv_tensor.layer_stride = (kv_tensor.layer_stride * num_blocks) // old_num_blocks

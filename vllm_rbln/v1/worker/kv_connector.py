@@ -25,8 +25,8 @@ class RBLNKVConnector(ActiveKVConnector):
     collects again. The stores those saves complete, a connector such as
     LMCache's emits as events only then, so upstream reports them a step late,
     and a KV-event consumer such as a KV-aware router sees the prefix cache
-    behind. The V1 runner collected them between `wait_for_save` and
-    `clear_connector_metadata`, as `finalize_step` does here.
+    behind. `finalize_step` here collects them between `wait_for_save` and
+    `clear_connector_metadata`.
 
     TODO(vllm): delete once upstream's `finalize_step` collects them.
     """

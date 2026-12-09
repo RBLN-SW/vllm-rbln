@@ -68,7 +68,15 @@ The model runner is shaped after upstream's Model Runner V2 (`vllm/v1/worker/gpu
 - Behavior that belongs to a kind of model goes in its `ModelState` (`v1/worker/model_states/`) or its speculator (`v1/worker/spec_decode/`), not in a branch of the runner.
 - A model lives in `vllm_rbln/models/<name>/model.py`: subclass upstream's class and swap in the RBLN layers after `super().__init__`. `vllm_rbln/models/` does not import `vllm_rbln/patches/`, and `model_executor/models/` holds the optimum path only.
 - Reuse upstream by inheriting from it or by borrowing its methods. When the upstream implementation is built around the GPU — CUDA graphs, device-side Triton kernels, a flat `[tokens, hidden]` layout, shapes that change every step, streams and events — write the RBLN implementation instead of bending upstream's or patching it, and keep upstream's names and interface so the two stay comparable.
-- A feature the runner does not support yet is refused in `refuse_unported`, one RBLN does not support at all in `platform/vllm_impl._validate`. Both fail at start-up with a clear error; neither silently ignores a setting.
+- A setting RBLN does not support is refused at start-up in `platform/vllm_impl._validate`, a request parameter in `unsupported_sampling_params`. Both fail with a clear error; neither silently ignores what was asked for.
+
+### Adding a model
+
+1. Write `vllm_rbln/models/<name>/model.py`. Subclass upstream's class and, after `super().__init__`, make the layers RBLN's. Where upstream builds a layer with no hook to swap it, reassign `__class__` to an RBLN subclass that replaces `forward` only. `models/qwen3/` swaps the attention; `models/qwen3_moe/` also swaps the MoE block. The module docstring says what is swapped and why.
+2. Add one line to `SUPPORTED_MODELS` in `vllm_rbln/models/__init__.py`. That line registers the class with upstream's `ModelRegistry` and admits the architecture in `_validate`, which refuses every architecture not listed. A draft model (MTP, EAGLE, DFlash) is listed the same way.
+3. Test it. Unit tests for what the model swaps go in `tests/vllm/models/test_<name>.py`. Add the model to `tests/vllm/compile/models.py` for the compile smoke, and to `tests/vllm/basic_correctness/` when its output is compared with HF. Both are `model_compile` lanes.
+
+Code that one model needs lives in its directory, beside `model.py`: its attention (`attention.py`), the HF config upstream does not ship yet (`config.py`), the config hook it registers in `MODELS_CONFIG_MAP`, and a `ModelState` when the default one does not fit, which the model returns from `get_model_state_cls()`. The shared directories hold what a kind of model shares, under upstream's names: `v1/worker/model_states/` (default, Mamba hybrid), `v1/attention/backends/` (flash, MLA, Mamba, GDN), and `v1/worker/spec_decode/<method>/`. A `patches/` module only registers these into upstream's registries, importing them from `models/<name>/`. A model-specific file joins a shared directory only when upstream keeps a same-named one there, as `spec_decode/gemma4/` does.
 
 ## Patching upstream vLLM
 

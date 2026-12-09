@@ -1203,7 +1203,7 @@ class TestExecuteDummyBatch:
         assert calls == [((1,), {"uniform_decode": True, "dp_idle": True})]
 
 
-def test_a_quantization_dev_does_not_serve_is_refused_when_sizing_memory():
+def test_an_unsupported_quantization_is_refused_when_sizing_memory():
     worker = object.__new__(RBLNWorker)
     worker.fail_fast = False
     worker.model_config = SimpleNamespace(quantization="awq")

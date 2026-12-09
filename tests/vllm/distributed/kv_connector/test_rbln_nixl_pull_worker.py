@@ -411,7 +411,7 @@ class TestShardReadPath:
         # What dropping an unreachable engine releases.
         w._borrowed_src_handles = set()
         w._engine_clock_offset = {"eng": 0.0}
-        # vllm 0.34 tracks the peers a read failed against, the ones whose
+        # Upstream tracks the peers a read failed against, the ones whose
         # local NIXL metadata went invalid, and the registration each peer's
         # agent was loaded at; none has failed or registered again yet.
         w._failed_remote_engines = set()

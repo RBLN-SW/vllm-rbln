@@ -70,6 +70,12 @@ class SupportsRBLNEncoderGraph(Protocol):
     """
 
     supports_rbln_encoder_graph: ClassVar[Literal[True]] = True
+    rbln_encoder_input_keys: ClassVar[tuple[str, ...]] = (
+        "pixel_values",
+        "pixel_values_videos",
+    )
+    """The `mm_kwargs` keys of the encoder's inputs; kwargs with none of them
+    carry precomputed embeddings, which go to `embed_multimodal`."""
 
     def get_encoder_cudagraph_item_specs(
         self, mm_kwargs: dict[str, Any]

@@ -306,14 +306,14 @@ class TestSignatureVllmConfig:
     @pytest.mark.parametrize(
         ("before", "after"),
         [
-            (None, {"mm_encoder_patch_buckets": [2304]}),
+            (None, {"encoder_token_budgets": [576]}),
             (
-                {"mm_encoder_patch_buckets": [2304]},
-                {"mm_encoder_patch_buckets": [1024, 2304]},
+                {"encoder_token_budgets": [576]},
+                {"encoder_token_budgets": [256, 576]},
             ),
             (
-                {"mm_encoder_patch_buckets": [2304]},
-                {"mm_encoder_patch_buckets": [2304, 12288]},
+                {"encoder_token_budgets": [576]},
+                {"encoder_token_budgets": [576, 3072]},
             ),
         ],
         ids=["text-to-mm", "image-bucket-added", "video-enabled"],
@@ -338,7 +338,7 @@ class TestSignatureVllmConfig:
     def test_mm_inputs_key_only_through_the_resolved_buckets(self, options):
         from vllm.config import MultiModalConfig
 
-        factors = {"mm_encoder_patch_buckets": [2304, 12288]}
+        factors = {"encoder_token_budgets": [576, 3072]}
         config = make_vllm_config()
         config.model_config.multimodal_config = MultiModalConfig(
             limit_per_prompt={"image": 1, "video": 1}

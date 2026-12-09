@@ -96,6 +96,10 @@ class RBLNInklingKVCache(_RBLNInklingCache):
         self.num_kv_heads = num_kv_heads
         self.head_size = head_size
         self.sliding_window = sliding_window
+        cache_dtype = get_current_vllm_config().cache_config.cache_dtype
+        fp8 = cache_dtype in ("fp8", "fp8_e4m3")
+        self.cache_dtype = torch.float8_e4m3fn if fp8 else None
+        self.dtype = torch.uint8 if fp8 else torch.bfloat16
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         block_size = vllm_config.cache_config.block_size
@@ -104,14 +108,14 @@ class RBLNInklingKVCache(_RBLNInklingCache):
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
-                dtype=torch.bfloat16,
+                dtype=self.dtype,
                 sliding_window=self.sliding_window,
             )
         return FullAttentionSpec(
             block_size=block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
-            dtype=torch.bfloat16,
+            dtype=self.dtype,
         )
 
     def inputs(self) -> tuple[torch.Tensor, RBLNInklingAttentionMetadata]:
@@ -148,14 +152,10 @@ class RBLNInklingConvRing(_RBLNInklingCache):
     def get_aux_cache_spec(self, vllm_config: VllmConfig) -> RBLNBlockAuxSpec:
         return RBLNBlockAuxSpec(self.owner, self.block_shape, torch.bfloat16)
 
-    def convolve(
-        self, xs: list[torch.Tensor], weights: list[torch.Tensor]
-    ) -> list[torch.Tensor]:
-        """`x + conv(x)` for each `[B, T, C]` stream; taps `[C, K]`, the last on
-        the current token."""
+    def conv(self, xs: list[torch.Tensor], weights: list[torch.Tensor]) -> torch.Tensor:
         metadata = get_forward_context().attn_metadata[self.owner]
         assert isinstance(metadata, RBLNInklingAttentionMetadata), type(metadata)
-        out = torch.ops.rbln_custom_ops.kda_conv(
+        return torch.ops.rbln_custom_ops.kda_conv(
             torch.stack(xs, dim=2),
             torch.stack(weights, dim=0),
             resolve_kv_cache(metadata, self.prefix),
@@ -167,6 +167,11 @@ class RBLNInklingConvRing(_RBLNInklingCache):
             store_index=metadata.conv_store_blocks,
             activation="identity",
         ).float()
+
+    def convolve(
+        self, xs: list[torch.Tensor], weights: list[torch.Tensor]
+    ) -> list[torch.Tensor]:
+        out = self.conv(xs, weights)
         return [(x.float() + out[:, :, i]).to(x.dtype) for i, x in enumerate(xs)]
 
 
@@ -588,11 +593,6 @@ class RBLNInklingForCausalLM(nn.Module):
         if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"):
             raise NotImplementedError(
                 "the relative-bias attention kernels read a 16-bit KV cache"
-            )
-        if vllm_config.cache_config.enable_prefix_caching:
-            raise NotImplementedError(
-                "Inkling on RBLN stores a short-convolution ring only in each "
-                "step's last block, so a prefix hit could resume a stale ring"
             )
         if vllm_config.speculative_config is not None:
             raise NotImplementedError(

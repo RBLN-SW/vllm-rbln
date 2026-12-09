@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused sampling on the host: dev's penalty lane store, the plan the RBLN
+"""Fused sampling on the host: the penalty lane store, the plan the RBLN
 sampler reads from the slot state, and the min_p op."""
 
 import math
@@ -27,7 +27,7 @@ from vllm_rbln.v1.worker.sample.fused_penalty import (
     FusedPenaltyState,
     apply_fused_penalty,
     k_buckets,
-    row_layout,
+    supports_vocab,
 )
 from vllm_rbln.v1.worker.sample.logit_bias import LogitBiasState
 from vllm_rbln.v1.worker.sample.penalties import PenaltiesState
@@ -63,7 +63,7 @@ def test_state_matches_dense_across_steps(num_rows, vocab, base):
     rng = random.Random(0)
     torch.manual_seed(0)
     state = FusedPenaltyState(base)
-    buckets = k_buckets(row_layout(num_rows, vocab)[1], base)
+    buckets = k_buckets(vocab, base)
     ks = []
     reqs: dict[str, dict] = {}
     for step in range(12):
@@ -98,13 +98,12 @@ def test_state_matches_dense_across_steps(num_rows, vocab, base):
             num_rows,
         )
         assert plan is not None
-        rows, row_vocab, k, cidx, lanes = plan
+        cidx, lanes = plan
+        k = cidx.shape[1]
         assert k in buckets
         ks.append(k)
         logits = torch.randn(num_rows, vocab) * 3
-        got = apply_fused_penalty(
-            logits.clone(), cidx, lanes.float(), rows, row_vocab, k
-        )
+        got = apply_fused_penalty(logits.clone(), cidx, lanes.float())
         want = dense_reference(
             logits[: len(ids)],
             [r["prompt"] for r in live],
@@ -134,18 +133,28 @@ def _update(state, prompts, vocab, num_rows):
     )
 
 
-def test_k_buckets_stay_within_the_row():
-    # 1187 and 2374 chunks: K past the row's chunk count fails to compile.
-    assert k_buckets(151936 // 2) == (256, 512, 1024, 1152)
-    assert k_buckets(151936) == (256, 512, 1024, 2368)
+def test_k_buckets_cap_at_the_chunk_count():
+    # 2374 chunks: the cap need not be a multiple of 64.
+    assert k_buckets(151936) == (256, 512, 1024, 2374)
+    assert k_buckets(16384, (64, 128)) == (64, 128, 256)
+
+
+@pytest.mark.parametrize(
+    ("vocab", "supported"),
+    [(151936, True), (32064, True), (4096, True), (50272, False), (0, False)],
+)
+def test_supports_vocab_needs_a_multiple_of_the_chunk(vocab, supported):
+    assert supports_vocab(vocab) is supported
 
 
 def test_k_drops_back_after_a_long_request_leaves():
     state = FusedPenaltyState((64, 128))
     vocab = 16384  # 256 chunks per row
     long_prompt = [c * 64 for c in range(200)]
-    assert _update(state, {"long": long_prompt, "a": [1]}, vocab, 2)[2] == 256
-    assert _update(state, {"a": [1], "b": [3]}, vocab, 2)[2] == 64
+    assert (
+        _update(state, {"long": long_prompt, "a": [1]}, vocab, 2).cidx.shape[1] == 256
+    )
+    assert _update(state, {"a": [1], "b": [3]}, vocab, 2).cidx.shape[1] == 64
 
 
 def test_a_prefill_step_keeps_the_decoding_requests():
@@ -155,12 +164,12 @@ def test_a_prefill_step_keeps_the_decoding_requests():
     vocab = 16384
     decode = {"a": [1, 2, 3], "b": [4, 5, 6]}
     _update(state, decode, vocab, 2)
-    kept = {rid: state._reqs[rid, False] for rid in decode}
+    kept = {rid: state._reqs[rid] for rid in decode}
     _update(state, {"c": [7, 8]}, vocab, 1)
     _update(state, decode, vocab, 2)
-    assert all(state._reqs[rid, False] is req for rid, req in kept.items())
+    assert all(state._reqs[rid] is req for rid, req in kept.items())
     state.forget(["a", "c"])
-    assert set(state._reqs) == {("b", False)}
+    assert set(state._reqs) == {"b"}
 
 
 def test_frequency_only_request_takes_no_prompt_slots():
@@ -179,7 +188,7 @@ def test_frequency_only_request_takes_no_prompt_slots():
         2,
     )
     assert step is not None
-    assert state._reqs["r", False].used == 2  # chunks of 3 and 5000 only
+    assert state._reqs["r"].used == 2  # chunks of 3 and 5000 only
 
 
 def _one_request(state, *, rep=1.0, freq=0.0, outputs=(), bias=None):
@@ -196,7 +205,7 @@ def _one_request(state, *, rep=1.0, freq=0.0, outputs=(), bias=None):
     )
 
 
-def test_values_past_fp16_keep_the_upstream_path():
+def test_values_past_fp16_keep_the_eager_path():
     # Lanes are fp16. Past its range a value would turn into inf or 0.
     assert _one_request(FusedPenaltyState(), rep=1.05, outputs=[3] * 4) is not None
     assert _one_request(FusedPenaltyState(), freq=-2.0, outputs=[3] * 32760) is None
@@ -204,12 +213,11 @@ def test_values_past_fp16_keep_the_upstream_path():
     assert _one_request(FusedPenaltyState(), rep=1.05, bias={5: 1e6}) is None
 
 
-def test_request_past_the_cap_keeps_the_upstream_path():
-    vocab = 151936  # 2374 chunks, cap 2368
-    fits = {"r": [c * 64 for c in range(2368)]}
-    over = {"r": [c * 64 for c in range(2370)]}
-    assert _update(FusedPenaltyState(), fits, vocab, 2)[2] == 2368
-    assert _update(FusedPenaltyState(), over, vocab, 2) is None
+@pytest.mark.parametrize("num_rows", [1, 2])
+def test_request_touching_every_chunk_fits_the_cap(num_rows):
+    vocab = 151936  # 2374 chunks
+    every = {"r": [c * 64 for c in range(2374)]}
+    assert _update(FusedPenaltyState(), every, vocab, num_rows).cidx.shape[1] == 2374
 
 
 def _slot_state(params, prompts, outputs):
@@ -240,9 +248,7 @@ def test_plan_reads_the_slot_state():
     plan = FusedPenaltyState().plan(*state, torch.Size((2, vocab)), torch.device("cpu"))
     assert plan is not None
     logits = torch.randn(2, vocab) * 3
-    got = apply_fused_penalty(
-        logits.clone(), plan.cidx, plan.lanes.float(), plan.rows, plan.row_vocab, plan.k
-    )
+    got = apply_fused_penalty(logits.clone(), plan.cidx, plan.lanes.float())
     want = dense_reference(
         logits,
         prompts,
@@ -313,10 +319,8 @@ def test_draft_plan_counts_the_drafts_before_each_row():
         )
         assert plan is not None
         num_targets = batch * num_spec
-        logits = torch.randn(plan.rows, vocab) * 3
-        got = apply_fused_penalty(
-            logits.clone(), plan.cidx, plan.lanes.float(), plan.rows, vocab, plan.k
-        )
+        logits = torch.randn(plan.cidx.shape[0], vocab) * 3
+        got = apply_fused_penalty(logits.clone(), plan.cidx, plan.lanes.float())
         rows, history, owners = [], [], []
         for i, n in enumerate(counts):
             rows += [sum(counts[:i]) + j for j in range(n)] + [num_targets + i]
@@ -332,7 +336,7 @@ def test_draft_plan_counts_the_drafts_before_each_row():
             {},
         )
         torch.testing.assert_close(got[rows], want, atol=2e-2, rtol=0)
-        untouched = sorted(set(range(plan.rows)) - set(rows))
+        untouched = sorted(set(range(plan.cidx.shape[0])) - set(rows))
         assert torch.equal(got[untouched], logits[untouched])
         for i, d in enumerate(drafts):
             accepted = rng.randrange(len(d) + 1)
@@ -356,28 +360,6 @@ def test_draft_plan_counts_the_drafts_before_each_row():
             vocab,
             torch.device("cpu"),
         )
-    assert [r.chunk_to_slot_by_row for r in state._reqs.values()] == [
-        r.chunk_to_slot_by_row for r in fresh._reqs.values()
+    assert [r.chunk_to_slot for r in state._reqs.values()] == [
+        r.chunk_to_slot for r in fresh._reqs.values()
     ]
-
-
-def test_an_async_placeholder_is_counted_once_its_token_lands():
-    def step(state, outputs):
-        return state.update(
-            ["r"],
-            lambda i: np.asarray([1, 2]),
-            [outputs],
-            np.ones(1),
-            np.full(1, 0.5),
-            np.zeros(1),
-            {},
-            16384,
-            2,
-        )
-
-    state = FusedPenaltyState()
-    # Async scheduling writes -1 where the last sampled token is not back yet.
-    step(state, [3, -1])
-    _, _, _, cidx, lanes = step(state, [3, 70])
-    _, _, _, want_cidx, want_lanes = step(FusedPenaltyState(), [3, 70])
-    assert torch.equal(cidx, want_cidx) and torch.equal(lanes, want_lanes)

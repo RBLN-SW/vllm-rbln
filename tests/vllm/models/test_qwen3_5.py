@@ -293,7 +293,7 @@ def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
 
 
 def _encoder_graph_manager(visual, compile_fn=Mock):
-    """The proto model over `visual`, with patch buckets of 64 and 128, so
+    """The model over `visual`, with patch buckets of 64 and 128, so
     token budgets of 16 and 32, under its encoder graph manager."""
     model = RBLNModel.__new__(RBLNModel)
     torch.nn.Module.__init__(model)

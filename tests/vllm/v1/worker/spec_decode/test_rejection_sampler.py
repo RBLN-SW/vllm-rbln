@@ -34,7 +34,11 @@ PROMPT = [0, 0, 0]
 
 
 def _verify(
-    params: list[SamplingParams], drafts: list[list[int]], logits, **sampler_kwargs
+    params: list[SamplingParams],
+    drafts: list[list[int]],
+    logits,
+    synthetic=None,
+    **sampler_kwargs,
 ):
     """Each request has a 3-token prompt and one sampled token, 1, at position
     3, and verifies `drafts`, which the runner wrote into its history after
@@ -59,7 +63,8 @@ def _verify(
         expanded_local_pos_np=np.concatenate([np.arange(n) for n in lengths]),
         draft_sampled_np=np.concatenate([[*d, -1] for d in drafts]),
     )
-    out = RejectionSampler(sampler, K)(torch.tensor(logits, dtype=torch.float), batch)
+    verifier = RejectionSampler(sampler, K, synthetic)
+    out = verifier(torch.tensor(logits, dtype=torch.float), batch)
     sampled = out.sampled_token_ids.tolist()
     return [row[:n] for row, n in zip(sampled, out.num_sampled.tolist())], out
 
@@ -86,6 +91,17 @@ def test_an_all_accepted_run_takes_the_bonus_token():
     tokens, out = _verify([GREEDY], [[3, 5]], _peaked(3, 5, 1))
     assert tokens == [[3, 5, 1]]
     assert out.num_rejected.tolist() == [0]
+
+
+def test_synthetic_rates_decide_acceptance_whatever_the_target_says():
+    # Every first draft is accepted and every second rejected, though no draft
+    # is its row's argmax; the row after the accepted run samples the target.
+    rates = np.array([1.0, 0.0], dtype=np.float32)
+    tokens, out = _verify(
+        [GREEDY] * 3, [[3, 5], [6], []], _peaked(2, 1, 7, 4, 0, 5), synthetic=rates
+    )
+    assert tokens == [[3, 1], [6, 0], [5]]
+    assert out.num_rejected.tolist() == [1, 0, 0]
 
 
 def test_a_random_row_rejects_an_impossible_draft_for_another_token():

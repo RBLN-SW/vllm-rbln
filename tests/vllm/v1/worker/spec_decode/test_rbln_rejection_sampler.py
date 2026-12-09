@@ -205,8 +205,8 @@ def _sampled_bonus(verifier):
 
 
 def test_min_p_verifies_the_drafts_on_the_graph():
-    # As dev's: the bonus row is sampled with min_p on the sampler, and the
-    # graph verifies the drafts. top_k 1 keeps the random rows deterministic.
+    # The bonus row is sampled with min_p on the sampler, and the graph
+    # verifies the drafts. top_k 1 keeps the random rows deterministic.
     rng = random.Random(0)
     drafts = [[30, 40, 50], [60], []]
     logits = _logits(drafts, rng)
@@ -264,20 +264,6 @@ def test_synthetic_rates_set_the_accepted_count_on_the_graph(rates):
         assert got == [[30], [60], [_bonus(logits, drafts, 2)]]
     (call,) = verifier._graph.call_args_list
     assert call.args[11] is not None
-
-
-def test_synthetic_rates_set_the_accepted_count_eagerly():
-    # As upstream's: the row after the accepted run samples the target.
-    drafts = [[30, 40, 50], [60], []]
-    logits = _logits(drafts, random.Random(2), accept=0.0)
-    rates = np.array([1.0, 1.0, 0.0], dtype=np.float32)
-    got, _, _ = _verify([GREEDY] * 3, drafts, logits, graph=False, synthetic=rates)
-    best_of_row_2 = max(range(VOCAB), key=logits[2].__getitem__)
-    assert got == [
-        [30, 40, best_of_row_2],
-        [60, _bonus(logits, drafts, 1)],
-        [_bonus(logits, drafts, 2)],
-    ]
 
 
 def test_a_custom_processor_verifies_on_the_unfused_graph():

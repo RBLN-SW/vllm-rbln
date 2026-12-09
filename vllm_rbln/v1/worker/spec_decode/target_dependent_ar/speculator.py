@@ -18,12 +18,11 @@ on the host.
 The first pass runs the draft model on the target step's own batch and
 attention metadata: each position takes the token after it and the target's
 hidden state there. EAGLE3's aux states arrive combined by the draft's `fc`,
-which runs in the target's graph: with `fc` in the draft's first pass, the
-one-token step does not compile at decode batch 1 (TODO(rebel-compiler)).
-Rejected and padded positions are computed and ignored; their draft KV is
-overwritten by the next step's. Each request's first draft comes from the last
-position it verified, and K - 1 one-token steps follow. The first pass and the
-step are upstream's `_prefill` and `_decode`; the first pass runs at decode too.
+which runs in the target's graph. Rejected and padded positions are computed
+and ignored; their draft KV is overwritten by the next step's. Each request's
+first draft comes from the last position it verified, and K - 1 one-token steps
+follow. The first pass and the step are upstream's `_prefill` and `_decode`;
+the first pass runs at decode too.
 
 Drafting is greedy, the argmax mapped from the draft vocabulary to the
 target's on the host (`d2t`): upstream's in-graph scatter does not compile.
@@ -128,7 +127,7 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             return np.zeros((num_reqs, k), dtype=np.int32)
         drafts = np.empty((num_reqs, k), dtype=np.int32)
         drafts[:, 0] = token_ids
-        if k > 1 and (num_sampled.any() or self.dp_lockstep):
+        if k > 1 and self._runs_draft_only_passes(num_sampled):
             last_pos = positions[np.arange(num_reqs), rows]
             hidden = feedback
             for s in range(1, k):
@@ -269,6 +268,12 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                 **mm_inputs,
             )
         return self._to_target_ids(token_ids, num_reqs), feedback
+
+    def _runs_draft_only_passes(self, num_sampled: np.ndarray) -> bool:
+        """Whether a step runs its draft-only passes, whose drafts a prefill
+        chunk short of its end discards: when some request sampled, or in DP
+        lockstep, where every rank runs the passes a busy rank runs."""
+        return bool(num_sampled.any()) or self.dp_lockstep
 
     def _run_step(
         self,

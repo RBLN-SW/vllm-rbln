@@ -74,20 +74,24 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             # The assistant writes no KV, so a producer has nothing to draft.
             return np.zeros((num_reqs, self.num_speculative_steps), dtype=np.int32)
         slots = input_batch.idx_mapping_np
-        if input_batch.window_offsets_np is not None:
-            rows = input_batch.window_offsets_np + num_sampled - 1
-        else:
-            rows = input_batch.num_scheduled_tokens - 1
-        positions = input_batch.positions[np.arange(num_reqs), rows]
-        query_len_padded = input_batch.query_len_after_padding
-        hidden_states = last_hidden_states.view(
-            input_batch.num_reqs_after_padding, query_len_padded, -1
-        )[torch.arange(num_reqs), torch.from_numpy(rows)]
         last = self.req_states.total_len.np[slots] - 1
-        token_ids = self.req_states.all_token_ids.np[
-            slots, np.minimum(positions + 1, np.maximum(last, 0))
-        ]
-        drafts = self._run_draft(slots, positions, token_ids, hidden_states)
+        # The assistant writes no KV, so its whole graph is draft-only.
+        if self._runs_draft_only_passes(num_sampled):
+            if input_batch.window_offsets_np is not None:
+                rows = input_batch.window_offsets_np + num_sampled - 1
+            else:
+                rows = input_batch.num_scheduled_tokens - 1
+            positions = input_batch.positions[np.arange(num_reqs), rows]
+            query_len_padded = input_batch.query_len_after_padding
+            hidden_states = last_hidden_states.view(
+                input_batch.num_reqs_after_padding, query_len_padded, -1
+            )[torch.arange(num_reqs), torch.from_numpy(rows)]
+            token_ids = self.req_states.all_token_ids.np[
+                slots, np.minimum(positions + 1, np.maximum(last, 0))
+            ]
+            drafts = self._run_draft(slots, positions, token_ids, hidden_states)
+        else:
+            drafts = np.empty((num_reqs, self.num_speculative_steps), dtype=np.int32)
         # A row that sampled nothing, a prefill chunk short of its end, drafts
         # nothing: the scheduler drops what it is sent.
         unsampled = num_sampled == 0

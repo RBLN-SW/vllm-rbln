@@ -17,16 +17,53 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 import torch
+from vllm.config.reasoning import ReasoningConfig
 from vllm.sampling_params import _SAMPLING_EPS, SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-from tests.vllm.v1.worker.sample.test_sampler import _batch
 from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.sample.sampler import Sampler
 from vllm_rbln.v1.worker.states import RequestState
 
 # A.X-K2's vocabulary, a production size.
 VOCAB_SIZE = 163840
+
+
+def make_input_batch(
+    num_computed: list[int], num_scheduled: list[int], prefill_len: list[int]
+) -> InputBatch:
+    n = len(num_computed)
+    return InputBatch(
+        req_ids=[str(i) for i in range(n)],
+        num_reqs=n,
+        num_reqs_after_padding=n,
+        idx_mapping_np=np.arange(n, dtype=np.int32),
+        expanded_idx_mapping_np=None,
+        expanded_local_pos_np=None,
+        num_scheduled_tokens=np.array(num_scheduled, dtype=np.int32),
+        query_len_after_padding=1,
+        num_computed_tokens_np=np.array(num_computed, dtype=np.int32),
+        prefill_len_np=np.array(prefill_len, dtype=np.int32),
+        num_computed_prefill_tokens_np=np.minimum(num_computed, prefill_len),
+        is_prefilling_np=np.array(num_computed) < np.array(prefill_len),
+        has_prefill=bool((np.array(num_computed) < np.array(prefill_len)).any()),
+        decode_graph_eligible=True,
+        input_ids=np.zeros((n, 1), dtype=np.int32),
+        positions=np.zeros((n, 1), dtype=np.int64),
+        window_offsets_np=None,
+        logits_indices=None,
+        cu_num_logits_np=None,
+        draft_sampled_np=None,
+    )
+
+
+def make_reasoning_config(start: list[int], end: list[int], natural_end: list[int]):
+    # What initialize_token_ids derives from the parser's strings.
+    config = ReasoningConfig()
+    config._reasoning_start_token_ids = start
+    config._reasoning_end_token_ids = end
+    config._natural_reasoning_end_token_ids = natural_end
+    return config
 
 
 def make_sampler(
@@ -56,7 +93,7 @@ def decode_batch(sampler: Sampler) -> InputBatch:
     """Every slot samples its next token, after its history."""
     req_states = sampler.req_states
     n = len(req_states.total_len.np)
-    return _batch(
+    return make_input_batch(
         (req_states.total_len.np - 1).tolist(),
         [1] * n,
         req_states.prompt_len.np.tolist(),
