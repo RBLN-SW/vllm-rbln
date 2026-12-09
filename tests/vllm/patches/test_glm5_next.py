@@ -105,12 +105,12 @@ def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
             for slot in (0, 3):
                 names = [
                     f"model.layers.{layer}.self_attn.attn.{slot}"
-                    for layer in range(phase, 40, 4)
+                    for layer in range(8 + phase, 44, 4)
                 ]
                 assert len({group_of[name] for name in names}) == 1
         if not mtp:
             assert (
-                group_of["model.layers.40.self_attn.attn.3"]
+                group_of["model.layers.0.self_attn.attn.3"]
                 == group_of["model.layers.44.self_attn.attn.0"]
             )
     for rank in range(pp):
@@ -130,6 +130,36 @@ def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
         for high, low in pairs.items():
             if high in local:
                 assert {extents[high], extents[low]} <= mla
+
+
+@pytest.mark.parametrize("shards, isolated_periods", [(1, 9), (2, 7), (4, 3)])
+def test_residual_overflow_leaves_maximal_isolated_periods(shards, isolated_periods):
+    config, specs = _config_and_specs(pp=1, shards=shards, layers=45, mtp=False)
+    config.cache_config.num_gpu_blocks_override = None
+    for name, spec in list(specs.items()):
+        if isinstance(spec, MambaSpec):
+            prefix, slot = name.rsplit(".", 1)
+            specs[f"{prefix}.{int(slot) + 2 * shards + 1}"] = spec
+
+    groups = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
+    original = kv_cache_utils._get_kv_cache_groups_glm5_next.__wrapped__(config, specs)
+    cache = kv_cache_utils.get_kv_cache_config_from_groups(config, groups, 1 << 30)
+    before = kv_cache_utils.get_kv_cache_config_from_groups(config, original, 1 << 30)
+    assert [g.kv_cache_spec for g in groups] == [g.kv_cache_spec for g in original]
+    assert cache.num_blocks == before.num_blocks
+    extents = kv_cache_extents(cache)
+    assert set(extents.values()) == set(kv_cache_extents(before).values())
+    # Each isolated pool leaves one slot unused with these shard counts.
+    # The available padding bounds the number of isolated four-layer periods.
+    state_groups = sum(isinstance(g.kv_cache_spec, MambaSpec) for g in groups)
+    assert isolated_periods == 11 * state_groups - 34 * 2 * shards
+    for start in range(44 - 4 * isolated_periods, 44, 4):
+        period_names = {
+            name for name in specs if start <= int(name.split(".")[2]) < start + 4
+        }
+        period_pools = {extents[name] for name in period_names}
+        outside_pools = {extents[name] for name in specs.keys() - period_names}
+        assert period_pools.isdisjoint(outside_pools), start
 
 
 @pytest.mark.parametrize(
