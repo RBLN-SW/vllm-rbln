@@ -19,13 +19,13 @@ right before temperature, softmax and top-k / top-p (or argmax).
 
 Key components:
 
-- `vllm_rbln.v1.sample.ops.fused_penalty` holds the per-request host state
-  (`FusedPenaltyState`), which turns a step's sampling metadata into a
-  `FusedPenaltyPlan`, and the device-side math (`apply_fused_penalty`).
-- `RBLNSampler` asks for a plan each step, hands upstream
-  `apply_logits_processors` the metadata without penalties and logit bias, and
-  passes the plan to `sample()`. Its `warm_up()` compiles the fused graphs with
-  the rest of the sampler.
+- `vllm_rbln.v1.worker.sample.fused_penalty` holds the per-request host state
+  (`FusedPenaltyState`), which turns a step's requests, their penalty and
+  logit-bias parameters and their tokens into a `FusedPenaltyPlan`, and the
+  device-side math (`apply_fused_penalty`).
+- Both model paths use `RBLNSampler.sample()` to build a plan from the runner's
+  request state. When a plan is available, the NPU graph applies penalties and
+  logit bias. Both runners warm up the graphs through `RBLNSampler.warm_up()`.
 
 ## Enabling
 
@@ -33,17 +33,17 @@ Key components:
 | --- | --- | --- |
 | `--rbln-use-fused-sampling` | `False` | Run penalties, logit bias and min_p inside the sampling graph. Requires `use_custom_sampler`. |
 
-Fused sampling is disabled by default. Enable it on either model path with
-`--rbln-use-fused-sampling`, or pass
+Fused sampling is disabled by default on both the vLLM and Optimum model paths.
+Enable it with `--rbln-use-fused-sampling`, or pass
 `additional_config={"use_fused_sampling": True}` to `LLM(...)`.
 
 Penalties and logit bias keep the existing path when a step runs a thinking
 budget. A step also keeps the existing path when the sampler returns processed
 logprobs, or when the vocab size is not a multiple of 64.
 
-Under [speculative decoding](#speculative-decoding) the penalties run in the
-rejection-sample graph, unless the step returns logprobs. Upstream vLLM rejects
-logit bias and min_p there.
+Under [speculative decoding](#speculative-decoding) on the vLLM model path, the
+penalties run in the rejection-sample graph unless the step returns logprobs.
+Upstream vLLM rejects logit bias and min_p there.
 
 min_p also runs in a graph with this option on. A step with min_p applies the
 penalties in a graph of their own first, since min_p reads the penalized
@@ -60,7 +60,7 @@ with any other argmax-invariant logits processor keeps the existing path.
  ------------------------------------------------   ------------------------------
  model forward ---------------------------------->   logits [batch, vocab]
                                                               |
- RBLNSampler.forward                                          |
+ RBLNSampler.sample                                           |
    FusedPenaltyState.plan()                                   |
      for each request in the batch:                           |
        new request    -> write its prompt (rep only),         |

@@ -359,6 +359,10 @@ def pytest_runtest_protocol(item, nextitem):
             # session's item so the terminal, cache and junitxml agree.
             report.nodeid = item.nodeid
             report.location = item.location
+            # JSON turns a skip's (path, lineno, reason) into a list; pytest's
+            # skip-reason summary (-v, -rs) asserts a tuple.
+            if isinstance(report.longrepr, list):
+                report.longrepr = tuple(report.longrepr)
             reports.append(report)
 
     _replay_warnings(spawn)
@@ -507,9 +511,8 @@ def cr13(monkeypatch):
     A sub_block_size below the prefill chunk is CR13-only, so a test that picks
     one has to name the device rather than inherit the runner's.
     """
-    from vllm_rbln import platform
 
-    monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13")
+    monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
 
 
 @pytest.fixture(autouse=True)

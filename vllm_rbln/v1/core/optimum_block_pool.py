@@ -12,41 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable
-
-from vllm.distributed.kv_events import MEDIUM_GPU, KVCacheEvent
-from vllm.logger import init_logger
+from vllm.distributed.kv_events import MEDIUM_GPU
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import (
-    BlockHashWithGroupId,
-    FreeKVCacheBlockQueue,
-    KVCacheBlock,
-)
-
-logger = init_logger(__name__)
+from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
 
 
 class RBLNBlockHashToBlockMap(BlockHashToBlockMap):
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """
-        Gets any block with the given block hash key.
-        """
-        blocks = self._cache.get(key)
-        if blocks is not None:
-            if isinstance(blocks, KVCacheBlock):
-                # Only one block is allocated.
-                # This block is allocated by the current request itself.
-                return None
-            if isinstance(blocks, dict):
-                # Multiple blocks are allocated.
-                # Return the second-to-last block.
-                block_values = blocks.values()
-                iterator = reversed(block_values)
-                _ = next(iterator)
-                return next(iterator)
-            self._unexpected_blocks_type(blocks)
-        return None
+        block_ids = self._dup_ids.get(key)
+        if block_ids is None:
+            return None
+        # The newest block belongs to the current request.
+        newest_first = reversed(block_ids)
+        next(newest_first)
+        return self._blocks[next(newest_first)]
 
 
 class RBLNBlockPool(BlockPool):
@@ -60,33 +40,15 @@ class RBLNBlockPool(BlockPool):
         is_encoder_decoder: bool = False,
         medium: str = MEDIUM_GPU,
     ):
-        assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
-        self.num_gpu_blocks = num_gpu_blocks
-        # Read only when KV cache events are enabled. The optimum scheduler
-        # pins enable_kv_cache_events to False, so it is never read here.
-        self.medium = medium
-        self.enable_caching = enable_caching
-        self.hash_block_size = hash_block_size
-        # All kv-cache blocks.
-        self.blocks: list[KVCacheBlock] = [
-            KVCacheBlock(idx, pool=self) for idx in range(num_gpu_blocks)
-        ]
-        # Free block queue that constructs and manipulates a doubly linked
-        # list of free blocks (including eviction candidates when caching is
-        # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
-
-        # Cache for block lookup
-        self.cached_block_hash_to_block: RBLNBlockHashToBlockMap = (
-            RBLNBlockHashToBlockMap()
+        super().__init__(
+            num_gpu_blocks=num_gpu_blocks,
+            enable_caching=enable_caching,
+            hash_block_size=hash_block_size,
+            enable_kv_cache_events=enable_kv_cache_events,
+            metrics_collector=metrics_collector,
+            medium=medium,
         )
-        self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
-
-        # To represent a placeholder block with block_id=0.
-        # The ref_cnt of null_block is not maintained, needs special care to
-        # avoid freeing it.
-        self.null_block = self.free_block_queue.popleft()
-        self.null_block.is_null = True
+        self.cached_block_hash_to_block = RBLNBlockHashToBlockMap(self.blocks)
 
         # Encoder-decoder models (e.g. Whisper) need a scratch block that the
         # decoder runtime can write into for padded slots. Reserve the last
@@ -100,9 +62,3 @@ class RBLNBlockPool(BlockPool):
             )
             self.dummy_block = self.blocks[num_gpu_blocks - 1]
             self.free_block_queue.remove(self.dummy_block)
-
-        self.enable_kv_cache_events = enable_kv_cache_events
-        self.kv_event_queue: list[KVCacheEvent] = []
-
-        self.metrics_collector = metrics_collector
-        self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}

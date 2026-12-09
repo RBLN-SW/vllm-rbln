@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization import get_quantization_config
 
 from vllm_rbln.model_executor.layers.quantization.nvfp4 import (
+    RBLNModelOptMixedPrecisionConfig,
     RBLNModelOptNvFp4Config,
     RBLNModelOptNvFp4FusedMoE,
 )
@@ -56,3 +57,31 @@ def test_modelopt_fp4_routes_quantized_experts_to_the_rbln_method(routed_experts
     # An excluded layer stays unquantized: upstream falls back to its
     # unquantized MoE method when the config returns None.
     assert config.get_quant_method(routed_experts, "model.layers.2.mlp.experts") is None
+
+
+@pytest.mark.parametrize(
+    "algo, sub_config",
+    [("NVFP4", "nvfp4_config"), ("W4A16_NVFP4", "w4a16_nvfp4_config")],
+)
+def test_modelopt_mixed_routes_nvfp4_experts_to_the_rbln_method(
+    routed_experts, algo, sub_config
+):
+    apply_registrations()
+    config_cls = get_quantization_config("modelopt_mixed")
+    assert config_cls is RBLNModelOptMixedPrecisionConfig
+    config = config_cls.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.3.mlp.experts.0.down_proj": {
+                        "quant_algo": algo,
+                        "group_size": 16,
+                    }
+                },
+            }
+        }
+    )
+    method = config.get_quant_method(routed_experts, "model.layers.3.mlp.experts")
+    assert isinstance(method, RBLNModelOptNvFp4FusedMoE)
+    assert method.quant_config is getattr(config, sub_config)

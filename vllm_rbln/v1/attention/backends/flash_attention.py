@@ -18,19 +18,23 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadataBuilder,
     AttentionType,
+    MultipleOf,
 )
-from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     CommonAttentionMetadata,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheSpec,
+    SlidingWindowSpec,
+    is_quantized_kv_cache,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
@@ -44,7 +48,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
     attention_block_axis,
 )
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec, window_splits_block
 
 from ..ops import (  # noqa: F401  registers the rbln_triton_ops full-attention ops
     triton_attention_naive,
@@ -73,7 +77,6 @@ def _fp8_cache_dtype(kv_cache_dtype: str) -> torch.dtype | None:
     }.get(kv_cache_dtype)
 
 
-@register_backend(AttentionBackendEnum.FLASH_ATTN)
 class RBLNFlashAttentionBackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -93,6 +96,18 @@ class RBLNFlashAttentionBackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type["RBLNFlashAttentionMetadataBuilder"]:
         return RBLNFlashAttentionMetadataBuilder
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # The window kernel addresses a block whose window divides it as
+        # window-sized kernel blocks, and any other block whole.
+        if isinstance(kv_cache_spec, SlidingWindowSpec) and window_splits_block(
+            kv_cache_spec
+        ):
+            return [kv_cache_spec.sliding_window]
+        return [MultipleOf(1)]
 
     @staticmethod
     def get_kv_cache_shape(
@@ -234,6 +249,15 @@ class RBLNFlashAttentionMetadataBuilder(
             )
 
         self._staged: dict[tuple, torch.Tensor] = {}
+        # One staging dict every KV cache group's builder shares, set by the
+        # runner as upstream's set_workspace_buffer: the slots that do not
+        # depend on the group reach the graph as one input each.
+        self._group_shared: dict[tuple, torch.Tensor] | None = None
+        # The RBLN model runner sorts every batch by descending length.
+        self.is_prompt_sorted = True
+
+    def set_group_shared_staging(self, shared: dict[tuple, torch.Tensor]) -> None:
+        self._group_shared = shared
 
     def _stage(
         self,
@@ -262,14 +286,8 @@ class RBLNFlashAttentionMetadataBuilder(
         buf.copy_(t)
         return buf
 
-    def stage(
-        self,
-        metadata: RBLNFlashAttentionMetadata,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
-    ) -> None:
-        """`group_shared` is one staging dict the caller hands every KV cache
-        group of a step, so the slots that do not depend on the group reach the
-        graph as one input each."""
+    def stage(self, metadata: RBLNFlashAttentionMetadata) -> None:
+        group_shared = self._group_shared
         metadata.seq_lens = self._stage(metadata.seq_lens, "seq_idx", group_shared)
         metadata.block_tables = self._stage(metadata.block_tables, "block_tables")
         metadata.attn_masks = self._stage(metadata.attn_masks, "attn_masks")
@@ -293,17 +311,17 @@ class RBLNFlashAttentionMetadataBuilder(
 
     def build(
         self,
+        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        positions: torch.Tensor,
+        fast_build: bool = False,
+        *,
         batch_pad: int,
         is_prefill: bool,
         skip_attn_masks: bool = False,
         back_pad: torch.Tensor | None = None,
-        is_prompt_sorted: bool = False,
         num_accepted: torch.Tensor | None = None,
         state_load_pos: torch.Tensor | None = None,
         mm_prefix_row_ends: torch.Tensor | None = None,
-        group_shared: dict[tuple, torch.Tensor] | None = None,
         defer_staging: bool = False,
     ) -> RBLNFlashAttentionMetadata:
         """`mm_prefix_row_ends`, on a prefill of an mm prefix LM, holds for each
@@ -311,6 +329,8 @@ class RBLNFlashAttentionMetadataBuilder(
         its range's last position for an mm row. None on any other step."""
         num_reqs = common_attn_metadata.num_reqs
         # The runner can defer staging until its token feedback is ready.
+        positions = common_attn_metadata.positions
+        assert positions is not None
         query_start_loc_cpu = common_attn_metadata.query_start_loc
         seq_lens_cpu = common_attn_metadata.seq_lens
         block_tables_tensor = common_attn_metadata.block_table_tensor
@@ -407,7 +427,7 @@ class RBLNFlashAttentionMetadataBuilder(
             local_block_tables=local_block_tables,
             swa_attn_masks=swa_attn_masks,
             use_custom_kernel=self.use_custom_kernel,
-            is_prompt_sorted=is_prompt_sorted,
+            is_prompt_sorted=self.is_prompt_sorted,
             num_accepted=(
                 None
                 if num_accepted is None
@@ -416,7 +436,7 @@ class RBLNFlashAttentionMetadataBuilder(
         )
 
         if not defer_staging:
-            self.stage(attn_metadata, group_shared)
+            self.stage(attn_metadata)
         return attn_metadata
 
     def use_cascade_attention(self, *args, **kwargs) -> bool:
@@ -505,13 +525,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
             self.sinks is None
         )
 
-        # forward() dispatches on (sliding_window, is_causal, is_normal), and
-        # only the flash causal target hands the fp8 dequant scales and the
-        # real cache dtype to the compiled op -- and only on the
-        # rbln_custom_ops path (the rbln_triton_ops kernels take neither).
-        # Every other target would read the uint8 byte container as raw bytes
-        # with no scales, so reject those combinations here rather than
-        # producing garbage. All the dispatch inputs are fixed by __init__.
+        # The sliding-window cache layout is selected by the metadata in forward().
         if self.kv_cache_dtype.startswith("fp8"):
             if self.use_custom_kernel:
                 raise NotImplementedError(
@@ -519,11 +533,10 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     "--rbln-use-custom-kernel: the rbln_triton_ops "
                     "attention kernels take no dequant scales."
                 )
-            if self.sliding_window is not None or not self.is_causal or self.is_normal:
+            if not self.is_causal or self.is_normal:
                 raise NotImplementedError(
-                    "fp8 KV cache is only supported by the flash causal "
-                    "attention path (causal attention, "
-                    "block_size != max_model_len, no sliding window); got "
+                    "fp8 KV cache requires flash causal or paged sliding-window "
+                    "attention; got "
                     f"sliding_window={self.sliding_window}, "
                     f"is_causal={self.is_causal}, is_normal={self.is_normal}."
                 )
@@ -649,6 +662,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                 # `seq_lens` is the absolute position the chunk starts at, not
                 # a length: the op resolves the window's blocks from it and the
                 # whole table.
+                cache_dtype = _fp8_cache_dtype(self.kv_cache_dtype)
                 attn_output = sliding_window_attention_v1(
                     query,
                     key,
@@ -661,8 +675,19 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
                     self.sinks,
                     attn_mask=attn_metadata.swa_attn_masks,
                     is_prompt_sorted=attn_metadata.is_prompt_sorted,
+                    cache_dtype=cache_dtype,
+                    k_quantize_scale=layer._k_scale
+                    if cache_dtype is not None
+                    else None,
+                    v_quantize_scale=layer._v_scale
+                    if cache_dtype is not None
+                    else None,
                 )
             else:
+                if self.kv_cache_dtype.startswith("fp8"):
+                    raise NotImplementedError(
+                        "fp8 KV cache requires paged sliding-window attention."
+                    )
                 assert self.sliding_window == kv_cache.size(-2), (
                     "SWA kernel_block_size must match window_size"
                 )

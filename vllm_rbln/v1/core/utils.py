@@ -20,7 +20,7 @@
   per-PP-stage batch size and the per-step admission budget that holds each PP
   microbatch to ``max_num_seqs // pipeline_parallel_size``.
 - Token bookkeeping under spec-decode and PP -- ``should_defer_spec_step``,
-  ``num_base_tokens``, ``resolve_propagated_token_write``.
+  ``num_base_tokens``.
 """
 
 from __future__ import annotations
@@ -142,48 +142,6 @@ def num_base_tokens(
     return num_scheduled_tokens.get(req_id, 0) - len(
         scheduled_spec_decode_tokens.get(req_id, ())
     )
-
-
-def resolve_propagated_token_write(
-    cursor: int,
-    num_computed_tokens: int,
-    base: int,
-    new_token_ids: list[int],
-) -> tuple[int, list[int]] | None:
-    """Plan the non-last PP rank's write of scheduler-propagated tokens.
-
-    Under sync-scheduling PP the scheduler ships ``new_token_ids`` covering the
-    committed-token tail (extended backward by ``num_spec_tokens`` to span a
-    prior verify's multi-accept lag). This rank brings its cursor
-    (``num_tokens_no_spec``) up to ``committed_tip = num_computed_tokens + base``
-    by writing the slice landing at ``[cursor, committed_tip)`` by ABSOLUTE
-    position, idempotently overwriting mis-speculated slots. Returns
-    ``(committed_tip, tokens)`` to write at ``token_ids_cpu[cursor:committed_tip]``,
-    or ``None`` if the cursor already reached it.
-
-    Sync-scheduling only: async under PP would need the
-    prev_sampled_token_ids broadcast path instead of this payload, which is why
-    the platform refuses that combination.
-    """
-    committed_tip = num_computed_tokens + base
-    if committed_tip <= cursor:
-        return None
-    span = committed_tip - cursor
-    # `cursor`'s token sits at offset `lo` in new_token_ids, which covers
-    # all_token_ids[committed_tip - len : committed_tip].
-    lo = cursor - (committed_tip - len(new_token_ids))
-    # Invariant (sync-scheduling PP): the scheduler extends new_token_ids backward
-    # by num_spec_tokens, so the payload always covers [cursor, committed_tip) --
-    # a non-last rank never lags num_computed by more than one verify's worth. The
-    # assert below fails fast if that breaks, instead of an opaque broadcast error
-    # deep in _update_states. (lo + span == len(new_token_ids), so no separate
-    # upper bound to check.)
-    assert lo >= 0, (
-        f"propagated payload ({len(new_token_ids)}) shorter than the write span "
-        f"({span}): a non-last PP rank's cursor lags num_computed by more than "
-        "num_spec_tokens -- the token-propagation invariant is broken."
-    )
-    return committed_tip, new_token_ids[lo : lo + span]
 
 
 class DecodeBatchBudget:

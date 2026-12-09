@@ -237,7 +237,8 @@ def test_compilation_uses_the_inputs_that_were_hashed(monkeypatch, tmp_path):
 def test_hub_compilation_pins_weight_loading_to_the_hashed_commit(
     monkeypatch, tmp_path
 ):
-    config = LlamaConfig(_commit_hash="b" * 40)
+    config = LlamaConfig()
+    config._commit_hash = "b" * 40
     commit = "a" * 40
     passed = _init_model_with(
         monkeypatch,
@@ -266,14 +267,14 @@ def test_gpt_oss_loads_weights_from_the_hashed_hub_commit(monkeypatch, tmp_path)
         snapshot.mkdir()
         save_file({"weight": weights}, snapshot / filename)
 
-    list_files = Mock(return_value=[filename])
+    # optimum-rbln fetches the checkpoint's safetensors with one snapshot_download;
+    # an unpinned revision resolves to the commit the config came from.
     download = Mock(
-        side_effect=lambda filename, revision, **kwargs: str(
-            tmp_path / (revision or config_commit) / filename
+        side_effect=lambda repo_id, revision, **kwargs: str(
+            tmp_path / (revision or config_commit)
         )
     )
-    monkeypatch.setattr(rbln_quantization, "list_repo_files", list_files)
-    monkeypatch.setattr(rbln_quantization, "hf_hub_download", download)
+    monkeypatch.setattr(rbln_quantization, "snapshot_download", download)
     monkeypatch.setattr(
         optimum_modeling_base,
         "pull_compiled_model_from_hub",
@@ -303,7 +304,8 @@ def test_gpt_oss_loads_weights_from_the_hashed_hub_commit(monkeypatch, tmp_path)
     obj.init_model()
 
     torch.testing.assert_close(pytorch_model.weight, pinned_weights)
-    list_files.assert_called_once_with("compile-source", revision=commit, token=True)
+    download.assert_called_once()
+    assert download.call_args.kwargs["repo_id"] == "compile-source"
     assert download.call_args.kwargs["revision"] == commit
     assert download.call_args.kwargs["token"] is True
     assert construct.call_args.kwargs == {"dtype": torch.bfloat16}

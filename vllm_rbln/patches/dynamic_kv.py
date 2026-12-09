@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_rbln.logger import init_logger
 from vllm_rbln.patches.registry import register_patch
-from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 from vllm_rbln.v1.worker.utils import (
     dynamic_kv_unsupported_reason,
     rescale_kv_cache_config,
@@ -61,11 +61,12 @@ def resolve_rank_num_blocks(num_blocks_per_rank: list[Any]) -> int | None:
 @register_patch(
     target="vllm.v1.engine.core.EngineCore._initialize_kv_caches",
     reason=(
-        "upstream offers no extension point between warm-up and Scheduler "
-        "construction, and the true block count exists only after warm-up, "
-        "when the compiled artifact reports its memory profile. Connectors "
-        "learn the cache is final only after that resize (backported "
-        "vllm-project/vllm#66574)."
+        "the true block count exists only after warm-up, when the compiled "
+        "artifact reports its memory profile. Upstream's extensible KV cache "
+        "resizes then, but `_resolve_extensible_kv_cache` turns it off on a "
+        "non-CUDA-alike platform after the platform hook, and it only "
+        "shrinks the pre-compile reservation. Connectors hear the cache is final "
+        "only after the resize (backport of vllm-project/vllm#66574)."
     ),
 )
 def patched_initialize_kv_caches(

@@ -52,6 +52,23 @@ def register_kv_cache(
     context[name] = cache
 
 
+@dataclass(frozen=True, kw_only=True)
+class RBLNDeepseekV4WindowSpec(SlidingWindowSpec):
+    num_state_slots: int
+    blocks_per_request: int
+    prefix_match_unit: int | None = None
+    head_size_v: int = 0
+    dcp_sharded: bool = False
+    max_tp_shards: int | None = 1
+
+    @property
+    def max_requests(self) -> int:
+        return (self.num_state_slots - 1) // self.blocks_per_request
+
+    def max_memory_usage_bytes(self, vllm_config) -> int:
+        return self.blocks_per_request * self.page_size_bytes
+
+
 class RBLNFixedKVCacheTensor(KVCacheTensor):
     """A cache allocation whose capacity does not grow with the attention pool."""
 
@@ -108,6 +125,9 @@ class RBLNDeepseekV4CacheCoordinator(HybridKVCacheCoordinator):
     """Use lookahead hashes instead of dropping a whole replay block."""
 
     def __init__(self, kv_cache_config, *args, num_prefill_lookahead=0, **kwargs):
+        # The request hasher hashes this lookahead even with EAGLE block drop
+        # off, so the block pool must expect it.
+        kwargs["num_hash_lookahead_tokens"] = num_prefill_lookahead
         self.num_hash_lookahead_tokens = num_prefill_lookahead
         # Upstream validates retention against the compressed-page LCM. DSV4
         # can resume at whole-window boundaries inside those pages instead.
@@ -163,7 +183,17 @@ class RBLNDeepseekV4CacheCoordinator(HybridKVCacheCoordinator):
             if self.retention_interval
             and not isinstance(manager, RBLNDeepseekV4WindowManager)
         }
-        super().cache_blocks(request, num_tokens)
+        # vLLM's replay_boundaries() is a module function that assumes EAGLE
+        # block drop; DSV4 replays at lookahead-hashed window boundaries.
+        replay_boundaries = self.get_replay_boundaries(request)
+        for group_id, manager in enumerate(self.single_type_managers):
+            if manager.enable_caching:
+                manager.cache_blocks(
+                    request,
+                    self.get_num_cacheable_tokens(num_tokens, group_id),
+                    retention_interval=self.retention_interval,
+                    replay_boundaries=replay_boundaries,
+                )
         if not self.enable_partial_hash_hits:
             return
         boundaries = sorted(
@@ -212,12 +242,14 @@ class RBLNDeepseekV4CacheCoordinator(HybridKVCacheCoordinator):
         new_computed_blocks,
         num_local_computed_tokens,
         num_external_computed_tokens,
+        skip_zeroing_group_ids=(),
     ) -> None:
         super().allocate_new_computed_blocks(
             request_id,
             new_computed_blocks,
             num_local_computed_tokens,
             num_external_computed_tokens,
+            skip_zeroing_group_ids,
         )
         if any(
             blocks and num_local_computed_tokens % manager.block_size
@@ -355,8 +387,10 @@ class RBLNSlidingWindowManager(SingleTypeKVCacheManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
     ) -> None:
-        """One block per request, matching `allocate_new_blocks`.
+        """One block per request, matching `allocate_new_blocks`, which records
+        no block for zeroing either.
 
         Overrides the base `cdiv(num_total_computed_tokens, block_size)`
         formula — that fits upstream SWA's block-table layout but not RBLN's
@@ -394,17 +428,6 @@ class RBLNSlidingWindowManager(SingleTypeKVCacheManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         pass
-
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        pass
-
-    def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
-        return 0
 
 
 #: kv_transfer_params key a producer sets to the token count its extra recurrent
@@ -589,9 +612,13 @@ class RBLNMambaManager(MambaManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
     ) -> None:
         super().allocate_external_computed_blocks(
-            request_id, num_local_computed_tokens, num_external_computed_tokens
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing,
         )
         block_idx = self._received_boundary.pop(request_id, None)
         if block_idx is None:
@@ -602,7 +629,7 @@ class RBLNMambaManager(MambaManager):
         )
         (block,) = self.block_pool.get_new_blocks(1)
         blocks[block_idx] = block
-        if self._record_new_block_ids:
+        if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.append(block.block_id)
         # The block counted as cached while it was a null placeholder.
         self.num_cached_block[request_id] = min(

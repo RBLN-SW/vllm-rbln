@@ -61,7 +61,6 @@ def apply_config():
             enable_prefix_caching=False,
             num_gpu_blocks=None,
             num_gpu_blocks_override=None,
-            user_specified_mamba_block_size=False,
             mamba_block_size=None,
             gpu_memory_utilization=0.9,
         )
@@ -599,17 +598,16 @@ def test_runtime_block_count_is_resolved_before_apply(
 
 
 @pytest.mark.parametrize(
-    "sub_block_size, prefill_chunk_size, mamba_block_size, error, message",
+    "sub_block_size, prefill_chunk_size, message",
     [
-        (384, 256, None, ValueError, "not divisible.*prefill_chunk_size"),
-        (2048, 256, None, ValueError, "greater than.*kvcache_block_size"),
-        (768, 256, None, ValueError, "not divisible.*sub_block_size"),
-        (None, 384, None, ValueError, "not divisible.*sub_block_size"),
-        (256, 256, 4096, AssertionError, "mamba_block_size can only be synced"),
+        (384, 256, "not divisible.*prefill_chunk_size"),
+        (2048, 256, "greater than.*kvcache_block_size"),
+        (768, 256, "not divisible.*sub_block_size"),
+        (None, 384, "not divisible.*sub_block_size"),
     ],
 )
 def test_block_constraints_are_validated_without_changing_config(
-    apply_config, sub_block_size, prefill_chunk_size, mamba_block_size, error, message
+    apply_config, sub_block_size, prefill_chunk_size, message
 ):
     selected = {
         "batch_size": 2,
@@ -621,14 +619,13 @@ def test_block_constraints_are_validated_without_changing_config(
     }
     cfg = apply_config(selected)
     cfg.cache_config.enable_prefix_caching = True
-    cfg.cache_config.mamba_block_size = mamba_block_size
     cfg.additional_config.sub_block_size = sub_block_size
     cfg.additional_config.optimum_overrides = {"device": [0], "create_runtimes": False}
     cfg.scheduler_config.max_num_seqs = 4
     cfg.model_config.max_model_len = 16384
     before = deepcopy(cfg)
 
-    with pytest.raises(error, match=message):
+    with pytest.raises(ValueError, match=message):
         prepare_runtime_config(cfg, selected, precompiled=True)
 
     assert cfg == before
@@ -662,11 +659,11 @@ def test_prefix_block_sizes_are_resolved_before_apply(
 
 
 @pytest.mark.parametrize(
-    "user_specified, precompiled, expected_size",
+    "prefix_caching, precompiled, expected_size",
     [(False, True, 8192), (True, True, 4096), (False, False, 4096)],
 )
 def test_mamba_block_size_is_resolved_before_apply(
-    apply_config, user_specified, precompiled, expected_size
+    apply_config, prefix_caching, precompiled, expected_size
 ):
     selected = {
         "batch_size": 2,
@@ -678,8 +675,7 @@ def test_mamba_block_size_is_resolved_before_apply(
     }
     cfg = apply_config(selected)
     cfg.cache_config.mamba_block_size = 4096
-    cfg.cache_config.user_specified_mamba_block_size = user_specified
-    cfg.cache_config.enable_prefix_caching = user_specified
+    cfg.cache_config.enable_prefix_caching = prefix_caching
     cfg.model_config.max_model_len = 16384
     before = deepcopy(cfg)
 

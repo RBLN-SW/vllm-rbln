@@ -41,7 +41,7 @@ class TestDeepseekV4Window:
     of their own."""
 
     def _spec(self, *, slots=9, block_size=4, window=8):
-        from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
+        from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
         return RBLNDeepseekV4WindowSpec(
             num_state_slots=slots,
@@ -101,8 +101,10 @@ class TestDeepseekV4Window:
 
     def test_platform_registers_the_window_manager(self):
         from vllm_rbln.platform import RblnPlatform
-        from vllm_rbln.v1.attention.backends.deepseek_v4 import RBLNDeepseekV4WindowSpec
-        from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowManager
+        from vllm_rbln.v1.kv_cache import (
+            RBLNDeepseekV4WindowManager,
+            RBLNDeepseekV4WindowSpec,
+        )
 
         RblnPlatform.register_custom_kv_cache_specs(None)
         assert (
@@ -368,9 +370,6 @@ class TestRBLNSlidingWindowManager:
         )
         assert hits == (([], [], []), 0)
 
-    def test_get_num_common_prefix_blocks_is_zero(self):
-        assert _manager().get_num_common_prefix_blocks("r") == 0
-
 
 class TestRegistration:
     def test_platform_registers_rbln_sliding_window_manager(self):
@@ -541,13 +540,24 @@ class TestCoordinatorCallsTheOverrides:
             == 1
         )
 
-    def test_remove_skipped_blocks_through_the_coordinator_is_a_noop(self):
-        # The in-place ring buffer never skips a block; what matters is that
-        # the call lands.
-        coord = self._coordinator()
-        coord.allocate_new_blocks("r", num_tokens=1024, num_tokens_main_model=1024)
-        coord.remove_skipped_blocks("r", 512, 1024)
-        assert len(coord.single_type_managers[0].req_to_blocks["r"]) == 1
+
+@pytest.mark.parametrize(
+    ("num_prompt_tokens", "num_transferred_tokens", "block"),
+    [
+        (40, 39, 1),
+        # The transfer ends on the boundary: its running state is that block.
+        (40, 32, None),
+        # A prompt shorter than a block has no boundary state.
+        (10, 9, None),
+    ],
+)
+def test_prompt_boundary_block(num_prompt_tokens, num_transferred_tokens, block):
+    assert (
+        kv_cache.prompt_boundary_block(
+            num_prompt_tokens, num_transferred_tokens, 16, drop_eagle_block=False
+        )
+        == block
+    )
 
 
 class TestRBLNMambaManager:
@@ -637,6 +647,9 @@ class TestRBLNMambaManager:
         blocks = state.req_to_blocks["p"]
         assert blocks[0].is_null and not blocks[2].is_null
         assert blocks[1].is_null is not producer
+        if producer:
+            # Kept as the request's own block, not one the pool may hand out.
+            assert blocks[1].ref_cnt == 1
 
     @pytest.mark.parametrize(
         ("boundary", "cached"), [(32, True), (None, False), (16, False)]

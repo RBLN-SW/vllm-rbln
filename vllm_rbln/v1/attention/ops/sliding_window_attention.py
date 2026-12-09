@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import torch
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from ..ops import triton_sliding_window_attention_naive  # noqa: F401
 
@@ -116,8 +117,14 @@ def sliding_window_attention_v1(
     *,
     attn_mask: torch.Tensor | None = None,
     is_prompt_sorted: bool = False,
+    cache_dtype: torch.dtype | None = None,
+    k_quantize_scale: torch.Tensor | None = None,
+    v_quantize_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # Without a mask the converter derives the causal window.
+    # Without a mask the converter derives the causal window. Under sequence CP
+    # (fewer KV heads than RSD nodes) the compiler writes the rows a node does not
+    # own to vLLM's null block, so the cache store is one irregular_scatter per K/V
+    # half.
     return torch.ops.rbln_custom_ops.sliding_window_attention_v1(
         q,
         k,
@@ -131,4 +138,8 @@ def sliding_window_attention_v1(
         attn_mask,
         sinks,
         is_prompt_sorted=is_prompt_sorted,
+        k_quantize_scale=k_quantize_scale,
+        v_quantize_scale=v_quantize_scale,
+        cache_dtype=cache_dtype,
+        null_block_id=NULL_BLOCK_ID,
     )

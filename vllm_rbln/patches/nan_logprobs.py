@@ -32,10 +32,11 @@ _upstream_process_outputs = OutputProcessor.process_outputs
 @register_patch(
     target="vllm.v1.engine.output_processor.OutputProcessor.process_outputs",
     reason=(
-        "A NaN logprob from the engine fails JSON serialization and is answered "
-        "with HTTP 400, misleading the client into blaming its request. End the "
-        "request with finish_reason 'error' instead, which every endpoint "
-        "answers with HTTP 500."
+        "Upstream has no hook to fail a request whose logprobs hold a NaN. Its "
+        "serving layer clamps with max(logprob, -9999.0), which keeps a NaN, so "
+        "JSON serialization fails and the client gets HTTP 400 for an engine "
+        "fault. Ending the request with finish_reason 'error' makes every "
+        "endpoint answer HTTP 500."
     ),
     key="vllm_rbln.patches.nan_logprobs.process_outputs",
     owner_module="vllm_rbln.patches.nan_logprobs",

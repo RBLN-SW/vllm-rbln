@@ -26,7 +26,6 @@ from vllm_rbln.v1.core.utils import (
     decode_batch_size,
     is_strict_kv_producer,
     num_base_tokens,
-    resolve_propagated_token_write,
     should_defer_spec_step,
     step_is_prefill,
     sub_block_size_in_use,
@@ -157,8 +156,8 @@ def test_decode_batch_size_pp1_is_identity():
 
 
 class TestSpecDecodePropagationHelpers:
-    # Pure helpers extracted from the scheduler + runner non-last-rank token
-    # propagation: num_base_tokens and resolve_propagated_token_write.
+    # num_base_tokens: a step's scheduled tokens minus its drafts, which
+    # step_is_prefill reads.
 
     def test_num_base_tokens(self):
         num_sched = {"A": 4, "B": 1}
@@ -166,39 +165,6 @@ class TestSpecDecodePropagationHelpers:
         assert num_base_tokens(num_sched, drafts, "A") == 1  # 4 - 3 drafts
         assert num_base_tokens(num_sched, drafts, "B") == 1  # 1 - 0
         assert num_base_tokens(num_sched, drafts, "missing") == 0
-
-    def test_write_normal_decode_writes_newest_token(self):
-        # base=1, cursor caught up (== num_computed). Payload is extended
-        # backward by num_spec (positions 97..100); write only the newest.
-        payload = [10, 11, 12, 13]
-        assert resolve_propagated_token_write(
-            cursor=100, num_computed_tokens=100, base=1, new_token_ids=payload
-        ) == (101, [13])
-
-    def test_write_multi_accept_lag_fills_gap(self):
-        # After a verify accepted 3 drafts the cursor lags num_computed by 3;
-        # the extended payload lets PP0 fill positions 97..100 by absolute pos.
-        payload = [10, 11, 12, 13]
-        assert resolve_propagated_token_write(
-            cursor=97, num_computed_tokens=100, base=1, new_token_ids=payload
-        ) == (101, [10, 11, 12, 13])
-
-    def test_write_nothing_when_cursor_at_tip(self):
-        assert (
-            resolve_propagated_token_write(
-                cursor=101, num_computed_tokens=100, base=1, new_token_ids=[10, 11]
-            )
-            is None
-        )
-
-    def test_write_out_of_window_asserts_broken_invariant(self):
-        # A payload too short to cover [cursor, committed_tip) means the
-        # token-propagation invariant is broken; assert instead of returning a
-        # short slice. committed_tip=101, span=4, payload len=1 -> lo=-3.
-        with pytest.raises(AssertionError, match="invariant is broken"):
-            resolve_propagated_token_write(
-                cursor=97, num_computed_tokens=100, base=1, new_token_ids=[13]
-            )
 
 
 class TestShouldDeferSpecStep:
@@ -243,11 +209,7 @@ class TestSubBlockSizeInUse:
     @pytest.fixture(autouse=True)
     def _not_cr13(self, monkeypatch):
         # The runner's own card would otherwise decide the decoupled cases.
-        from vllm_rbln import platform
-
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR03"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR03")
 
     def _call(self, **kw):
         args = dict(
@@ -345,12 +307,8 @@ class TestSubBlockSizeInUse:
 
     def test_a_size_below_the_chunk_needs_cr13(self, eligible, monkeypatch):
         # The multi-block store the decoupled size needs is CR13-only.
-        from vllm_rbln import platform
-
         eligible(True)
         with pytest.raises(ValueError, match="REBEL CR13"):
             self._call(sub_block_size=128)
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
         assert self._call(sub_block_size=128) == 128

@@ -113,7 +113,6 @@ class RblnNixlSchedulerBase(NixlBaseConnectorScheduler):
             not clip_ssm
             or not clipped
             or not self._is_hma_required
-            or self._ssm_state_slots_are_positional
             or not self.sends_state_boundary
         ):
             return clipped
