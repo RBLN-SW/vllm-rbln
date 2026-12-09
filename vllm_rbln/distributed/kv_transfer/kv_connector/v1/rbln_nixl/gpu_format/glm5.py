@@ -32,7 +32,9 @@ from typing import Any, NamedTuple
 import numpy as np
 import torch
 from rebel.kv_cache import aligned_tensor
+from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlAgentMetadata
+from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
 
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.metadata import (
     ChipletSplitAxis,
@@ -54,6 +56,7 @@ from vllm_rbln.v1.attention.backends.glm5_next import (
     kda_cache_role,
     kda_rank_groups,
 )
+from vllm_rbln.v1.kv_cache import RBLNMambaSpec
 
 from . import kv_format
 from .staging import (
@@ -236,10 +239,30 @@ class _Glm5Regions:
     """Which registered regions carry which GLM-5.3 cache."""
 
     _gpu_names: list[str]
+    #: A KDA conv ring's `[taps, kinds, rows, lanes]` and dtype by cache name:
+    #: the runner registers a Mamba group's cache as one int8 row a block.
+    _ring_frames: dict[str, tuple[tuple[int, ...], torch.dtype]]
+
+    def __init__(
+        self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig
+    ) -> None:
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._ring_frames = {}
+        for group in kv_cache_config.kv_cache_groups:
+            for name in group.layer_names:
+                spec = group.kv_cache_spec
+                if isinstance(spec, UniformTypeKVCacheSpecs):
+                    spec = spec.kv_cache_specs[name]
+                if isinstance(spec, RBLNMambaSpec) and spec.head_axis is not None:
+                    self._ring_frames[name] = (tuple(spec.shapes[0]), spec.dtypes[0])
 
     def _register_kv_caches_impl(self, kv_caches: dict[str, torch.Tensor]) -> None:
         self._gpu_names = list(kv_caches)
         super()._register_kv_caches_impl(kv_caches)
+
+    def _ring(self, name: str, entry: torch.Tensor) -> torch.Tensor:
+        shape, dtype = self._ring_frames[name]
+        return entry.view(dtype).view(entry.shape[0], *shape)
 
     def _latent_regions(self, regions, geoms) -> list[int]:
         if len(self._gpu_names) != len(regions):
@@ -273,22 +296,20 @@ class _Glm5Regions:
             if name.endswith(".attn.1") and geom.axis is ChipletSplitAxis.TOKEN
         ]
 
-    def _conv_regions(self, regions, geoms):
-        """KDA conv ring regions as (region, index of its storage), and the storages."""
+    def _conv_regions(self, regions):
+        """KDA conv ring regions as (region, index of its storage), and the
+        storages in the ring's frame."""
         storages: list[torch.Tensor] = []
         out = []
-        for i, geom in enumerate(geoms):
+        for i, name in enumerate(self._gpu_names):
+            if name not in self._ring_frames:
+                continue
             entry = regions[i][0]
-            if (
-                entry.dim() == 5
-                and geom.axis is ChipletSplitAxis.BLOCK
-                and geom.slices > 1
-            ):
-                ptrs = [e.data_ptr() for e in storages]
-                if entry.data_ptr() not in ptrs:
-                    storages.append(entry)
-                    ptrs.append(entry.data_ptr())
-                out.append((i, ptrs.index(entry.data_ptr())))
+            ptrs = [e.data_ptr() for e in storages]
+            if entry.data_ptr() not in ptrs:
+                storages.append(self._ring(name, entry))
+                ptrs.append(entry.data_ptr())
+            out.append((i, ptrs.index(entry.data_ptr())))
         return out, storages
 
 
@@ -299,15 +320,14 @@ class Glm5GpuConsumer(_Glm5Regions):
         geoms, area_descs = super()._region_geometries(regions)
         geoms = list(geoms)
         latent = self._latent_regions(regions, geoms)
+        conv_regions, convs = self._conv_regions(regions)
+        rings = {e.data_ptr() for e in convs}
         entries: dict[int, torch.Tensor] = {}
-        rings: set[int] = set()
         cache_areas: dict[int, tuple[int, int, int, int]] = {}
         areas: dict[int, _Area] = {}
         for (entry, _, offset, _), geom in zip(regions, geoms, strict=True):
             ptr = entry.data_ptr()
             entries[ptr] = entry
-            if entry.dim() == 5 and geom.slices > 1:
-                rings.add(ptr)
             block_len = entry.numel() * entry.element_size() // entry.shape[0]
             block_len //= geom.slices
             for place in geom.areas:
@@ -378,16 +398,10 @@ class Glm5GpuConsumer(_Glm5Regions):
             restage(i, "indexer", j, block_len, indexer_size)
             indexers.append((entry, regions[k][0], slices, pools))
             indexer_size += slices * block_len
-        conv_regions, convs = self._conv_regions(regions, geoms)
-        if {e.data_ptr() for e in convs} != rings:
-            raise RuntimeError(
-                "RBLN NIXL: a 5-d KV entry cut across chiplets is not a KDA conv "
-                "ring the GPU format describes"
-            )
         conv_page = 0
         for i, j in conv_regions:
-            taps, kinds, rows, lanes = regions[i][0].shape[1:]
-            conv_page = (taps - 1) * kinds * rows * lanes * regions[i][0].element_size()
+            taps, kinds, rows, lanes = convs[j].shape[1:]
+            conv_page = (taps - 1) * kinds * rows * lanes * convs[j].element_size()
             restage(i, "conv", j, conv_page // geoms[i].slices, j * conv_page)
         # What stays in its own format keeps its cache's areas as the address
         # space, on staging that holds nothing else: a scale cache arrives again
@@ -1013,38 +1027,36 @@ class Glm5GpuProducer(_Glm5Regions):
             for name in group.layer_names
         }
 
-        def owner_of(name):
-            aux = self._block_aux_specs.get(name)
-            return name if aux is None else aux.owner
-
         def group_of(name):
-            return groups_by_layer[owner_of(name)]
+            return groups_by_layer[name]
 
         def kv_group_of(name):
-            return kv_groups_by_layer[owner_of(name)]
+            return kv_groups_by_layer[name]
 
-        entry_of = {name: regions[i][0] for i, name in enumerate(names)}
+        entry_of = {
+            name: self._ring(name, regions[i][0])
+            if name in self._ring_frames
+            else regions[i][0]
+            for i, name in enumerate(names)
+        }
         latent = {names[i] for i in self._latent_regions(regions, geoms)}
         indexer = {names[i]: names[k] for i, k in self._indexer_regions(geoms)}
         scales = set(indexer.values())
         kda_states: dict[str, list[str]] = {}
         kda_conv: dict[str, str] = {}
         for name in names:
-            if name in self._block_state_layers:
-                prefix, _, group = kda_cache_role(name, groups)
+            if name not in self._block_state_layers:
+                continue
+            prefix, role, group = kda_cache_role(name, groups)
+            if role == KDA_STATE:
                 kda_states.setdefault(prefix, [None] * groups)[group] = name
-            elif (
-                name in self._block_aux_specs
-                and self._block_aux_specs[name].owner in self._block_state_layers
-            ):
-                prefix, role, _ = kda_cache_role(name, groups)
-                if role == KDA_CONV:
-                    kda_conv[prefix] = name
-                else:
-                    raise RuntimeError(
-                        f"RBLN NIXL: the GPU format of a KDA {role} cache ({name}) "
-                        "is not described"
-                    )
+            elif role == KDA_CONV:
+                kda_conv[prefix] = name
+            else:
+                raise RuntimeError(
+                    f"RBLN NIXL: the GPU format of a KDA {role} cache ({name}) "
+                    "is not described"
+                )
         kda_names = set().union(*kda_states.values()) | set(kda_conv.values())
         served: list[tuple[str, str, int, int]] = []
         self._kv_group: dict[str, int] = {}
