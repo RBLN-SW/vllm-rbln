@@ -14,9 +14,11 @@
 
 """MiniMax-M3 sparse attention (MSA) backends for RBLN."""
 
+from copy import copy
 from typing import ClassVar
 
 import torch
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend, MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -28,6 +30,19 @@ from vllm_rbln.v1.attention.backends.flash_attention import (
 
 MSA_SPARSE_BLOCK_SIZE = 128
 _MSA_KERNEL_BLOCK_SIZE = MultipleOf(4 * MSA_SPARSE_BLOCK_SIZE)
+
+
+class RBLNMiniMaxM3MetadataBuilder(RBLNFlashAttentionMetadataBuilder):
+    def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
+        # Manager pages may expand to more kernel blocks than max_model_len
+        # needs. MSA and its indexer must agree on the physical table width.
+        common_attn_metadata = copy(common_attn_metadata)
+        common_attn_metadata.block_table_tensor = (
+            common_attn_metadata.block_table_tensor[
+                ..., : cdiv(self.model_config.max_model_len, self.block_size)
+            ]
+        )
+        return super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
 
 
 class RBLNMiniMaxM3SparseBackend(AttentionBackend):
@@ -62,7 +77,7 @@ class RBLNMiniMaxM3SparseBackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls() -> type["RBLNFlashAttentionMetadataBuilder"]:
-        return RBLNFlashAttentionMetadataBuilder
+        return RBLNMiniMaxM3MetadataBuilder
 
     @staticmethod
     def get_kv_cache_shape(
@@ -115,7 +130,7 @@ class RBLNMiniMaxM3IndexerBackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls() -> type["RBLNFlashAttentionMetadataBuilder"]:
-        return RBLNFlashAttentionMetadataBuilder
+        return RBLNMiniMaxM3MetadataBuilder
 
     @staticmethod
     def get_kv_cache_shape(

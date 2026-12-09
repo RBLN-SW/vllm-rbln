@@ -116,6 +116,43 @@ from vllm_rbln.v1.attention.backends.flash_attention import _fp8_cache_dtype
 from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import resolve_kv_cache
 from vllm_rbln.v1.kv_cache import register_kv_cache
+from vllm_rbln.v1.worker.model_states.default import DefaultModelState
+
+
+class MiniMaxM3ModelState(DefaultModelState):
+    def init_attn_backend(self, kv_cache_config):
+        from math import gcd
+
+        from vllm.v1.worker.utils import select_common_block_size
+
+        groups, cg_support, sizes = super().init_attn_backend(kv_cache_config)
+        msa_ids = [
+            gid
+            for gid, group_list in enumerate(groups)
+            if any(
+                group.backend
+                in (RBLNMiniMaxM3SparseBackend, RBLNMiniMaxM3IndexerBackend)
+                for group in group_list
+            )
+        ]
+        if msa_ids:
+            # The indexer's top-k indices address the MSA cache: both must
+            # use the same kernel block, even if their manager pages differ.
+            related = [group for gid in msa_ids for group in groups[gid]]
+            common = select_common_block_size(
+                gcd(*(sizes[gid] for gid in msa_ids)),
+                [group.backend for group in related],
+                [group.kv_cache_spec for group in related],
+            )
+            for gid in msa_ids:
+                if sizes[gid] == common:
+                    continue
+                sizes[gid] = common
+                for group in groups[gid]:
+                    group.create_metadata_builders(
+                        self.vllm_config, self.device, kernel_block_size=common
+                    )
+        return groups, cg_support, sizes
 
 
 def _per_head_norm(
@@ -874,6 +911,10 @@ class RBLNMiniMaxM3Model(nn.Module, EagleModelMixin):
 class RBLNMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     """MiniMax M3 (sparse/dense backbone) for causal language modeling."""
 
+    @staticmethod
+    def get_model_state_cls():
+        return MiniMaxM3ModelState
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1110,6 +1151,10 @@ class MiniMaxM3SparseForConditionalGeneration(
     with the tower compiled for the encoder graph manager: one image, or one
     video segment of at most `vision_segment_max_frames` temporal patches, a
     run."""
+
+    get_model_state_cls = staticmethod(
+        RBLNMiniMaxM3SparseForCausalLM.get_model_state_cls
+    )
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],

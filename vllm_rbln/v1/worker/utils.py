@@ -360,13 +360,8 @@ def dynamic_kv_unsupported_reason(vllm_config: VllmConfig) -> str | None:
             "no dynamic KV input"
         )
     speculative = vllm_config.speculative_config
-    if speculative is not None and speculative.method == "dflash":
-        # `use_non_causal` lives on the draft config only; the RBLN drafter is
-        # non-causal by requirement.
-        return (
-            "the DFlash drafter is non-causal, and its attention kernel does "
-            "not accept a dynamic KV input"
-        )
+    if speculative is not None and speculative.method in ("dflash", "dspark"):
+        return "DFlash/DSpark context KV writes require a static cache layout"
     if vllm_config.cache_config.block_size == vllm_config.model_config.max_model_len:
         # This selects the normal-attention kernels unless the model supplies
         # attention sinks. The decision runs before the layers exist, so keep

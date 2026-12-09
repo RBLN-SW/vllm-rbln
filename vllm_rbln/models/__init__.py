@@ -28,6 +28,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     # Upstream serves V3.2 with the V3 class off CUDA and ROCm.
     "DeepseekV32ForCausalLM": "vllm_rbln.models.deepseek_v2.model:DeepseekV3ForCausalLM",
     "DFlashDraftModel": "vllm_rbln.models.qwen3_dflash.model:DFlashQwen3ForCausalLM",
+    "Qwen3DSparkModel": "vllm_rbln.models.qwen3_dspark.model:Qwen3DSparkForCausalLM",
     # Upstream's, unchanged: its one dense MLA layer is built through the RBLN
     # MLA wrapper the plugin registers.
     "Eagle3DeepseekV2ForCausalLM": "vllm.model_executor.models.deepseek_eagle3:Eagle3DeepseekV2ForCausalLM",

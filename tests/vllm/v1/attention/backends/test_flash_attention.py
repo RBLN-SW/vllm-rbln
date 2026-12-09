@@ -532,6 +532,20 @@ class TestBuildSlidingWindowAppend:
             else:
                 assert swa_value == full_value
 
+    def test_full_allocation_fallback_keeps_the_window_kernel(self, cfg):
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+        spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=112,
+            dtype=torch.bfloat16,
+            sliding_window=4,
+        )
+        builder = make_builder(cfg, spec=spec)
+        assert builder.swa_appends
+        assert builder.kv_cache_spec.sliding_window == 4
+
     def test_the_shift_spec_does_not_append(self, cfg):
         # The flag follows the spec class, which is what the device picks.
         builder = make_builder(cfg, sliding_window=4, appends_kv=False)

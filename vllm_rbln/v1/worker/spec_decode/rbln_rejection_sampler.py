@@ -60,6 +60,7 @@ def rbln_rejection_sample(
     synthetic_num_accepted: torch.Tensor | None = None,
     cidx: torch.Tensor | None = None,
     lanes: torch.Tensor | None = None,
+    all_greedy: bool = False,
 ) -> torch.Tensor:
     """Sample, then build the output token ids.
 
@@ -98,8 +99,15 @@ def rbln_rejection_sample(
         logits = apply_fused_penalty(logits, cidx, lanes)
         num_targets = target_logits.shape[0]
         target_logits, bonus_logits = logits[:num_targets], logits[num_targets:]
-    target_logits = target_logits / temperature.unsqueeze(-1)
-    target_probs = target_logits.softmax(dim=-1)
+    if all_greedy:
+        # Softmax can round distinct logits to equal probabilities. Encode
+        # the raw-logit argmax for the probability-taking rejection op.
+        target_ids = torch.ops.rbln.argmax(target_logits)
+        vocab = torch.arange(target_logits.shape[-1], device=target_logits.device)
+        target_probs = (vocab == target_ids.unsqueeze(-1)).to(target_logits.dtype)
+    else:
+        target_logits = target_logits / temperature.unsqueeze(-1)
+        target_probs = target_logits.softmax(dim=-1)
 
     # ------------------------------------------------------------------
     # rbln::rejection_sample Returns:
@@ -437,6 +445,7 @@ class RBLNRejectionSampler(RejectionSampler):
             bonus_temperature,
             self._synthetic_num_accepted(counts),
             *((plan.cidx, plan.lanes) if plan is not None else ()),
+            all_greedy=not bool(is_random.any()),
         )
 
     def _synthetic_num_accepted(self, counts: np.ndarray) -> torch.Tensor | None:
@@ -489,7 +498,7 @@ class RBLNRejectionSampler(RejectionSampler):
             else torch.zeros(batch, dtype=torch.int32, device=device)
         )
 
-        def run(k_, p_, bonus_t, plan=None, sampled_bonus=False):
+        def run(k_, p_, bonus_t, plan=None, sampled_bonus=False, all_greedy=False):
             self._graph(
                 draft_token_ids,
                 target_logits.clone(),
@@ -504,6 +513,7 @@ class RBLNRejectionSampler(RejectionSampler):
                 bonus_t,
                 synthetic,
                 *((plan.cidx, plan.lanes) if plan is not None else ()),
+                all_greedy=all_greedy,
             )
 
         # Random bonus sampling needs the largest workspace: first.
@@ -512,13 +522,14 @@ class RBLNRejectionSampler(RejectionSampler):
             for chunks in reversed(fused.k_buckets(vocab_size)):
                 plan = fused.identity_plan(batch * (k + 1), device, chunks)
                 run(top_k, top_p, bonus_temperature, plan)
-                run(greedy_top_k, None, None, plan)
+                run(greedy_top_k, None, None, plan, all_greedy=True)
         filters = ((None, None), (None, top_p), (top_k, None), (top_k, top_p))
         for k_, p_ in filters:
             run(k_, p_, bonus_temperature)
-        run(greedy_top_k, None, None)
+        run(greedy_top_k, None, None, all_greedy=True)
         # A bonus row sampled on the sampler: its graphs at this batch, and the
         # verification fed its tokens.
         sampler.warm_up(bonus_logits.clone())
         for k_, p_ in filters:
             run(k_, p_, None, sampled_bonus=True)
+        run(greedy_top_k, None, None, sampled_bonus=True, all_greedy=True)

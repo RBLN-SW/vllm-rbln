@@ -18,8 +18,9 @@ One forward drafts every token: each request's query is its sampled token and
 `num_speculative_tokens` mask tokens, each mask predicting one draft. The draft
 never runs over the context; each draft layer's context K/V is projected from
 the target's combined hidden states (its `fc` runs in the target's graph) and
-copied into the draft's KV cache before the query pass, which attends to the
-whole block (non-causal) through a host-built mask. Drafting is greedy.
+copied into the draft's KV cache before the query pass. Causal drafts use
+causal kernels; non-causal drafts carry the block/window in a host-built mask.
+Drafting is greedy.
 """
 
 from collections.abc import Callable, Sequence
@@ -31,15 +32,18 @@ import numpy as np
 import torch
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
+from vllm.model_executor.models.qwen3_dflash import _dflash_layer_causal
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
+from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
 )
+from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 from vllm_rbln.v1.worker.attn_utils import (
     build_attn_metadata,
     map_to_kernel_block_table,
@@ -51,18 +55,39 @@ from vllm_rbln.v1.worker.spec_decode.speculator import DraftModelSpeculator
 
 
 class DFlashSpeculator(DraftModelSpeculator):
+    sample_from_anchor = False
+
     def load_draft_model(
         self, target_model: torch.nn.Module, target_attn_layer_names: set[str]
     ) -> torch.nn.Module:
-        hf_config = self.speculative_config.draft_model_config.hf_config
-        if not dflash_has_any_non_causal(hf_config):
-            # The causal kernels take no mask, the only place the block lives.
-            raise NotImplementedError(
-                "The DFlash drafter must be non-causal on RBLN: the draft pass "
-                "carries its block geometry in an explicit mask, which the "
-                "causal kernels do not take."
-            )
         model = load_dflash_model(target_model, self.vllm_config)
+        self._validate_draft_model(model)
+        target_rope = next(
+            module
+            for module in target_model.modules()
+            if isinstance(module, RotaryEmbedding)
+        )
+        draft_rope = model.model.layers[0].self_attn.rotary_emb
+        if draft_rope.is_neox_style != target_rope.is_neox_style:
+            raise ValueError(
+                "DFlash drafter and target disagree on RoPE style: the context "
+                "K/V is projected from the target's hidden states, so the "
+                "rotation has to match."
+            )
+        return model
+
+    def _validate_draft_model(self, model: torch.nn.Module) -> None:
+        hf_config = self.speculative_config.draft_model_config.hf_config
+        causalities = {
+            _dflash_layer_causal(hf_config, index)
+            for index in range(hf_config.num_hidden_layers)
+        }
+        if len(causalities) != 1:
+            raise NotImplementedError(
+                "Mixed causal and non-causal draft layers are not supported: "
+                "RBLN attention selects causality per model."
+            )
+        self.causal = causalities.pop()
         if any(isinstance(module, MoERunner) for module in model.modules()):
             raise NotImplementedError(
                 "The DFlash drafter cannot carry fused MoE on RBLN: the draft "
@@ -77,51 +102,67 @@ class DFlashSpeculator(DraftModelSpeculator):
                 "A DFlash drafter with attention sinks is not supported on RBLN: "
                 "the masked draft pass takes no sink logits."
             )
-        target_rope = next(
-            module
-            for module in target_model.modules()
-            if isinstance(module, RotaryEmbedding)
-        )
-        draft_rope = model.model.layers[0].self_attn.rotary_emb
-        if draft_rope.is_neox_style != target_rope.is_neox_style:
-            # The context K comes from the target's states: a mismatch is silent
-            # and only collapses acceptance.
-            raise ValueError(
-                "DFlash drafter and target disagree on RoPE style: the context "
-                "K/V is projected from the target's hidden states, so the "
-                "rotation has to match."
+        if any(
+            layer.self_attn.attn.kv_cache_dtype.startswith("fp8")
+            for layer in model.model.layers
+        ):
+            raise NotImplementedError(
+                "DFlash/DSpark context KV writes require an unquantized draft "
+                "cache; set speculative_config.kv_cache_dtype='auto'."
             )
-        return model
+
+    def set_attn(self, *args, **kwargs) -> None:
+        super().set_attn(*args, **kwargs)
+        config = copy(self.vllm_config)
+        config.attention_config = copy(config.attention_config)
+        config.attention_config.use_non_causal = not self.causal
+        shared: dict[tuple, torch.Tensor] = {}
+        draft_names = set(self.model.get_draft_kv_cache_layer_names())
+        self.attn_groups: list[list[AttentionGroup]] = [
+            [copy(group) for group in groups] for groups in self.attn_groups
+        ]
+        for groups in self.attn_groups:
+            for group in groups:
+                group.layer_names = [n for n in group.layer_names if n in draft_names]
+                if isinstance(group.kv_cache_spec, RBLNSlidingWindowSpec):
+                    raise NotImplementedError(
+                        "Sliding-window DFlash/DSpark requires the REBEL CR13 "
+                        "append kernel: context KV uses absolute positions."
+                    )
+                group.create_metadata_builders(
+                    config, self.device, kernel_block_size=group.kernel_block_size
+                )
+                group.get_metadata_builder().set_group_shared_staging(shared)
 
     def compile_graphs(self, compile_graph: Callable[[Any], Any]) -> None:
         hf_config = self.speculative_config.draft_model_config.hf_config
-        self.num_query_per_req = 1 + self.num_speculative_steps
+        self.num_query_per_req = self.num_speculative_steps + int(
+            not self.sample_from_anchor
+        )
         self.mask_token_id = get_parallel_drafting_token_id(hf_config)
         self.max_num_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         # One draft block of one request, or a whole step's context.
-        self.proj_buckets = (self.num_query_per_req, self.max_num_tokens)
+        self.proj_buckets = tuple(sorted({self.num_query_per_req, self.max_num_tokens}))
+        # Compiled buckets can choose different input views; sharing a sliced
+        # backing tensor lets a later graph's binding invalidate the first.
         hidden_size = self.model.config.hidden_size
         weight = self.model.model.layers[0].self_attn.qkv_proj.weight
-        self.proj_states = torch.zeros(
-            self.max_num_tokens, hidden_size, dtype=weight.dtype, device=self.device
-        )
-        self.proj_positions = torch.zeros(
-            1, self.max_num_tokens, dtype=torch.int64, device=self.device
-        )
+        self.proj_states = {
+            size: torch.zeros(size, hidden_size, dtype=weight.dtype, device=self.device)
+            for size in self.proj_buckets
+        }
+        self.proj_positions = {
+            size: torch.zeros(1, size, dtype=torch.int64, device=self.device)
+            for size in self.proj_buckets
+        }
         model = self.model
-        maps_vocab_on_host = self.d2t is not None
 
         def query_pass(input_ids, positions, token_indices):
             hidden_states = model(input_ids=input_ids, positions=positions)
             hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])[
                 token_indices
             ]
-            logits = (
-                model.logits_processor(model.lm_head, hidden_states)
-                if maps_vocab_on_host
-                else model.compute_logits(hidden_states)
-            )
-            return torch.ops.rbln.argmax(logits)
+            return self._draft_token_ids(hidden_states, input_ids)
 
         def project_context_kv(states, positions):
             return model.project_context_kv(states, positions)
@@ -130,6 +171,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Outside the query pass: a compiled store would give the cache its own
         # view configuration, alternating with the query pass's every step.
         self.project_context_kv = compile_graph(project_context_kv)
+
+    def _draft_token_ids(self, hidden_states, input_ids):
+        logits = (
+            self.model.logits_processor(self.model.lm_head, hidden_states)
+            if self.d2t is not None
+            else self.model.compute_logits(hidden_states)
+        )
+        return torch.ops.rbln.argmax(logits)
 
     def propose(
         self,
@@ -205,7 +254,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         bucket of a target step's batch."""
         for bucket in sorted(self.proj_buckets, reverse=True):
             self.project_context_kv(
-                self.proj_states[:bucket], self.proj_positions[:, :bucket]
+                self.proj_states[bucket], self.proj_positions[bucket]
             )
         if self.strict_kv_producer:
             return
@@ -230,15 +279,17 @@ class DFlashSpeculator(DraftModelSpeculator):
         copy of each contiguous run, a layer and head at a time, as a strided
         copy of all heads stages through host memory and faults."""
         num_context = len(positions)
+        if num_context == 0:
+            return
         assert num_context <= self.max_num_tokens, (
             f"context of {num_context} tokens exceeds the projection's "
             f"{self.max_num_tokens}-token buffers"
         )
         bucket = next(size for size in self.proj_buckets if size >= num_context)
-        self.proj_states[:num_context].copy_(states)
-        self.proj_positions[0, :num_context].copy_(torch.from_numpy(positions))
+        self.proj_states[bucket][:num_context].copy_(states)
+        self.proj_positions[bucket][0, :num_context].copy_(torch.from_numpy(positions))
         keys, values = self.project_context_kv(
-            self.proj_states[:bucket], self.proj_positions[:, :bucket]
+            self.proj_states[bucket], self.proj_positions[bucket]
         )
         kv_caches = self.kv_caches()
         assert kv_caches is not None
@@ -267,6 +318,9 @@ class DFlashSpeculator(DraftModelSpeculator):
                     cache = kv_caches.caches[kv_caches.positions[name]]
                     axis = kv_caches.block_axes[name]
                     for start, end in zip(starts.tolist(), ends.tolist()):
+                        if blocks[start] == NULL_BLOCK_ID:
+                            # SWA may already have reclaimed this prefix page.
+                            continue
                         span = slice(
                             int(offsets[start]), int(offsets[start]) + end - start
                         )
@@ -341,15 +395,37 @@ class DFlashSpeculator(DraftModelSpeculator):
             kv_caches,
             {"skip_attn_masks": True},
         )
-        mask = self._block_mask(block_starts, num_reqs_padded)
         for groups in self.attn_groups:
             for attn_group in groups:
-                attn_metadata[attn_group.layer_names[0]].attn_masks = mask
+                metadata = attn_metadata[attn_group.layer_names[0]]
+                builder = attn_group.get_metadata_builder()
+                if self.causal:
+                    continue
+                if builder.swa_appends:
+                    window = builder.kv_cache_spec.sliding_window
+                    block_size = builder.block_size
+                    num_blocks = (window + query_len - 2) // block_size + 2
+                    start = torch.from_numpy(block_starts).view(-1, 1, 1)
+                    origin = (
+                        (start - window + 1).clamp(min=0) // block_size * block_size
+                    )
+                    keys = origin + torch.arange(num_blocks * block_size)
+                    queries = start + torch.arange(query_len).view(1, -1, 1)
+                    visible = ((queries - keys).abs() < window) & (
+                        keys < start + query_len
+                    )
+                    metadata.swa_attn_masks = rbln_utils.pad(
+                        visible[:, None].to(torch.float32), 0, num_reqs_padded
+                    ).contiguous()
+                else:
+                    metadata.attn_masks = self._block_mask(
+                        block_starts, num_reqs_padded
+                    )
         # The mask rows, the ones the target verifies.
         mask_rows = (
             np.arange(num_reqs_padded)[:, None] * query_len
-            + 1
-            + np.arange(query_len - 1)
+            + int(not self.sample_from_anchor)
+            + np.arange(self.num_speculative_steps)
         ).reshape(-1)
         staged = self.input_stager.stage(
             input_ids=torch.from_numpy(token_ids),
@@ -362,21 +438,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             ),
         )
         stage_attn_metadata(self.attn_groups, attn_metadata)
-        # A sliding layer shares its group's metadata but for the mask, staged
-        # into a slot of its own so the group's full-attention mask survives.
-        for groups in self.attn_groups:
-            for attn_group in groups:
-                builder = attn_group.get_metadata_builder()
-                for name in attn_group.layer_names:
-                    if name not in self.model.sliding_layers:
-                        continue
-                    window = self.model.sliding_layers[name]
-                    metadata = copy(attn_metadata[name])
-                    metadata.attn_masks = builder._stage(
-                        self._block_mask(block_starts, num_reqs_padded, window),
-                        f"window_attn_masks_{window}",
-                    )
-                    attn_metadata[name] = metadata
         with set_forward_context(
             attn_metadata,
             self.vllm_config,
@@ -389,30 +450,21 @@ class DFlashSpeculator(DraftModelSpeculator):
                 staged.positions,
                 torch.from_numpy(mask_rows).to(self.device),
             )
-        return self._to_target_ids(token_ids, num_reqs * (query_len - 1))
+        return self._to_target_ids(token_ids, num_reqs * self.num_speculative_steps)
 
     def _block_mask(
         self,
         block_starts: np.ndarray,
         num_reqs_padded: int,
-        window: int | None = None,
     ) -> torch.Tensor:
         """[num_reqs_padded, 1, 1, block, max_model_len]: each query of a block
-        sees the context and the whole block, and under a sliding `window` only
-        the keys less than `window` positions behind it. A padded row sees
-        nothing."""
+        sees the context and the whole block. A padded row sees nothing."""
         query_pos = torch.from_numpy(block_starts)[:, None] + torch.arange(
             self.num_query_per_req
         )
         key_pos = torch.arange(self.max_model_len)
-        if window is None:
-            valid = key_pos[None, :] <= query_pos[:, -1:]
-            mask = valid.view(-1, 1, 1, 1, self.max_model_len).expand(
-                -1, 1, 1, self.num_query_per_req, self.max_model_len
-            )
-        else:
-            distance = query_pos[:, :, None] - key_pos[None, None, :]
-            seen = key_pos[None, None, :] <= query_pos[:, -1:, None]
-            valid = seen & (distance < window)
-            mask = valid.view(-1, 1, 1, self.num_query_per_req, self.max_model_len)
+        valid = key_pos[None, :] <= query_pos[:, -1:]
+        mask = valid.view(-1, 1, 1, 1, self.max_model_len).expand(
+            -1, 1, 1, self.num_query_per_req, self.max_model_len
+        )
         return rbln_utils.pad(mask.to(torch.float32), 0, num_reqs_padded).contiguous()

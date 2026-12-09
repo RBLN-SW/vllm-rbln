@@ -12,18 +12,60 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import defaultdict
+from dataclasses import fields, replace
+
 from vllm.config import VllmConfig
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    ChunkedLocalAttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
 from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec, RBLNFixedKVCacheTensor
+
+
+def attention_storage_pools(
+    groups: list[KVCacheGroupSpec],
+) -> list[list[KVCacheGroupSpec]]:
+    # Uniform fallback and recurrent caches have separate placement rules.
+    if not all(isinstance(group.kv_cache_spec, AttentionSpec) for group in groups):
+        return [groups]
+    pools: dict[tuple, list[KVCacheGroupSpec]] = defaultdict(list)
+    for group in groups:
+        if not group.layer_names:
+            continue
+        spec = group.kv_cache_spec
+        storage_type = type(spec)
+        if storage_type in (
+            FullAttentionSpec,
+            SlidingWindowSpec,
+            ChunkedLocalAttentionSpec,
+        ):
+            storage_type = AttentionSpec
+        geometry = tuple(
+            (field.name, getattr(spec, field.name))
+            for field in fields(spec)
+            if field.compare
+            and field.name
+            not in (
+                "sliding_window",
+                "attention_chunk_size",
+                "non_causal",
+                "extra_retained_tokens",
+            )
+        )
+        pools[storage_type, geometry].append(group)
+    return list(pools.values())
 
 
 def window_pool_pages(
@@ -60,7 +102,8 @@ def fixed_pool_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
 
 
 class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
-    """Upstream's placement, except in two layouts upstream cannot express.
+    """Upstream's placement, with separate extents for incompatible attention
+    cache views and model-specific placement for recurrent and fixed caches.
 
     Recurrent states that the model groups onto MLA latent blocks (GLM-5.3's
     KDA): each state group's i-th layer shares the i-th MLA latent cache, and
@@ -76,9 +119,16 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self, vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
     ) -> int | None:
         pages = window_pool_pages(kv_cache_groups)
-        if pages is None:
+        if pages is not None:
+            return sum(page for _, page, slots in pages if slots is None)
+        pools = attention_storage_pools(kv_cache_groups)
+        if len(pools) <= 1:
             return None
-        return sum(page for _, page, slots in pages if slots is None)
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        return sum(
+            kv_cache_planning._get_kv_cache_bytes_per_block(pool, layout)
+            for pool in pools
+        )
 
     def get_kv_cache_config_from_groups(
         self,
@@ -89,6 +139,28 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if (pages := window_pool_pages(kv_cache_groups)) is not None:
             return self._window_pool_config(
                 vllm_config, kv_cache_groups, pages, num_blocks
+            )
+        pools = attention_storage_pools(kv_cache_groups)
+        if len(pools) > 1:
+            # RSD can split incompatible cache views differently. Give them
+            # separate extents while retaining the scheduler's logical groups.
+            configs = [
+                super(RBLNKVCacheConfigBuilder, self).get_kv_cache_config_from_groups(
+                    vllm_config, pool, num_blocks
+                )
+                for pool in pools
+            ]
+            sizes = [max(t.size for t in config.kv_cache_tensors) for config in configs]
+            total_size, offset = sum(sizes), 0
+            tensors: list[KVCacheTensor] = []
+            for config, size in zip(configs, sizes, strict=True):
+                tensors.extend(
+                    replace(t, offset=t.offset + offset, size=total_size)
+                    for t in config.kv_cache_tensors
+                )
+                offset += size
+            return replace(
+                configs[0], kv_cache_tensors=tensors, kv_cache_groups=kv_cache_groups
             )
         attn_groups = [
             group

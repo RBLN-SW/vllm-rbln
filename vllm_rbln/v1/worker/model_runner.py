@@ -58,7 +58,6 @@ from vllm.v1.watermarking.factory import create_watermarker
 from vllm.v1.worker.gpu.attn_utils import (
     get_kv_cache_spec,
     get_shared_kv_cache_layers,
-    init_attn_backend,
 )
 from vllm.v1.worker.gpu.ec_connector import (
     NO_OP_EC_CONNECTOR,
@@ -487,8 +486,8 @@ class RBLNModelRunner:
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         self.kv_cache_config = kv_cache_config
         # A backend may split a KV cache block into smaller kernel blocks.
-        self.attn_groups, _, self.kernel_block_sizes = init_attn_backend(
-            kv_cache_config, self.vllm_config, self.device
+        self.attn_groups, _, self.kernel_block_sizes = (
+            self.model_state.init_attn_backend(kv_cache_config)
         )
         # init_attn_backend adds each to its target's group, on the target's cache.
         self.shared_kv_cache_layers = get_shared_kv_cache_layers(self.vllm_config)
