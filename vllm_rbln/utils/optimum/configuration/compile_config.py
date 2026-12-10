@@ -106,19 +106,24 @@ def _local_weights_fingerprint(model_path: Path) -> str | None:
     if not model_path.is_dir():
         return None
 
-    weight_paths = set()
-    indexes = {}
-    # Some Optimum loaders glob safetensors directly instead of using an index.
-    for path in model_path.iterdir():
-        if path.name.endswith((".safetensors.index.json", ".bin.index.json")):
-            index_bytes = path.read_bytes()
-            indexes[path.name] = hashlib.sha256(index_bytes).hexdigest()
-            weight_paths.update(json.loads(index_bytes)["weight_map"].values())
-        elif path.suffix == ".safetensors" or (
-            path.suffix == ".bin"
-            and path.name.startswith(("pytorch_model", "adapter_model"))
-        ):
-            weight_paths.add(path.name)
+    # The loader reads .bin only when there are no safetensors, and a snapshot
+    # fetched without *.bin keeps a .bin index whose shards are absent.
+    for suffix, prefixes in (
+        (".safetensors", ""),
+        (".bin", ("pytorch_model", "adapter_model")),
+    ):
+        weight_paths = set()
+        indexes = {}
+        # Some Optimum loaders glob safetensors directly instead of using an index.
+        for path in model_path.iterdir():
+            if path.name.endswith(f"{suffix}.index.json"):
+                index_bytes = path.read_bytes()
+                indexes[path.name] = hashlib.sha256(index_bytes).hexdigest()
+                weight_paths.update(json.loads(index_bytes)["weight_map"].values())
+            elif path.suffix == suffix and path.name.startswith(prefixes):
+                weight_paths.add(path.name)
+        if weight_paths:
+            break
 
     weights = []
     for name in sorted(weight_paths):
