@@ -18,7 +18,6 @@ _if_changed: &if_changed
     - "vllm_rbln/utils/optimum/**"
     - "vllm_rbln/v1/**/optimum_*"
     - "vllm_rbln/v1/core/prefix_cache_manager/**"
-    - "vllm_rbln/v1/worker/ec_disagg_helpers.py"
 
 _secrets: &secrets
   UV_INDEX_RBLN_NEXUS_NIGHTLY_USERNAME: MGMT_NEXUS_USERNAME
@@ -139,6 +138,13 @@ steps:
         command:
           - *sync
           - "bash .buildkite/pipelines/vllm-rbln/scripts/run-e2e.sh --group sample ${PYTEST_E2E_ARGS:-}"
+
+      - <<: *e2e
+        label: "entrypoints"
+        key: "vllm-rbln-e2e-entrypoints-cr13"
+        command:
+          - *sync
+          - "bash .buildkite/pipelines/vllm-rbln/scripts/run-e2e.sh --group entrypoints ${PYTEST_E2E_ARGS:-}"
 
       # - <<: *e2e
       #   label: "others"

@@ -19,10 +19,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
-from vllm.config import SpeculativeConfig
+import numpy as np
+import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
 from vllm.v1.kv_cache_interface import (
@@ -32,10 +33,42 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVCacheTensor,
 )
+from vllm.v1.worker.gpu.sample.logits_processor import (
+    LogitsContext,
+    LogitsProcessor,
+)
 
+from vllm_rbln.models.interfaces import EncoderInput
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 
 DEFAULT_PROMPT = [1, 2, 3]
+
+
+class ForceTarget(LogitsProcessor):
+    """A custom logits processor on upstream's interface: forces the
+    `target_token` extra arg of a request that gives one. Keeps the last
+    context it was applied with."""
+
+    def __init__(self, vllm_config, req_states):
+        self.targets = np.full(req_states.max_num_reqs, -1)
+        self.staged = False
+        self.ctx: LogitsContext | None = None
+
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        target = (sampling_params.extra_args or {}).get("target_token")
+        self.targets[req_idx] = -1 if target is None else target
+        return target is not None
+
+    def apply_staged_writes(self) -> None:
+        self.staged = True
+
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        self.ctx = ctx
+        targets = self.targets[ctx.expanded_idx_mapping.cpu().numpy()]
+        vocab = np.arange(logits.shape[-1])
+        mask = (targets[:, None] >= 0) & (vocab != targets[:, None])
+        return logits.masked_fill_(torch.from_numpy(mask).to(logits.device), -1e4)
+
 
 # Only the HF config is read (kv heads / head size); no weights are loaded.
 RUNNER_MODEL = "meta-llama/Llama-3.2-1B-Instruct"
@@ -47,17 +80,6 @@ NUM_BLOCKS = 10
 MAX_NUM_SEQS = 4
 MAX_NUM_BATCHED_TOKENS = 128
 MAX_MODEL_LEN = 4096
-
-
-def make_speculative_config(method: str) -> SimpleNamespace:
-    """A speculative_config stub that classifies itself the way upstream does.
-
-    `use_eagle` is bound to upstream's own implementation rather than a copy of
-    its method list, so a stub cannot drift from what the runner reads.
-    """
-    config = SimpleNamespace(method=method)
-    config.use_eagle = lambda: SpeculativeConfig.use_eagle(config)
-    return config
 
 
 def make_runner_config(**overrides: Any):
@@ -133,7 +155,7 @@ def make_scheduler_output(
     cached_reqs: CachedRequestData | None = None,
     num_scheduled_tokens: dict[str, int] | None = None,
     finished_req_ids: set[str] | None = None,
-    spec_decode_tokens: dict[str, list[int]] | None = None,
+    preempted_req_ids: set[str] | None = None,
 ) -> RBLNSchedulerOutput:
     scheduled = num_scheduled_tokens or {}
     return RBLNSchedulerOutput(
@@ -141,10 +163,10 @@ def make_scheduler_output(
         scheduled_cached_reqs=cached_reqs or CachedRequestData.make_empty(),
         num_scheduled_tokens=scheduled,
         total_num_scheduled_tokens=sum(scheduled.values()),
-        scheduled_spec_decode_tokens=spec_decode_tokens or {},
+        scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[],
         finished_req_ids=finished_req_ids or set(),
+        preempted_req_ids=preempted_req_ids,
         free_encoder_mm_hashes=[],
     )
 
@@ -152,18 +174,23 @@ def make_scheduler_output(
 def schedule_new(
     *req_ids: str,
     prompt_token_ids: list[list[int]] | None = None,
+    prefill_token_ids: list[list[int]] | None = None,
     block_ids: list[tuple] | None = None,
     sampling_params: list[SamplingParams] | None = None,
     num_computed_tokens: list[int] | None = None,
     num_scheduled_tokens: list[int] | None = None,
+    finished_req_ids: set[str] | None = None,
+    preempted_req_ids: set[str] | None = None,
 ) -> RBLNSchedulerOutput:
-    """Schedule brand-new requests. Each keyword is a list aligned with
-    ``req_ids``; a None entry falls back to that field's default, so callers
-    only spell out what they vary."""
+    """Schedule new requests. Each list keyword is aligned with ``req_ids``; a
+    None entry falls back to that field's default, so callers only spell out
+    what they vary. A resumed request is a new one whose ``prefill_token_ids``
+    runs past its prompt into the output it had generated."""
     new_reqs = []
     scheduled: dict[str, int] = {}
     for i, req_id in enumerate(req_ids):
         prompt = _pick(prompt_token_ids, i, DEFAULT_PROMPT)
+        prefill = _pick(prefill_token_ids, i, prompt)
         new_reqs.append(
             NewRequestData(
                 req_id=req_id,
@@ -171,13 +198,19 @@ def schedule_new(
                 mm_features=[],
                 sampling_params=_pick(sampling_params, i, SamplingParams()),
                 pooling_params=None,
-                block_ids=_pick(block_ids, i, ([i],)),
+                block_ids=_pick(block_ids, i, ([i + 1],)),
                 num_computed_tokens=_pick(num_computed_tokens, i, 0),
                 lora_request=None,
+                prefill_token_ids=prefill,
             )
         )
-        scheduled[req_id] = _pick(num_scheduled_tokens, i, len(prompt))
-    return make_scheduler_output(new_reqs=new_reqs, num_scheduled_tokens=scheduled)
+        scheduled[req_id] = _pick(num_scheduled_tokens, i, len(prefill))
+    return make_scheduler_output(
+        new_reqs=new_reqs,
+        num_scheduled_tokens=scheduled,
+        finished_req_ids=finished_req_ids,
+        preempted_req_ids=preempted_req_ids,
+    )
 
 
 def schedule_cached(
@@ -186,23 +219,17 @@ def schedule_cached(
     num_computed_tokens: list[int],
     num_scheduled_tokens: dict[str, int] | None = None,
     new_block_ids: list[Any] | None = None,
-    new_token_ids: list[list[int]] | None = None,
-    num_output_tokens: list[int] | None = None,
-    resumed_req_ids: set[str] | None = None,
-    spec_decode_tokens: dict[str, list[int]] | None = None,
+    finished_req_ids: set[str] | None = None,
 ) -> RBLNSchedulerOutput:
-    """Schedule already-known requests (the running / resumed path)."""
+    """Schedule already-known requests: the running path, one token each by
+    default."""
     n = len(req_ids)
     cached = CachedRequestData(
         req_ids=list(req_ids),
-        resumed_req_ids=resumed_req_ids or set(),
-        new_token_ids=new_token_ids if new_token_ids is not None else [[]] * n,
-        all_token_ids={},
+        new_token_ids=[[]] * n,
         new_block_ids=new_block_ids if new_block_ids is not None else [None] * n,
         num_computed_tokens=list(num_computed_tokens),
-        num_output_tokens=(
-            num_output_tokens if num_output_tokens is not None else [0] * n
-        ),
+        num_output_tokens=[0] * n,
     )
     return make_scheduler_output(
         cached_reqs=cached,
@@ -211,22 +238,32 @@ def schedule_cached(
             if num_scheduled_tokens is not None
             else dict.fromkeys(req_ids, 1)
         ),
-        spec_decode_tokens=spec_decode_tokens,
+        finished_req_ids=finished_req_ids,
     )
 
 
-def is_in_batch(runner, req_id: str) -> bool:
-    return req_id in runner.input_batch.req_id_to_index
+class MultimodalStub(torch.nn.Module):
+    """A multimodal model that is its own language model."""
+
+    def get_language_model(self):
+        return self
 
 
-def block_table_matches_state(runner, req_id: str) -> bool:
-    """Whether the persistent batch's block table row agrees with the cached
-    request state."""
-    req_index = runner.input_batch.req_id_to_index[req_id]
-    block_table = runner.input_batch.block_table[0]
-    req_state = runner.requests[req_id]
-    num_blocks = block_table.num_blocks_per_row[req_index]
-    if num_blocks != len(req_state.block_ids[0]):
-        return False
-    row = block_table.block_table.np[req_index, :num_blocks]
-    return (row == req_state.block_ids[0]).all()
+class EncoderGraphModel(MultimodalStub):
+    supports_rbln_encoder_graph = True
+    rbln_encoder_input_keys = ("pixel_values",)
+
+    def __init__(self, budgets):
+        super().__init__()
+        self.budgets = budgets
+
+    def get_rbln_encoder_token_budgets(self, vllm_config):
+        return self.budgets
+
+    def get_rbln_encoder_input_specs(self, token_budget):
+        return [EncoderInput("pixels", (token_budget, 1), axis=0, pad=0.0)]
+
+    # Not reached when the state is built.
+    get_encoder_cudagraph_item_specs = MagicMock()
+    select_encoder_cudagraph_items = get_rbln_encoder_module = MagicMock()
+    prepare_rbln_encoder_replay_buffers = MagicMock()

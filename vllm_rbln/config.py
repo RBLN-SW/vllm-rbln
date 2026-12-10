@@ -17,7 +17,7 @@
 On this path the config *is* `VllmConfig.additional_config`, which
 `check_and_update_config` replaces with the resolved object. Being a
 `VllmConfig` field is what carries it to every worker in the config pickle,
-and what makes `VllmConfig.compute_hash()` call our `compute_hash`.
+and what makes `VllmConfig`'s hash take our `compile_factors`.
 `platform/__init__.py` gates all of it on the model path.
 
 Resolution order, highest first:
@@ -161,11 +161,12 @@ class RBLNConfig(RBLNConfigBase):
 
     encoder_token_budgets: list[int] = field(default_factory=list)
     """Output-token capacities of compiled encoder graphs, shared across modalities.
-    Empty lets the model choose: MiniMax-M3 takes the processor upper bounds of
-    the enabled modalities, Gemma4 every supported soft token budget one prefill
-    step holds (the largest is the most a request's image may take), Qwen3.5
-    powers of two from 128 up to the longest prefill chunk (512 at least) and
-    the processor upper bound for an image or a video frame."""
+    Empty lets the model choose: Gemma4 every supported soft token budget one
+    prefill step holds (the largest is the most a request's image may take),
+    Qwen3.5 powers of two from 128 up to the longest prefill chunk (512 at
+    least) and the processor upper bound for an image or a video frame, GLM-5.3
+    and MiniMax-M3 the same powers of two and the processor upper bound of each
+    enabled modality (an image, or a video segment for MiniMax-M3)."""
 
     use_w8a8: bool = False
     """Opt in to W8A8. W8A16 runs on every RBLN NPU, W8A8 only on the ones
@@ -175,14 +176,13 @@ class RBLNConfig(RBLNConfigBase):
     """dtype the compiled graphs run in on the device. Empty keeps the
     compiler's per-target default."""
 
-    def compute_hash(self) -> str:
-        """Hash of the fields that change the compiled artifact.
+    def compile_factors(self) -> dict[str, object]:
+        """The fields that change the compiled artifact.
 
-        `VllmConfig.compute_hash()` calls this and `mega_cache` uses that for
-        its bundle key, so changing a field listed below keeps the compiled
-        graphs.
+        `VllmConfig`'s hash takes these, so changing a field listed below keeps
+        the compiled graphs.
         """
-        from vllm.config.utils import get_hash_factors, hash_factors
+        from vllm.config.utils import get_compile_factors
 
         ignored_factors = _UNHASHED_SAMPLER_FIELDS | {
             # Sub-block caching changes what runs, not what is built.
@@ -190,10 +190,10 @@ class RBLNConfig(RBLNConfigBase):
             "sub_block_size",
             "encoder_token_budgets",
         }
-        factors = get_hash_factors(self, ignored_factors)
+        factors = get_compile_factors(self, ignored_factors)
         # Unset and True build the same graph; only False changes the artifact.
         factors["use_dynamic_kv_cache"] = self.use_dynamic_kv_cache is not False
-        return hash_factors(factors)
+        return factors
 
     @property
     def max_prefill_chunk_size(self) -> int:
@@ -312,18 +312,18 @@ class OptimumRBLNConfig(RBLNConfigBase):
     """Set once num_gpu_blocks is derived from the compiled model, so the second
     run of the sync in EngineCore does not derive it again."""
 
-    def compute_hash(self) -> str:
-        """Hash of the fields that change the compiled artifact.
+    def compile_factors(self) -> dict[str, object]:
+        """The fields that change the compiled artifact.
 
-        `VllmConfig.compute_hash()` requires this of an `additional_config` that
-        is not a dict, and `mega_cache` keys its bundle on the result.
+        `VllmConfig` requires this of an `additional_config` that is not a
+        dict, and hashes it.
         """
-        from vllm.config.utils import get_hash_factors, hash_factors
+        from vllm.config.utils import get_compile_factors
 
         ignored_factors = _UNHASHED_SAMPLER_FIELDS | {
             f.name for f in _fields_of(type(self)) if f.metadata.get("derived")
         }
-        return hash_factors(get_hash_factors(self, ignored_factors))
+        return get_compile_factors(self, ignored_factors)
 
 
 # Every class a `--rbln-*` flag can belong to.

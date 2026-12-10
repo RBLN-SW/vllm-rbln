@@ -20,16 +20,12 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
-from vllm.config import AttentionConfig
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.vllm.v1.core.utils import full_attention_spec, make_kv_cache_config
 from vllm_rbln.v1.core.utils import (
     decode_batch_size,
     is_strict_kv_producer,
     num_base_tokens,
-    resolve_propagated_token_write,
     should_defer_spec_step,
     step_is_prefill,
     sub_block_size_in_use,
@@ -160,8 +156,8 @@ def test_decode_batch_size_pp1_is_identity():
 
 
 class TestSpecDecodePropagationHelpers:
-    # Pure helpers extracted from the scheduler + runner non-last-rank token
-    # propagation: num_base_tokens and resolve_propagated_token_write.
+    # num_base_tokens: a step's scheduled tokens minus its drafts, which
+    # step_is_prefill reads.
 
     def test_num_base_tokens(self):
         num_sched = {"A": 4, "B": 1}
@@ -169,39 +165,6 @@ class TestSpecDecodePropagationHelpers:
         assert num_base_tokens(num_sched, drafts, "A") == 1  # 4 - 3 drafts
         assert num_base_tokens(num_sched, drafts, "B") == 1  # 1 - 0
         assert num_base_tokens(num_sched, drafts, "missing") == 0
-
-    def test_write_normal_decode_writes_newest_token(self):
-        # base=1, cursor caught up (== num_computed). Payload is extended
-        # backward by num_spec (positions 97..100); write only the newest.
-        payload = [10, 11, 12, 13]
-        assert resolve_propagated_token_write(
-            cursor=100, num_computed_tokens=100, base=1, new_token_ids=payload
-        ) == (101, [13])
-
-    def test_write_multi_accept_lag_fills_gap(self):
-        # After a verify accepted 3 drafts the cursor lags num_computed by 3;
-        # the extended payload lets PP0 fill positions 97..100 by absolute pos.
-        payload = [10, 11, 12, 13]
-        assert resolve_propagated_token_write(
-            cursor=97, num_computed_tokens=100, base=1, new_token_ids=payload
-        ) == (101, [10, 11, 12, 13])
-
-    def test_write_nothing_when_cursor_at_tip(self):
-        assert (
-            resolve_propagated_token_write(
-                cursor=101, num_computed_tokens=100, base=1, new_token_ids=[10, 11]
-            )
-            is None
-        )
-
-    def test_write_out_of_window_asserts_broken_invariant(self):
-        # A payload too short to cover [cursor, committed_tip) means the
-        # token-propagation invariant is broken; assert instead of returning a
-        # short slice. committed_tip=101, span=4, payload len=1 -> lo=-3.
-        with pytest.raises(AssertionError, match="invariant is broken"):
-            resolve_propagated_token_write(
-                cursor=97, num_computed_tokens=100, base=1, new_token_ids=[13]
-            )
 
 
 class TestShouldDeferSpecStep:
@@ -246,11 +209,7 @@ class TestSubBlockSizeInUse:
     @pytest.fixture(autouse=True)
     def _not_cr13(self, monkeypatch):
         # The runner's own card would otherwise decide the decoupled cases.
-        from vllm_rbln import platform
-
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR03"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR03")
 
     def _call(self, **kw):
         args = dict(
@@ -259,9 +218,7 @@ class TestSubBlockSizeInUse:
             block_size=1024,
             prefill_chunk_sizes=[512],
             kv_cache_config=object(),
-            model_config=SimpleNamespace(),
-            cache_dtype="auto",
-            attention_config=AttentionConfig(),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
         )
         args.update(kw)
         return sub_block_size_in_use(**args)
@@ -292,6 +249,17 @@ class TestSubBlockSizeInUse:
     def test_none_when_the_config_is_ineligible(self, eligible):
         eligible(False)
         assert self._call() is None
+
+    def test_a_short_conv_ring_takes_whole_blocks(self, eligible):
+        # Inkling keeps the ring a block, from the last step that ended in it.
+        eligible(True)
+        inkling = SimpleNamespace(
+            hf_text_config=SimpleNamespace(sconv_kernel_size=4),
+            hf_config=SimpleNamespace(),
+        )
+        assert self._call(model_config=inkling) is None
+        with pytest.raises(ValueError, match="short-convolution ring"):
+            self._call(model_config=inkling, sub_block_size=512)
 
     @pytest.mark.parametrize(
         ("off", "named"),
@@ -339,152 +307,8 @@ class TestSubBlockSizeInUse:
 
     def test_a_size_below_the_chunk_needs_cr13(self, eligible, monkeypatch):
         # The multi-block store the decoupled size needs is CR13-only.
-        from vllm_rbln import platform
-
         eligible(True)
         with pytest.raises(ValueError, match="REBEL CR13"):
             self._call(sub_block_size=128)
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
         assert self._call(sub_block_size=128) == 128
-
-    @pytest.mark.parametrize("model_type", ["deepseek_v32", "axk2", "axk3"])
-    @pytest.mark.parametrize("cache_dtype", ["auto", "fp8", "fp8_e4m3"])
-    @pytest.mark.parametrize(
-        "chunks, sub_block_size, crosses_blocks, expected_size",
-        [
-            ([128], None, False, 128),
-            ([128], 128, False, 128),
-            ([128], 64, True, 64),
-            ([64, 128], None, False, 128),
-            ([64, 128], 128, False, 128),
-            ([64, 128], 64, True, 64),
-            ([32, 64], None, False, 64),
-            ([32, 64], 64, False, 64),
-            ([32, 64], 32, True, 32),
-            ([64, 96], None, True, 64),
-            ([64, 96], 64, True, 64),
-        ],
-    )
-    def test_fp8_dsa_sub_blocks_keep_a_prefill_in_one_block(
-        self,
-        model_type,
-        cache_dtype,
-        chunks,
-        sub_block_size,
-        crosses_blocks,
-        expected_size,
-        cr13,
-    ):
-        model_config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(model_type=model_type, index_topk=2048),
-            hf_config=SimpleNamespace(),
-        )
-        args = dict(
-            model_config=model_config,
-            cache_dtype=cache_dtype,
-            kv_cache_config=make_kv_cache_config([full_attention_spec(1024)]),
-            prefill_chunk_sizes=chunks,
-            sub_block_size=sub_block_size,
-        )
-        if cache_dtype.startswith("fp8") and crosses_blocks:
-            with pytest.raises(ValueError, match="FP8 DSA indexer scale cache"):
-                self._call(**args)
-        else:
-            assert self._call(**args) == expected_size
-
-    @pytest.mark.parametrize(
-        "model_type, has_indexer, prefix_caching, sub_block_cache",
-        [
-            ("minimax_m3", False, True, True),
-            ("axk3", False, True, True),
-            ("axk3", True, False, True),
-            ("axk3", True, True, False),
-        ],
-    )
-    def test_fp8_scale_limit_only_applies_to_active_dsa_sub_blocks(
-        self, model_type, has_indexer, prefix_caching, sub_block_cache, cr13
-    ):
-        text_config = SimpleNamespace(model_type=model_type)
-        if has_indexer:
-            text_config.index_topk = 2048
-        result = self._call(
-            enable_prefix_caching=prefix_caching,
-            sub_block_cache=sub_block_cache,
-            model_config=SimpleNamespace(
-                hf_text_config=text_config, hf_config=SimpleNamespace()
-            ),
-            cache_dtype="fp8",
-            kv_cache_config=make_kv_cache_config([full_attention_spec(1024)]),
-            prefill_chunk_sizes=[64, 96],
-        )
-        assert result == (64 if prefix_caching and sub_block_cache else None)
-
-    def test_fp8_dsa_with_mamba_cache_is_not_enabled(self):
-        config = make_kv_cache_config(
-            [
-                full_attention_spec(1024),
-                MambaSpec(
-                    block_size=1024,
-                    shapes=((1024, 512),),
-                    dtypes=(torch.uint8,),
-                    mamba_cache_mode="align",
-                ),
-            ]
-        )
-        model_config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(
-                model_type="glm5_next_text", index_topk=2048
-            ),
-            hf_config=SimpleNamespace(),
-        )
-        assert (
-            self._call(
-                model_config=model_config,
-                cache_dtype="fp8",
-                kv_cache_config=config,
-                prefill_chunk_sizes=[64, 96],
-            )
-            is None
-        )
-
-    @pytest.mark.parametrize(
-        "cache_dtype, indexer_kv_dtype, rejected",
-        [
-            ("auto", "fp8", True),
-            ("fp8", "bf16", False),
-            ("fp8", "auto", True),
-            ("auto", "auto", False),
-        ],
-    )
-    def test_fp8_scale_limit_follows_the_indexer_kv_dtype(
-        self, cache_dtype, indexer_kv_dtype, rejected, cr13
-    ):
-        args = dict(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(model_type="axk3", index_topk=2048),
-                hf_config=SimpleNamespace(),
-            ),
-            cache_dtype=cache_dtype,
-            attention_config=AttentionConfig(indexer_kv_dtype=indexer_kv_dtype),
-            kv_cache_config=make_kv_cache_config([full_attention_spec(1024)]),
-            sub_block_size=256,
-        )
-        if rejected:
-            with pytest.raises(ValueError, match="FP8 DSA indexer scale cache"):
-                self._call(**args)
-        else:
-            assert self._call(**args) == 256
-
-    def test_fp8_dsa_indexer_on_outer_config(self, cr13):
-        with pytest.raises(ValueError, match="FP8 DSA indexer scale cache"):
-            self._call(
-                model_config=SimpleNamespace(
-                    hf_text_config=SimpleNamespace(),
-                    hf_config=SimpleNamespace(index_topk=2048),
-                ),
-                cache_dtype="fp8",
-                kv_cache_config=make_kv_cache_config([full_attention_spec(1024)]),
-                sub_block_size=256,
-            )

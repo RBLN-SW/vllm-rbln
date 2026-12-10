@@ -123,10 +123,8 @@ class MockKVConnector(KVConnectorBase_V1):
 
     def build_connector_meta(self, scheduler_output):
         meta = _MockKVConnectorMetadata()
-        cached = scheduler_output.scheduled_cached_reqs
-        meta.req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs] + [
-            req_id for req_id in cached.req_ids if req_id in cached.resumed_req_ids
-        ]
+        # A resumed request comes back among the new ones.
+        meta.req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs]
         return meta
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -204,6 +202,7 @@ def create_rbln_scheduler(
     block_size: int = 16,
     max_model_len: int | None = None,
     num_speculative_tokens: int | None = None,
+    speculative_method: str = "ngram",
     pipeline_parallel_size: int = 1,
     sub_block_size: int | None = None,
     policy: str = "fcfs",
@@ -292,6 +291,10 @@ def create_rbln_scheduler(
             ],
         )
     cache_config.num_gpu_blocks = num_blocks
+    if speculative_config is not None:
+        speculative_config.method = speculative_method
+        if speculative_method == "mtp":
+            speculative_config.disable_eagle_block_drop = True
     scheduler_cls = RBLNAsyncScheduler if async_scheduling else RBLNScheduler
     return scheduler_cls(
         vllm_config=vllm_config,
@@ -362,7 +365,6 @@ def make_model_runner_output(
     req_ids = list(scheduler_output.num_scheduled_tokens.keys())
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[
             [sampled_token_id] if sampled_token_id is not None else [] for _ in req_ids
         ],
@@ -473,22 +475,29 @@ def make_request(
     cache_salt: str | None = None,
     lora_request: LoRARequest | None = None,
     prompt_logprobs: int | None = None,
+    prompt_logprob_start: int | None = None,
+    skip_reading_prefix_cache: bool | None = None,
     mm_features: Any = None,
     prompt_embeds: torch.Tensor | None = None,
+    num_hash_lookahead_tokens: int = 0,
 ) -> Request:
     _ensure_none_hash()
+    hasher = get_request_block_hasher(block_size, sha256, num_hash_lookahead_tokens)
     return Request(
         request_id=request_id,
         prompt_token_ids=prompt_token_ids,
         mm_features=mm_features,
         sampling_params=SamplingParams(
-            max_tokens=max_tokens, prompt_logprobs=prompt_logprobs
+            max_tokens=max_tokens,
+            prompt_logprobs=prompt_logprobs,
+            prompt_logprob_start=prompt_logprob_start,
+            skip_reading_prefix_cache=skip_reading_prefix_cache,
         ),
         pooling_params=None,
         cache_salt=cache_salt,
         lora_request=lora_request,
         prompt_embeds=prompt_embeds,
-        block_hasher=get_request_block_hasher(block_size, sha256),
+        block_hasher=hasher,
     )
 
 

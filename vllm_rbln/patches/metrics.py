@@ -13,31 +13,29 @@
 # limitations under the License.
 """Wall-clock instrumentation for the vllm model path.
 
-The shared context records execute_model through sample_tokens as E2E and
-sums the model call, sampler, and blocking bookkeeping as MODEL + SAMPLE.
-A measured non-last prefill chunk closes its model call with a device synchronize.
-Spec decode's postprocess gather also holds a blocking read, so its profiler
-region is included in that sum. Drafter time stays in the E2E residual.
-Non-last PP ranks close their pass after the hand-off waits on compute.
-With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs
-completed on the calling thread during the model call.
-Multimodal encoder calls through their existing CPU output copy are reported
-per input shape as ENCODER. Input preparation is outside that interval.
-Warm-up and the dynamic-KV materialize end with a device synchronize, so the
-first measured pass does not wait behind their graph runs.
+The shared context records execute_model through sample_tokens (or pool) as E2E
+and sums the forward call, the sampler and the step's blocking reads as
+MODEL + SAMPLE. A step that samples nothing waits for the device in the sampler's
+place. Without asynchronous scheduling, sample_tokens ends on the read of the
+sampled tokens that the executor would otherwise make after it returns; with it,
+that read stays in the next step, as it does when serving. A speculator reads
+them before drafting, so that read is in the sum and the drafter is not. A stage
+before the last ends on a device wait, its hand-off being asynchronous.
+With RBLN_RUNTIME_TIMER on, HOST OP sums the host-op time of timed runs completed
+on the calling thread during the forward call. Each vision encoder run is
+reported per staged input shape as ENCODER, through the device wait its CPU copy
+would make. Warm-up and the dynamic-KV materialize end with a device
+synchronize, so the first measured pass does not wait behind their graph runs.
 """
 
-import contextlib
 import functools
 import time
 
 import rebel
 import torch
 from vllm.sequence import IntermediateTensors
-from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.patches import register_patch
-from vllm_rbln.utils import run_mm_encoder as _run_mm_encoder
 from vllm_rbln.v1.metrics.performance import (
     _CTX_ATTR,
     PerformanceContext,
@@ -45,32 +43,42 @@ from vllm_rbln.v1.metrics.performance import (
     get_performance_context,
     metrics_enabled,
 )
+from vllm_rbln.v1.worker.async_utils import AsyncOutput
+from vllm_rbln.v1.worker.dp_utils import BatchRoute
 from vllm_rbln.v1.worker.dynamic_kv_sizer import DynamicKvSizer
-from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
-from vllm_rbln.v1.worker.rbln_worker import RBLNWorker
+from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
+from vllm_rbln.v1.worker.model_runner import RBLNModelRunner
+from vllm_rbln.v1.worker.worker import RBLNWorker
 
 _execute_model = RBLNModelRunner.execute_model
-_warmup_model = RBLNModelRunner.warmup_model
-_materialize = DynamicKvSizer.materialize
 _sample_tokens = RBLNModelRunner.sample_tokens
-_sample = RBLNModelRunner._sample
+_pool = RBLNModelRunner.pool
+_sample = RBLNModelRunner.sample
+_postprocess_sampled = RBLNModelRunner.postprocess_sampled
 _load_model = RBLNModelRunner.load_model
+_warmup_model = RBLNModelRunner.warmup_model
 _determine_batch_execution_and_padding = (
     RBLNModelRunner._determine_batch_execution_and_padding
 )
-_bookkeeping_sync = RBLNModelRunner._bookkeeping_sync
+_materialize = DynamicKvSizer.materialize
+_compile_encoder = RBLNEncoderGraphManager.compile
 _shutdown = RBLNWorker.shutdown
+
+_ACTIVE_CTX: PerformanceContext | None = None
 
 
 @functools.wraps(_execute_model)
 def execute_model(self, *args, **kwargs):
     global _ACTIVE_CTX
     ctx = get_performance_context(self)
+    if kwargs.get("dummy_run"):
+        # Warm-up and an idle DP rank's dummy batch: no pass to measure.
+        return _execute_model(self, *args, **kwargs)
     _ACTIVE_CTX = ctx
     ctx.start_pass()
     output = _execute_model(self, *args, **kwargs)
-    # A None pass is closed by sample_tokens, an IntermediateTensors pass by
-    # send_handoff below; anything else nobody would end.
+    # None and a stage's hand-off are closed by sample_tokens or pool; an output
+    # here is a step with no forward, which nobody else would end.
     if output is not None and not isinstance(output, IntermediateTensors):
         ctx.end_pass()
     return output
@@ -79,8 +87,114 @@ def execute_model(self, *args, **kwargs):
 @functools.wraps(_sample_tokens)
 def sample_tokens(self, *args, **kwargs):
     output = _sample_tokens(self, *args, **kwargs)
+    ctx = get_performance_context(self)
+    if ctx.in_pass:
+        start = time.perf_counter()
+        if not isinstance(output, AsyncOutput):
+            # A stage before the last: its hand-off does not wait on its compute.
+            torch.rbln.synchronize()
+        elif not self.scheduler_config.async_scheduling:
+            output.sampled_token_ids()
+        ctx.add_graph_time(time.perf_counter() - start)
+    ctx.end_pass()
+    return output
+
+
+@functools.wraps(_pool)
+def pool(self, *args, **kwargs):
+    # The pooler's outputs are copied to the host inside the call.
+    output = _pool(self, *args, **kwargs)
     get_performance_context(self).end_pass()
     return output
+
+
+@functools.wraps(_sample)
+def sample(self, hidden_states, input_batch, grammar_output):
+    ctx = get_performance_context(self)
+    if not ctx.in_pass:
+        return _sample(self, hidden_states, input_batch, grammar_output)
+    start = time.perf_counter()
+    output = _sample(self, hidden_states, input_batch, grammar_output)
+    # sample()'s early return: nothing reads this step's output, so the forward
+    # would finish inside the next pass.
+    if input_batch.window_offsets_np is None and not input_batch.num_sampled_np.any():
+        torch.rbln.synchronize()
+    ctx.add_graph_time(time.perf_counter() - start)
+    return output
+
+
+@functools.wraps(_postprocess_sampled)
+def postprocess_sampled(self, *args, **kwargs):
+    start = time.perf_counter()
+    try:
+        return _postprocess_sampled(self, *args, **kwargs)
+    finally:
+        get_performance_context(self).add_graph_time(time.perf_counter() - start)
+
+
+@functools.wraps(_load_model)
+def load_model(self, *args, **kwargs):
+    _load_model(self, *args, **kwargs)
+    model_forward = self.model_forward
+
+    def timed_model_forward(*call_args, **call_kwargs):
+        ctx = get_performance_context(self)
+        if not ctx.in_pass:
+            # Warm-up and dummy runs: skip the clock reads as well as the record.
+            return model_forward(*call_args, **call_kwargs)
+        host_op_before = rebel.get_accumulated_host_op_time_us()
+        start = time.perf_counter()
+        output = model_forward(*call_args, **call_kwargs)
+        ctx.add_graph_time(time.perf_counter() - start)
+        host_op_after = rebel.get_accumulated_host_op_time_us()
+        if host_op_after is not None:
+            ctx.add_host_op_time((host_op_after - (host_op_before or 0)) / 1e6)
+        return output
+
+    self.model_forward = timed_model_forward
+
+
+@functools.wraps(_compile_encoder)
+def compile_encoder(self, *args, **kwargs):
+    _compile_encoder(self, *args, **kwargs)
+    encoder = self.encoder
+
+    def timed_encoder(*inputs):
+        ctx = _ACTIVE_CTX
+        if ctx is None or not ctx.in_pass:
+            return encoder(*inputs)
+        start = time.perf_counter()
+        output = encoder(*inputs)
+        # The caller's CPU copy would wait here.
+        torch.rbln.synchronize()
+        ctx.record_encoder(
+            "x".join(map(str, inputs[0].shape)), time.perf_counter() - start
+        )
+        return output
+
+    self.encoder = timed_encoder
+
+
+@functools.wraps(_determine_batch_execution_and_padding)
+def determine_batch_execution_and_padding(
+    self, num_reqs, query_len, is_prefill, **kwargs
+):
+    result = _determine_batch_execution_and_padding(
+        self, num_reqs, query_len, is_prefill, **kwargs
+    )
+    batch_desc, _, route = result
+    if batch_desc is None:
+        # A drained group runs nothing, so no pass opens.
+        return result
+    if is_prefill:
+        phase = Phase.PREFILL
+    elif route is BatchRoute.ANY_PREFILL:
+        phase = Phase.PADDED_DECODE
+    else:
+        phase = Phase.DECODE
+    # A no-op on the dummy run, which reaches this with no pass open.
+    get_performance_context(self).mark_phase(phase)
+    return result
 
 
 @functools.wraps(_warmup_model)
@@ -95,104 +209,6 @@ def materialize(self, *args, **kwargs):
     torch.rbln.synchronize()
 
 
-@functools.wraps(_bookkeeping_sync)
-def bookkeeping_sync(self, *args, **kwargs):
-    start = time.perf_counter()
-    try:
-        return _bookkeeping_sync(self, *args, **kwargs)
-    finally:
-        get_performance_context(self).add_graph_time(time.perf_counter() - start)
-
-
-@functools.wraps(_sample)
-def sample(self, *args, **kwargs):
-    if self.is_intermediate_chunked_prefill:
-        # Returns a placeholder without running the sampler, so there is no sampler
-        # time to attribute -- only the cost of building that placeholder.
-        return _sample(self, *args, **kwargs)
-    start = time.perf_counter()
-    output = _sample(self, *args, **kwargs)
-    get_performance_context(self).add_graph_time(time.perf_counter() - start)
-    return output
-
-
-@functools.wraps(_load_model)
-def load_model(self, *args, **kwargs):
-    _load_model(self, *args, **kwargs)
-    executable = self.model_executable
-
-    def timed_executable(*call_args, **call_kwargs):
-        ctx = get_performance_context(self)
-        if not ctx.in_pass:
-            # Warm-up and dummy runs: skip the clock reads as well as the record.
-            return executable(*call_args, **call_kwargs)
-        host_op_before = rebel.get_accumulated_host_op_time_us()
-        start = time.perf_counter()
-        output = executable(*call_args, **call_kwargs)
-        if self.is_intermediate_chunked_prefill:
-            torch.rbln.synchronize()
-        ctx.add_graph_time(time.perf_counter() - start)
-        host_op_after = rebel.get_accumulated_host_op_time_us()
-        if host_op_after is not None:
-            ctx.add_host_op_time((host_op_after - (host_op_before or 0)) / 1e6)
-        return output
-
-    self.model_executable = timed_executable
-
-
-@functools.wraps(_run_mm_encoder)
-def run_mm_encoder(encoder, inputs, num_embeddings, *, dtype=None):
-    ctx = _ACTIVE_CTX
-    if ctx is None or not ctx.in_pass:
-        return _run_mm_encoder(encoder, inputs, num_embeddings, dtype=dtype)
-    start = time.perf_counter()
-    output = _run_mm_encoder(encoder, inputs, num_embeddings, dtype=dtype)
-    latency = time.perf_counter() - start
-    # The existing CPU copy completes the graph and transfer without a new barrier.
-    shape = "x".join(map(str, inputs[0].shape))
-    ctx.record_encoder(shape, latency)
-    return output
-
-
-@functools.wraps(_determine_batch_execution_and_padding)
-def determine_batch_execution_and_padding(self, *args, **kwargs):
-    result = _determine_batch_execution_and_padding(self, *args, **kwargs)
-    batch_desc, _route, _num_tokens_across_dp = result
-    if batch_desc is None:
-        # A drained group runs nothing, so no pass opens and there is no phase to
-        # attribute this step to.
-        return result
-    num_tokens_padded = batch_desc.num_tokens_padded
-    if self.is_prefill:
-        phase = Phase.PREFILL
-    elif num_tokens_padded == self.max_num_tokens:
-        # num_tokens_padded is the MoE pad dimension, so matching the prefill dim means
-        # this decode ran the prefill-sized graph. Only reachable under DP, where the
-        # padding is computed at all. Changing how the runner pads means revisiting
-        # this line.
-        phase = Phase.PADDED_DECODE
-    else:
-        phase = Phase.DECODE
-    # A no-op on the dummy run, which reaches this with no pass open.
-    get_performance_context(self).mark_phase(phase)
-    return result
-
-
-_send_handoff = RBLNWorker._send_handoff
-
-
-@functools.wraps(_send_handoff)
-def send_handoff(self, *args, **kwargs):
-    # The send waits on this stage's compute, so its wall carries the stage's time.
-    # No try/finally: a raising hand-off leaves the pass open, like any raising pass.
-    ctx = get_performance_context(self.model_runner)
-    start = time.perf_counter()
-    output = _send_handoff(self, *args, **kwargs)
-    ctx.add_graph_time(time.perf_counter() - start)
-    ctx.end_pass()
-    return output
-
-
 @functools.wraps(_shutdown)
 def shutdown(self):
     # The runner is built in init_device(), not __init__, so a worker that failed
@@ -204,47 +220,11 @@ def shutdown(self):
     _shutdown(self)
 
 
-_ACTIVE_CTX: PerformanceContext | None = None
-
-# The region that holds the spec-only logits gather (see the module docstring); it
-# belongs to the graph sum, and is empty without spec decode.
-_GRAPH_REGION = "rbln_model_runner: postprocess"
-
-
-@contextlib.contextmanager
-def timed_region(name: str):
-    ctx = _ACTIVE_CTX
-    if name != _GRAPH_REGION or ctx is None or not ctx.in_pass:
-        with record_function_or_nullcontext(name):
-            yield
-        return
-    start = time.perf_counter()
-    try:
-        with record_function_or_nullcontext(name):
-            yield
-    finally:
-        ctx.add_graph_time(time.perf_counter() - start)
-
-
-_RUNNER = "vllm_rbln.v1.worker.rbln_model_runner.RBLNModelRunner"
-_WORKER = "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
-_DYNAMIC_KV = "vllm_rbln.v1.worker.dynamic_kv_sizer.DynamicKvSizer"
+_RUNNER = "vllm_rbln.v1.worker.model_runner.RBLNModelRunner"
 
 
 def _register_patches() -> None:
     for target, replacement, reason in (
-        (
-            f"{_RUNNER}.warmup_model",
-            warmup_model,
-            "Graph runs return before the device finishes them; without a drain the "
-            "first measured pass waits behind the warm-up graphs.",
-        ),
-        (
-            f"{_DYNAMIC_KV}.materialize",
-            materialize,
-            "Runs every graph again after the KV resize, just before the first "
-            "request; without a drain the first measured prefill waits behind them.",
-        ),
         (
             f"{_RUNNER}.execute_model",
             execute_model,
@@ -254,56 +234,62 @@ def _register_patches() -> None:
         (
             f"{_RUNNER}.sample_tokens",
             sample_tokens,
-            "Closes the measured pass, which spans two inbound calls and so has no "
-            "single method to wrap.",
+            "Closes the measured pass, which spans two inbound calls, through the "
+            "read or device wait that ends the step.",
         ),
         (
-            f"{_RUNNER}._sample",
+            f"{_RUNNER}.pool",
+            pool,
+            "Closes a pooling model's pass, which ends in the pooler instead of "
+            "sample_tokens.",
+        ),
+        (
+            f"{_RUNNER}.sample",
             sample,
-            "Times the sampler. The sampler call is not a method of its own, so the "
-            "whole _sample is the narrowest wrappable range.",
+            "Times the logits and sampler graphs, and waits for the forward on a step "
+            "that samples nothing, where no read follows.",
+        ),
+        (
+            f"{_RUNNER}.postprocess_sampled",
+            postprocess_sampled,
+            "Holds the read of the sampled tokens a speculator drafts from, which "
+            "waits for the forward and the sampler.",
         ),
         (
             f"{_RUNNER}.load_model",
             load_model,
-            "Wraps the compiled model_executable once it exists; it is an instance "
+            "Wraps the compiled model_forward once it exists; it is an instance "
             "attribute, so it cannot be replaced through the registry.",
         ),
         (
-            f"{_RUNNER}._bookkeeping_sync",
-            bookkeeping_sync,
-            "Holds the step's first blocking read of the sampler output, which the "
-            "graph slice would otherwise miss.",
-        ),
-        (
-            "vllm_rbln.utils.run_mm_encoder",
-            run_mm_encoder,
-            "The per-image CPU handoff is the existing blocking boundary for "
-            "encoder execution; the runner only sees a batch of completed outputs.",
+            "vllm_rbln.v1.worker.encoder_graph.RBLNEncoderGraphManager.compile",
+            compile_encoder,
+            "Wraps the compiled vision encoder, an instance attribute, so each run "
+            "is timed through the device wait its CPU copy makes.",
         ),
         (
             f"{_RUNNER}._determine_batch_execution_and_padding",
             determine_batch_execution_and_padding,
-            "Reads the pass phase where it is decided. The padded token dimension is a "
-            "local of execute_model and is not observable from any wrapped callable.",
+            "Reads the pass phase where it is decided; the padded batch is a local "
+            "of execute_model.",
         ),
         (
-            f"{_WORKER}._send_handoff",
-            send_handoff,
-            "Times the hand-off and closes its pass; left outside the pass, "
-            "the send hides a non-last rank's stage time.",
+            f"{_RUNNER}.warmup_model",
+            warmup_model,
+            "Graph runs return before the device finishes them; without a drain the "
+            "first measured pass waits behind the warm-up graphs.",
         ),
         (
-            f"{_WORKER}.shutdown",
+            "vllm_rbln.v1.worker.dynamic_kv_sizer.DynamicKvSizer.materialize",
+            materialize,
+            "Runs every graph again after the KV resize, just before the first "
+            "request; without a drain the first measured prefill waits behind them.",
+        ),
+        (
+            "vllm_rbln.v1.worker.worker.RBLNWorker.shutdown",
             shutdown,
             "Reports the collected metrics before teardown; the worker holds the only "
             "shutdown hook that still has the runner.",
-        ),
-        (
-            "vllm_rbln.v1.worker.rbln_model_runner.record_function_or_nullcontext",
-            timed_region,
-            "Spec decode syncs on the forward in the spec-only logits gather, "
-            "an inline block of execute_model with no method to wrap.",
         ),
     ):
         register_patch(

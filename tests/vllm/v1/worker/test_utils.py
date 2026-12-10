@@ -27,29 +27,20 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.platforms import CpuArchEnum, current_platform
-from vllm.sampling_params import SamplingParams
 from vllm.utils.cpu_resource_utils import LogicalCPUInfo
-from vllm.v1.kv_cache_interface import (
-    EncoderOnlyAttentionSpec,
-    FullAttentionSpec,
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheTensor
 
 import vllm_rbln.envs as envs
 import vllm_rbln.v1.worker.utils as worker_utils
 from vllm_rbln.config import RBLNConfig
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 from vllm_rbln.v1.worker.kv_placement import ChipletMemory
 from vllm_rbln.v1.worker.utils import (
     REBEL_DRAM_NBYTES,
+    canonical_kv_layers,
     chiplet_replication_factor,
     compute_rbln_local_omp_cpuid,
     copy_host_device_kv_blocks,
@@ -65,10 +56,8 @@ from vllm_rbln.v1.worker.utils import (
     get_rbln_owned_card_indices,
     get_rbln_planned_affinity_cpu_count,
     get_rbln_visible_card_indices,
-    prepare_kernel_block_sizes,
     rbln_device_dram_total_bytes,
     read_rbln_card_dram_used_bytes,
-    reorder_input_batch,
     rescale_kv_cache_config,
     set_cpu_affinity,
     set_omp_num_threads,
@@ -366,28 +355,6 @@ def _cpus_8():
     ]
 
 
-def _kv_config(*specs):
-    # prepare_kernel_block_sizes only reads kv_cache_groups[i].kv_cache_spec, so
-    # a duck-typed config avoids KVCacheConfig's cross-group validation.
-    groups = [SimpleNamespace(kv_cache_spec=s) for s in specs]
-    return SimpleNamespace(kv_cache_groups=groups)
-
-
-def _backend(sizes):
-    # A backend type exposing the classmethod select_common_block_size calls.
-    return type(
-        "FakeBackend",
-        (),
-        {"get_supported_kernel_block_sizes": classmethod(lambda cls: list(sizes))},
-    )
-
-
-def _full_attn(block_size):
-    return FullAttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
-    )
-
-
 class TestEstimateModelKernelSize:
     def test_bytes_path_exact(self):
         # n_model_bytes path, default bits passed explicitly (no platform mock).
@@ -496,181 +463,6 @@ class TestGetKvCacheNames:
         name = "layer.3.attn"
         with pytest.raises(ValueError, match="Duplicate KV cache name"):
             get_kv_cache_names([name, name])
-
-
-class TestPrepareKernelBlockSizes:
-    @pytest.mark.parametrize("spec_cls", [SlidingWindowSpec, RBLNSlidingWindowSpec])
-    def test_sliding_window_uses_window(self, spec_cls):
-        # Either sliding-window spec with a window that divides the block ->
-        # kernel block size is its sliding_window, so the cache the kernel sees
-        # is the same for both specs. A backend is never consulted, hence the
-        # empty attention group.
-        sw = spec_cls(
-            block_size=32,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
-            sliding_window=16,
-        )
-        assert prepare_kernel_block_sizes(_kv_config(sw), [[]]) == [16]
-
-    def test_a_window_that_does_not_divide_the_block_takes_the_block(self):
-        # Upstream's block table refuses a kernel block that does not divide
-        # the block. Only the append kernel's spec can carry such a window.
-        sw = SlidingWindowSpec(
-            block_size=32,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
-            sliding_window=24,
-        )
-        assert prepare_kernel_block_sizes(_kv_config(sw), [[]]) == [32]
-
-    def test_attention_uses_select_common_block_size(self):
-        # AttentionSpec group -> select_common_block_size splits 32 to a backend-
-        # supported 16.
-        result = prepare_kernel_block_sizes(
-            _kv_config(_full_attn(32)),
-            [[SimpleNamespace(backend=_backend([16]))]],
-        )
-        assert result == [16]
-
-    def test_mamba_uses_block_size(self):
-        # MambaSpec group -> its own block_size (no virtual splitting).
-        mamba = MambaSpec(block_size=8, shapes=((64,),), dtypes=(torch.float16,))
-        assert prepare_kernel_block_sizes(_kv_config(mamba), [[]]) == [8]
-
-    def test_encoder_only_skipped(self):
-        # EncoderOnlyAttentionSpec group is skipped (absent from the result).
-        enc = EncoderOnlyAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16
-        )
-        assert prepare_kernel_block_sizes(_kv_config(enc), [[]]) == []
-
-    def test_uniform_type_unwraps(self):
-        # UniformTypeKVCacheSpecs unwraps to its inner FullAttentionSpec; the
-        # block_size still comes from the (uniform) group spec.
-        uni = UniformTypeKVCacheSpecs(
-            block_size=32, kv_cache_specs={"l0": _full_attn(32)}
-        )
-        result = prepare_kernel_block_sizes(
-            _kv_config(uni), [[SimpleNamespace(backend=_backend([16]))]]
-        )
-        assert result == [16]
-
-    def test_unknown_spec_raises(self):
-        # A spec matching none of the branches -> NotImplementedError.
-        with pytest.raises(NotImplementedError):
-            prepare_kernel_block_sizes(_kv_config(SimpleNamespace(block_size=8)), [[]])
-
-    def test_mixed_groups_ordered(self):
-        # Several groups -> block sizes returned in group order.
-        sw = RBLNSlidingWindowSpec(
-            block_size=32,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
-            sliding_window=16,
-        )
-        mamba = MambaSpec(block_size=8, shapes=((64,),), dtypes=(torch.float16,))
-        result = prepare_kernel_block_sizes(
-            _kv_config(sw, mamba, _full_attn(64)),
-            [[], [], [SimpleNamespace(backend=_backend([64]))]],
-        )
-        assert result == [16, 8, 64]
-
-
-def _input_batch(num_reqs=4):
-    ib = InputBatch(
-        max_num_reqs=8,
-        max_model_len=64,
-        max_num_batched_tokens=64,
-        device=torch.device("cpu"),
-        vocab_size=1000,
-        block_sizes=[16],
-        kernel_block_sizes=[16],
-        max_num_blocks_per_req=[4],
-    )
-    for i in range(num_reqs):
-        ib.add_request(
-            CachedRequestState(
-                req_id=f"r{i}",
-                prompt_token_ids=[i * 10 + j for j in range(3 + i)],
-                mm_features=None,
-                sampling_params=SamplingParams(
-                    temperature=0.4 * (i + 1), top_p=0.1 * (i + 1)
-                ),
-                pooling_params=None,
-                generator=None,
-                block_ids=([i, i + 1],),
-                num_computed_tokens=0,
-                output_token_ids=[],
-            )
-        )
-    return ib
-
-
-class TestReorderInputBatch:
-    # perm=[1,0,3,2] is two disjoint transpositions, so reorder(perm) must equal
-    # swap_states(0,1) followed by swap_states(2,3).
-    _PERM = np.array([1, 0, 3, 2])
-
-    def test_reorder_matches_swap_states(self):
-        # One vectorized reorder(perm) must leave every per-request field equal to
-        # the swap_states sequence. token_ids is only reindexed over the
-        # meaningful columns, so compare just that region.
-        a, b = _input_batch(4), _input_batch(4)
-        reorder_input_batch(a, self._PERM)
-        b.swap_states(0, 1)
-        b.swap_states(2, 3)
-
-        n = 4
-        assert a._req_ids[:n] == b._req_ids[:n]
-        assert a.req_id_to_index == b.req_id_to_index
-        assert a.spec_token_ids[:n] == b.spec_token_ids[:n]
-        for name in (
-            "temperature_cpu",
-            "top_p_cpu",
-            "num_prompt_tokens",
-            "num_tokens_no_spec",
-            "num_computed_tokens_cpu",
-            "request_lora_mapping",
-        ):
-            assert np.array_equal(getattr(a, name)[:n], getattr(b, name)[:n]), name
-        valid = int(a.num_tokens_no_spec[:n].max())
-        assert np.array_equal(a.token_ids_cpu[:n, :valid], b.token_ids_cpu[:n, :valid])
-        for bt_a, bt_b in zip(a.block_table.block_tables, b.block_table.block_tables):
-            assert np.array_equal(bt_a.block_table.np[:n], bt_b.block_table.np[:n])
-            assert np.array_equal(
-                bt_a.num_blocks_per_row[:n], bt_b.num_blocks_per_row[:n]
-            )
-
-    def test_updates_req_id_to_index(self):
-        # req_id_to_index is rebuilt so each request id maps to its new slot.
-        a = _input_batch(4)
-        reorder_input_batch(a, self._PERM)
-        assert a.req_id_to_index == {"r1": 0, "r0": 1, "r3": 2, "r2": 3}
-
-    def test_pooling_model_skips_sampling_fields(self):
-        # is_pooling_model short-circuits: request fields are permuted but the
-        # sampling fields (temperature) are left untouched.
-        a = _input_batch(4)
-        before_temp = a.temperature_cpu[:4].copy()
-        a.is_pooling_model = True
-        reorder_input_batch(a, self._PERM)
-        assert a._req_ids[:4] == ["r1", "r0", "r3", "r2"]
-        assert np.array_equal(a.temperature_cpu[:4], before_temp)
-
-    def test_index_keyed_dicts_remapped(self):
-        # Index-keyed dicts (generators, bad_words_token_ids -- same remap pattern
-        # as req_prompt_embeds): new slot k inherits old slot perm[k]'s entry.
-        a = _input_batch(4)
-        g0, g2 = object(), object()
-        a.generators = {0: g0, 2: g2}
-        a.bad_words_token_ids = {0: [[1, 2]]}
-        reorder_input_batch(a, self._PERM)
-        assert a.generators == {1: g0, 3: g2}
-        assert a.bad_words_token_ids == {1: [[1, 2]]}
 
 
 class TestEstimateAvailableMemory:
@@ -1165,6 +957,97 @@ class TestSetOmpNumThreads:
         monkeypatch.setenv("RBLN_NUM_THREADS", "16")
         set_omp_num_threads(0, 0, default_num_threads=4)
         assert torch.get_num_threads() == 16
+
+
+class TestSyncNumbaThreads:
+    # "success": NUMBA_NUM_THREADS differs from the requested count, so a skipped
+    # sync shows up. "out_of_range": numba launches its layer, then rejects the
+    # request, as on a worker whose numba thread limit is below its default.
+    @pytest.mark.parametrize(
+        "case, numba_num_threads, requested",
+        [("success", "4", 2), ("out_of_range", "2", 4)],
+    )
+    def test_keeps_thread_count_and_openmp_nesting_state(
+        self, case, numba_num_threads, requested
+    ):
+        # numba's threading layer is launched only once per process,
+        # so launch it in a child process
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent("""
+                    import ctypes
+                    import sys
+
+                    import numba
+                    import torch
+
+                    from vllm_rbln.v1.worker.utils import sync_numba_threads
+
+                    case, requested = sys.argv[1], int(sys.argv[2])
+                    omp = ctypes.CDLL(None)
+
+                    def state():
+                        return (
+                            torch.get_num_threads(),
+                            omp.omp_get_nested(),
+                            omp.omp_get_max_active_levels(),
+                        )
+
+                    # Start with nesting off, whatever OMP_NESTED says
+                    omp.omp_set_nested(0)
+                    torch.set_num_threads(requested)
+                    before = state()
+                    assert before[:2] == (requested, 0), before
+                    try:
+                        sync_numba_threads()
+                    except ValueError as e:
+                        assert case == "out_of_range", e
+                        assert "between 1 and 2" in str(e), e
+                    else:
+                        assert case == "success", "expected a ValueError"
+                    after = state()
+                    assert after == before, (before, after)
+                    if case == "success":
+                        assert numba.get_num_threads() == requested
+                """),
+                case,
+                str(requested),
+            ],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(sys.path),
+                "NUMBA_THREADING_LAYER": "omp",
+                "NUMBA_NUM_THREADS": numba_num_threads,
+            },
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode == 0, result.stderr[-2000:]
+
+    def test_syncs_and_warns_when_openmp_symbols_are_hidden(self, monkeypatch):
+        # numba is stubbed: with the restore skipped, a real launch would leave
+        # nesting on in this process
+        synced: list[int] = []
+        warnings: list[tuple] = []
+        monkeypatch.setattr(worker_utils.ctypes, "CDLL", lambda name: SimpleNamespace())
+        monkeypatch.setattr(
+            worker_utils,
+            "numba",
+            SimpleNamespace(
+                set_num_threads=synced.append, get_num_threads=lambda: synced[-1]
+            ),
+        )
+        monkeypatch.setattr(
+            worker_utils.logger, "warning", lambda *a: warnings.append(a)
+        )
+
+        worker_utils.sync_numba_threads()
+
+        assert synced == [torch.get_num_threads()]
+        assert len(warnings) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1847,6 +1730,42 @@ class TestDynamicKvUnsupportedReason:
             worker_utils.dynamic_kv_enabled(self._cfg(use_dynamic_kv_cache=False))
             is False
         )
+
+
+class TestCanonicalKvLayers:
+    @staticmethod
+    def _cfg(*tensors):
+        # One tensor per group, each from byte 0 as upstream lays them out, so
+        # the layers at one position across the tensors share a buffer.
+        return SimpleNamespace(
+            kv_cache_tensors=[
+                KVCacheTensor(size=0, layers=list(t), layer_stride=1, block_stride=1)
+                for t in tensors
+            ]
+        )
+
+    # Only isinstance(spec, FullAttentionSpec) matters; skip the ctor.
+    FULL = object.__new__(FullAttentionSpec)
+
+    def test_prefers_full_attention_layer(self):
+        specs = {"sw0": SimpleNamespace(), "full0": self.FULL}
+        assert canonical_kv_layers(self._cfg(["sw0"], ["full0"]), specs) == {"full0"}
+
+    def test_falls_back_to_first_layer(self):
+        # No full-attention layer in the pool -> layers[0].
+        specs = {"sw0": SimpleNamespace(), "sw1": SimpleNamespace()}
+        assert canonical_kv_layers(self._cfg(["sw0"], ["sw1"]), specs) == {"sw0"}
+
+    def test_skips_a_pool_with_no_layers(self):
+        assert canonical_kv_layers(self._cfg([]), {"full0": self.FULL}) == set()
+
+    def test_one_canonical_layer_per_pool(self):
+        # One tensor listing two layers is two buffers, not one pool.
+        specs = {"full0": self.FULL, "full1": self.FULL}
+        assert canonical_kv_layers(self._cfg(["full0", "full1"]), specs) == {
+            "full0",
+            "full1",
+        }
 
 
 class TestRescaleKvCacheConfig:

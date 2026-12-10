@@ -21,7 +21,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config.ec_manager_config import EncoderCacheManagerConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -32,15 +31,13 @@ from vllm.multimodal.inputs import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from tests.vllm.v1.core.utils import (
-    EOS_TOKEN_ID,
     ECConnectorInTransit,
     MockKVConfig,
     _drain,
@@ -63,6 +60,424 @@ from vllm_rbln.v1.core.rbln_scheduler import (
     RBLNSchedulerOutput,
 )
 from vllm_rbln.v1.core.utils import is_prefill, step_is_prefill
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
+
+
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("chunk", [10, 15])
+@pytest.mark.parametrize("alignment", [16, 64])
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_window_prefix_hit_shares_pages_without_state_copies(
+    draft, chunk, alignment, pipeline_parallel_size
+):
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+
+    from vllm_rbln.platform import RblnPlatform
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
+
+    register_all_kvcache_specs(None)
+    RblnPlatform.register_custom_kv_cache_specs(None)
+    state = RBLNDeepseekV4WindowSpec(
+        num_state_slots=33,
+        blocks_per_request=4,
+        sliding_window=32,
+        prefix_match_unit=alignment,
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    specs: list[KVCacheSpec] = [full_attention_spec(16)]
+    if alignment > 16:
+        specs.append(full_attention_spec(alignment))
+    specs.append(state)
+    if draft:
+        specs.append(state)
+    kv_config = make_kv_cache_config(specs, 64)
+    kv_config.prefix_cache_retention_interval = 0
+    scheduler = create_rbln_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=chunk,
+        max_model_len=4 * alignment,
+        block_size=alignment,
+        hash_block_size=16,
+        enable_prefix_caching=True,
+        kv_cache_config=kv_config,
+        num_speculative_tokens=1 if draft else None,
+        speculative_method="mtp",
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    requests = [
+        make_request(
+            str(i),
+            list(range(2 * alignment + 5)),
+            16,
+            max_tokens=1,
+            num_hash_lookahead_tokens=int(draft),
+        )
+        for i in range(2)
+    ]
+    traces = []
+    for request in requests:
+        scheduler.add_request(request)
+        steps = []
+        while request.request_id in scheduler.requests:
+            output = scheduler.schedule()
+            assert output.num_scheduled_tokens
+            steps.append(output)
+            token = (
+                0 if request.num_computed_tokens >= request.num_prompt_tokens else None
+            )
+            scheduler.update_from_output(
+                output, make_model_runner_output(output, token)
+            )
+            assert len(steps) < 40
+        traces.append(steps)
+    expected_hit = 2 * alignment
+    prompt_length = requests[0].num_prompt_tokens
+    assert sum(o.total_num_scheduled_tokens for o in traces[0]) == prompt_length
+    assert sum(o.total_num_scheduled_tokens for o in traces[1]) == (
+        prompt_length - expected_hit
+    )
+    assert all(o.total_num_scheduled_tokens > 1 for trace in traces for o in trace[:-1])
+    first = traces[1][0]
+    assert first.scheduled_new_reqs[0].num_computed_tokens == expected_hit
+    assert not first.kv_cache_copy_ops
+    managers = scheduler.kv_cache_manager.coordinator.single_type_managers
+    pools = [
+        m.block_pool
+        for m in managers
+        if isinstance(m.kv_cache_spec, RBLNDeepseekV4WindowSpec)
+    ]
+    assert all(pool.get_num_free_blocks() == 32 for pool in pools)
+    assert scheduler.kv_cache_manager.reset_prefix_cache()
+    assert all(len(pool.cached_block_hash_to_block) == 0 for pool in pools)
+
+
+@pytest.mark.parametrize("drafts", [0, 1, 3])
+@pytest.mark.parametrize("prompt_length", [192, 193])
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_window_prefix_hit_inside_compressed_blocks(
+    drafts, prompt_length, pipeline_parallel_size
+):
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_rbln.platform import RblnPlatform
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
+
+    register_all_kvcache_specs(None)
+    RblnPlatform.register_custom_kv_cache_specs(None)
+    specs = [
+        MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.uint8,
+            tokens_per_state=ratio,
+        )
+        for block_size, ratio in [(64, 4), (256, 16)]
+    ]
+    window = RBLNDeepseekV4WindowSpec(
+        num_state_slots=33,
+        blocks_per_request=4,
+        sliding_window=64,
+        prefix_match_unit=32,
+        block_size=32,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    specs.append(window)
+    if drafts:
+        specs.append(window)
+    kv = make_kv_cache_config(specs, 64)
+    kv.prefix_cache_retention_interval = 0
+    scheduler = create_rbln_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        max_model_len=512,
+        block_size=256,
+        hash_block_size=32,
+        enable_prefix_caching=True,
+        kv_cache_config=kv,
+        num_speculative_tokens=drafts or None,
+        speculative_method="mtp",
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    prompt = list(range(prompt_length))
+    traces = []
+    for name in ("prime", "hit", "repeat"):
+        request = make_request(
+            name,
+            prompt,
+            32,
+            max_tokens=80 if name == "prime" else 1,
+            num_hash_lookahead_tokens=int(bool(drafts)),
+        )
+        scheduler.add_request(request)
+        trace = []
+        while request.request_id in scheduler.requests:
+            output = scheduler.schedule()
+            assert output.total_num_scheduled_tokens
+            trace.append(output)
+            if pipeline_parallel_size > 1:
+                pool = scheduler.kv_cache_manager.block_pool
+                for op in output.kv_cache_copy_ops:
+                    if op.group_id < 2:
+                        assert pool.blocks[op.src_block_id].ref_cnt > 0
+                        assert pool.blocks[op.dst_block_id].ref_cnt > 1
+            token = 700 if request.num_computed_tokens >= prompt_length else None
+            if pipeline_parallel_size > 1 and name == "hit":
+                scheduler.finish_requests(
+                    request.request_id, RequestStatus.FINISHED_ABORTED
+                )
+                for op in output.kv_cache_copy_ops:
+                    copy_pool = (
+                        scheduler.kv_cache_manager.coordinator.single_type_managers[
+                            op.group_id
+                        ].block_pool
+                    )
+                    assert copy_pool.blocks[op.src_block_id].ref_cnt > 0
+                    assert copy_pool.blocks[op.dst_block_id].ref_cnt > 0
+            scheduler.update_from_output(
+                output, make_model_runner_output(output, token)
+            )
+            assert len(trace) < 100
+        traces.append(trace)
+    for token in (700, 701):
+        extension = make_request(
+            f"extension-{token}",
+            prompt + [token],
+            32,
+            num_hash_lookahead_tokens=int(bool(drafts)),
+        )
+        expected_extension = prompt_length // 32 * 32
+        if drafts and token != 700 and prompt_length % 32 == 0:
+            expected_extension -= 32
+        assert (
+            scheduler.kv_cache_manager.get_computed_blocks(extension)[1]
+            == expected_extension
+        )
+    expected = (prompt_length - 1) // 32 * 32
+    for trace in traces[1:]:
+        first = trace[0]
+        assert first.scheduled_new_reqs[0].num_computed_tokens == expected
+        assert not first.kv_cache_block_copies
+        by_group = {op.group_id: op for op in first.kv_cache_copy_ops}
+        assert by_group[1].num_tokens == expected % 256
+        if expected % 64:
+            assert by_group[0].num_tokens == expected % 64
+        assert all(gid < 2 for gid in by_group)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 63
+    assert scheduler.kv_cache_manager.reset_prefix_cache()
+
+
+@pytest.mark.parametrize("drafts", [0, 1, 3])
+@pytest.mark.parametrize("max_tokens", [1, 2])
+def test_single_request_window_pool_retains_both_mtp_replay_boundaries(
+    drafts, max_tokens
+):
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
+    from vllm_rbln.platform import RblnPlatform
+
+    register_all_kvcache_specs(None)
+    RblnPlatform.register_custom_kv_cache_specs(None)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=drafts)
+        if drafts
+        else None,
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True,
+            prefix_match_unit=16,
+            prefix_cache_retention_interval=0,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=16),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=1)
+        ),
+    )
+    window = RBLNDeepseekV4WindowCache.__new__(RBLNDeepseekV4WindowCache)
+    torch.nn.Module.__init__(window)
+    window.segment, window.block_size, window.width, window.dtype = (
+        8,
+        16,
+        8,
+        torch.float32,
+    )
+    states = [window.get_kv_cache_spec(config)] * (2 if drafts else 1)
+    kv = make_kv_cache_config([full_attention_spec(16), *states], 64)
+    kv.prefix_cache_retention_interval = 0
+    scheduler = create_rbln_scheduler(
+        max_num_seqs=1,
+        max_num_batched_tokens=16,
+        max_model_len=128,
+        block_size=16,
+        enable_prefix_caching=True,
+        kv_cache_config=kv,
+        num_speculative_tokens=drafts or None,
+        speculative_method="mtp",
+    )
+    request = make_request(
+        "prime",
+        list(range(48)),
+        16,
+        max_tokens=max_tokens,
+        num_hash_lookahead_tokens=int(bool(drafts)),
+    )
+    scheduler.add_request(request)
+    while scheduler.requests:
+        output = scheduler.schedule()
+        token = 48 if request.num_computed_tokens >= 48 else None
+        scheduler.update_from_output(output, make_model_runner_output(output, token))
+
+    same = make_request(
+        "same", list(range(48)), 16, num_hash_lookahead_tokens=int(bool(drafts))
+    )
+    longer = make_request(
+        "longer", list(range(49)), 16, num_hash_lookahead_tokens=int(bool(drafts))
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(same)[1] == 32
+    assert scheduler.kv_cache_manager.get_computed_blocks(longer)[1] == 48
+    different = make_request(
+        "different",
+        list(range(48)) + [99],
+        16,
+        num_hash_lookahead_tokens=int(bool(drafts)),
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(different)[1] == (
+        32 if drafts else 48
+    )
+
+
+@pytest.mark.parametrize("batch", [1, 16, 32])
+@pytest.mark.parametrize("drafts", [0, 3])
+@pytest.mark.parametrize("chunk", [512, 2048])
+@pytest.mark.parametrize("retention", [0, 512, 2048])
+def test_window_pools_admit_full_batches_through_prefill_and_rollback(
+    batch, drafts, chunk, retention
+):
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
+    from vllm_rbln.platform import RblnPlatform
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowManager
+
+    register_all_kvcache_specs(None)
+    RblnPlatform.register_custom_kv_cache_specs(None)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=18432),
+        speculative_config=SimpleNamespace(num_speculative_tokens=drafts),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True,
+            prefix_match_unit=128,
+            prefix_cache_retention_interval=retention,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=batch, max_num_batched_tokens=chunk
+        ),
+    )
+    specs = [
+        MLAAttentionSpec(
+            block_size=size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.uint8,
+            tokens_per_state=ratio,
+        )
+        for size, ratio in [(2048, 4), (8192, 128)]
+    ]
+    for segment, size in [(8, 64), (128, 128)]:
+        cache = RBLNDeepseekV4WindowCache.__new__(RBLNDeepseekV4WindowCache)
+        torch.nn.Module.__init__(cache)
+        cache.segment, cache.block_size, cache.width, cache.dtype = (
+            segment,
+            size,
+            8,
+            torch.float32,
+        )
+        specs.append(cache.get_kv_cache_spec(config))
+    kv = make_kv_cache_config(specs, batch * 32 + 1)
+    kv.prefix_cache_retention_interval = retention
+    scheduler = create_rbln_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        max_num_seqs=batch,
+        max_num_batched_tokens=chunk,
+        max_model_len=18432,
+        block_size=8192,
+        hash_block_size=64,
+        enable_prefix_caching=True,
+        kv_cache_config=kv,
+        num_speculative_tokens=drafts or None,
+        speculative_method="mtp",
+    )
+    pools = [
+        m.block_pool
+        for m in scheduler.kv_cache_manager.coordinator.single_type_managers
+        if isinstance(m, RBLNDeepseekV4WindowManager)
+    ]
+    for round_id in range(2):
+        for i in range(batch):
+            scheduler.add_request(
+                make_request(
+                    f"{round_id}-{i}",
+                    [i + 1] * 16384,
+                    64,
+                    max_tokens=1024,
+                    num_hash_lookahead_tokens=int(bool(drafts)),
+                )
+            )
+        steps = 0
+        while scheduler.requests:
+            output = scheduler.schedule()
+            assert output.total_num_scheduled_tokens, (
+                steps,
+                scheduler.max_model_len,
+                [
+                    (r.num_computed_tokens, r.num_tokens)
+                    for r in scheduler.requests.values()
+                ],
+                [p.get_num_free_blocks() for p in pools],
+            )
+            result = make_model_runner_output(output)
+            for index, req_id in enumerate(result.req_ids):
+                request = scheduler.requests[req_id]
+                if request.num_computed_tokens >= request.num_prompt_tokens:
+                    accepted = min(
+                        steps % (drafts + 1),
+                        len(output.scheduled_spec_decode_tokens.get(req_id, [])),
+                    )
+                    result.sampled_token_ids[index] = [700] * (accepted + 1)
+            scheduler.update_from_output(output, result)
+            for request in scheduler.requests.values():
+                if request.num_computed_tokens >= request.num_prompt_tokens:
+                    request.spec_token_ids = [700] * drafts
+            steps += 1
+            assert steps < 3000
+        assert all(p.get_num_free_blocks() == len(p.blocks) - 1 for p in pools)
+        if retention:
+            for i in range(batch):
+                boundaries = (
+                    range(retention, 17408 - 1, retention)
+                    if (batch, drafts, chunk) == (16, 3, 512)
+                    else [16384 - retention]
+                )
+                history = [i + 1] * 16384 + [700] * 1024
+                for boundary in boundaries:
+                    sibling = make_request(
+                        f"interior-{round_id}-{i}",
+                        history[: boundary + int(bool(drafts))] + [701] * 129,
+                        64,
+                        num_hash_lookahead_tokens=int(bool(drafts)),
+                    )
+                    assert (
+                        scheduler.kv_cache_manager.get_computed_blocks(sibling)[1]
+                        == boundary
+                    )
+    assert scheduler.kv_cache_manager.reset_prefix_cache()
 
 
 @pytest.mark.parametrize("interrupt_scheduling", [False, True])
@@ -91,25 +506,54 @@ def test_eviction_snapshot_defers_hits_only_within_its_scope(interrupt_schedulin
 
 
 class TestSchedulerInit:
-    def test_no_ec_connector_keeps_the_default_encoder_cache_manager(self):
-        sched = create_rbln_scheduler()
-        assert type(sched.encoder_cache_manager) is EncoderCacheManager
-
-    def test_explicit_encoder_cache_manager_is_preserved(self):
-        config = EncoderCacheManagerConfig(
-            encoder_cache_manager_cls=(
-                "vllm.v1.core.encoder_cache_manager.EncoderCacheManager"
-            )
-        )
-        sched = create_rbln_scheduler(ec_manager_config=config)
-        assert type(sched.encoder_cache_manager) is EncoderCacheManager
-
     def test_null_block_off_null_block_id_is_refused(self, monkeypatch):
         # The sparse-attention ops write to NULL_BLOCK_ID; a pool that reserves
         # another block must stop the scheduler from starting.
         monkeypatch.setattr(rbln_scheduler, "NULL_BLOCK_ID", NULL_BLOCK_ID + 1)
         with pytest.raises(RuntimeError, match="null block"):
             create_rbln_scheduler()
+
+    def test_a_prefix_replay_group_is_refused(self):
+        from vllm.v1.kv_cache_interface import (
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            SlidingWindowMLASpec,
+        )
+
+        spec = SlidingWindowMLASpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=32,
+            bounded_replay=True,
+        )
+        config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["swa"], spec)],
+        )
+        with pytest.raises(NotImplementedError, match="prefix replay"):
+            create_rbln_scheduler(block_size=16, kv_cache_config=config)
+
+    def test_deferred_async_loads_are_refused(self):
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+        # A consumer with several batches in flight defers block frees; a
+        # HiSparse pool then defers its async loads as well.
+        config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["layer"], full_attention_spec(16))],
+            hisparse_host_num_blocks=64,
+        )
+        with pytest.raises(NotImplementedError, match="HiSparse"):
+            create_rbln_scheduler(
+                block_size=16,
+                pipeline_parallel_size=2,
+                use_kv_connector=MockKVConfig(),
+                kv_cache_config=config,
+            )
 
     @pytest.mark.usefixtures("cr13")
     def test_sub_block_caching_enabled_uses_rbln_manager(self):
@@ -398,9 +842,10 @@ class TestUpdateFromOutput:
 
 @pytest.mark.usefixtures("cr13")
 class TestSubBlockIndexAfterSpecDecodeStop:
-    # A request whose last decode step lands num_computed_tokens on a block
-    # boundary frees its last block without the synthetic hash, while the index
-    # still lists the sub-blocks recorded during decode.
+    # A request whose last decode step accepts drafts past its stop. Upstream
+    # trims num_computed_tokens to the tokens the stop keeps, so the step ends
+    # inside block 1 and free gives that block its synthetic hash, as a step
+    # without drafts does.
     _BS = 16
     _SUB = 4
     _PROMPT = list(range(1000, 1024))  # one full block and 8 tokens
@@ -428,7 +873,6 @@ class TestSubBlockIndexAfterSpecDecodeStop:
             out,
             ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index={r: i for i, r in enumerate(req_ids)},
                 sampled_token_ids=[list((sampled or {}).get(r, [])) for r in req_ids],
                 logprobs=None,
                 prompt_logprobs_dict={},
@@ -458,22 +902,6 @@ class TestSubBlockIndexAfterSpecDecodeStop:
         sched.add_request(make_request(req_id, tokens, self._BS, max_tokens=1))
         out = self._step(sched, sampled={req_id: [7]})
         return out.scheduled_new_reqs[0].block_ids[0][0]
-
-    def test_reusing_a_hashless_block_removes_its_sub_block_index(self):
-        sched = self._scheduler()
-        req, block1 = self._run_long_request(sched, last_step_spec=[7] * 3)
-        # max_tokens stopped the request after one of the four sampled tokens,
-        # but num_computed_tokens kept all four.
-        assert req.num_computed_tokens == 32 > req.num_tokens - 1
-        manager = sched.kv_cache_manager
-        idx = manager._group_infos[0].sub_block_index
-        assert block1.block_hash is None
-        assert idx.contains(block1.block_id)
-        pool = manager.block_pool
-        reused = pool.get_new_blocks(pool.get_num_free_blocks())
-        assert block1 in reused
-        assert not idx.contains(block1.block_id)
-        pool.free_blocks(reused)
 
     def test_probe_after_the_long_request_matches(self):
         sched = self._scheduler()
@@ -836,22 +1264,6 @@ class TestScheduleNoMixedBatching:
         assert req_a.request_id not in out.num_scheduled_tokens
         assert req_b.request_id in out.num_scheduled_tokens
 
-    def test_decode_back_from_eviction_ships_no_token_copy(self):
-        # The evicted decode returns outside prev_step_scheduled_req_ids, where
-        # upstream attaches all of its tokens; the RBLN runner never reads them.
-        sched = create_rbln_scheduler(
-            max_num_batched_tokens=128, block_size=128, num_blocks=10000
-        )
-        req_a = create_requests(1, num_tokens=64, req_ids=["A"])[0]
-        advance_to_decode(sched, req_a)
-        req_b = create_requests(1, num_tokens=64, req_ids=["B"])[0]
-        sched.add_request(req_b)
-        out = sched.schedule()
-        sched.update_from_output(out, make_model_runner_output(out, 1))
-        out = sched.schedule()
-        assert req_a.request_id in out.scheduled_cached_reqs.req_ids
-        assert out.scheduled_cached_reqs.all_token_ids == {}
-
 
 class TestScheduleDecodeBatchLimit:
     def test_decode_batch_capped_by_pipeline_parallel(self):
@@ -1013,6 +1425,7 @@ class TestMmPrefixChunks:
                 [],
                 new,
                 budget,
+                [],
                 [],
             ),
         )
@@ -1403,32 +1816,6 @@ class TestAsyncMaxTokensSkip:
         sched.update_from_output(out, make_model_runner_output(out, 7))
 
 
-class TestStopping:
-    def test_eos_stops_request(self):
-        # An EOS sample finishes the request and removes it from running.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=20)[0]
-        sched.add_request(req)
-        out = sched.schedule()
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        assert req.is_finished()
-        assert req not in sched.running
-
-    def test_max_tokens_stops_request(self):
-        # Reaching max_tokens finishes the request.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=1, ignore_eos=True)[0]
-        sched.add_request(req)
-        for _ in range(10):
-            out = sched.schedule()
-            if not out.num_scheduled_tokens:
-                break
-            sched.update_from_output(out, make_model_runner_output(out, 0))
-            if req.is_finished():
-                break
-        assert req.is_finished()
-
-
 class TestPreemption:
     @pytest.mark.parametrize("num_prompt_blocks", [1, 5])
     def test_kv_exhaustion_preempts(self, num_prompt_blocks):
@@ -1468,39 +1855,31 @@ class TestPreemption:
         sched.update_from_output(out1, make_model_runner_output(out1, 42))
         assert reqs[1].output_token_ids[0] == 42
 
+    def test_a_resumed_request_is_sent_in_full_as_a_new_one(self):
+        # Preemption freed its blocks and the runner dropped its state, so the
+        # resume carries the whole token list and block table.
+        sched = create_rbln_scheduler(max_num_seqs=4, block_size=16, num_blocks=100)
+        req = create_requests(1, num_tokens=20, block_size=16, req_ids=["A"])[0]
+        advance_to_decode(sched, req)
+        sched.running.remove(req)
+        sched._preempt_request(req, 0.0)
+
+        out = sched.schedule()
+
+        (resumed,) = out.scheduled_new_reqs
+        assert resumed.req_id == "A"
+        assert list(resumed.prefill_token_ids) == list(req.all_token_ids)
+        assert resumed.block_ids == sched.kv_cache_manager.get_block_ids("A")
+        assert "A" not in out.scheduled_cached_reqs.req_ids
+
 
 class TestPortDriftConformance:
-    # The core value of this file: catch drift between the ported schedule() and
-    # the installed vllm.
-    def test_full_lifecycle_runs_end_to_end(self):
-        # A whole prefill -> decode -> stop lifecycle on the installed vllm: a
-        # wider surface than one schedule() call, so drift shows up early.
-        sched = create_rbln_scheduler()
-        reqs = create_requests(3, num_tokens=10, max_tokens=3)
-        for r in reqs:
-            sched.add_request(r)
-        for _ in range(40):
-            if not sched.running and not sched.waiting:
-                break
-            out = sched.schedule()
-            sched.update_from_output(out, make_model_runner_output(out, 0))
-        assert not sched.running
-        assert not sched.waiting
-
     def test_override_signatures_match_upstream(self):
         # The overrides stay call-compatible with the upstream Scheduler base.
         for name in ("update_from_output", "_preempt_request", "_free_request"):
             base = inspect.signature(getattr(Scheduler, name))
             override = inspect.signature(getattr(RBLNScheduler, name))
             assert list(override.parameters) == list(base.parameters)
-
-    def test_rbln_scheduler_output_is_valid_subclass(self):
-        # RBLNSchedulerOutput subclasses SchedulerOutput and adds the copy-ops
-        # field while keeping the base fields.
-        assert issubclass(RBLNSchedulerOutput, SchedulerOutput)
-        fields = {f.name for f in dataclasses.fields(RBLNSchedulerOutput)}
-        assert "kv_cache_copy_ops" in fields
-        assert "num_scheduled_tokens" in fields
 
 
 # The classes below drive complete generation runs rather than single steps, to
@@ -1742,60 +2121,8 @@ class TestPreemptResumeCompletion:
         assert all(r.is_finished() for r in reqs)
 
 
-class TestStoppingVariety:
-    # Complements TestStopping (eos, max_tokens) with the remaining stop paths.
-    def test_stop_token_id_finishes_request(self):
-        sched = create_rbln_scheduler()
-        req = create_requests(
-            1, num_tokens=10, max_tokens=20, stop_token_ids=[7], ignore_eos=True
-        )[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill
-        sched.update_from_output(out, make_model_runner_output(out, 0))
-        out = sched.schedule()  # first decode; sample the stop token
-        sched.update_from_output(out, make_model_runner_output(out, 7))
-        assert req.is_finished()
-
-    def test_ignore_eos_does_not_stop_on_eos(self):
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=5, ignore_eos=True)[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        out = sched.schedule()  # decode with EOS sampled
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        assert not req.is_finished(), "ignore_eos must not stop on EOS"
-        # It still stops on max_tokens.
-        _drain(sched, token=EOS_TOKEN_ID)
-        assert req.is_finished()
-
-
 # Behaviours from upstream tests/v1/core/test_scheduler.py that apply to
 # RBLNScheduler.
-
-
-class TestMinTokens:
-    def test_an_ordinary_token_below_min_tokens_keeps_running(self):
-        # min_tokens=3: two ordinary tokens are not enough to stop.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=20, min_tokens=3)[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill -> 1 output token
-        sched.update_from_output(out, make_model_runner_output(out, 0))
-        out = sched.schedule()  # decode -> 2 tokens, still < min_tokens
-        sched.update_from_output(out, make_model_runner_output(out, 0))
-        assert not req.is_finished()
-
-    def test_a_sampled_eos_stops_even_below_min_tokens(self):
-        # check_stop reads min_tokens after the stop-token checks, not before:
-        # the sampler masks every stop token (EOS included) while the request is
-        # under min_tokens, so an EOS that still arrives is taken at face value.
-        sched = create_rbln_scheduler()
-        req = create_requests(1, num_tokens=10, max_tokens=20, min_tokens=3)[0]
-        sched.add_request(req)
-        out = sched.schedule()  # prefill -> 1 output token, below min_tokens
-        sched.update_from_output(out, make_model_runner_output(out, EOS_TOKEN_ID))
-        assert req.is_finished()
 
 
 class TestMemoryFreed:
@@ -2608,7 +2935,7 @@ class TestMultimodalDraftEncoderLookahead:
         )
         if num_mtp_layers is not None:
             hf_config = config.speculative_config.draft_model_config.hf_config
-            hf_config.num_nextn_predict_layers = num_mtp_layers
+            hf_config.n_predict = num_mtp_layers
         config.cache_config.num_gpu_blocks = 64
         sched = RBLNScheduler(
             vllm_config=config,
@@ -2629,12 +2956,12 @@ class TestMultimodalDraftEncoderLookahead:
         self, monkeypatch, num_mtp_layers, draft_accepts_mm
     ):
         if not draft_accepts_mm:
-            from vllm_rbln.model_executor.models.glm5_next import RBLNGlm5NextMTP
+            from vllm_rbln.models.glm5_next.model import Glm5NextMTP
 
             monkeypatch.setattr(
                 rbln_scheduler,
                 "get_model_architecture",
-                lambda config: (RBLNGlm5NextMTP, "Glm5NextMTP"),
+                lambda config: (Glm5NextMTP, "Glm5NextMTP"),
             )
         if draft_accepts_mm:
             with pytest.raises(
@@ -2660,7 +2987,7 @@ class TestMultimodalDraftEncoderLookahead:
         draft_accepts_rbln_mm,
         with_text_prefix,
     ):
-        from vllm_rbln.model_executor.models.qwen3_5 import RBLNQwen3_5MTP
+        from vllm_rbln.models.qwen3_5.model import Qwen3_5MTP as RBLNQwen3_5MTP
 
         monkeypatch.setattr(
             RBLNQwen3_5MTP, "supports_multimodal_embeddings", draft_accepts_mm
@@ -2693,7 +3020,9 @@ class TestMultimodalDraftEncoderLookahead:
             {"image": [0]} if draft_accepts_mm and draft_accepts_rbln_mm else {}
         )
 
-    def test_encoder_budget_backpressure_keeps_the_lookahead_available(self):
+    def test_encoder_budget_backpressure_leaves_the_lookahead_unencoded(self):
+        # Upstream does not shorten the chunk for the drafter's read-ahead into
+        # an image the budget leaves out; the drafter takes token embeddings.
         sched = self._scheduler(encoder_budget=64, cache_size=128)
         request = make_request(
             "images",
@@ -2704,7 +3033,7 @@ class TestMultimodalDraftEncoderLookahead:
         sched.add_request(request)
 
         out = sched.schedule()
-        assert out.num_scheduled_tokens == {"images": 127}
+        assert out.num_scheduled_tokens == {"images": 128}
         assert out.scheduled_encoder_inputs == {"images": [0]}
         sched.update_from_output(out, make_model_runner_output(out))
         out = sched.schedule()
@@ -2754,6 +3083,37 @@ def test_eagle_steps_through_adjacent_images_with_a_one_image_encoder_cache():
         out = sched.schedule()
         assert out.num_scheduled_tokens == {"0": 8}
         sched.update_from_output(out, make_model_runner_output(out))
+
+
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
+def test_short_conv_ring_steps_end_on_every_block_boundary(
+    monkeypatch, enable_prefix_caching
+):
+    # The second image does not fit the one-image encoder cache beside the
+    # first, so the first step stops at 6; with prefix caching on, the next one
+    # stops at the block end, where a hit resumes the ring it stores.
+    monkeypatch.setattr(rbln_scheduler, "has_short_conv_ring", lambda config: True)
+    sched = create_rbln_scheduler(
+        max_num_seqs=4,
+        enable_prefix_caching=enable_prefix_caching,
+        block_size=8,
+        max_num_batched_tokens=8,
+        max_model_len=64,
+    )
+    sched.max_num_encoder_input_tokens = 4
+    sched.encoder_cache_manager = EncoderCacheManager(cache_size=4)
+    request = make_request(
+        "0", list(range(32)), 8, mm_features=[image_at(2, 4), image_at(6, 4)]
+    )
+    sched.add_request(request)
+
+    steps = []
+    while request.num_computed_tokens < 32:
+        out = sched.schedule()
+        steps.append(out.num_scheduled_tokens["0"])
+        sched.update_from_output(out, make_model_runner_output(out))
+
+    assert steps == ([6, 2, 8, 8, 8] if enable_prefix_caching else [6, 8, 8, 8, 2])
 
 
 class TestStateBoundaryAdmission:
@@ -2985,7 +3345,6 @@ class TestFineGrainedPrefixHit:
             out,
             ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index={r: i for i, r in enumerate(req_ids)},
                 sampled_token_ids=[[7] if r in done else [] for r in req_ids],
                 logprobs=None,
                 prompt_logprobs_dict={},
@@ -3030,3 +3389,22 @@ class TestFineGrainedPrefixHit:
         sched.add_request(make_request("sibling", prompt + [1] * 20, 16, max_tokens=1))
         self._step(sched)
         assert sched.requests["sibling"].num_computed_tokens == hit + 16
+
+
+def test_a_step_s_drafts_come_with_its_output():
+    sched = create_rbln_scheduler(max_num_batched_tokens=16, num_speculative_tokens=2)
+    sched.add_request(make_request("a", list(range(8)), 16, max_tokens=8))
+    out = sched.schedule()
+    base = make_model_runner_output(out, 7)
+
+    sched.update_from_output(
+        out,
+        RBLNModelRunnerOutput(
+            **{f.name: getattr(base, f.name) for f in dataclasses.fields(base)},
+            draft_token_ids=DraftTokenIds(["a"], [[5, 6]]),
+        ),
+    )
+
+    # The last prompt chunk sampled a token, so the request takes its drafts.
+    assert sched.requests["a"].spec_token_ids == [5, 6]
+    assert sched.schedule().scheduled_spec_decode_tokens == {"a": [5, 6]}

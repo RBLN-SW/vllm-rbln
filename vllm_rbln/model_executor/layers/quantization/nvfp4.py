@@ -23,12 +23,17 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
+    CompressedTensorsW4A4Nvfp4MoEMethod,
+)
 from vllm.model_executor.layers.quantization.modelopt import (
     ACT,
     WEIGHT,
     CkptCtx,
     KNvfp4Dynamic,
     KNvfp4Static,
+    ModelOptMixedPrecisionConfig,
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
     Shapes,
@@ -159,41 +164,7 @@ class RBLNModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         router_logits: torch.Tensor,
         **kwargs: object,
     ) -> torch.Tensor:
-        orig_shape = x.shape
-        num_tokens = orig_shape[:-1].numel()
-        hidden_states = x.reshape(num_tokens, -1)
-        masked_routing_weights = router_logits
-
-        act = layer.activation
-        gate_proj_weight, up_proj_weight = split_gate_up(layer.w13_weight, act)
-        gate_proj_scale, up_proj_scale = split_gate_up(layer.w13_weight_scale, act)
-        # w13_weight_scale_2: [E, 2] (gate, up), or [E, 1] (up) when non-gated.
-        gate_proj_scale_2 = (
-            layer.w13_weight_scale_2[:, 0].contiguous() if act.is_gated else None
-        )
-
-        out = torch.ops.rbln_custom_ops.custom_moe(
-            hidden_states,
-            gate_proj_weight,
-            up_proj_weight,
-            layer.w2_weight,
-            masked_routing_weights,
-            custom_moe_act(layer.activation),
-            gate_proj_scale=gate_proj_scale,
-            up_proj_scale=up_proj_scale,
-            down_proj_scale=layer.w2_weight_scale,
-            group_size=self.quant_config.group_size,
-            expert_map=layer.expert_map,
-            gate_proj_scale_2=gate_proj_scale_2,
-            up_proj_scale_2=layer.w13_weight_scale_2[:, -1].contiguous(),
-            down_proj_scale_2=layer.w2_weight_scale_2,
-            weight_dtype=_PACKED_FP4_WEIGHT_DTYPE,
-            swiglu_alpha=layer.swiglu_alpha,
-            # 0 is upstream's "no clamp"; custom_moe clamps whenever a limit is given.
-            swiglu_limit=layer.swiglu_limit or None,
-            swiglu_beta=layer.swiglu_beta,
-        )
-        return out.reshape(orig_shape)
+        return _nvfp4_moe(layer, x, router_logits, self.quant_config.group_size)
 
     def apply_monolithic(self, layer, x, router_logits, input_ids=None):
         raise RuntimeError
@@ -201,3 +172,116 @@ class RBLNModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
 
 class RBLNModelOptNvFp4Config(ModelOptNvFp4Config):
     FusedMoEMethodCls = RBLNModelOptNvFp4FusedMoE
+
+
+class RBLNCompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsW4A4Nvfp4MoEMethod):
+    """compressed-tensors NVFP4 MoE through the RBLN group-dequantise custom op.
+
+    Upstream's weights and checkpoint names are kept. The activations stay
+    unquantized (W4A16) whatever the checkpoint's input scheme, as for
+    RBLNModelOptNvFp4FusedMoE.
+    """
+
+    def __init__(self, moe: FusedMoEConfig, use_a16: bool) -> None:
+        FusedMoEMethodBase.__init__(self, moe)
+        self.group_size = 16
+        self.use_a16 = use_a16
+        self.nvfp4_backend = None
+        self.experts_cls = None
+        self.use_global_sf = False
+
+    @property
+    def is_monolithic(self) -> bool:
+        # RBLNMoERunner.forward calls apply() directly.
+        return True
+
+    def get_fused_moe_quant_config(self, layer: torch.nn.Module):
+        return None
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        # compressed-tensors stores the second-level scale as its reciprocal.
+        for w in ("w13", "w2"):
+            packed = getattr(layer, f"{w}_weight_packed").data
+            global_scale = getattr(layer, f"{w}_weight_global_scale").data
+            scale = getattr(layer, f"{w}_weight_scale").data
+            for name in ("weight_packed", "weight_global_scale", "input_global_scale"):
+                delattr(layer, f"{w}_{name}")
+            setattr(layer, f"{w}_weight", Parameter(packed, requires_grad=False))
+            setattr(layer, f"{w}_weight_scale", Parameter(scale, requires_grad=False))
+            setattr(
+                layer,
+                f"{w}_weight_scale_2",
+                Parameter(1.0 / global_scale, requires_grad=False),
+            )
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        return _nvfp4_moe(layer, x, router_logits, self.group_size)
+
+    def apply_monolithic(self, layer, x, router_logits, input_ids=None):
+        raise RuntimeError("RBLNMoERunner calls apply(), not apply_monolithic()")
+
+
+def _nvfp4_moe(
+    layer: RoutedExperts,
+    x: torch.Tensor,
+    masked_routing_weights: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """custom_moe over packed-fp4 experts."""
+    orig_shape = x.shape
+    num_tokens = orig_shape[:-1].numel()
+    hidden_states = x.reshape(num_tokens, -1)
+
+    act = layer.activation
+    gate_proj_weight, up_proj_weight = split_gate_up(layer.w13_weight, act)
+    gate_proj_scale, up_proj_scale = split_gate_up(layer.w13_weight_scale, act)
+    # w13_weight_scale_2: [E, 2] (gate, up), or [E, 1] (up) when non-gated.
+    gate_proj_scale_2 = (
+        layer.w13_weight_scale_2[:, 0].contiguous() if act.is_gated else None
+    )
+
+    out = torch.ops.rbln_custom_ops.custom_moe(
+        hidden_states,
+        gate_proj_weight,
+        up_proj_weight,
+        layer.w2_weight,
+        masked_routing_weights,
+        custom_moe_act(layer.activation),
+        gate_proj_scale=gate_proj_scale,
+        up_proj_scale=up_proj_scale,
+        down_proj_scale=layer.w2_weight_scale,
+        group_size=group_size,
+        expert_map=layer.expert_map,
+        gate_proj_scale_2=gate_proj_scale_2,
+        up_proj_scale_2=layer.w13_weight_scale_2[:, -1].contiguous(),
+        down_proj_scale_2=layer.w2_weight_scale_2,
+        weight_dtype=_PACKED_FP4_WEIGHT_DTYPE,
+        swiglu_alpha=layer.swiglu_alpha,
+        # 0 is upstream's "no clamp"; custom_moe clamps whenever a limit is given.
+        swiglu_limit=layer.swiglu_limit or None,
+        swiglu_beta=layer.swiglu_beta,
+    )
+    return out.reshape(orig_shape)
+
+
+class RBLNModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
+    """ModelOpt MIXED_PRECISION config for RBLN."""
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if isinstance(layer, RoutedExperts):
+            quant_algo = self._resolve_quant_algo(prefix)
+            if quant_algo == "NVFP4":
+                return RBLNModelOptNvFp4FusedMoE(self.nvfp4_config, layer.moe_config)
+            if quant_algo == "W4A16_NVFP4":
+                return RBLNModelOptNvFp4FusedMoE(
+                    self.w4a16_nvfp4_config, layer.moe_config
+                )
+        return super().get_quant_method(layer, prefix)

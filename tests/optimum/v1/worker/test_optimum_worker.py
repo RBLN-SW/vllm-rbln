@@ -27,6 +27,8 @@ from vllm_rbln.config import build_optimum_rbln_config
 from vllm_rbln.model_executor.models.optimum.model_base import KVCacheBlockAdapter
 from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
 
+pytestmark = pytest.mark.usefixtures("skip_sync_vllm_and_optimum", "set_npu_env_var")
+
 
 @pytest.mark.parametrize(
     "prefix_caching, override, expected_blocks",
@@ -265,14 +267,7 @@ class TestInitHostThreads:
             # writes _init_host_threads makes straight to os.environ.
             monkeypatch.setenv(var, "0")
             monkeypatch.delenv(var)
-        monkeypatch.setattr(
-            optimum_worker,
-            "numba",
-            SimpleNamespace(
-                set_num_threads=lambda n: None,
-                get_num_threads=torch.get_num_threads,
-            ),
-        )
+        monkeypatch.setattr(optimum_worker, "sync_numba_threads", lambda: None)
         monkeypatch.setattr(
             optimum_worker.os, "sched_getaffinity", lambda pid: set(range(126))
         )

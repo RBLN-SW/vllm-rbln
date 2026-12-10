@@ -27,8 +27,7 @@ from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
 from tests.vllm.model_specs import CompileModelSpec, apply_spec_envs
-
-from .utils import assert_samples_match, expected_probs
+from tests.vllm.v1.worker.sample.utils import assert_samples_match, expected_probs
 
 pytestmark = pytest.mark.model_compile
 
@@ -45,8 +44,8 @@ def generate(
     return [out.outputs[0] for out in runner.llm.generate(prompts, params)]
 
 
-# The default and the opt-out must sample alike.
-@pytest.fixture(scope="module", params=[True, False], ids=["fused", "unfused"])
+# The default and the opt-in must sample alike.
+@pytest.fixture(scope="module", params=[False, True], ids=["unfused", "fused"])
 def runner(request, vllm_runner):
     engine_kwargs = {
         **SPEC.engine_kwargs,
@@ -219,7 +218,7 @@ def test_first_token_distribution_matches_upstream(runner, params):
         pytest.param(
             {
                 "temperature": 0.8,
-                "min_p": 0.05,
+                "min_p": 0.04,
                 "repetition_penalty": 1.05,
                 "ban_top": 6,
             },

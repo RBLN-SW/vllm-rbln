@@ -129,9 +129,9 @@ def _prompts_sharing(prefix_len: int) -> list[TokensPrompt]:
         # The first prompt's last unit boundary, 710 // 128 * 128. A whole-block
         # hit stops at 512.
         (None, 700, 640),
-        # An MTP lookup drops one unit, as the block drop does a block: one
-        # unit below 838 // 128 * 128. A whole-block hit stops at 512.
-        (MTP, 828, 640),
+        # A unit's hash covers the next token, which the drafter's KV at the
+        # unit's last position reads, so no unit is dropped: 838 // 128 * 128.
+        (MTP, 828, 768),
     ],
     ids=["mtp-off", "mtp-on"],
 )

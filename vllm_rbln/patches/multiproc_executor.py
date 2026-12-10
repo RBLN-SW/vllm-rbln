@@ -61,15 +61,20 @@ _init_message_queues_upstream = WorkerProc._init_message_queues
 # step, and a KV connector routes both to every rank.
 RPCS_PER_BATCH = 2
 
+# TODO(vllm-rbln): the three patches below fix upstream behaviour that vLLM main
+# still has (a fixed-depth response queue, the queues closed after the
+# termination wait, the failure callback after shutdown()). Delete each once a
+# vLLM release changes its behaviour.
+
 
 @register_patch(
     target="vllm.v1.executor.multiproc_executor.WorkerProc._init_message_queues",
     reason=(
-        "Grow the worker response queue when a deep pipeline keeps more answers "
-        "outstanding than upstream's fixed depth holds. A KV connector routes "
-        "every RPC to every rank, and the first stage's answers stay unread until "
-        "the output rank reports for the same step, so it blocks in acquire_write "
-        "and the pipeline runs shallower than pipeline_parallel_size."
+        "Upstream gives the worker response queue a fixed depth with no way to "
+        "size it. A KV connector routes every RPC to every rank, and under a deep "
+        "pipeline the first stage's answers stay unread until the output rank "
+        "reports for the same step, so it blocks in acquire_write and the "
+        "pipeline runs shallower than pipeline_parallel_size."
     ),
     key="vllm_rbln.patches.multiproc_executor.init_message_queues",
     owner_module="vllm_rbln.patches.multiproc_executor",

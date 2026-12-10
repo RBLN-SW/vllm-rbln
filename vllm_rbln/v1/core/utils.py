@@ -20,7 +20,7 @@
   per-PP-stage batch size and the per-step admission budget that holds each PP
   microbatch to ``max_num_seqs // pipeline_parallel_size``.
 - Token bookkeeping under spec-decode and PP -- ``should_defer_spec_step``,
-  ``num_base_tokens``, ``resolve_propagated_token_write``.
+  ``num_base_tokens``.
 """
 
 from __future__ import annotations
@@ -29,10 +29,8 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
-from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
-
 if TYPE_CHECKING:
-    from vllm.config import AttentionConfig, ModelConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -146,48 +144,6 @@ def num_base_tokens(
     )
 
 
-def resolve_propagated_token_write(
-    cursor: int,
-    num_computed_tokens: int,
-    base: int,
-    new_token_ids: list[int],
-) -> tuple[int, list[int]] | None:
-    """Plan the non-last PP rank's write of scheduler-propagated tokens.
-
-    Under sync-scheduling PP the scheduler ships ``new_token_ids`` covering the
-    committed-token tail (extended backward by ``num_spec_tokens`` to span a
-    prior verify's multi-accept lag). This rank brings its cursor
-    (``num_tokens_no_spec``) up to ``committed_tip = num_computed_tokens + base``
-    by writing the slice landing at ``[cursor, committed_tip)`` by ABSOLUTE
-    position, idempotently overwriting mis-speculated slots. Returns
-    ``(committed_tip, tokens)`` to write at ``token_ids_cpu[cursor:committed_tip]``,
-    or ``None`` if the cursor already reached it.
-
-    Sync-scheduling only: async under PP would need the
-    prev_sampled_token_ids broadcast path instead of this payload, which is why
-    the platform refuses that combination.
-    """
-    committed_tip = num_computed_tokens + base
-    if committed_tip <= cursor:
-        return None
-    span = committed_tip - cursor
-    # `cursor`'s token sits at offset `lo` in new_token_ids, which covers
-    # all_token_ids[committed_tip - len : committed_tip].
-    lo = cursor - (committed_tip - len(new_token_ids))
-    # Invariant (sync-scheduling PP): the scheduler extends new_token_ids backward
-    # by num_spec_tokens, so the payload always covers [cursor, committed_tip) --
-    # a non-last rank never lags num_computed by more than one verify's worth. The
-    # assert below fails fast if that breaks, instead of an opaque broadcast error
-    # deep in _update_states. (lo + span == len(new_token_ids), so no separate
-    # upper bound to check.)
-    assert lo >= 0, (
-        f"propagated payload ({len(new_token_ids)}) shorter than the write span "
-        f"({span}): a non-last PP rank's cursor lags num_computed by more than "
-        "num_spec_tokens -- the token-propagation invariant is broken."
-    )
-    return committed_tip, new_token_ids[lo : lo + span]
-
-
 class DecodeBatchBudget:
     """Per-step decode-admission budget, shared across ``schedule()``'s running
     and waiting loops. One instance per ``schedule()`` call.
@@ -260,6 +216,10 @@ def has_dsa_indexer(model_config) -> bool:
     )
 
 
+def has_short_conv_ring(model_config) -> bool:
+    return hasattr(model_config.hf_text_config, "sconv_kernel_size")
+
+
 def sub_block_size_in_use(
     *,
     enable_prefix_caching: bool,
@@ -268,8 +228,6 @@ def sub_block_size_in_use(
     prefill_chunk_sizes: list[int],
     kv_cache_config: KVCacheConfig,
     model_config: ModelConfig,
-    cache_dtype: str,
-    attention_config: AttentionConfig,
     sub_block_size: int | None = None,
 ) -> int | None:
     """The sub-block size prefix caching runs at (None takes the longest prefill
@@ -295,6 +253,15 @@ def sub_block_size_in_use(
             raise ValueError(
                 f"sub_block_size={wanted} asks for sub-block prefix caching and "
                 f"{off}=False turns it off."
+            )
+        return None
+
+    if has_short_conv_ring(model_config):
+        if wanted:
+            raise ValueError(
+                f"sub_block_size={wanted} resumes a prefix inside a KV block, but "
+                "Inkling keeps one short-convolution ring a block, from the last "
+                "step that ended in it."
             )
         return None
 
@@ -340,20 +307,5 @@ def sub_block_size_in_use(
             f"{prefill_chunk_size} makes a prefill chunk span two blocks, "
             "which needs the multi-block store that only REBEL CR13 carries; "
             f"this is {current_platform.get_device_name()}."
-        )
-    # DSA constructors select the indexer by index_topk. Its FP8 scale store
-    # cannot span blocks; apply this limit only after sub-blocks are in use.
-    if (
-        is_fp8_rbln_indexer(cache_dtype, attention_config)
-        and has_dsa_indexer(model_config)
-        and sub_block_size < prefill_chunk_size
-    ):
-        raise ValueError(
-            "The FP8 DSA indexer scale cache requires sub_block_size to "
-            "equal the largest prefill bucket "
-            f"({prefill_chunk_size}); got {sub_block_size} "
-            f"with prefill_chunk_size={prefill_chunk_sizes}. "
-            f"Set --rbln-sub-block-size to {prefill_chunk_size} "
-            "and use a --block-size that is a larger multiple of it."
         )
     return sub_block_size

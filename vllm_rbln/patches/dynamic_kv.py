@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_rbln.logger import init_logger
 from vllm_rbln.patches.registry import register_patch
+from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 from vllm_rbln.v1.worker.utils import (
     dynamic_kv_unsupported_reason,
     rescale_kv_cache_config,
@@ -43,8 +44,8 @@ engine_core_original_initialize_kv_caches = EngineCore._initialize_kv_caches
 def resolve_rank_num_blocks(num_blocks_per_rank: list[Any]) -> int | None:
     """Reduce the per-rank answers to the single block count to apply.
 
-    All ranks run the same gates, so a mixed result means one rank's query
-    failed. The reduction is a min, as upstream's own is.
+    All ranks run the same gates, so a mixed inactive result means one rank's
+    query failed. Fixed-only ranks return infinity and do not limit the pool.
     """
     if all(n is None for n in num_blocks_per_rank):
         return None
@@ -53,23 +54,41 @@ def resolve_rank_num_blocks(num_blocks_per_rank: list[Any]) -> int | None:
             "dynamic KV cache: some ranks computed a block count and some did not "
             f"({num_blocks_per_rank}); one rank's profile query failed."
         )
-    return min(num_blocks_per_rank)
+    num_blocks = min(num_blocks_per_rank)
+    return None if num_blocks == float("inf") else num_blocks
 
 
 @register_patch(
     target="vllm.v1.engine.core.EngineCore._initialize_kv_caches",
     reason=(
-        "upstream offers no extension point between warm-up and Scheduler "
-        "construction, and the true block count exists only after warm-up, "
-        "when the compiled artifact reports its memory profile. Connectors "
-        "learn the cache is final only after that resize (backported "
-        "vllm-project/vllm#66574)."
+        "the true block count exists only after warm-up, when the compiled "
+        "artifact reports its memory profile. Upstream's extensible KV cache "
+        "resizes then, but `_resolve_extensible_kv_cache` turns it off on a "
+        "non-CUDA-alike platform after the platform hook, and it only "
+        "shrinks the pre-compile reservation. Connectors hear the cache is final "
+        "only after the resize (backport of vllm-project/vllm#66574)."
     ),
 )
 def patched_initialize_kv_caches(
     self: EngineCore, vllm_config: VllmConfig
 ) -> KVCacheConfig:
+    requested_block_size = vllm_config.cache_config.block_size
     kv_cache_config = engine_core_original_initialize_kv_caches(self, vllm_config)
+    groups = kv_cache_config.kv_cache_groups
+    if any(
+        isinstance(g.kv_cache_spec, RBLNDeepseekV4WindowSpec)
+        and g.kv_cache_spec.prefix_cacheable
+        for g in groups
+    ):
+        vllm_config.cache_config.block_size = min(
+            (
+                g.kv_cache_spec.block_size
+                for g in groups
+                if not isinstance(g.kv_cache_spec, RBLNDeepseekV4WindowSpec)
+                and g.kv_cache_spec.prefix_cacheable
+            ),
+            default=requested_block_size,
+        )
     resize_to_dynamic_kv(self, vllm_config, kv_cache_config)
 
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -159,6 +178,7 @@ def check_enough_kv_cache_blocks_after_resize(
             group.kv_cache_spec.page_size_bytes,
         )
         for group in kv_cache_config.kv_cache_groups
+        if not isinstance(group.kv_cache_spec, RBLNDeepseekV4WindowSpec)
     )
     # +1: the block pool keeps block 0 as the null block.
     if kv_cache_config.num_blocks > one_request:

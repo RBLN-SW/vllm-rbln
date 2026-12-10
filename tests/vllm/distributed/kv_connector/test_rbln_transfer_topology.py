@@ -29,10 +29,11 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology import (
+    RblnBlockTransferSpec,
     RblnTransferTopology,
 )
+from vllm_rbln.models.glm5_next.attention import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
-from vllm_rbln.v1.attention.backends.glm5_next import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.mla.flashattn_mla import RBLNFlashAttnMLABackend
 from vllm_rbln.v1.attention.backends.mla.indexer import (
     RBLNDeepseekV32IndexerBackend,
@@ -91,6 +92,17 @@ class TestRblnTransferTopology:
         regions = topo.get_transfer_cache_regions(torch.zeros(4, 64, 128), latent)
 
         assert [r.shape for r in regions] == [(4, 64, 128)]
+
+    def test_a_block_state_beside_split_attention_stays_one_region(self):
+        # A single-state SSM layer is one indivisible payload; iterating it under
+        # the K/V-first attention layout would hand back a block per region.
+        with self._kernel_config(True):
+            topo = self._topology(RBLNFlashAttentionBackend)
+        spec = RblnBlockTransferSpec(64, 1024)
+
+        regions = topo.get_transfer_cache_regions(torch.zeros(4, 1024), spec)
+
+        assert [r.shape for r in regions] == [(4, 1024)]
 
     def test_the_mla_layout_builds(self):
         topo = self._topology(RBLNFlashAttnMLABackend, is_mla=True)
