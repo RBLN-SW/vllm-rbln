@@ -265,22 +265,19 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                     )
             return planned
 
-        best = None
-        for period in range(1, len(kinds) // 2 + 1):
-            for start in reversed(range(len(kinds) - 2 * period + 1)):
-                iters = 1
-                while (
-                    kinds[start + iters * period : start + (iters + 1) * period]
-                    == kinds[start : start + period]
-                ):
-                    iters += 1
-                for count in range(iters, 1, -1):
-                    if best is not None and period * count <= best[0]:
-                        break
-                    if count <= slots and (planned := layout(start, period, count)):
-                        best = (period * count, planned)
-                        break
-        return groups if best is None else best[1]
+        # Longest first; of equal length, the latest start.
+        candidates = [
+            (period * count, start, period, count)
+            for period in range(1, len(kinds) // 2 + 1)
+            for count in range(2, min(slots, len(kinds) // period) + 1)
+            for start in range(len(kinds) - period * count + 1)
+            if kinds[start : start + period * count]
+            == kinds[start : start + period] * count
+        ]
+        for _, start, period, count in sorted(candidates, reverse=True):
+            if planned := layout(start, period, count):
+                return planned
+        return groups
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
