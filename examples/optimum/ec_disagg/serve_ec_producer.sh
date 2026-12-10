@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2025 Rebellions Inc. All rights reserved.
+# Copyright 2026 Rebellions Inc. All rights reserved.
 #
 # Start the EC producer: an encoder-only instance on the optimum model path that
 # encodes images and serves the outputs to consumers over NIXL.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2025 Rebellions Inc. All rights reserved.
+# Copyright 2026 Rebellions Inc. All rights reserved.
 #
 # Start the EC consumer: the prefill+decode instance on the optimum model path.
 # It loads no vision encoder and reads each image's encoder output from a
