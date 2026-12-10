@@ -85,15 +85,18 @@ class RBLNW8A16BlockFp8LinearKernel(Fp8BlockScaledMMLinearKernel):
         # compiler runs it as one dense that dequantizes the weight itself.
         _block_n, block_k = [int(v) for v in self.weight_group_shape]
         return torch.ops.rbln_custom_ops.group_quant_linear(
-            A, B, self._row_weight_scale(B, Bs), block_k
+            A, B, self._row_weight_scale(B, Bs, A.dtype), block_k
         )
 
     def _row_weight_scale(
-        self, weight: torch.Tensor, weight_scale: torch.Tensor
+        self, weight: torch.Tensor, weight_scale: torch.Tensor, dtype: torch.dtype
     ) -> torch.Tensor:
         # The scale goes per output row, which also covers a ragged last block.
+        # It goes in the activation dtype, as the dequantize it replaces used it:
+        # a float32 scale would be stored at another precision and shift logits.
         block_n, _block_k = [int(v) for v in self.weight_group_shape]
-        return weight_scale.repeat_interleave(block_n, dim=0)[: weight.shape[0]]
+        scale = weight_scale.repeat_interleave(block_n, dim=0)[: weight.shape[0]]
+        return scale.to(dtype)
 
 
 class RBLNW8A8BlockFp8LinearKernel(RBLNW8A16BlockFp8LinearKernel):
@@ -135,7 +138,7 @@ class RBLNW8A8BlockFp8LinearKernel(RBLNW8A16BlockFp8LinearKernel):
         return torch.ops.rbln_custom_ops.group_quant_linear(
             x_q,
             weight,
-            self._row_weight_scale(weight, weight_scale),
+            self._row_weight_scale(weight, weight_scale, x.dtype),
             block_k,
             bias=bias,
             input_scale=x_scale,
