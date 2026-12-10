@@ -271,7 +271,7 @@ class RblnPlatform(Platform):
         from vllm.config.utils import replace
         from vllm.engine.arg_utils import EngineArgs
 
-        from vllm_rbln.config import resolve_model_impl
+        from vllm_rbln.config import get_hf_config, resolve_model_impl
 
         if getattr(EngineArgs, "_rbln_model_impl_patched", False):
             return
@@ -290,14 +290,6 @@ class RblnPlatform(Platform):
             if model_impl == "vllm" and self.max_num_batched_tokens is None:
                 self.max_num_batched_tokens = RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
             _apply_model_impl(model_impl)
-            # The legacy prefill alias resolves and caches the frontend model
-            # before pre_register_and_update(), so EC support must land first.
-            if model_impl == "optimum":
-                from vllm_rbln.model_executor.models.gemma4_processing import (
-                    register_gemma4_ec_model,
-                )
-
-                register_gemma4_ec_model()
             # TODO(vllm-rbln>=0.14.0): delete the legacy chunk-size alias.
             if model_impl == "optimum" and self.max_num_batched_tokens is not None:
                 from vllm_rbln.config import build_optimum_rbln_config
@@ -309,7 +301,7 @@ class RblnPlatform(Platform):
                     "0.14.0. To set the prefill chunk size explicitly, use "
                     "--rbln-prefill-chunk-size."
                 )
-                if is_chunked_prefill_arch(self.create_model_config().hf_config):
+                if is_chunked_prefill_arch(get_hf_config(self)):
                     rbln_config = build_optimum_rbln_config(self.additional_config)
                     chunk = rbln_config.single_prefill_chunk_size
                     if chunk is not None and chunk != self.max_num_batched_tokens:

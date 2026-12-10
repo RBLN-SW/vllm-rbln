@@ -47,13 +47,14 @@ def test_the_flags_are_registered_on_this_path(parser):
     assert any(g.title == _GROUP_TITLE for g in parser._action_groups)
 
 
-@pytest.mark.parametrize("registration", ["engine_args", "plugin"])
+@pytest.mark.parametrize("registration", ["platform", "plugin"])
 def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration):
     import torch
     from transformers import Gemma4Config
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
     from vllm.multimodal.inputs import MultiModalKwargsItems
+    from vllm.v1.sample.ops import topk_topp_sampler
 
     from vllm_rbln.platform import RblnPlatform
 
@@ -65,13 +66,11 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration)
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration", Gemma4ForConditionalGeneration
     )
-    if registration == "engine_args":
-        monkeypatch.setattr(
-            EngineArgs, "_rbln_model_impl_patched", False, raising=False
-        )
-        monkeypatch.setattr(EngineArgs, "create_engine_config", Mock())
-        RblnPlatform._capture_model_impl()
-        EngineArgs(model="gemma4-test", model_impl="optimum").create_engine_config()
+    monkeypatch.setattr(
+        topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
+    )
+    if registration == "platform":
+        RblnPlatform.pre_register_and_update()
     else:
         import vllm_rbln
 
@@ -168,16 +167,56 @@ def test_a_no_flag_field_has_no_flag(parser):
 
 
 @pytest.fixture
-def capture_engine_config(monkeypatch):
-    from vllm.engine.arg_utils import EngineArgs
+def capture_engine_config(monkeypatch, tmp_path):
+    from transformers import LlamaConfig
 
     from vllm_rbln import platform
 
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
     monkeypatch.setattr(EngineArgs, "create_engine_config", lambda self: "created")
     monkeypatch.setattr(EngineArgs, "_rbln_model_impl_patched", False, raising=False)
     monkeypatch.setattr(platform.logger, "warning_once", Mock())
     platform.RblnPlatform._capture_model_impl()
-    return EngineArgs.create_engine_config, platform.logger.warning_once
+    return EngineArgs.create_engine_config, platform.logger.warning_once, str(tmp_path)
+
+
+@pytest.mark.parametrize("separate_config", [False, True])
+@pytest.mark.parametrize("overrides", [None, "dict", "callable"])
+def test_legacy_budget_reads_hf_config_without_building_model_config(
+    capture_engine_config, monkeypatch, separate_config, overrides
+):
+    create_config, warning, model = capture_engine_config
+    kwargs = {}
+    if separate_config:
+        kwargs["hf_config_path"] = model
+        model = "unused-model"
+    if overrides == "dict":
+        kwargs["hf_overrides"] = {"architectures": ["WhisperForConditionalGeneration"]}
+    elif overrides == "callable":
+
+        def override(config):
+            config.architectures = ["BertModel"]
+            return config
+
+        kwargs["hf_overrides"] = override
+    args = EngineArgs(
+        model=model, model_impl="optimum", max_num_batched_tokens=128, **kwargs
+    )
+    monkeypatch.setattr(
+        args,
+        "create_model_config",
+        Mock(
+            side_effect=AssertionError("ModelConfig must be built after registration")
+        ),
+    )
+
+    assert create_config(args) == "created"
+    assert args.max_num_batched_tokens is None
+    if overrides is None:
+        assert args.additional_config.prefill_chunk_size == [128]
+    else:
+        assert args.additional_config == {}
+    warning.assert_called_once()
 
 
 @pytest.mark.parametrize("built", [False, True])
@@ -195,17 +234,15 @@ def capture_engine_config(monkeypatch):
 def test_invalid_legacy_budget_is_rejected(
     capture_engine_config, built, budget, chunk, error
 ):
-    create_config, _ = capture_engine_config
+    create_config, _, model = capture_engine_config
     config = {"prefill_chunk_size": chunk}
     if built:
         config = OptimumRBLNConfig(**config)
-    args = SimpleNamespace(
+    args = EngineArgs(
+        model=model,
         model_impl="optimum",
         additional_config=config,
         max_num_batched_tokens=budget,
-        create_model_config=lambda: SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
-        ),
     )
     with pytest.raises(ValueError, match=error):
         create_config(args)
@@ -213,14 +250,13 @@ def test_invalid_legacy_budget_is_rejected(
 
 @pytest.mark.parametrize("arch", ["WhisperForConditionalGeneration", "BertModel"])
 def test_legacy_budget_is_ignored_without_chunked_prefill(capture_engine_config, arch):
-    create_config, warning = capture_engine_config
-    args = SimpleNamespace(
+    create_config, warning, model = capture_engine_config
+    args = EngineArgs(
+        model=model,
         model_impl="optimum",
         additional_config=None,
         max_num_batched_tokens=128,
-        create_model_config=lambda: SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=[arch])
-        ),
+        hf_overrides={"architectures": [arch]},
     )
     assert create_config(args) == "created"
     assert args.additional_config is None
@@ -230,7 +266,7 @@ def test_legacy_budget_is_ignored_without_chunked_prefill(capture_engine_config,
 
 @pytest.mark.parametrize("config", [None, {}, OptimumRBLNConfig()])
 def test_unset_budget_is_left_to_vllm_defaults(capture_engine_config, config):
-    create_config, warning = capture_engine_config
+    create_config, warning, _ = capture_engine_config
     args = SimpleNamespace(
         model_impl="optimum", additional_config=config, max_num_batched_tokens=None
     )
