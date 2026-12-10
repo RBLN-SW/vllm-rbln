@@ -27,8 +27,9 @@ from vllm.v1.pool.metadata import PoolingMetadata
 
 from vllm_rbln.logger import init_logger
 
-from .base import ModelInputForRBLN, build_embedding_pooler, version_error
+from .base import build_embedding_pooler, version_error
 from .model_base import RBLNOptimumModelBase, RBLNOptimumPrefixCacheMixin
+from .model_input import ModelInputForRBLN
 
 logger = init_logger(__name__)
 

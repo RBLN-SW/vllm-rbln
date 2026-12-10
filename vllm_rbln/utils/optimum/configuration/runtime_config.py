@@ -185,14 +185,9 @@ def prepare_runtime_config(
     mamba_block_size = cache_config.mamba_block_size
     if (
         precompiled
-        and not cache_config.user_specified_mamba_block_size
         and mamba_block_size is not None
+        and not cache_config.enable_prefix_caching
     ):
-        assert not cache_config.enable_prefix_caching, (
-            "mamba_block_size can only be synced to max_model_len while "
-            "prefix caching is disabled, but prefix caching is enabled. "
-            "RBLN does not support prefix caching for mamba/hybrid models."
-        )
         mamba_block_size = max_seq_len
     explicit_num_blocks = resolve_explicit_num_blocks(vllm_config)
     return OptimumRBLNRuntimeConfig(

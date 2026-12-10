@@ -68,6 +68,27 @@ class TestSync:
         ):
             check_and_update(cfg)
 
+    def test_platform_rejects_kv_sharing_fast_prefill(self):
+        from vllm.config import CacheConfig
+
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(
+            speculative_config=None,
+            cache_config=CacheConfig(kv_sharing_fast_prefill=True),
+        )
+        with pytest.raises(
+            ValueError, match="--kv-sharing-fast-prefill is not supported"
+        ):
+            check_and_update(cfg)
+
+    def test_platform_rejects_ec_transfer(self):
+        from vllm_rbln.platform.optimum_impl import check_and_update
+
+        cfg = SimpleNamespace(ec_transfer_config=SimpleNamespace())
+        with pytest.raises(ValueError, match="--ec-transfer-config is not supported"):
+            check_and_update(cfg)
+
     @pytest.mark.parametrize("block_source", ["vllm", "optimum"])
     @pytest.mark.parametrize(
         "architecture", ["LlamaForCausalLM", "Gemma3ForConditionalGeneration"]
@@ -360,6 +381,7 @@ class TestSync:
                 gpu_memory_utilization=0.9,
                 user_specified_block_size=True,
                 enable_prefix_caching=runner == "pooling",
+                kv_sharing_fast_prefill=False,
                 num_gpu_blocks_override=None,
                 user_specified_mamba_block_size=False,
                 mamba_block_size=None,
@@ -449,6 +471,7 @@ class TestSync:
                 gpu_memory_utilization=0.9,
                 user_specified_block_size=True,
                 enable_prefix_caching=True,
+                kv_sharing_fast_prefill=False,
                 num_gpu_blocks_override=None,
                 user_specified_mamba_block_size=False,
                 mamba_block_size=None,
@@ -936,6 +959,73 @@ def test_optimum_head_dtype(
         assert config.model_config.head_dtype == torch.float32
     else:
         assert config.model_config.head_dtype == config.model_config.dtype
+
+
+def _build_llama(tmp_path, **engine_kwargs):
+    """A Llama config on the optimum model path, built as the engine builds it."""
+    from vllm.engine.arg_utils import EngineArgs
+
+    model_dir = tmp_path / "model"
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"], max_position_embeddings=1024
+    ).save_pretrained(model_dir)
+    return EngineArgs(
+        model=str(model_dir),
+        model_impl="optimum",
+        max_model_len=1024,
+        max_num_seqs=1,
+        block_size=1024,
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        **engine_kwargs,
+    ).create_engine_config()
+
+
+@pytest.mark.parametrize("use_custom_sampler", [True, False])
+def test_a_watermark_needs_the_eager_sampler(tmp_path, use_custom_sampler):
+    def build():
+        return _build_llama(
+            tmp_path,
+            watermark_config={"key": 7},
+            additional_config={"use_custom_sampler": use_custom_sampler},
+        )
+
+    if use_custom_sampler:
+        with pytest.raises(ValueError, match="watermark_config needs the eager"):
+            build()
+    else:
+        assert build().watermark_config is not None
+
+
+@pytest.mark.parametrize(
+    ("use_custom_sampler", "params", "refused"),
+    [
+        (True, {"prompt_logprobs": 0}, "prompt_logprobs"),
+        (True, {"thinking_token_budget": 8}, "thinking_token_budget"),
+        (True, {"trace_decode_token_ids": [1]}, "trace_decode_token_ids"),
+        (True, {"temperature": 0.7, "seed": 42}, "seed"),
+        (True, {"temperature": 0.0, "seed": 42}, None),
+        (False, {"temperature": 0.7, "seed": 42}, None),
+    ],
+)
+def test_frontend_refuses_requests_the_runner_cannot_serve(
+    tmp_path, use_custom_sampler, params, refused
+):
+    from vllm.exceptions import VLLMValidationError
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_rbln.platform import optimum_impl
+
+    # Building the config runs the hook that validate_request reads it from.
+    _build_llama(tmp_path, additional_config={"use_custom_sampler": use_custom_sampler})
+
+    request = SamplingParams(**params)
+    if refused is None:
+        optimum_impl.validate_request({}, request)
+        return
+    with pytest.raises(VLLMValidationError) as error:
+        optimum_impl.validate_request({}, request)
+    assert error.value.parameter == refused
 
 
 @pytest.mark.parametrize("model_impl", ["optimum", "transformers"])

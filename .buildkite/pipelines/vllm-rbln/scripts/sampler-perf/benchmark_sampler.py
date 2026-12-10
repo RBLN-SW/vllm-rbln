@@ -613,7 +613,7 @@ def main() -> None:
                 (prompt or ([] if output else [0])) + output
                 for prompt, output in zip(prompt_ids, output_ids)
             ]
-            req_states = RequestState(batch, max(map(len, histories)))
+            req_states = RequestState(batch, max(map(len, histories)), vocab, device)
             for index, history in enumerate(histories):
                 req_states.add_request(
                     str(index),
@@ -626,7 +626,7 @@ def main() -> None:
                 dtype=np.int32,
             )
             lengths = np.array(list(map(len, histories)), dtype=np.int32)
-            prefill_len = req_states.prefill_len[slots].astype(np.int32)
+            prefill_len = req_states.prefill_len.np[slots]
             input_batch = InputBatch(
                 req_ids=[str(i) for i in range(batch)],
                 num_reqs=batch,
@@ -677,18 +677,27 @@ def main() -> None:
                 "all_greedy": greedy,
                 "slots": slots.tolist(),
                 "history_lengths": lengths.tolist(),
-                "prompt_lengths": req_states.prompt_len[slots].tolist(),
+                "prompt_lengths": req_states.prompt_len.np[slots].tolist(),
                 "uses_logits_processors": sampler.uses_logits_processors[
                     slots
                 ].tolist(),
             }
+
+            idx_mapping_np = input_batch.idx_mapping_np
+            pos_np = input_batch.logit_positions_np
+            num_sampled_np = input_batch.num_sampled_np
 
             def restore() -> None:
                 work.copy_(pristine)
                 torch.rbln.synchronize(device)
 
             def invoke():
-                output = sampler(work, input_batch)
+                output = sampler(
+                    work,
+                    idx_mapping_np=idx_mapping_np,
+                    pos_np=pos_np,
+                    num_sampled_np=num_sampled_np,
+                )
                 tokens = output.sampled_token_ids.to("cpu")
                 torch.rbln.synchronize(device)
                 return output, tokens
@@ -833,7 +842,7 @@ def main() -> None:
             result["measurement"] = {
                 "metric": "sampler call through result completion on CPU",
                 "includes": [
-                    "RBLNSampler.forward",
+                    "RBLNSampler.__call__",
                     "sampled token transfer to CPU",
                     "device completion wait",
                 ],

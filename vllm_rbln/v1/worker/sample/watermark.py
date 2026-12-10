@@ -72,7 +72,11 @@ class WatermarkSampler(Sampler):
         enabled = self.watermarking[idx_mapping_np] & (temperature != 0)
         if not np.any(enabled):
             return super()._sample_random(
-                processed_logits, idx_mapping_np, top_k, top_p, has_topp_only_rows
+                processed_logits,
+                idx_mapping_np,
+                top_k,
+                top_p,
+                has_topp_only_rows,
             )
 
         processed_logits = apply_top_k_top_p_pytorch(processed_logits, top_k, top_p)

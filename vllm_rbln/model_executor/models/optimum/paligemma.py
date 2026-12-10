@@ -22,7 +22,7 @@ from vllm.model_executor.models.paligemma import (
 )
 
 from optimum.rbln.configuration_utils import RBLNModelConfig
-from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.model_input import ModelInputForRBLN
 
 from .model_base import (
     RBLNOptimumDecoderMixin,
@@ -51,7 +51,7 @@ class RBLNOptimumPaliGemmaForConditionalGeneration(
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=getattr(
                 self.model.rbln_config.language_model, "use_multiple_decoder", False
             ),

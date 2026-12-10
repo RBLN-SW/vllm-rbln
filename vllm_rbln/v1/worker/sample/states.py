@@ -28,7 +28,10 @@ NO_LOGPROBS = -1
 
 class SamplingStates:
     def __init__(
-        self, max_num_reqs: int, vocab_size: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        vocab_size: int,
+        device: torch.device,
     ) -> None:
         self.max_num_reqs = max_num_reqs
         self.vocab_size = vocab_size

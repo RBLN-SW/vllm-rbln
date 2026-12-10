@@ -60,12 +60,9 @@ class RBLNKVCacheCoordinator(UnitaryKVCacheCoordinator):
             is_encoder_decoder=is_encoder_decoder,
         )
 
-        # EAGLE spec decode is not supported on the optimum path. The inherited
-        # find_longest_cache_hit still reads eagle_group_ids (vllm 0.22
-        # replaced the old use_eagle flag), so keep it empty
-        # (empty set == eagle disabled for every group).
+        # The inherited cache methods use this set to identify EAGLE groups.
         assert not use_eagle, "EAGLE is not supported on the RBLN optimum path"
-        self.eagle_group_ids: set[int] = set()
+        self.drop_eagle_group_ids: set[int] = set()
 
         self.single_type_managers = tuple(
             get_manager_for_kv_cache_spec(

@@ -70,6 +70,7 @@ from vllm_rbln.v1.kv_cache import (
     RBLNDeepseekV4CacheCoordinator,
     RBLNMambaManager,
 )
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 
 logger = init_logger(__name__)
 
@@ -190,9 +191,7 @@ class RBLNScheduler(Scheduler):
             prefill_chunk_sizes=prefill_chunk_sizes,
             kv_cache_config=self.kv_cache_config,
             model_config=self.vllm_config.model_config,
-            cache_dtype=self.cache_config.cache_dtype,
             sub_block_size=rbln_config.sub_block_size,
-            attention_config=self.vllm_config.attention_config,
         )
         if sub_block_size is not None:
             hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
@@ -1418,6 +1417,12 @@ class RBLNScheduler(Scheduler):
     ) -> dict[int, EngineCoreOutputs]:
         assert isinstance(scheduler_output, RBLNSchedulerOutput)
         result = super().update_from_output(scheduler_output, model_runner_output)
+        # The step's drafts come with its tokens (patches/engine_core.py), so
+        # they reach each request once its tokens are in.
+        if isinstance(model_runner_output, RBLNModelRunnerOutput) and (
+            model_runner_output.draft_token_ids is not None
+        ):
+            self.update_draft_token_ids(model_runner_output.draft_token_ids)
 
         if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
             # Now that execute_model has written KV data and
