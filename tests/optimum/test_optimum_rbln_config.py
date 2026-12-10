@@ -47,10 +47,17 @@ def test_the_flags_are_registered_on_this_path(parser):
     assert any(g.title == _GROUP_TITLE for g in parser._action_groups)
 
 
-def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch):
+@pytest.mark.parametrize("registration", ["platform", "plugin"])
+def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration):
     import torch
     from transformers import Gemma4Config
-    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+    from vllm.model_executor.models.gemma4_mm import (
+        Gemma4DummyInputsBuilder,
+        Gemma4ForConditionalGeneration,
+        Gemma4MultiModalProcessor,
+        Gemma4ProcessingInfo,
+    )
+    from vllm.multimodal import MULTIMODAL_REGISTRY
     from vllm.multimodal.inputs import MultiModalKwargsItems
     from vllm.v1.sample.ops import topk_topp_sampler
 
@@ -64,8 +71,22 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch):
     monkeypatch.setattr(
         topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
     )
-    patch_upstream()
-    hf_processor = SimpleNamespace(image_token_id=2)
+    MULTIMODAL_REGISTRY.register_processor(
+        Gemma4MultiModalProcessor,
+        info=Gemma4ProcessingInfo,
+        dummy_inputs=Gemma4DummyInputsBuilder,
+    )(Gemma4ForConditionalGeneration)
+    if registration == "platform":
+        patch_upstream()
+    else:
+        import vllm_rbln
+        from vllm_rbln.platform import RblnPlatform
+
+        monkeypatch.setattr(envs, "INHERITED_MODEL_IMPL", "optimum")
+        monkeypatch.setattr(RblnPlatform, "_use_v1_model_runner", Mock())
+        monkeypatch.setattr(RblnPlatform, "_capture_model_impl", Mock())
+        vllm_rbln.register_ops()
+    hf_processor = SimpleNamespace(image_token_id=2, image_token="<|image|>")
     ctx = SimpleNamespace(
         tokenizer=hf_processor,
         model_config=SimpleNamespace(

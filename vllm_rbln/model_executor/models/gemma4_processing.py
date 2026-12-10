@@ -18,9 +18,12 @@ from typing import Any
 
 import torch
 from vllm.model_executor.models.gemma4_mm import (
+    Gemma4DummyInputsBuilder,
+    Gemma4ForConditionalGeneration,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.multimodal.parse import DictEmbeddingItems, MultiModalDataParser
 from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
@@ -124,3 +127,12 @@ class RBLNGemma4ECMultiModalProcessor(Gemma4MultiModalProcessor):
             else update
             for update in updates
         ]
+
+
+def register_gemma4_processor() -> None:
+    """Register the optimum model path's Gemma4 processor in this process."""
+    MULTIMODAL_REGISTRY.register_processor(
+        RBLNGemma4ECMultiModalProcessor,
+        info=RBLNGemma4ProcessingInfo,
+        dummy_inputs=Gemma4DummyInputsBuilder,
+    )(Gemma4ForConditionalGeneration)
