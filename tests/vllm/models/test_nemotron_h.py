@@ -54,7 +54,12 @@ def _groups(pattern: str, monkeypatch) -> tuple[list, list]:
             )
         )
     )
-    return upstream, nemotron_h.loop_aligned_kv_groups(config, {})
+    return (
+        upstream,
+        nemotron_h.Nemotron3_5TranscribeForConditionalGeneration.get_kv_cache_groups(
+            config, {}
+        ),
+    )
 
 
 def _index(name: str) -> int:
@@ -108,4 +113,9 @@ def test_an_encoder_only_instance_with_no_kv_cache_keeps_no_groups(monkeypatch):
         )
     )
 
-    assert nemotron_h.loop_aligned_kv_groups(config, {}) == []
+    assert (
+        nemotron_h.Nemotron3_5TranscribeForConditionalGeneration.get_kv_cache_groups(
+            config, {}
+        )
+        == []
+    )

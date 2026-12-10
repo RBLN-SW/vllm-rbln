@@ -130,79 +130,6 @@ def use_rbln_layers(layer: torch.nn.Module) -> None:
         layer.mixer.__class__ = NemotronHMoE
 
 
-def loop_aligned_kv_groups(
-    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
-) -> list[KVCacheGroupSpec]:
-    """Upstream's groups, rearranged so the longest repeat of the layer pattern
-    that fits rolls into a compiler loop.
-
-    The j-th layers of all groups share one tensor (slot j), and the compiler
-    sees every layer on a slot as reading the one before it. A loop therefore
-    needs each position of the period in one group, iteration k of every group
-    on slot k, and no other layer on those slots. Each group takes one position
-    and lists its loop layers first, then layers outside the loop. A repeat fits
-    when every cache type's outside layers fill no more than its groups' slots
-    past the loop; the slot count and no type's group count grow.
-    """
-    groups = get_kv_cache_groups(vllm_config, kv_cache_spec)
-    if not groups:
-        return groups
-    kinds = vllm_config.model_config.hf_text_config.layers_block_type
-    slots = max(len(group.layer_names) for group in groups)
-    by_type: dict[type, list[KVCacheGroupSpec]] = {}
-    for group in groups:
-        by_type.setdefault(type(group.kv_cache_spec), []).append(group)
-    layers = {
-        spec_type: sorted(
-            (n for g in type_groups for n in g.layer_names), key=extract_layer_index
-        )
-        for spec_type, type_groups in by_type.items()
-    }
-
-    def layout(start: int, period: int, iters: int):
-        end = start + period * iters
-        planned = []
-        for spec_type, names in layers.items():
-            inside = [n for n in names if start <= extract_layer_index(n) < end]
-            outside = [n for n in names if n not in inside]
-            phases = sorted({(extract_layer_index(n) - start) % period for n in inside})
-            room = slots - iters
-            if not phases or len(phases) > len(by_type[spec_type]):
-                return None
-            if len(outside) > len(phases) * room:
-                return None
-            for i, phase in enumerate(phases):
-                loop = [
-                    n
-                    for n in inside
-                    if (extract_layer_index(n) - start) % period == phase
-                ]
-                planned.append(
-                    KVCacheGroupSpec(
-                        loop + outside[i * room : (i + 1) * room],
-                        by_type[spec_type][0].kv_cache_spec,
-                    )
-                )
-        return planned
-
-    best = None
-    for period in range(1, len(kinds) // 2 + 1):
-        for start in reversed(range(len(kinds) - 2 * period + 1)):
-            iters = 1
-            while (
-                kinds[start + iters * period : start + (iters + 1) * period]
-                == kinds[start : start + period]
-            ):
-                iters += 1
-            for count in range(iters, 1, -1):
-                if best is not None and period * count <= best[0]:
-                    break
-                if count <= slots and (planned := layout(start, period, count)):
-                    best = (period * count, planned)
-                    break
-    return groups if best is None else best[1]
-
-
 class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -284,7 +211,76 @@ class Nemotron3_5TranscribeForConditionalGeneration(
     def get_kv_cache_groups(
         cls, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
     ) -> list[KVCacheGroupSpec]:
-        return loop_aligned_kv_groups(vllm_config, kv_cache_spec)
+        """Upstream's groups, rearranged so the longest repeat of the layer pattern
+        that fits rolls into a compiler loop.
+
+        The j-th layers of all groups share one tensor (slot j), and the compiler
+        sees every layer on a slot as reading the one before it. A loop therefore
+        needs each position of the period in one group, iteration k of every group
+        on slot k, and no other layer on those slots. Each group takes one position
+        and lists its loop layers first, then layers outside the loop. A repeat fits
+        when every cache type's outside layers fill no more than its groups' slots
+        past the loop; the slot count and no type's group count grow.
+        """
+        groups = get_kv_cache_groups(vllm_config, kv_cache_spec)
+        if not groups:
+            return groups
+        kinds = vllm_config.model_config.hf_text_config.layers_block_type
+        slots = max(len(group.layer_names) for group in groups)
+        by_type: dict[type, list[KVCacheGroupSpec]] = {}
+        for group in groups:
+            by_type.setdefault(type(group.kv_cache_spec), []).append(group)
+        layers = {
+            spec_type: sorted(
+                (n for g in type_groups for n in g.layer_names), key=extract_layer_index
+            )
+            for spec_type, type_groups in by_type.items()
+        }
+
+        def layout(start: int, period: int, iters: int):
+            end = start + period * iters
+            planned = []
+            for spec_type, names in layers.items():
+                inside = [n for n in names if start <= extract_layer_index(n) < end]
+                outside = [n for n in names if n not in inside]
+                phases = sorted(
+                    {(extract_layer_index(n) - start) % period for n in inside}
+                )
+                room = slots - iters
+                if not phases or len(phases) > len(by_type[spec_type]):
+                    return None
+                if len(outside) > len(phases) * room:
+                    return None
+                for i, phase in enumerate(phases):
+                    loop = [
+                        n
+                        for n in inside
+                        if (extract_layer_index(n) - start) % period == phase
+                    ]
+                    planned.append(
+                        KVCacheGroupSpec(
+                            loop + outside[i * room : (i + 1) * room],
+                            by_type[spec_type][0].kv_cache_spec,
+                        )
+                    )
+            return planned
+
+        best = None
+        for period in range(1, len(kinds) // 2 + 1):
+            for start in reversed(range(len(kinds) - 2 * period + 1)):
+                iters = 1
+                while (
+                    kinds[start + iters * period : start + (iters + 1) * period]
+                    == kinds[start : start + period]
+                ):
+                    iters += 1
+                for count in range(iters, 1, -1):
+                    if best is not None and period * count <= best[0]:
+                        break
+                    if count <= slots and (planned := layout(start, period, count)):
+                        best = (period * count, planned)
+                        break
+        return groups if best is None else best[1]
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
