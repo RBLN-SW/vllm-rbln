@@ -136,38 +136,31 @@ class RBLNScheduler(Scheduler):
             self.num_lookahead_tokens, self.num_spec_tokens
         )
 
-        if (
-            self.num_prefill_lookahead
-            and self.vllm_config.model_config.supports_multimodal_inputs
-        ):
-            spec = self.vllm_config.speculative_config
-            assert spec is not None
-            draft_cls, _ = get_model_architecture(spec.draft_model_config)
-            if supports_multimodal_embeddings(draft_cls):
-                if self.num_prefill_lookahead != 1:
-                    raise NotImplementedError(
-                        "Multimodal drafting requires num_prefill_lookahead_tokens=1; "
-                        f"got {self.num_prefill_lookahead}. Multi-module multimodal "
-                        "MTP is not supported."
-                    )
-                # One-token lookahead can add a whole encoder item beyond the
-                # target window; retain an additional compute/cache allowance.
-                encoder_compute_budget = self.max_num_encoder_input_tokens
-                self.max_num_encoder_input_tokens *= 2
-                manager = self.encoder_cache_manager
-                self.encoder_cache_manager = manager.create_manager(
-                    cache_size=2 * manager.cache_size, vllm_config=self.vllm_config
+        if self._uses_mm_encoder_lookahead():
+            if self.num_prefill_lookahead != 1:
+                raise NotImplementedError(
+                    "Multimodal drafting requires num_prefill_lookahead_tokens=1; "
+                    f"got {self.num_prefill_lookahead}. Multi-module multimodal "
+                    "MTP is not supported."
                 )
-                logger.info(
-                    "Multimodal draft prefill lookahead=%d: "
-                    "max_num_encoder_input_tokens=%d -> %d, "
-                    "encoder_cache_size=%d -> %d (embedding rows).",
-                    self.num_prefill_lookahead,
-                    encoder_compute_budget,
-                    self.max_num_encoder_input_tokens,
-                    manager.cache_size,
-                    self.encoder_cache_manager.cache_size,
-                )
+            # One-token lookahead can add a whole encoder item beyond the
+            # target window; retain an additional compute/cache allowance.
+            encoder_compute_budget = self.max_num_encoder_input_tokens
+            self.max_num_encoder_input_tokens *= 2
+            manager = self.encoder_cache_manager
+            self.encoder_cache_manager = manager.create_manager(
+                cache_size=2 * manager.cache_size, vllm_config=self.vllm_config
+            )
+            logger.info(
+                "Multimodal draft prefill lookahead=%d: "
+                "max_num_encoder_input_tokens=%d -> %d, "
+                "encoder_cache_size=%d -> %d (embedding rows).",
+                self.num_prefill_lookahead,
+                encoder_compute_budget,
+                self.max_num_encoder_input_tokens,
+                manager.cache_size,
+                self.encoder_cache_manager.cache_size,
+            )
 
         rbln_config: RBLNConfig = self.vllm_config.additional_config
 
@@ -1451,6 +1444,18 @@ class RBLNScheduler(Scheduler):
             request, num_computed_tokens, local_cache_hashes=local_cache_hashes
         )
 
+    def _uses_mm_encoder_lookahead(self) -> bool:
+        if not self.num_prefill_lookahead:
+            return False
+        # Target model: MM inputs enabled by the serving configuration.
+        if not self.vllm_config.model_config.supports_multimodal_inputs:
+            return False
+        spec = self.vllm_config.speculative_config
+        assert spec is not None
+        draft_cls, _ = get_model_architecture(spec.draft_model_config)
+        # Draft model: support for externally supplied MM embeddings.
+        return supports_multimodal_embeddings(draft_cls)
+
     def _try_schedule_encoder_inputs(
         self,
         request: Request,
@@ -1459,17 +1464,8 @@ class RBLNScheduler(Scheduler):
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
-        if shift_computed_tokens:
-            # Target model: MM inputs enabled by the serving configuration.
-            if not self.vllm_config.model_config.supports_multimodal_inputs:
-                shift_computed_tokens = 0
-            else:
-                spec = self.vllm_config.speculative_config
-                assert spec is not None
-                draft_cls, _ = get_model_architecture(spec.draft_model_config)
-                # Draft model: support for externally supplied MM embeddings.
-                if not supports_multimodal_embeddings(draft_cls):
-                    shift_computed_tokens = 0
+        if shift_computed_tokens and not self._uses_mm_encoder_lookahead():
+            shift_computed_tokens = 0
 
         cache_manager = self.encoder_cache_manager
         connector = self.ec_connector
