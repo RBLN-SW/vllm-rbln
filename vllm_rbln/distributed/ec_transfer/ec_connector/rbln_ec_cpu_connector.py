@@ -234,10 +234,14 @@ class RblnECCPUWorker(ECCPUWorker):
         encoder_cache: dict[str, torch.Tensor],
         connector_metadata: ECCPUConnectorMetadata,
     ) -> None:
+        """Copy shared blocks into encoder outputs, dropping block padding."""
         for mm_hash, load in connector_metadata.loads.items():
             transfer_id, block_ids, shape = load
-            flat = self._region.blocks[block_ids].view(self._dtype).view(-1)
-            encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
+            copied_blocks = self._region.blocks[block_ids]
+            flat_embeddings = copied_blocks.view(self._dtype).view(-1)
+            num_elements = shape[0] * shape[1]
+            embeddings = flat_embeddings[:num_elements].view(shape)
+            encoder_cache[mm_hash] = embeddings
             self._completed_loads.append(transfer_id)
 
     def build_connector_worker_meta(self) -> ECCPUWorkerMetadata | None:
