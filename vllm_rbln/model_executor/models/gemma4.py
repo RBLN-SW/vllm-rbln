@@ -29,7 +29,9 @@ from vllm.model_executor.models.gemma4 import Gemma4Attention, Gemma4MLP
 from vllm.model_executor.models.gemma4_mm import (
     _SUPPORTED_SOFT_TOKENS,
     Gemma4DummyInputsBuilder,
+    Gemma4ForConditionalGeneration,
     Gemma4ImageInputs,
+    Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
     Gemma4VideoInputs,
     _get_max_soft_tokens,
@@ -38,11 +40,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
 import vllm_rbln.utils as rbln_utils
-from vllm_rbln.model_executor.models.gemma4_processing import (
-    RBLNGemma4ECForConditionalGeneration,
-    RBLNGemma4ECMultiModalProcessor,
-    RBLNGemma4ProcessingInfo,
-)
 from vllm_rbln.model_executor.models.interfaces import (
     SupportsRBLNMmPrefix,
     SupportsRBLNMultiModal,
@@ -241,7 +238,7 @@ def mm_soft_token_default(info: Gemma4ProcessingInfo) -> int:
     return default
 
 
-class RBLNGemma4MultiModalProcessor(RBLNGemma4ECMultiModalProcessor):
+class RBLNGemma4MultiModalProcessor(Gemma4MultiModalProcessor):
     """Upstream's processor, with every budget's HF processor built up front."""
 
     def __init__(self, *args, **kwargs) -> None:
@@ -255,11 +252,11 @@ class RBLNGemma4MultiModalProcessor(RBLNGemma4ECMultiModalProcessor):
 
 @MULTIMODAL_REGISTRY.register_processor(
     RBLNGemma4MultiModalProcessor,
-    info=RBLNGemma4ProcessingInfo,
+    info=Gemma4ProcessingInfo,
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
 class RBLNGemma4ForConditionalGeneration(
-    RBLNGemma4ECForConditionalGeneration, SupportsRBLNMultiModal, SupportsRBLNMmPrefix
+    Gemma4ForConditionalGeneration, SupportsRBLNMultiModal, SupportsRBLNMmPrefix
 ):
     @classmethod
     def encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:

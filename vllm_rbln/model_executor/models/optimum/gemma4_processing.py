@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemma4 image placeholder metadata shared by both model paths."""
+"""Gemma4 image placeholder metadata for the optimum model path."""
 
 from typing import Any
 
@@ -79,7 +79,7 @@ class RBLNGemma4ProcessingInfo(Gemma4ProcessingInfo):
         return RBLNGemma4MultiModalDataParser(**kwargs)
 
 
-class RBLNGemma4ECMultiModalProcessor(Gemma4MultiModalProcessor):
+class RBLNGemma4MultiModalProcessor(Gemma4MultiModalProcessor):
     """Publish image token counts and consume them without processing pixels."""
 
     def _apply_hf_processor_main(self, mm_items, hf_kwargs):
@@ -131,7 +131,7 @@ class RBLNGemma4ECMultiModalProcessor(Gemma4MultiModalProcessor):
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    RBLNGemma4ECMultiModalProcessor,
+    RBLNGemma4MultiModalProcessor,
     info=RBLNGemma4ProcessingInfo,
     dummy_inputs=Gemma4DummyInputsBuilder,
 )

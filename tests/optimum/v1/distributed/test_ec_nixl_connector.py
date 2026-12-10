@@ -34,7 +34,7 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector impor
     RblnECNixlConnectorWorker,
     _allocate_transfer_buffer,
 )
-from vllm_rbln.model_executor.models.gemma4_processing import (
+from vllm_rbln.model_executor.models.optimum.gemma4_processing import (
     RBLNGemma4MultiModalDataParser,
 )
 
