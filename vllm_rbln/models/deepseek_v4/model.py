@@ -76,6 +76,7 @@ from vllm_rbln.model_executor.layers.quantization.deepseek_v4 import (
 from vllm_rbln.models.deepseek_v4.attention import (
     DSV4_INDEX_HEAD_DIM,
     DSV4_KV8_ROW_BYTES,
+    RBLNDeepseekV4PackedKeyBackend,
     RBLNDeepseekV4StateBackend,
     RBLNDeepseekV4WindowBackend,
     dsv4_paged_backend,
@@ -232,6 +233,13 @@ class RBLNDeepseekV4PagedCache(_RBLNDeepseekV4Cache):
         return resolve_kv_cache(metadata, self.prefix), metadata.block_tables
 
 
+class RBLNDeepseekV4PackedKeyCache(RBLNDeepseekV4PagedCache):
+    """fp8 indexer keys, page-packed with their bf16 scales (width = head_dim + 2)."""
+
+    def get_attn_backend(self):
+        return RBLNDeepseekV4PackedKeyBackend
+
+
 class RBLNDeepseekV4AuxCache(_RBLNDeepseekV4Cache):
     def __init__(
         self, prefix: str, owner: RBLNDeepseekV4PagedCache, dtype: torch.dtype
@@ -330,8 +338,8 @@ class RBLNDeepseekV4Compressor(nn.Module):
 
 
 class RBLNDeepseekV4Indexer(nn.Module):
-    """Lightning indexer of a CSA layer over its own compressed keys (fp8, V3.2
-    format).
+    """Lightning indexer of a CSA layer over its own compressed keys: fp8 keys
+    with a scale cache (V3.2 format), or bf16 keys without one.
     """
 
     def __init__(
@@ -370,17 +378,26 @@ class RBLNDeepseekV4Indexer(nn.Module):
             rope,
             f"{prefix}.compressor",
         )
-        self.k_cache = RBLNDeepseekV4PagedCache(
-            f"{prefix}.k_cache.{SLOT_IDX_K}",
-            4,
-            self.head_dim,
-            torch.float8_e4m3fn,
-        )
-        self.k_scale = RBLNDeepseekV4AuxCache(
-            f"{prefix}.k_scale.{SLOT_IDX_SCALE}",
-            self.k_cache,
-            torch.float16,
-        )
+        attention_config = get_current_vllm_config().attention_config
+        fp8 = attention_config.resolve_indexer_kv_dtype("fp8") == "fp8"
+        if fp8:
+            self.k_cache = RBLNDeepseekV4PackedKeyCache(
+                f"{prefix}.k_cache.{SLOT_IDX_K}",
+                4,
+                self.head_dim + 2,
+                torch.float8_e4m3fn,
+            )
+        else:
+            self.k_cache = RBLNDeepseekV4PagedCache(
+                f"{prefix}.k_cache.{SLOT_IDX_K}", 4, self.head_dim, torch.bfloat16
+            )
+        self.k_scale = None
+        if fp8:
+            self.k_scale = RBLNDeepseekV4AuxCache(
+                f"{prefix}.k_scale.{SLOT_IDX_SCALE}",
+                self.k_cache,
+                torch.float16,
+            )
 
     def forward(
         self,
@@ -397,6 +414,18 @@ class RBLNDeepseekV4Indexer(nn.Module):
         weights, _ = self.weights_proj(x)
         weights = weights.float() * self.weight_scale
         k_cache, block_table = self.k_cache.inputs()
+        if self.k_scale is None:
+            return torch.ops.rbln_custom_ops.sparse_attn_glm5_indexer_bf16(
+                q.transpose(1, 2).contiguous(),
+                k_cur.contiguous(),
+                k_cache,
+                weights.contiguous(),
+                seq_idx,
+                query_len,
+                block_table,
+                self.topk,
+                4,
+            )
         k_scale = self.k_scale.inputs()
         return torch.ops.rbln_custom_ops.sparse_attn_glm5_indexer(
             q.transpose(1, 2).contiguous(),
@@ -1040,9 +1069,9 @@ class RBLNDeepseekV4ForCausalLM(nn.Module, SupportsPP):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         indexer_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
-        if indexer_dtype != "fp8":
+        if indexer_dtype not in ("fp8", "bf16"):
             raise ValueError(
-                "DeepSeek-V4 on RBLN supports indexer_kv_dtype='fp8' only; "
+                "DeepSeek-V4 on RBLN supports indexer_kv_dtype='fp8' or 'bf16' only; "
                 f"got {indexer_dtype!r}."
             )
         quant_config = vllm_config.quant_config
