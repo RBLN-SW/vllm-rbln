@@ -95,7 +95,7 @@ class _RBLNTransformerBlock(nn.Module):
         return x + block.ffn.net(block.norm2(x))
 
 
-class _RBLNSpeakerCacheUpdate(nn.Module):
+class _RBLNSortformerModules(nn.Module):
     """Upstream's SortformerModules.update for one clip, compression included,
     at fixed shapes: every frame's place, score and pick is computed for all
     frames, and the new state is gathered by one-hot matmuls.
@@ -192,9 +192,9 @@ class _RBLNSpeakerCacheUpdate(nn.Module):
             self.register_buffer(name, pad, persistent=False)
             self.boosts.append((name, round_lanes(k), step))
 
-    def forward(
+    def update(
         self,
-        core: torch.Tensor,
+        chunk: torch.Tensor,
         preds: torch.Tensor,
         spkcache: torch.Tensor,
         fifo: torch.Tensor,
@@ -204,7 +204,7 @@ class _RBLNSpeakerCacheUpdate(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
-            core: [window, D] the window's core frames after the pre-encode
+            chunk: [window, D] the window's core frames after the pre-encode
             preds: [S + F + window, K] the speaker probabilities of the cache,
                 the FIFO and the core, each region at full length
             spkcache, fifo, spkcache_preds: the clip's state, valid frames
@@ -219,6 +219,51 @@ class _RBLNSpeakerCacheUpdate(nn.Module):
         spread = lengths.reshape(1, _LANES) @ self.spread
         v = {name: spread[:, at : at + n] for name, at, n in self.segments}
 
+        # The cache rows: the kept rows when the cache overflows, else the
+        # cache grown by the FIFO's pop.
+        u = torch.clamp(self.j - v["s_len_s"], min=0.0)
+        u_row = u + S + (u >= v["f_len_s"]).float() * (F_ - v["f_len_s"])
+        pop_row = torch.where(self.j < v["s_end_s"], u_row, float(self.zero_row))
+        grown = torch.where(self.j < v["s_len_s"], self.j, pop_row)
+        kept = self._compress_spkcache(preds, spkcache_preds, v)
+        cache_rows = torch.where(v["s_end_s"] > S, kept, grown)
+        own = (cache_rows < S).float() * v["comp_s"]
+
+        jf = self.jf + v["pop_f"]
+        jf_row = jf + S + (jf >= v["f_len_f"]).float() * (F_ - v["f_len_f"])
+        fifo_rows = torch.where(jf < v["fc_len_f"], jf_row, float(self.zero_row))
+
+        dim = chunk.shape[1]
+        sil_row = sil_emb.reshape(1, dim).to(spkcache.dtype)
+        table = torch.cat(
+            [
+                spkcache,
+                fifo,
+                chunk,
+                sil_row.expand(self.sil, dim),
+                spkcache.new_zeros(R - S - self.zero_row, dim),
+                sil_row.expand(S, dim),
+            ]
+        )
+        select = (self.cols_r == cache_rows).to(table.dtype)
+        new_spkcache = select.T @ table
+        preds_table = F.pad(preds, (0, _LANES - K, 0, R - L))
+        keep = own.to(table.dtype)
+        new_preds = (select * (1 - keep)).T @ preds_table
+        new_preds = new_preds + (select[:S] * keep).T @ spkcache_preds
+        new_fifo = (self.cols_r == fifo_rows).to(table.dtype).T @ table
+        return new_spkcache[:S], new_fifo[:F_], new_preds[:S]
+
+    def _compress_spkcache(
+        self,
+        preds: torch.Tensor,
+        spkcache_preds: torch.Tensor,
+        v: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """The rows of `update`'s table upstream's _compress_spkcache keeps, in
+        its order, as a [1, S rounded up to 64] row: `update` gathers them, so
+        the overflowing and the growing cache share one gather."""
+        S, K, L, R = self.S, self.K, self.L, self.R
         # A frame's place in upstream's concatenated cache, and its validity.
         t = self.local + v["t"]
         valid = (self.local < v["lim"]).float() * (t < v["s_end"]).float()
@@ -254,41 +299,7 @@ class _RBLNSpeakerCacheUpdate(nn.Module):
         across = picks.expand(self.num_picks, self.num_picks)
         rank = (across > across.T).float().sum(0, keepdim=True)
         order = (self.slot == rank).float()
-        pick_row = torch.remainder(picks, R).to(torch.int16).float() @ order.T
-
-        # The cache rows: the picks when the cache overflows, else the cache
-        # grown by the FIFO's pop.
-        u = torch.clamp(self.j - v["s_len_s"], min=0.0)
-        u_row = u + S + (u >= v["f_len_s"]).float() * (F_ - v["f_len_s"])
-        pop_row = torch.where(self.j < v["s_end_s"], u_row, float(self.zero_row))
-        grown = torch.where(self.j < v["s_len_s"], self.j, pop_row)
-        cache_rows = torch.where(v["s_end_s"] > S, pick_row, grown)
-        own = (cache_rows < S).float() * v["comp_s"]
-
-        jf = self.jf + v["pop_f"]
-        jf_row = jf + S + (jf >= v["f_len_f"]).float() * (F_ - v["f_len_f"])
-        fifo_rows = torch.where(jf < v["fc_len_f"], jf_row, float(self.zero_row))
-
-        dim = core.shape[1]
-        sil_row = sil_emb.reshape(1, dim).to(spkcache.dtype)
-        table = torch.cat(
-            [
-                spkcache,
-                fifo,
-                core,
-                sil_row.expand(self.sil, dim),
-                spkcache.new_zeros(R - S - self.zero_row, dim),
-                sil_row.expand(S, dim),
-            ]
-        )
-        select = (self.cols_r == cache_rows).to(table.dtype)
-        new_spkcache = select.T @ table
-        preds_table = F.pad(preds, (0, _LANES - K, 0, R - L))
-        keep = own.to(table.dtype)
-        new_preds = (select * (1 - keep)).T @ preds_table
-        new_preds = new_preds + (select[:S] * keep).T @ spkcache_preds
-        new_fifo = (self.cols_r == fifo_rows).to(table.dtype).T @ table
-        return new_spkcache[:S], new_fifo[:F_], new_preds[:S]
+        return torch.remainder(picks, R).to(torch.int16).float() @ order.T
 
 
 class RBLNAudioWindowEncoder(nn.Module):
@@ -318,7 +329,7 @@ class RBLNAudioWindowEncoder(nn.Module):
         self.left, self.window, self.right, self.spkcache_len, self.fifo_len = (
             window_layout(tower)
         )
-        self.cache_update = _RBLNSpeakerCacheUpdate(
+        self.sortformer_modules = _RBLNSortformerModules(
             self.encoder.diarization_model.sortformer_modules, self.window
         )
 
@@ -431,7 +442,7 @@ class RBLNAudioWindowEncoder(nn.Module):
             preds[:, context + left : context + left + window],
         )
         embeddings = self.proj(fused.transpose(1, 2))[0]
-        state = self.cache_update(
+        state = self.sortformer_modules.update(
             chunk[0, left : left + window],
             torch.cat(
                 [preds[0, :context], preds[0, context + left : context + left + window]]
