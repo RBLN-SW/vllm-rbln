@@ -35,11 +35,10 @@ if TYPE_CHECKING:
 
 
 class EncoderInput(NamedTuple):
-    """Shape and staging policy for one encoder input. An aux cache is state the
-    encoder updates in place from one run of an item to the next, as a KV
-    cache: allocated once on the device, filled with its pad, and passed to
-    every run after the staged inputs. Aux caches come last and are not
-    staged."""
+    """Shape and staging policy for one encoder input. A carried input is the
+    state one run of an item hands the next: the encoder returns it after its
+    embeddings, in the specs' order, and an item's first run takes it filled
+    with its pad. Carried inputs come last and are not staged."""
 
     name: str
     shape: tuple[int, ...]
@@ -48,7 +47,7 @@ class EncoderInput(NamedTuple):
     dtype: torch.dtype | None = None
     allow_prefix_copy: bool = True
     use_registered_host_buffer: bool = False
-    aux_cache: bool = False
+    carried: bool = False
 
     def nbytes(self, default_dtype: torch.dtype) -> int:
         return prod(self.shape) * (self.dtype or default_dtype).itemsize
@@ -111,8 +110,8 @@ class SupportsRBLNEncoderGraph(Protocol):
         self, mm_kwargs: dict[str, Any]
     ) -> list[list[torch.Tensor]]:
         """One item's encoder runs, in order: each the tensors of the input
-        specs that are not aux caches, the first holding the run's rows along
-        its spec's axis."""
+        specs that are not carried, the first holding the run's rows along its
+        spec's axis."""
         ...
 
 

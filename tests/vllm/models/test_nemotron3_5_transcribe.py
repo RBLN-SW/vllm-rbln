@@ -140,8 +140,8 @@ def tower(tmp_path):
 
 def _manager(tower):
     """The RBLN model over `tower` under its encoder graph manager, running the
-    window module eagerly and recording each run's embeddings and the speaker
-    state it leaves in the aux caches."""
+    window module eagerly and recording each run's outputs: its embeddings and
+    the speaker state it hands the next run."""
     model = RBLNModel.__new__(RBLNModel)
     nn.Module.__init__(model)
     model.audio_tower = tower
@@ -150,9 +150,9 @@ def _manager(tower):
 
     def record(module):
         def run(*inputs):
-            embeds = module(*inputs)
-            runs.append((embeds, [cache.clone() for cache in inputs[-3:]]))
-            return embeds
+            outputs = module(*inputs)
+            runs.append(outputs)
+            return outputs
 
         return run
 
@@ -203,15 +203,18 @@ def test_each_window_hands_the_next_upstream_s_speaker_state(tower):
         manager.execute(clip)
 
     assert len(runs) == len(states) == 3
-    for state, (_, (spkcache, fifo, spkcache_preds)) in zip(states, runs):
-        # The aux caches hold upstream's state, its valid frames first.
+    for state, (_, spkcache, fifo, spkcache_preds) in zip(states, runs):
+        # The run hands on upstream's state, its valid frames first.
         cache, queue = state.spkcache.shape[1], state.fifo.shape[1]
         torch.testing.assert_close(
             spkcache[:cache], state.spkcache[0], rtol=1e-12, atol=1e-12
         )
         torch.testing.assert_close(fifo[:queue], state.fifo[0], rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(
-            spkcache_preds[:cache], state.spkcache_preds[0], rtol=1e-12, atol=1e-12
+            spkcache_preds[:cache, : speaker.n_spk],
+            state.spkcache_preds[0],
+            rtol=1e-12,
+            atol=1e-12,
         )
 
 
@@ -222,11 +225,7 @@ def test_the_window_module_traces_as_one_graph(tower):
     module = model.get_rbln_encoder_module().eval()
     specs = model.get_rbln_encoder_input_specs(ONLINE["window_frames"])
     first, second = model.prepare_rbln_encoder_replay_buffers(_clip(43.37))
-    # The compiled and the eager module each update their own aux caches.
-    states = [
-        [torch.zeros(spec.shape, dtype=torch.float64) for spec in specs[-3:]]
-        for _ in range(2)
-    ]
+    state = [torch.zeros(spec.shape, dtype=torch.float64) for spec in specs[-3:]]
     graphs = []
 
     def capture(graph, inputs, **kwargs):
@@ -241,14 +240,8 @@ def test_the_window_module_traces_as_one_graph(tower):
             core[: run[0].shape[0]] = run[0]
             speaker_core = core.clone()
             speaker_core[: run[2].shape[0]] = run[2]
-            inputs = [core, run[1], speaker_core, *run[3:]]
-            torch.testing.assert_close(
-                compiled(*inputs, *states[0]),
-                module(*inputs, *states[1]),
-                rtol=0,
-                atol=0,
-            )
-            for got, want in zip(*states):
+            inputs = [core, run[1], speaker_core, *run[3:], *state]
+            for got, want in zip(compiled(*inputs), module(*inputs)):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
     assert len(graphs) == 1
 

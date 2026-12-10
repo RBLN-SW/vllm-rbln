@@ -402,6 +402,7 @@ class RBLNModelRunner:
             *,
             use_direct_dispatch: bool = True,
             dtype: str = self.rbln_config.compile_dtype,
+            use_static_output: bool = True,
         ):
             return compile(
                 target,
@@ -414,7 +415,7 @@ class RBLNModelRunner:
                 mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
                 # Each output is consumed within its step, so its buffer is
                 # reused across steps.
-                use_static_output=True,
+                use_static_output=use_static_output,
                 use_direct_dispatch=use_direct_dispatch,
                 dtype=dtype,
             )
@@ -466,7 +467,14 @@ class RBLNModelRunner:
 
             def compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
                 # The encoder's outputs leave its graph for the encoder cache.
-                return compile_graph(encoder, use_direct_dispatch=False, dtype="")
+                manager = self.model_state.encoder_graph_manager
+                assert manager is not None
+                return compile_graph(
+                    encoder,
+                    use_direct_dispatch=False,
+                    dtype="",
+                    use_static_output=not manager.carries_state,
+                )
 
             # Compiled at load, before any request: upstream's EncoderRunner
             # takes the eager path while the manager is not compiled.

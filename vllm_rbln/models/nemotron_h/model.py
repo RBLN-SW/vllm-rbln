@@ -26,7 +26,6 @@ from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
-from rebel.ops.torch_custom_ops.sortformer import sortformer_cache_lengths
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -46,6 +45,7 @@ from vllm_rbln.model_executor.layers.attention import RBLNAttention
 from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
 from vllm_rbln.models.nemotron_h.nemotron3_5_transcribe_audio import (
     RBLNAudioWindowEncoder,
+    round_lanes,
     window_layout,
 )
 
@@ -286,22 +286,24 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             EncoderInput("speaker_context", (left + right, features), 0, 0.0),
             EncoderInput("asr_cos", (asr_frames, asr.rope.rot_dim), 0, 1.0),
             EncoderInput("asr_sin", (asr_frames, asr.rope.rot_dim), 0, 0.0),
-            EncoderInput("asr_valid", (1, 1, asr_frames), 2, 1.0, dtype=torch.bool),
+            EncoderInput("asr_valid", (1, 1, round_lanes(asr_frames)), 2, 1.0),
             EncoderInput(
                 "speaker_cos", (speaker_frames, speaker.encoder.rope.rot_dim), 0, 1.0
             ),
             EncoderInput(
                 "speaker_sin", (speaker_frames, speaker.encoder.rope.rot_dim), 0, 0.0
             ),
-            EncoderInput(
-                "speaker_valid", (speaker_frames, 1), 0, 1.0, dtype=torch.bool
-            ),
-            EncoderInput("cache_lengths", (5,), 0, 0.0, dtype=torch.int32),
+            EncoderInput("speaker_valid", (1, round_lanes(speaker_frames)), 1, 1.0),
+            EncoderInput("cache_lengths", (64,), 0, 0.0, dtype=torch.float32),
             # One clip's state: a request's audio items encode one at a time.
-            EncoderInput("spkcache", (spkcache_len, width), 0, 0.0, aux_cache=True),
-            EncoderInput("fifo", (fifo_len, width), 0, 0.0, aux_cache=True),
+            EncoderInput("spkcache", (spkcache_len, width), 0, 0.0, carried=True),
+            EncoderInput("fifo", (fifo_len, width), 0, 0.0, carried=True),
             EncoderInput(
-                "spkcache_preds", (spkcache_len, speaker.n_spk), 0, 0.0, aux_cache=True
+                "spkcache_preds",
+                (spkcache_len, round_lanes(speaker.n_spk)),
+                0,
+                0.0,
+                carried=True,
             ),
         ]
 
@@ -341,6 +343,10 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             spkcache_len + fifo_len + left + window + right, encoder.dtype, host
         )
 
+        def row(valid: torch.Tensor) -> torch.Tensor:
+            valid = valid.to(encoder.dtype)
+            return F.pad(valid, (0, round_lanes(valid.shape[0]) - valid.shape[0]))
+
         def rotary(table: Sequence[torch.Tensor], valid: torch.Tensor):
             positions = (valid.cumsum(0) - 1).clamp(min=0)
             return [rows[positions] for rows in table]
@@ -367,12 +373,12 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                 ]
             )
             core = core_end - first
-            pop, *after = sortformer_cache_lengths(
-                cache, fifo, compressed, core, spkcache_len, fifo_len, period
-            )
-            lengths = torch.tensor(
-                [cache, fifo, compressed, core, pop], dtype=torch.int32
-            )
+            # Upstream's SortformerModules.update, on the lengths alone.
+            pop = 0
+            if fifo + core > fifo_len:
+                pop = min(max(period, fifo + core - fifo_len), fifo + core)
+            lengths = torch.zeros(64)
+            lengths[:5] = torch.tensor([cache, fifo, compressed, core, pop])
             run = []
             for x in frames:
                 context = x.new_zeros(left + right, x.shape[1])
@@ -383,13 +389,16 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                 [
                     *run,
                     *rotary(asr_table, asr_valid),
-                    asr_valid.view(1, 1, -1),
+                    row(asr_valid).view(1, 1, -1),
                     *rotary(speaker_table, speaker_valid),
-                    speaker_valid.view(-1, 1),
+                    row(speaker_valid).view(1, -1),
                     lengths,
                 ]
             )
-            cache, fifo, compressed = after
+            fifo += core - pop
+            cache += pop
+            if cache > spkcache_len:
+                cache, compressed = spkcache_len, True
         return runs
 
 
