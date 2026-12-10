@@ -180,6 +180,71 @@ def test_fixed_windows_are_reserved_before_paged_sizing(
     ) == min((num_blocks - 1) / 5, 2)
 
 
+@pytest.mark.parametrize("block_size", [1024, 2048])
+@pytest.mark.parametrize("prefix_unit", [None, 512, 8192])
+@pytest.mark.parametrize("pp", [False, True])
+def test_compressed_caches_share_ids_but_keep_separate_storage(
+    cache_config, cache_specs, block_size, prefix_unit, pp
+):
+    from dataclasses import replace
+
+    from vllm.v1.engine.core import resolve_kv_cache_block_sizes
+
+    from vllm_rbln.models.deepseek_v4.model import _paged_block_size
+    from vllm_rbln.v1.worker.dynamic_kv_sizer import kv_cache_config_at
+
+    cache_config.cache_config.block_size = block_size
+    cache_config.cache_config.enable_prefix_caching = True
+    cache_config.cache_config.prefix_match_unit = prefix_unit
+    cache_config.kv_transfer_config = None
+    specs = {
+        name: MLAAttentionSpec(
+            block_size=_paged_block_size(cache_config, ratio),
+            num_kv_heads=1,
+            head_size=width,
+            dtype=torch.uint8,
+            tokens_per_state=ratio,
+        )
+        for name, ratio, width in [("csa", 4, 768), ("hca", 128, 768), ("key", 4, 128)]
+    }
+    specs["swa"] = replace(cache_specs["swa"], prefix_match_unit=prefix_unit)
+    groups = _groups(cache_config, specs)
+    assert len(groups) == 2
+    assert groups[0].layer_names == ["csa", "hca", "key"]
+    workers = (
+        [
+            {name: spec for name, spec in specs.items() if name != "hca"},
+            {"hca": specs["hca"]},
+        ]
+        if pp
+        else [specs]
+    )
+    memories = [
+        sum(
+            (3 if name == "swa" else 6) * spec.page_size_bytes
+            for name, spec in worker.items()
+        )
+        for worker in workers
+    ]
+    configs = engine_core.get_kv_cache_configs(cache_config, workers, memories, groups)
+    assert resolve_kv_cache_block_sizes(configs[0], cache_config) == (
+        max(block_size, prefix_unit or block_size),
+        8,
+    )
+    for cfg in configs:
+        assert cfg.num_blocks == 6
+        for count in (6, 13):
+            resized = kv_cache_config_at(cfg, count)
+            end = 0
+            for tensor in resized.kv_cache_tensors:
+                (name,) = tensor.layers
+                slots = 3 if name == "swa" else count
+                assert tensor.offset == end
+                assert tensor.layer_stride == slots * specs[name].page_size_bytes
+                end += tensor.layer_stride
+            assert all(tensor.size == end for tensor in resized.kv_cache_tensors)
+
+
 @pytest.mark.parametrize("override", [None, 6])
 def test_pp_reconciliation_keeps_fixed_windows(cache_config, cache_specs, override):
     cache_config.cache_config.num_gpu_blocks_override = override
