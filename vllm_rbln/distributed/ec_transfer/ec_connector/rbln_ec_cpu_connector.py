@@ -80,29 +80,36 @@ class RblnECCPUScheduler(ECCPUScheduler):
     ) -> dict[str, int]:
         """Return EC block counts by item hash, excluding consumer worker hits."""
         block_size = self._region.block_size_bytes
+        transfer_params = request.ec_transfer_params or {}
         required_blocks: dict[str, int] = {}
         for feature in request.mm_features:
             mm_hash = feature.identifier
-            if mm_hash in required_blocks or (
-                not self._is_producer and mm_hash in worker_cache_hashes
-            ):
+            if mm_hash in required_blocks:
                 continue
+            if not self._is_producer and mm_hash in worker_cache_hashes:
+                continue
+
             entry = self._cache.get(mm_hash)
             if entry is not None:
                 required_blocks[mm_hash] = len(entry.block_ids)
-            elif self._is_producer:
+                continue
+
+            if self._is_producer:
                 shape = (
                     feature.mm_position.get_num_embeds(),
                     get_encoder_output_width(self._vllm_config, feature.modality),
                 )
                 required_blocks[mm_hash] = self._num_blocks(shape)
-            else:
-                remote = (request.ec_transfer_params or {}).get(mm_hash)
-                if isinstance(remote, dict):
-                    size = remote.get("size_bytes")
-                    # Unusable announcements are validated by the connector.
-                    if isinstance(size, int) and size > 0:
-                        required_blocks[mm_hash] = (size + block_size - 1) // block_size
+                continue
+
+            remote = transfer_params.get(mm_hash)
+            if not isinstance(remote, dict):
+                continue
+            size_bytes = remote.get("size_bytes")
+            # Unusable announcements are validated by the connector.
+            if not isinstance(size_bytes, int) or size_bytes <= 0:
+                continue
+            required_blocks[mm_hash] = (size_bytes + block_size - 1) // block_size
         return required_blocks
 
     def get_cache_capacity_error(
