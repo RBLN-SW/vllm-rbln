@@ -322,6 +322,28 @@ def test_an_unaligned_vocab_keeps_min_p_and_warm_up_off_the_fused_graphs():
     assert not sampler._fused_graphs
 
 
+@pytest.mark.parametrize("kind", ["greedy", "penalize", "top_k_top_p"])
+def test_only_the_penalize_graph_returns_a_fresh_output(kind):
+    sampler = _fused_sampler()
+    k = sampler._fused.k_buckets(FUSED_VOCAB)[0]
+    plan = sampler._fused.identity_plan(NUM_REQS, torch.device("rbln"), k)
+    sampling = {
+        "greedy": (),
+        "penalize": (),
+        "top_k_top_p": (
+            torch.ones(NUM_REQS).to("rbln"),
+            torch.full((NUM_REQS,), FUSED_VOCAB, dtype=torch.int32).to("rbln"),
+            torch.ones(NUM_REQS).to("rbln"),
+        ),
+    }[kind]
+    graph = sampler._fused_graph(kind, _fused_logits(), plan)
+
+    first = graph(_fused_logits(), plan.cidx, plan.lanes, *sampling)
+    second = graph(_fused_logits(), plan.cidx, plan.lanes, *sampling)
+
+    assert (first.data_ptr() == second.data_ptr()) == (kind != "penalize")
+
+
 def test_warm_up_compiles_the_fused_graphs_of_every_chunk_bucket():
     # A row of 32768 tokens has two chunk buckets, so a later step whose
     # requests fill the larger one must find it compiled.
