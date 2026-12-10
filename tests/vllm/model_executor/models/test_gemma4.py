@@ -39,7 +39,7 @@ from transformers import (
 )
 from vllm.config import MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
-from vllm.entrypoints.chat_utils import _get_embeds_data
+from vllm.entrypoints.chat_utils import MultiModalItemTracker
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.model_executor.models.gemma4 import Gemma4Attention
 from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
@@ -585,6 +585,7 @@ def image_processor_context(monkeypatch):
     mm_config = MultiModalConfig(limit_per_prompt={"image": 4})
     model_config = SimpleNamespace(
         model="gemma4-test",
+        is_multimodal_model=True,
         hf_config=config,
         dtype=torch.float32,
         multimodal_config=mm_config,
@@ -641,13 +642,18 @@ def test_ec_image_metadata_preserves_prompt_without_image_processing(
     consumer = factory.processor(consumer_info, factory.dummy_inputs(consumer_info))
     call_hf = Mock(side_effect=AssertionError("Consumer must not process images"))
     monkeypatch.setattr(InputProcessingContext, "call_hf_processor", call_hf)
-    image_data = _get_embeds_data(
-        "image", [ec_items[f.identifier]["metadata"] for f in features], consumer
-    )
+    tracker = MultiModalItemTracker(ctx.model_config)
+    tracker.model_cls = RBLNGemma4ForConditionalGeneration
+    tracker.mm_processor = consumer
+    parser = tracker.create_parser()
+    for feature, image_uuid in zip(features, uuids["image"]):
+        parser.parse_image_embeds(ec_items[feature.identifier]["metadata"], image_uuid)
+    image_data, image_uuids = tracker.resolve_items()
+    assert image_uuids == uuids
     decoded = consumer.apply(
         ProcessorInputs(
             prompt,
-            consumer_info.parse_mm_data({"image": image_data}),
+            consumer_info.parse_mm_data(image_data),
             uuids,
             kwargs,
         ),

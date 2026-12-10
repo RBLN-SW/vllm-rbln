@@ -51,31 +51,24 @@ def test_the_flags_are_registered_on_this_path(parser):
 def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration):
     import torch
     from transformers import Gemma4Config
-    from vllm.model_executor.models.gemma4_mm import (
-        Gemma4DummyInputsBuilder,
-        Gemma4ForConditionalGeneration,
-        Gemma4MultiModalProcessor,
-        Gemma4ProcessingInfo,
-    )
-    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
     from vllm.multimodal.inputs import MultiModalKwargsItems
     from vllm.v1.sample.ops import topk_topp_sampler
 
     from vllm_rbln.platform.optimum_impl import patch_upstream
 
-    monkeypatch.setattr(
-        Gemma4ForConditionalGeneration,
-        "_processor_factory",
-        Gemma4ForConditionalGeneration._processor_factory,
+    monkeypatch.setitem(
+        ModelRegistry.models,
+        "Gemma4ForConditionalGeneration",
+        ModelRegistry.models["Gemma4ForConditionalGeneration"],
+    )
+    ModelRegistry.register_model(
+        "Gemma4ForConditionalGeneration", Gemma4ForConditionalGeneration
     )
     monkeypatch.setattr(
         topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
     )
-    MULTIMODAL_REGISTRY.register_processor(
-        Gemma4MultiModalProcessor,
-        info=Gemma4ProcessingInfo,
-        dummy_inputs=Gemma4DummyInputsBuilder,
-    )(Gemma4ForConditionalGeneration)
     if registration == "platform":
         patch_upstream()
     else:
@@ -86,6 +79,10 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration)
         monkeypatch.setattr(RblnPlatform, "_use_v1_model_runner", Mock())
         monkeypatch.setattr(RblnPlatform, "_capture_model_impl", Mock())
         vllm_rbln.register_ops()
+    model_cls, _ = ModelRegistry.resolve_model_cls(
+        "Gemma4ForConditionalGeneration", SimpleNamespace(model_impl="optimum")
+    )
+    assert model_cls.get_placeholder_str("image_embeds", 1) == "<image_soft_token>"
     hf_processor = SimpleNamespace(image_token_id=2, image_token="<|image|>")
     ctx = SimpleNamespace(
         tokenizer=hf_processor,
@@ -100,7 +97,7 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration)
             side_effect=AssertionError("Unexpected image processing")
         ),
     )
-    processor = Gemma4ForConditionalGeneration._processor_factory.build_processor(ctx)
+    processor = model_cls._processor_factory.build_processor(ctx)
     items = processor.data_parser.parse_mm_data(
         {"image": {"image_num_tokens": torch.tensor([[70], [63]])}}
     )

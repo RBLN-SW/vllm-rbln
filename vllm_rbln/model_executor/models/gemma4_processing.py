@@ -17,6 +17,7 @@
 from typing import Any
 
 import torch
+from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.gemma4_mm import (
     Gemma4DummyInputsBuilder,
     Gemma4ForConditionalGeneration,
@@ -129,10 +130,21 @@ class RBLNGemma4ECMultiModalProcessor(Gemma4MultiModalProcessor):
         ]
 
 
-def register_gemma4_processor() -> None:
-    """Register the optimum model path's Gemma4 processor in this process."""
-    MULTIMODAL_REGISTRY.register_processor(
-        RBLNGemma4ECMultiModalProcessor,
-        info=RBLNGemma4ProcessingInfo,
-        dummy_inputs=Gemma4DummyInputsBuilder,
-    )(Gemma4ForConditionalGeneration)
+@MULTIMODAL_REGISTRY.register_processor(
+    RBLNGemma4ECMultiModalProcessor,
+    info=RBLNGemma4ProcessingInfo,
+    dummy_inputs=Gemma4DummyInputsBuilder,
+)
+class RBLNGemma4ECForConditionalGeneration(Gemma4ForConditionalGeneration):
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        if modality == "image_embeds":
+            modality = "image"
+        return super().get_placeholder_str(modality, i)
+
+
+def register_gemma4_ec_model() -> None:
+    """Register the optimum model path's Gemma4 EC input support."""
+    ModelRegistry.register_model(
+        "Gemma4ForConditionalGeneration", RBLNGemma4ECForConditionalGeneration
+    )

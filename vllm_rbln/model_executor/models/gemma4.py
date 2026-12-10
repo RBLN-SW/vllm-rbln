@@ -29,7 +29,6 @@ from vllm.model_executor.models.gemma4 import Gemma4Attention, Gemma4MLP
 from vllm.model_executor.models.gemma4_mm import (
     _SUPPORTED_SOFT_TOKENS,
     Gemma4DummyInputsBuilder,
-    Gemma4ForConditionalGeneration,
     Gemma4ImageInputs,
     Gemma4ProcessingInfo,
     Gemma4VideoInputs,
@@ -40,6 +39,7 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_rbln.utils as rbln_utils
 from vllm_rbln.model_executor.models.gemma4_processing import (
+    RBLNGemma4ECForConditionalGeneration,
     RBLNGemma4ECMultiModalProcessor,
     RBLNGemma4ProcessingInfo,
 )
@@ -259,7 +259,7 @@ class RBLNGemma4MultiModalProcessor(RBLNGemma4ECMultiModalProcessor):
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
 class RBLNGemma4ForConditionalGeneration(
-    Gemma4ForConditionalGeneration, SupportsRBLNMultiModal, SupportsRBLNMmPrefix
+    RBLNGemma4ECForConditionalGeneration, SupportsRBLNMultiModal, SupportsRBLNMmPrefix
 ):
     @classmethod
     def encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:

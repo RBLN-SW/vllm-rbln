@@ -33,10 +33,10 @@ def patch_upstream() -> None:
     from vllm.v1.sample.ops import topk_topp_sampler
 
     from vllm_rbln.model_executor.models.gemma4_processing import (
-        register_gemma4_processor,
+        register_gemma4_ec_model,
     )
 
-    register_gemma4_processor()
+    register_gemma4_ec_model()
 
     # Upstream selects Triton filtering without a platform dispatch hook.
     # The optimum path does not apply the vllm path's patch registry.
