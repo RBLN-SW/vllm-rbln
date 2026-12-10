@@ -23,28 +23,21 @@ from vllm_rbln.patches import register_patch
 @register_patch(
     target="vllm.v1.engine.core.EngineCore.post_step",
     reason=(
-        "Skip the post-step draft fetch until a running request holds a sampled "
-        "token; is_prefill_chunk alone reads a just-scheduled last chunk as a "
-        "decode. The scheduler drops drafts it cannot verify, but under PP the "
-        "fetch is a synchronous round-trip to the last stage that stops the "
-        "engine refilling batch_queue, so the pipeline runs one microbatch "
-        "deep. Each request's first decode step goes unspeculated."
+        "Upstream fetches the drafts after every step. Under PP the fetch is a "
+        "synchronous round-trip to the last stage that stops the engine from "
+        "refilling batch_queue, so the pipeline runs one microbatch deep, and "
+        "it takes the last stage's latest drafts, not those of the step the "
+        "scheduler just updated. Upstream avoids it only under async "
+        "scheduling, which RBLN turns off with PP and spec decode."
     ),
     key="vllm_rbln.patches.engine_core.post_step",
     owner_module="vllm_rbln.patches.engine_core",
 )
 def patched_post_step(self: EngineCore, model_executed: bool) -> None:
-    if self.check_for_draft_tokens and not self.async_scheduling and model_executed:
-        running = self.scheduler.running
-        will_verify_drafts = any(
-            not request.is_prefill_chunk and request.num_output_tokens > 0
-            for request in running
-        )
-        if running and not will_verify_drafts:
-            return
-        draft_token_ids = self.model_executor.take_draft_token_ids()
-        if draft_token_ids is not None:
-            self.scheduler.update_draft_token_ids(draft_token_ids)
+    # The RBLN runner returns a step's drafts with its tokens
+    # (RBLNModelRunnerOutput) and the scheduler applies them in
+    # update_from_output, so there is nothing to fetch here.
+    return None
 
 
 @register_patch(

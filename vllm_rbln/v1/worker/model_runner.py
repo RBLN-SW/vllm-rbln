@@ -102,6 +102,7 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.core.utils import decode_batch_size, is_strict_kv_producer
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 from vllm_rbln.v1.worker import mega_cache
 from vllm_rbln.v1.worker.async_utils import AsyncOutput
 from vllm_rbln.v1.worker.attn_utils import (
@@ -1575,7 +1576,7 @@ class RBLNModelRunner:
             hidden_states, input_batch, grammar_output
         )
         parallel_config = self.vllm_config.parallel_config
-        model_runner_output = ModelRunnerOutput(
+        model_runner_output = RBLNModelRunnerOutput(
             req_ids=input_batch.req_ids,
             sampled_token_ids=[],
             ec_connector_output=ec_connector_output,
@@ -1613,6 +1614,8 @@ class RBLNModelRunner:
                     self.draft_token_ids = DraftTokenIds(
                         input_batch.req_ids, drafts.tolist()
                     )
+                    # With the step's tokens, for the scheduler to apply.
+                    model_runner_output.draft_token_ids = self.draft_token_ids
             self.kv_connector.finalize_step()
         return async_output
 
