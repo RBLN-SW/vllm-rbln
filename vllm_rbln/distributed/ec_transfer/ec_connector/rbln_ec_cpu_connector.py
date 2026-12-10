@@ -31,10 +31,6 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import ECCPUWorker
-from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
-    get_encoder_output_width,
-)
-from vllm.outputs import RequestError
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -48,55 +44,6 @@ class RblnECCPUScheduler(ECCPUScheduler):
     def __init__(self, vllm_config: "VllmConfig") -> None:
         self._local_cache_hashes: Collection[str] = ()
         super().__init__(vllm_config)
-
-    def get_cache_requirements(
-        self,
-        request: "Request",
-        local_cache_hashes: Collection[str] = (),
-    ) -> tuple[dict[str, int], RequestError | None]:
-        """Return block requirements and a capacity error for an oversized request."""
-        block_size = self._region.block_size_bytes
-        required_blocks: dict[str, int] = {}
-        for feature in request.mm_features:
-            mm_hash = feature.identifier
-            if mm_hash in required_blocks or (
-                not self._is_producer and mm_hash in local_cache_hashes
-            ):
-                continue
-            entry = self._cache.get(mm_hash)
-            if entry is not None:
-                required_blocks[mm_hash] = len(entry.block_ids)
-            elif self._is_producer:
-                shape = (
-                    feature.mm_position.get_num_embeds(),
-                    get_encoder_output_width(self._vllm_config, feature.modality),
-                )
-                required_blocks[mm_hash] = self._num_blocks(shape)
-            else:
-                remote = (request.ec_transfer_params or {}).get(mm_hash)
-                if isinstance(remote, dict):
-                    size = remote.get("size_bytes")
-                    # Unusable announcements are validated by the connector.
-                    if isinstance(size, int) and size > 0:
-                        required_blocks[mm_hash] = (size + block_size - 1) // block_size
-
-        num_required_blocks = sum(required_blocks.values())
-        if num_required_blocks <= self._region.num_blocks:
-            return required_blocks, None
-        required_bytes = num_required_blocks * block_size
-        capacity = self._region.num_blocks * block_size
-        ec_config = self._vllm_config.ec_transfer_config
-        assert ec_config is not None
-        configured_bytes = ec_config.ec_connector_extra_config["ec_cpu_bytes"]
-        message = (
-            f"EC cache capacity exceeded for request {request.request_id}: "
-            f"requires {required_bytes} bytes, but ec_cpu_bytes={configured_bytes} "
-            f"provides {capacity} usable bytes on this "
-            f"{ec_config.ec_role} instance. "
-            "Increase ec_cpu_bytes in ec_connector_extra_config to "
-            f"at least {required_bytes} bytes and restart this instance."
-        )
-        return required_blocks, RequestError(code="validation_error", message=message)
 
     def can_allocate_cache(self, required_blocks: dict[str, int]) -> bool:
         entries = {h: self._cache.get(h) for h in required_blocks}

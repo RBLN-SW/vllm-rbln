@@ -23,6 +23,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache imp
     EmbeddingCache,
 )
 from vllm.multimodal.inputs import PlaceholderRange
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.request import RequestStatus
 
@@ -245,10 +246,12 @@ def test_an_ec_consumer_reuses_an_image_the_worker_holds_until_it_is_freed():
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
 @pytest.mark.parametrize("lengths", [[9], [5, 4]], ids=["one-item", "whole-request"])
 def test_ec_capacity_errors_explain_how_to_increase_ec_cpu_bytes(
-    ec_role, lengths, caplog
+    ec_role, lengths, caplog, monkeypatch
 ):
     scheduler = create_scheduler(encoder_only=ec_role == "ec_producer")
     connector = scheduler.ec_connector = _ec_connector(ec_role, capacity_blocks=8)
+    transfer_pending = Mock(return_value=False)
+    monkeypatch.setattr(scheduler, "_ec_transfer_pending", transfer_pending)
     hashes = [f"img-{i}" for i in range(len(lengths))]
     positions = []
     offset = 0
@@ -283,13 +286,58 @@ def test_ec_capacity_errors_explain_how_to_increase_ec_cpu_bytes(
     assert "Increase ec_cpu_bytes" in error.message
     assert "at least 36 bytes" in error.message
     assert error.message in caplog.text
+    transfer_pending.assert_called_once_with(text_only, 0)
     connector.update_state_after_alloc.assert_not_called()
     assert not connector.connector_scheduler._cache.has_held_entries()
 
 
-def test_an_ec_producer_waits_for_space_without_partially_allocating_a_request():
+@pytest.mark.parametrize("client_index", [0, 7])
+@pytest.mark.parametrize(
+    "capacity_exceeded", [True, False], ids=["capacity", "missing"]
+)
+def test_ec_rejection_does_not_use_upstream_error_queues(
+    monkeypatch, client_index, capacity_exceeded
+):
+    scheduler = create_scheduler()
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer", capacity_blocks=8)
+    connector.has_cache_item.return_value = False
+    length = 9 if capacity_exceeded else 4
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["img"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=length)]],
+    )
+    request.client_index = client_index
+    request.ec_transfer_params = {
+        "img": {"peer_host": "producer", "size_bytes": length * 4}
+    }
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    monkeypatch.setattr(Scheduler, "update_from_output", lambda *args: {})
+
+    outputs = scheduler.update_from_output(step, create_model_runner_output(step))
+
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.encoder_cache_mismatch_reqs
+    assert not scheduler.grammar_compile_error_reqs
+    (output,) = outputs[client_index].outputs
+    assert output.request_id == request.request_id
+    assert output.finish_reason == request.get_finished_reason()
+    if capacity_exceeded:
+        assert output.error is not None
+        assert "Increase ec_cpu_bytes" in output.error.message
+    else:
+        assert output.error is None
+
+
+def test_an_ec_producer_waits_for_space_without_partially_allocating_a_request(
+    monkeypatch,
+):
     scheduler = create_scheduler(encoder_only=True)
     connector = scheduler.ec_connector = _ec_connector("ec_producer", capacity_blocks=8)
+    transfer_pending = Mock(return_value=False)
+    monkeypatch.setattr(scheduler, "_ec_transfer_pending", transfer_pending)
     delegate = connector.connector_scheduler
     connector.update_state_after_alloc.side_effect = delegate.update_state_after_alloc
     delegate._cache.alloc("busy", 4, (4, 1))
@@ -303,12 +351,14 @@ def test_an_ec_producer_waits_for_space_without_partially_allocating_a_request()
     scheduler.add_request(request)
 
     assert _scheduled(scheduler.schedule()) == []
+    transfer_pending.assert_not_called()
     connector.update_state_after_alloc.assert_not_called()
     assert delegate._cache.get("a") is None
     assert delegate._cache.get("b") is None
 
     delegate._cache.mark_ready("busy")
     assert _scheduled(scheduler.schedule()) == [request.request_id]
+    transfer_pending.assert_called_once_with(request, 0)
     assert set(delegate._pending_saves) == {"a", "b"}
 
 

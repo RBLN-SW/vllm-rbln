@@ -41,7 +41,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics
 from vllm.v1.metrics.stats import KV_FETCH_STAGES, PrefixCacheStats
@@ -55,6 +55,7 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import
     RblnECCPUConnector,
 )
 from vllm_rbln.logger import init_logger
+from vllm_rbln.utils.optimum import get_ec_cache_requirements
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
 logger = init_logger(__name__)
@@ -110,7 +111,7 @@ class RBLNOptimumScheduler(Scheduler):
         self.log_stats = log_stats
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
-        self._ec_cache_errors: dict[str, RequestError] = {}
+        self._pending_ec_rejections: dict[str, RequestError | None] = {}
         self.reset_preempted_req_ids: set[str] = set()
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -433,13 +434,29 @@ class RBLNOptimumScheduler(Scheduler):
 
                 assert request.num_computed_tokens == 0
 
+                if self._reject_on_ec_cache_capacity_exceeded(request):
+                    skip_request(request_queue)
+                    continue
+                connector = self.ec_connector
+                if (
+                    connector is not None
+                    and connector.is_producer
+                    and request.mm_features
+                ):
+                    assert isinstance(connector, RblnECCPUConnector)
+                    delegate = connector.connector_scheduler
+                    assert delegate is not None
+                    required_blocks = get_ec_cache_requirements(
+                        request, connector, local_cache_hashes=self._worker_mm_hashes
+                    )
+                    if not delegate.can_allocate_cache(required_blocks):
+                        skip_request(request_queue)
+                        continue
                 if self._ec_transfer_pending(request, request.num_computed_tokens):
                     skip_request(request_queue)
                     continue
                 if self._lacks_encoder_outputs(request):
-                    # update_from_output() fails every request in
-                    # encoder_cache_mismatch_reqs.
-                    self.encoder_cache_mismatch_reqs.add(request_id)
+                    self._pending_ec_rejections[request_id] = None
                     skip_request(request_queue)
                     continue
 
@@ -721,34 +738,64 @@ class RBLNOptimumScheduler(Scheduler):
     def update_from_output(
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
     ) -> dict[int, EngineCoreOutputs]:
-        errors, self._ec_cache_errors = self._ec_cache_errors, {}
+        rejections = self._pending_ec_rejections
+        self._pending_ec_rejections = {}
+        rejected_requests = self.finish_requests(
+            rejections, RequestStatus.FINISHED_ERROR
+        )
         outputs = super().update_from_output(scheduler_output, model_runner_output)
-        if not errors:
-            return outputs
-        for batch in outputs.values():
-            for output in batch.outputs:
-                if output.request_id in errors:
-                    output.error = errors[output.request_id]
+        for request in rejected_requests:
+            batch = outputs.setdefault(request.client_index, EngineCoreOutputs())
+            batch.outputs.append(
+                EngineCoreOutput(
+                    request_id=request.request_id,
+                    new_token_ids=[],
+                    finish_reason=request.get_finished_reason(),
+                    events=request.take_events(),
+                    trace_headers=request.trace_headers,
+                    error=rejections[request.request_id],
+                )
+            )
         return outputs
 
-    def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
+    def _reject_on_ec_cache_capacity_exceeded(self, request: Request) -> bool:
         connector = self.ec_connector
         if connector is None or not request.mm_features:
             return False
         assert isinstance(connector, RblnECCPUConnector)
         delegate = connector.connector_scheduler
         assert delegate is not None
-        required_blocks, error = delegate.get_cache_requirements(
-            request, local_cache_hashes=self._worker_mm_hashes
+        required_blocks = get_ec_cache_requirements(
+            request, connector, local_cache_hashes=self._worker_mm_hashes
         )
-        if error is not None:
-            logger.error(error.message)
-            self._ec_cache_errors[request.request_id] = error
-            self.encoder_cache_mismatch_reqs.add(request.request_id)
-            return True
+        num_required_blocks = sum(required_blocks.values())
+        if num_required_blocks <= delegate._region.num_blocks:
+            return False
+        block_size = delegate._region.block_size_bytes
+        required_bytes = num_required_blocks * block_size
+        capacity = delegate._region.num_blocks * block_size
+        ec_config = delegate._vllm_config.ec_transfer_config
+        assert ec_config is not None
+        configured_bytes = ec_config.ec_connector_extra_config["ec_cpu_bytes"]
+        message = (
+            f"EC cache capacity exceeded for request {request.request_id}: "
+            f"requires {required_bytes} bytes, but ec_cpu_bytes={configured_bytes} "
+            f"provides {capacity} usable bytes on this "
+            f"{ec_config.ec_role} instance. "
+            "Increase ec_cpu_bytes in ec_connector_extra_config to "
+            f"at least {required_bytes} bytes and restart this instance."
+        )
+        logger.error(message)
+        self._pending_ec_rejections[request.request_id] = RequestError(
+            code="validation_error", message=message
+        )
+        return True
 
-        if connector.is_producer and not delegate.can_allocate_cache(required_blocks):
-            return True
+    def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
+        connector = self.ec_connector
+        if connector is None or not request.mm_features:
+            return False
+        assert isinstance(connector, RblnECCPUConnector)
         # An output the worker holds needs no transfer.
         return not connector.ensure_cache_available(
             request, num_computed_tokens, local_cache_hashes=self._worker_mm_hashes
