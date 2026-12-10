@@ -81,36 +81,23 @@ class RBLNW8A16BlockFp8LinearKernel(Fp8BlockScaledMMLinearKernel):
     ) -> torch.Tensor:
         del As
 
-        block_n, block_k = [int(v) for v in self.weight_group_shape]
         # One group_quant_linear over the fp8 weight and its block scales: the
         # compiler runs it as one dense that dequantizes the weight itself.
-        # The scale goes per output row, which also covers a ragged last block.
-        weight_scale = Bs.repeat_interleave(block_n, dim=0)[: B.shape[0]]
-        return torch.ops.rbln_custom_ops.group_quant_linear(A, B, weight_scale, block_k)
-
-    def _dequantize_block_fp8_weight(
-        self,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        block_n, block_k = [int(v) for v in self.weight_group_shape]
-        out_features, in_features = weight.shape
-
-        in_blocks = in_features // block_k
-
-        weight_scale = weight_scale.repeat_interleave(block_n, dim=0)[:out_features, :]
-        weight = weight.view(out_features, in_blocks, block_k).to(dtype)
-
-        return (weight * weight_scale[:, :, None].to(dtype)).view(
-            out_features, in_features
+        _block_n, block_k = [int(v) for v in self.weight_group_shape]
+        return torch.ops.rbln_custom_ops.group_quant_linear(
+            A, B, self._row_weight_scale(B, Bs), block_k
         )
+
+    def _row_weight_scale(
+        self, weight: torch.Tensor, weight_scale: torch.Tensor
+    ) -> torch.Tensor:
+        # The scale goes per output row, which also covers a ragged last block.
+        block_n, _block_k = [int(v) for v in self.weight_group_shape]
+        return weight_scale.repeat_interleave(block_n, dim=0)[: weight.shape[0]]
 
 
 class RBLNW8A8BlockFp8LinearKernel(RBLNW8A16BlockFp8LinearKernel):
     """W8A8 block FP8 linear for RBLN."""
-
-    FP8_DTYPE = torch.float8_e4m3fn
 
     @classmethod
     def can_implement(
@@ -142,33 +129,15 @@ class RBLNW8A8BlockFp8LinearKernel(RBLNW8A16BlockFp8LinearKernel):
         )
         _block_n, block_k = [int(v) for v in self.weight_group_shape]
 
-        x_q, x_scale = self._per_token_group_quant_fp8(x, block_k)
-        x_deq = x_q.to(x.dtype) * x_scale.repeat_interleave(block_k, dim=-1).to(x.dtype)
-
-        w = self._dequantize_block_fp8_weight(
-            weight=weight,
-            weight_scale=weight_scale,
-            dtype=x.dtype,
+        # The activation quantized per token group and the fp8 weight go to one
+        # group_quant_linear, which the compiler runs as one quantized dense.
+        x_q, x_scale = torch.ops.rbln_custom_ops.per_token_group_quant(x, block_k)
+        return torch.ops.rbln_custom_ops.group_quant_linear(
+            x_q,
+            weight,
+            self._row_weight_scale(weight, weight_scale),
+            block_k,
+            bias=bias,
+            input_scale=x_scale,
+            out_dtype=str(self.config.out_dtype).removeprefix("torch."),
         )
-
-        out = torch.nn.functional.linear(x_deq.reshape(-1, x_deq.shape[-1]), w)
-        if bias is not None:
-            out = out + bias
-        return out.to(self.config.out_dtype).view(*x.shape[:-1], weight.shape[0])
-
-    @classmethod
-    def _per_token_group_quant_fp8(
-        cls,
-        x: torch.Tensor,
-        group_size: int,
-        eps: float = 1e-10,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        finfo = torch.finfo(cls.FP8_DTYPE)
-        orig_shape = x.shape
-        x_g = x.reshape(-1, group_size).to(torch.float32)
-        amax = x_g.abs().amax(dim=-1, keepdim=True).clamp_min(eps)
-        scale = amax / finfo.max
-        x_q = (x_g / scale).clamp(finfo.min, finfo.max)
-        x_q = x_q.reshape(orig_shape)
-        scale = scale.reshape(*orig_shape[:-1], orig_shape[-1] // group_size)
-        return x_q, scale
