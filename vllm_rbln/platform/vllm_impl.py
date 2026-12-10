@@ -101,6 +101,11 @@ def validate_request(
                         )
     if not isinstance(params, SamplingParams):
         return
+    if params.prompt_logprobs is not None:
+        raise VLLMValidationError(
+            "The RBLN sampler does not support prompt_logprobs yet.",
+            parameter="prompt_logprobs",
+        )
     if not is_strict_kv_producer(_vllm_config):
         return
     if params.max_tokens is None or params.max_tokens > 1:

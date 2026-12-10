@@ -1777,6 +1777,28 @@ class TestDflashTokenBudget:
         assert reconfigure(mutate).scheduler_config.max_num_scheduled_tokens == 8
 
 
+@pytest.mark.parametrize("kv_sharing_fast_prefill", [False, True])
+@pytest.mark.parametrize(
+    "request_options",
+    [{"prompt_logprobs": 0}, {"echo": True, "logprobs": 1}],
+    ids=["explicit-zero", "echo-with-logprobs"],
+)
+def test_completion_refuses_prompt_logprobs(request_options, kv_sharing_fast_prefill):
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.exceptions import VLLMValidationError
+
+    _build(kv_sharing_fast_prefill=kv_sharing_fast_prefill)
+    request = CompletionRequest(prompt="Hello", **request_options)
+    params = request.to_sampling_params(max_tokens=1, default_sampling_params={})
+    with pytest.raises(VLLMValidationError) as error:
+        RblnPlatform.validate_request({}, params)
+    assert error.value.parameter == "prompt_logprobs"
+
+    echo_only = CompletionRequest(prompt="Hello", echo=True)
+    params = echo_only.to_sampling_params(max_tokens=1, default_sampling_params={})
+    RblnPlatform.validate_request({}, params)
+
+
 class TestStrictProducerRequests:
     # The config is built right before validating, since the hook keeps the
     # last config built in this process and reads its role per request.
