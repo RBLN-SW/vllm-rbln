@@ -443,9 +443,7 @@ class RBLNOptimumScheduler(Scheduler):
                     and request.mm_features
                 ):
                     assert isinstance(connector, RblnECCPUConnector)
-                    if not connector.can_allocate_request(
-                        request, local_cache_hashes=self._worker_mm_hashes
-                    ):
+                    if not connector.can_allocate_request(request):
                         skip_request(request_queue)
                         continue
                 if self._ec_transfer_pending(request, request.num_computed_tokens):
@@ -734,6 +732,7 @@ class RBLNOptimumScheduler(Scheduler):
     def update_from_output(
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
     ) -> dict[int, EngineCoreOutputs]:
+        """Process runner outputs and emit errors for queued EC rejections."""
         rejections = self._pending_ec_rejections
         self._pending_ec_rejections = {}
         rejected_requests = self.finish_requests(
@@ -755,12 +754,13 @@ class RBLNOptimumScheduler(Scheduler):
         return outputs
 
     def _reject_on_ec_cache_capacity_exceeded(self, request: Request) -> bool:
+        """Queue an EC capacity rejection with ec_cpu_bytes guidance."""
         connector = self.ec_connector
         if connector is None or not request.mm_features:
             return False
         assert isinstance(connector, RblnECCPUConnector)
         error = connector.get_cache_capacity_error(
-            request, local_cache_hashes=self._worker_mm_hashes
+            request, worker_cache_hashes=self._worker_mm_hashes
         )
         if error is None:
             return False
@@ -769,6 +769,7 @@ class RBLNOptimumScheduler(Scheduler):
         return True
 
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
+        """Check whether required outputs are still waiting for EC transfer."""
         connector = self.ec_connector
         if connector is None or not request.mm_features:
             return False
@@ -779,11 +780,7 @@ class RBLNOptimumScheduler(Scheduler):
         )
 
     def _lacks_encoder_outputs(self, request: Request) -> bool:
-        """Whether an EC consumer cannot obtain an encoder output ``request`` needs.
-
-        It loads no vision encoder, so where upstream encodes a missing output
-        locally, the request fails instead.
-        """
+        """Check for missing encoder outputs on a consumer without a local encoder."""
         connector = self.ec_connector
         if connector is None or not connector.is_consumer or connector.is_producer:
             return False
@@ -804,6 +801,7 @@ class RBLNOptimumScheduler(Scheduler):
         return bool(missing)
 
     def _update_ec_state_after_admit(self, request: Request) -> None:
+        """Update EC state for admitted inputs while protecting required cache hits."""
         connector = self.ec_connector
         assert isinstance(connector, RblnECCPUConnector)
         with connector.protect_cache_entries(f.identifier for f in request.mm_features):

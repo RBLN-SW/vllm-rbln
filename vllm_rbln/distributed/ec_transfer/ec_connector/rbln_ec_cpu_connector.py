@@ -75,15 +75,16 @@ class RblnECCPUScheduler(ECCPUScheduler):
             return True
         return super()._admit_item(request, feature, num_computed_tokens, now)
 
-    def _get_cache_requirements(
-        self, request: "Request", local_cache_hashes: Collection[str] = ()
+    def _get_required_cache_blocks(
+        self, request: "Request", worker_cache_hashes: Collection[str] = ()
     ) -> dict[str, int]:
+        """Return EC block counts by item hash, excluding consumer worker hits."""
         block_size = self._region.block_size_bytes
         required_blocks: dict[str, int] = {}
         for feature in request.mm_features:
             mm_hash = feature.identifier
             if mm_hash in required_blocks or (
-                not self._is_producer and mm_hash in local_cache_hashes
+                not self._is_producer and mm_hash in worker_cache_hashes
             ):
                 continue
             entry = self._cache.get(mm_hash)
@@ -105,10 +106,11 @@ class RblnECCPUScheduler(ECCPUScheduler):
         return required_blocks
 
     def get_cache_capacity_error(
-        self, request: "Request", local_cache_hashes: Collection[str] = ()
+        self, request: "Request", worker_cache_hashes: Collection[str] = ()
     ) -> RequestError | None:
+        """Return a capacity error with guidance on increasing ec_cpu_bytes."""
         num_required_blocks = sum(
-            self._get_cache_requirements(request, local_cache_hashes).values()
+            self._get_required_cache_blocks(request, worker_cache_hashes).values()
         )
         if num_required_blocks <= self._region.num_blocks:
             return None
@@ -128,10 +130,9 @@ class RblnECCPUScheduler(ECCPUScheduler):
         )
         return RequestError(code="validation_error", message=message)
 
-    def can_allocate_request(
-        self, request: "Request", local_cache_hashes: Collection[str] = ()
-    ) -> bool:
-        required_blocks = self._get_cache_requirements(request, local_cache_hashes)
+    def can_allocate_request(self, request: "Request") -> bool:
+        """Check if missing outputs fit now without evicting required cache hits."""
+        required_blocks = self._get_required_cache_blocks(request)
         entries = {h: self._cache.get(h) for h in required_blocks}
         missing_blocks = sum(
             n for h, n in required_blocks.items() if entries[h] is None
@@ -277,27 +278,29 @@ class RblnECCPUConnector(ECCPUConnector):
                 self.save_caches(encoder_cache, mm_hash)
 
     def get_cache_capacity_error(
-        self, request: "Request", local_cache_hashes: Collection[str] = ()
+        self, request: "Request", worker_cache_hashes: Collection[str] = ()
     ) -> RequestError | None:
+        """Return a capacity error with guidance on increasing ec_cpu_bytes."""
         scheduler = self.connector_scheduler
         assert isinstance(scheduler, RblnECCPUScheduler)
-        return scheduler.get_cache_capacity_error(request, local_cache_hashes)
+        return scheduler.get_cache_capacity_error(request, worker_cache_hashes)
 
-    def can_allocate_request(
-        self, request: "Request", local_cache_hashes: Collection[str] = ()
-    ) -> bool:
+    def can_allocate_request(self, request: "Request") -> bool:
+        """Check if missing outputs fit now without evicting required cache hits."""
         scheduler = self.connector_scheduler
         assert isinstance(scheduler, RblnECCPUScheduler)
-        return scheduler.can_allocate_request(request, local_cache_hashes)
+        return scheduler.can_allocate_request(request)
 
     def protect_cache_entries(
         self, mm_hashes: Iterable[str]
     ) -> AbstractContextManager[None]:
+        """Keep producer cache hits resident while allocating other outputs."""
         scheduler = self.connector_scheduler
         assert isinstance(scheduler, RblnECCPUScheduler)
         return scheduler.protect_cache_entries(mm_hashes)
 
     def update_state_after_cache_hit(self, request: "Request", index: int) -> None:
+        """Queue a save for a runner hit missing from shared memory."""
         scheduler = self.connector_scheduler
         assert isinstance(scheduler, RblnECCPUScheduler)
         scheduler.update_state_after_cache_hit(request, index)

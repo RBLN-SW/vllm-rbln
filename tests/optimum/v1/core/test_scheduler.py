@@ -270,7 +270,7 @@ def test_ec_cache_queries_do_not_allocate_or_reject_requests(ec_role):
     assert not connector.connector_scheduler._cache.has_held_entries()
     assert connector.connector_scheduler._cache.get("img") is None
 
-    error = connector.get_cache_capacity_error(request, local_cache_hashes={"img"})
+    error = connector.get_cache_capacity_error(request, worker_cache_hashes={"img"})
     assert (error is None) == (ec_role == "ec_consumer")
 
 
