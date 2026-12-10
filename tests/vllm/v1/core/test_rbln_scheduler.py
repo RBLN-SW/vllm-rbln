@@ -2780,7 +2780,41 @@ class TestAdmissionCoversMambaBoundaryBlock:
 
     BLOCK = 16
 
-    def _scheduler(self, num_speculative_tokens, num_blocks=11, **config):
+    @pytest.mark.parametrize("num_speculative_tokens", [None, 3])
+    @pytest.mark.parametrize("threshold", [0, 2, 32])
+    def test_mamba_prefill_progresses_when_chunk_is_smaller_than_step_budget(
+        self, num_speculative_tokens, threshold
+    ):
+        sched = self._scheduler(
+            num_speculative_tokens,
+            num_blocks=64,
+            max_num_batched_tokens=32,
+            long_prefill_token_threshold=threshold,
+            additional_config={"prefill_chunk_size": 4},
+        )
+        assert (
+            sched.vllm_config.scheduler_config.long_prefill_token_threshold == threshold
+        )
+        request = make_request("r", list(range(35)), self.BLOCK, max_tokens=1)
+        sched.add_request(request)
+        outputs = []
+        for _ in range(40):
+            out = sched.schedule()
+            assert out.num_scheduled_tokens
+            outputs.append(out)
+            token = (
+                0 if request.num_computed_tokens >= request.num_prompt_tokens else None
+            )
+            sched.update_from_output(out, make_model_runner_output(out, token))
+            if request.request_id not in sched.requests:
+                break
+        assert request.request_id not in sched.requests
+        assert sum(out.total_num_scheduled_tokens for out in outputs) == 35
+        assert all(
+            out.total_num_scheduled_tokens <= min(threshold or 4, 4) for out in outputs
+        )
+
+    def _scheduler(self, num_speculative_tokens, num_blocks=11, owned=False, **config):
         full = full_attention_spec(self.BLOCK)
         state = MambaSpec(
             block_size=self.BLOCK,
@@ -2788,17 +2822,30 @@ class TestAdmissionCoversMambaBoundaryBlock:
             dtypes=(torch.uint8,),
             mamba_cache_mode="align",
         )
+        kv_config = make_kv_cache_config([full, state], num_blocks)
+        if owned:
+            from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+            from vllm_rbln.patches.owned_cache import attach_owned_caches
+            from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+            owner = kv_config.kv_cache_groups[1].layer_names[0]
+            kv_config.kv_cache_groups = attach_owned_caches(
+                kv_config.kv_cache_groups,
+                {f"{owner}.conv": RBLNBlockAuxSpec(owner, (8,), torch.float32)},
+            )
+            kv_config = generate_scheduler_kv_cache_config([kv_config])
         # By default the decodes leave exactly the prompt's count free: three
         # attention blocks and one state block.
+        config.setdefault("max_num_batched_tokens", self.BLOCK)
         return create_rbln_scheduler(
             block_size=self.BLOCK,
-            max_num_batched_tokens=self.BLOCK,
             max_model_len=5 * self.BLOCK,
             num_blocks=num_blocks,
             max_num_seqs=4,
             num_speculative_tokens=num_speculative_tokens,
             mamba_cache_mode="align",
-            kv_cache_config=make_kv_cache_config([full, state], num_blocks),
+            kv_cache_config=kv_config,
             **config,
         )
 
@@ -2821,10 +2868,11 @@ class TestAdmissionCoversMambaBoundaryBlock:
             )
 
     @pytest.mark.parametrize("num_speculative_tokens", [None, 3])
+    @pytest.mark.parametrize("owned", [False, True])
     def test_prompt_waits_for_the_decodes_instead_of_preempting_itself(
-        self, num_speculative_tokens
+        self, num_speculative_tokens, owned
     ):
-        sched = self._scheduler(num_speculative_tokens)
+        sched = self._scheduler(num_speculative_tokens, owned=owned)
         for n in range(2):
             prompt = [100 * (n + 1) + i for i in range(self.BLOCK + 1)]
             sched.add_request(make_request(f"d{n}", prompt, self.BLOCK, max_tokens=8))
@@ -2844,6 +2892,37 @@ class TestAdmissionCoversMambaBoundaryBlock:
 
         assert not sched.requests
         assert request.num_preemptions == 0
+
+    @pytest.mark.parametrize("num_speculative_tokens", [None, 3])
+    @pytest.mark.parametrize("hash_block_size", [8, 16])
+    def test_owned_components_preserve_checkpoint_policy(
+        self, num_speculative_tokens, hash_block_size
+    ):
+        schedulers = [
+            self._scheduler(
+                num_speculative_tokens,
+                owned=owned,
+                enable_prefix_caching=True,
+                hash_block_size=hash_block_size,
+            )
+            for owned in (False, True)
+        ]
+        base, owned = schedulers
+        assert not owned.mamba_has_prefill_checkpoint_blocks
+        assert owned.mamba_partial_cache_hit == base.mamba_partial_cache_hit
+        assert (
+            owned.kv_cache_manager.coordinator.enable_partial_hash_hits
+            == base.kv_cache_manager.coordinator.enable_partial_hash_hits
+        )
+        for sched in schedulers:
+            sched.add_request(
+                make_request("r", list(range(3 * self.BLOCK + 5)), hash_block_size)
+            )
+        for _ in range(4):
+            outputs = [sched.schedule() for sched in schedulers]
+            assert outputs[0].num_scheduled_tokens == outputs[1].num_scheduled_tokens
+            for sched, out in zip(schedulers, outputs):
+                sched.update_from_output(out, make_model_runner_output(out))
 
     def test_resume_from_a_free_hit_block_is_admitted(self):
         # The first chunk reads the hit's state block, which the count already

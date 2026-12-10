@@ -33,6 +33,9 @@ import pytest
 def _no_host_links(monkeypatch, tmp_path_factory):
     """No test reads this host's links, or a reading another test cached."""
     from tests.vllm.distributed.kv_connector.utils import setattr_in_package
+    from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl import (  # noqa: F401
+        state,
+    )
 
     setattr_in_package(
         monkeypatch,
@@ -79,6 +82,7 @@ def make_worker(monkeypatch, tmp_path_factory):
         stripe_width: int | None = None,
         chunk_mode: bool = False,
         prefill_step: int | None = None,
+        owned_caches: dict | None = None,
     ) -> Any:
         geometry = kv_cache or KvGeometry()
         config = engine_config(
@@ -150,7 +154,34 @@ def make_worker(monkeypatch, tmp_path_factory):
         # would build a state production cannot reach.
         config.cache_config.num_gpu_blocks = geometry.num_blocks
 
-        worker = cls(config, "local-engine", geometry.kv_cache_config())
+        cache_config = geometry.kv_cache_config()
+        if owned_caches:
+            from copy import copy
+
+            from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
+
+            from tests.vllm.distributed.kv_connector.utils import _on_device
+            from vllm_rbln.patches.owned_cache import attach_owned_caches
+
+            planning_config = copy(config)
+            planning_config.cache_config = copy(config.cache_config)
+            planning_config.cache_config.num_gpu_blocks_override = geometry.num_blocks
+            cache_config = get_kv_cache_config_from_groups(
+                planning_config,
+                attach_owned_caches(cache_config.kv_cache_groups, owned_caches),
+                1 << 30,
+            )
+            kv_caches.update(
+                {
+                    name: _on_device(
+                        (geometry.num_blocks, *spec.block_shape), spec.dtype
+                    )
+                    for name, spec in owned_caches.items()
+                    if not spec.verify_only
+                }
+            )
+
+        worker = cls(config, "local-engine", cache_config)
 
         # The topology's layout answers all come from get_kv_cache_shape, and
         # upstream's FLASH_ATTN is 5-dim where RBLN's is 6-dim -- which flips

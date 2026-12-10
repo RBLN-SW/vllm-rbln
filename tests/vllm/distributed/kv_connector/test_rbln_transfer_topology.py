@@ -32,6 +32,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     RblnTransferTopology,
 )
 from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionBackend
+from vllm_rbln.v1.attention.backends.gdn_attn import RBLNGDNAttentionBackend
 from vllm_rbln.v1.attention.backends.glm5_next import RBLNGlm5NextIndexerBackend
 from vllm_rbln.v1.attention.backends.mla.flashattn_mla import RBLNFlashAttnMLABackend
 from vllm_rbln.v1.attention.backends.mla.indexer import (
@@ -70,6 +71,29 @@ class TestRblnTransferTopology:
             cache = torch.zeros(4, 2, 1, 1, 64, 8)
 
         assert len(topo.get_transfer_cache_regions(cache, object())) == 1
+
+    @pytest.mark.parametrize("state_first", [False, True])
+    def test_hybrid_state_backend_does_not_determine_attention_layout(
+        self, state_first
+    ):
+        backends = [RBLNFlashAttentionBackend, RBLNGDNAttentionBackend]
+        if state_first:
+            backends.reverse()
+        with self._kernel_config(False):
+            topo = RblnTransferTopology(
+                tp_rank=0,
+                tp_size=1,
+                block_size=256,
+                engine_id="hybrid",
+                is_mla=False,
+                is_mamba=False,
+                total_num_kv_heads=4,
+                attn_backends=backends,
+                tensor_shape=torch.Size((8, 2, 4, 1, 256, 256)),
+            )
+        assert topo.kv_head_dim == 2
+        assert topo.kv_token_dim == 4
+        assert not topo.cross_layers_blocks
 
     def test_the_kv_first_attention_cache_splits_k_from_v(self):
         # Upstream packs K and V into one region; this layout keeps them apart,

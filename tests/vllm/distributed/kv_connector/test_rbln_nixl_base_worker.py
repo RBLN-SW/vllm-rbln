@@ -18,6 +18,7 @@
 # `build_worker`, which stubs it down to what the RBLN overrides read.
 
 from collections import defaultdict
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -45,7 +46,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.push_worker imp
     RblnNixlPushConnectorWorker,
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import Piece
-from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
+from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec, RBLNSlidingWindowSpec
 
 
 def _full_attention_spec(block_size=64):
@@ -70,6 +71,78 @@ class TestRealWorkerRegistration:
         assert w.nixl_memory_type == "VRAM"
         # D2D defers registration, and the topology is built inside it.
         assert w.transfer_topo is None
+
+    @pytest.mark.parametrize("direction", ["pull", "push"])
+    def test_owned_components_use_the_owner_group_without_a_private_hook(
+        self, make_worker, direction
+    ):
+        components = {
+            "l0.conv": RBLNBlockAuxSpec("l0", (3, 64), torch.bfloat16),
+            "l0.tail": RBLNBlockAuxSpec(
+                "l0", (4, 64), torch.bfloat16, prefix_cacheable=False
+            ),
+            "l0.draft": RBLNBlockAuxSpec(
+                "l0", (2, 64), torch.bfloat16, verify_only=True
+            ),
+        }
+        worker = make_worker(direction=direction, owned_caches=components)
+        assert set(worker._block_aux_specs) == {"l0.conv", "l0.tail"}
+        assert len(worker.kv_cache_config.kv_cache_groups) == 1
+        assert worker.kv_cache_config.transfer_group_index_by_layer == dict.fromkeys(
+            ["l0", "l1", "l0.conv", "l0.tail"], 0
+        )
+        assert {
+            n for t in worker.kv_cache_config.kv_cache_tensors for n in t.layers
+        } == {"l0", "l1", "l0.conv", "l0.tail"}
+        assert worker._layer_specs["l0.conv"].page_size_bytes == 3 * 64 * 2
+        assert worker._layer_specs["l0.tail"].page_size_bytes == 4 * 64 * 2
+
+    def test_multiconnector_registers_the_same_owned_buffers_with_stock_mp(
+        self, make_worker
+    ):
+        mp_module = pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+            MultiConnector,
+        )
+
+        from tests.vllm.distributed.kv_connector.utils import _on_device
+        from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.connector import (  # noqa: E501
+            RblnNixlPullConnector,
+        )
+
+        geometry = KvGeometry()
+        components = {
+            "l0.conv": RBLNBlockAuxSpec("l0", (3, 1, 128, 64), torch.bfloat16),
+            "l0.draft": RBLNBlockAuxSpec(
+                "l0", (2, 64), torch.bfloat16, verify_only=True
+            ),
+        }
+        worker = make_worker(kv_cache=geometry, owned_caches=components, register=False)
+        caches = geometry.kv_caches()
+        caches["l0.conv"] = _on_device(
+            (geometry.num_blocks, 1, 3 * 128 * 64), torch.bfloat16
+        )
+        registered = []
+        mp = object.__new__(mp_module.LMCacheMPConnector)
+        mp._vllm_config = worker.vllm_config
+        mp._kv_cache_config = worker.kv_cache_config
+        mp._dcp_size = 1
+        mp.dispatcher = None
+        mp.worker_adapter = SimpleNamespace(
+            register_kv_caches=lambda tensors, **kwargs: registered.append(tensors)
+        )
+        nixl = object.__new__(RblnNixlPullConnector)
+        nixl.connector_worker = worker
+        multi = object.__new__(MultiConnector)
+        multi._connectors = [mp, nixl]
+        multi.register_kv_caches(caches)
+        nixl.finalize_kv_cache_registration()
+        assert (
+            set(registered[0])
+            == set(worker.local_seen_layer_names)
+            == {"l0", "l1", "l0.conv"}
+        )
+        assert registered[0]["l0.conv"].data_ptr() == caches["l0.conv"].data_ptr()
 
 
 class TestLinkDownExitRole:

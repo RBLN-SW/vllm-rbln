@@ -83,6 +83,7 @@ def make_kv_cache_config(
     block_size: int = BLOCK_SIZE,
     spec: KVCacheSpec | None = None,
     specs: Sequence[KVCacheSpec] | None = None,
+    owned_specs: dict | None = None,
 ) -> KVCacheConfig:
     """One group (and one tensor) per entry in ``groups``; each entry lists the
     layer names sharing that group. The spec comes from ``runner`` unless given,
@@ -103,7 +104,7 @@ def make_kv_cache_config(
     page = specs[0].page_size_bytes
     layer_stride = page * num_blocks
     size = max(len(layer_names) for layer_names in groups) * layer_stride
-    return KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -119,6 +120,21 @@ def make_kv_cache_config(
             for layer_names, group_spec in zip(groups, specs, strict=True)
         ],
     )
+    if owned_specs:
+        from copy import copy
+
+        from vllm.v1.core import kv_cache_utils
+
+        from vllm_rbln.patches.owned_cache import attach_owned_caches
+
+        engine = copy(runner.vllm_config)
+        engine.cache_config = copy(engine.cache_config)
+        engine.cache_config.num_gpu_blocks_override = num_blocks
+        engine.cache_config.kv_cache_layout = "LBHNC"
+        config = kv_cache_utils.get_kv_cache_config_from_groups(
+            engine, attach_owned_caches(config.kv_cache_groups, owned_specs), size
+        )
+    return config
 
 
 def _pick(values, i, default):

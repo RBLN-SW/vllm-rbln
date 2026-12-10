@@ -463,14 +463,15 @@ def test_kda_states_carry_their_boundary_over_a_transfer(monkeypatch):
 
 def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
     from vllm_rbln.forward_context import set_forward_context
+    from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 
     config = _glm5_layers(monkeypatch)
     context = config.compilation_config.static_forward_context
     flags = {
         name: (spec.prefix_cacheable, spec.verify_only)
         for name, module in context.items()
-        if hasattr(module, "get_aux_cache_spec")
-        for spec in (module.get_aux_cache_spec(config),)
+        for spec in (module.get_kv_cache_spec(config),)
+        if isinstance(spec, RBLNBlockAuxSpec)
     }
     assert flags == {
         # KDA conv ring and verify-only drafts.

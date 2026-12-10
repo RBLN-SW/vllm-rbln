@@ -450,14 +450,50 @@ class TestCachePositionsFollowCacheOrder:
 
 
 class TestBlockAuxKVCaches:
+    def test_stock_mp_connector_accepts_multidimensional_owned_buffers(
+        self, make_model_runner, monkeypatch
+    ):
+        module = pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
+        connector = object.__new__(module.LMCacheMPConnector)
+        registered: list = []
+        connector.worker_adapter = SimpleNamespace(
+            register_kv_caches=lambda caches, **kw: registered.append((caches, kw))
+        )
+        connector._dcp_size = 1
+        connector.dispatcher = None
+        monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(mr, "get_kv_transfer_group", lambda: connector)
+        runner = self._runner_with_aux(
+            make_model_runner,
+            monkeypatch,
+            [RBLNBlockAuxSpec("layer.0", (3, 1, 128, 64), torch.bfloat16)],
+        )
+        connector._kv_cache_config = runner.kv_cache_config
+        connector._vllm_config = runner.vllm_config
+        runner.vllm_config.cache_config.kv_cache_layout = "LBHNC"
+        runner.register_kv_caches_with_connector()
+        ((caches, metadata),) = registered
+        kernel_cache = runner.kv_caches[runner.kv_cache_names.index("layer.1")]
+        assert kernel_cache.ndim == 5
+        assert caches["layer.1"].shape == (kernel_cache.shape[0], 1, 3 * 128 * 64)
+        assert caches["layer.1"].data_ptr() == kernel_cache.data_ptr()
+        assert metadata["engine_group_infos"]
+
     def test_initialization_inventories_shared_main_and_aux_allocations(
         self, make_model_runner, monkeypatch
     ):
         runner = make_model_runner(layers=("layer.0", "layer.1"), init_kv_cache=False)
         context = runner.compilation_config.static_forward_context
         for i, owner in ((2, "layer.0"), (3, "layer.1")):
-            monkeypatch.setitem(context, f"layer.{i}", self._aux(owner))
-        config = make_kv_cache_config(runner, groups=[("layer.0",), ("layer.1",)])
+            RBLNGDNBlockAuxCache(f"layer.{i}", owner, (4, 64), torch.bfloat16)
+        aux = {
+            n: s
+            for n, s in runner.get_kv_cache_spec().items()
+            if isinstance(s, RBLNBlockAuxSpec)
+        }
+        config = make_kv_cache_config(
+            runner, groups=[("layer.0",), ("layer.1",)], owned_specs=aux
+        )
         runner.initialize_kv_cache(config)
         assert runner.kv_cache_allocations == {
             kv_cache_tensor_key(runner.kv_caches[0]): "layer.0",
@@ -466,7 +502,7 @@ class TestBlockAuxKVCaches:
 
         old_allocations = runner.kv_cache_allocations.copy()
         replacement = make_kv_cache_config(
-            runner, groups=[("layer.0",), ("layer.1",)], num_blocks=20
+            runner, groups=[("layer.0",), ("layer.1",)], num_blocks=20, owned_specs=aux
         )
         runner.initialize_kv_cache_tensors(replacement, runner._kernel_block_sizes)
         assert list(runner.kv_cache_allocations.values()) == list(
@@ -481,8 +517,11 @@ class TestBlockAuxKVCaches:
     ):
         # The GLM-5.3 kinds: a conv ring, a tail ring that is not prefix-cacheable
         # but must still move, and a KDA draft only this engine's verify reads.
-        aux_specs: list = []
-        connector = SimpleNamespace(register_block_aux_kv_caches=aux_specs.append)
+        registered: list = []
+        connector = SimpleNamespace(
+            register_kv_caches=registered.append,
+            set_host_xfer_buffer_ops=lambda _op: None,
+        )
         monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: True)
         monkeypatch.setattr(mr, "get_kv_transfer_group", lambda: connector)
         runner = self._runner_with_aux(
@@ -495,7 +534,10 @@ class TestBlockAuxKVCaches:
             ],
         )
         assert set(runner.aux_kv_cache_specs) == {"layer.1", "layer.2", "layer.3"}
-        assert [set(specs) for specs in aux_specs] == [{"layer.1", "layer.2"}]
+        runner.register_kv_caches_with_connector()
+        assert [set(caches) for caches in registered] == [
+            {"layer.0", "layer.1", "layer.2"}
+        ]
 
     @pytest.mark.parametrize("strict_producer", [False, True])
     def test_a_strict_producer_does_not_allocate_a_verify_only_aux(
@@ -522,10 +564,27 @@ class TestBlockAuxKVCaches:
         """A runner whose `layer.{1..}` are `auxes`, KV cache initialized."""
         runner = make_model_runner(init_kv_cache=False)
         runner.is_strict_kv_producer = strict_producer
-        context = runner.compilation_config.static_forward_context
-        for i, module in enumerate(auxes, start=1):
-            monkeypatch.setitem(context, f"layer.{i}", module)
-        runner.initialize_kv_cache(make_kv_cache_config(runner, groups=[("layer.0",)]))
+        for i, spec in enumerate(auxes, start=1):
+            RBLNGDNBlockAuxCache(
+                f"layer.{i}",
+                spec.owner,
+                spec.block_shape,
+                spec.dtype,
+                prefix_cacheable=spec.prefix_cacheable,
+                verify_only=spec.verify_only,
+            )
+        aux = {
+            n: s
+            for n, s in runner.get_kv_cache_spec().items()
+            if isinstance(s, RBLNBlockAuxSpec)
+        }
+        runner.initialize_kv_cache(
+            make_kv_cache_config(
+                runner,
+                groups=[("layer.0",)],
+                owned_specs=aux,
+            )
+        )
         return runner
 
     @staticmethod
@@ -536,21 +595,41 @@ class TestBlockAuxKVCaches:
         prefix_cacheable=True,
         verify_only=False,
     ):
-        spec = RBLNBlockAuxSpec(
+        return RBLNBlockAuxSpec(
             owner,
             shape,
             dtype,
             prefix_cacheable=prefix_cacheable,
             verify_only=verify_only,
         )
-        return SimpleNamespace(get_aux_cache_spec=lambda _config: spec)
 
     def _allocate(self, runner, config, monkeypatch, auxes, views=None):
-        # GLM-5.3, the one model with aux caches, runs a static KV cache.
+        from copy import copy
+        from dataclasses import replace
+
+        from vllm.v1.core import kv_cache_utils
+
+        from vllm_rbln.patches.owned_cache import attach_owned_caches
+
         monkeypatch.setattr(mr, "dynamic_kv_enabled", lambda _config: False)
-        context = runner.compilation_config.static_forward_context
-        for name, module in auxes.items():
-            monkeypatch.setitem(context, name, module)
+        if views:
+            group = config.kv_cache_groups[1]
+            spec = group.kv_cache_spec
+            group.kv_cache_spec = replace(
+                spec,
+                num_kv_heads=spec.num_kv_heads * 2,
+                head_size=spec.head_size // 2,
+                head_size_v=spec.head_size_v // 2,
+            )
+        engine = copy(runner.vllm_config)
+        engine.cache_config = copy(engine.cache_config)
+        engine.cache_config.num_gpu_blocks_override = config.num_blocks
+        engine.cache_config.kv_cache_layout = "LBHNC"
+        config = kv_cache_utils.get_kv_cache_config_from_groups(
+            engine, attach_owned_caches(config.kv_cache_groups, auxes), 1 << 30
+        )
+        runner.aux_kv_cache_specs = auxes
+        raw = runner._allocate_kv_cache_tensors(config)
         caches: dict = {}
         bases: dict = {}
         infos = {
@@ -561,7 +640,7 @@ class TestBlockAuxKVCaches:
             for layer in tensor.layers
         }
         axes: dict = {}
-        runner._allocate_aux_kv_caches(config, caches, bases, infos, axes)
+        runner._reshape_owned_kv_caches(config, raw, caches, bases, infos, axes)
         return caches, infos, axes
 
     def test_owners_on_one_extent_share_by_ordinal(
@@ -584,7 +663,7 @@ class TestBlockAuxKVCaches:
         )
         assert tuple(caches["aux.0.a"].shape) == (config.num_blocks, 4, 64)
         assert caches["aux.0.a"] is not caches["aux.0.b"]
-        assert caches["aux.1.a"] is caches["aux.0.a"]
+        assert caches["aux.1.a"].data_ptr() == caches["aux.0.a"].data_ptr()
         assert caches["aux.1.f"].dtype == torch.float16
         assert infos["aux.1.f"].view_shape == (config.num_blocks, 4, 64)
         assert set(axes.values()) == {0}
@@ -818,12 +897,19 @@ class TestGatedDeltaNetOnTheAttentionPool:
             make_model_runner, tmp_path, 256, self.ATTN, self.GDN
         )
         with set_current_vllm_config(runner.vllm_config):
-            RBLNGDNBlockAuxCache(
+            ring = RBLNGDNBlockAuxCache(
                 self.RING,
                 owner=self.GDN,
                 block_shape=(3, 1, 2, 64),
                 dtype=torch.bfloat16,
             )
+        cache_config = make_kv_cache_config(
+            runner,
+            groups=[g.layer_names for g in cache_config.kv_cache_groups],
+            specs=[g.kv_cache_spec for g in cache_config.kv_cache_groups],
+            num_blocks=cache_config.num_blocks,
+            owned_specs={self.RING: ring.get_kv_cache_spec(runner.vllm_config)},
+        )
         runner.initialize_kv_cache(cache_config)
         return runner
 

@@ -166,6 +166,117 @@ def test_groups_align_the_three_kda_phases_and_keep_the_tail_separate():
     assert len(set(extents.values())) == 22
 
 
+@pytest.mark.parametrize("workspace", [False, True])
+def test_owned_caches_preserve_group_ids_and_storage_sharing(workspace):
+    from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+    config, specs = _config_and_specs(mode="align")
+    config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
+    config.speculative_config = None
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    original_groups = kv_cache_utils.get_kv_cache_groups(config, dict(specs))
+    original = kv_cache_utils.get_kv_cache_config_from_groups(
+        config, original_groups, 1 << 30
+    )
+    owners = {n: s for n, s in specs.items() if isinstance(s, MambaSpec)}
+    sides = {
+        name + ".conv": RBLNBlockAuxSpec(name, (3, 8), torch.bfloat16)
+        for name in owners
+    }
+    if workspace:
+        sides.update(
+            {
+                name + ".draft": RBLNBlockAuxSpec(
+                    name,
+                    (1, 8),
+                    torch.bfloat16,
+                    verify_only=True,
+                    prefix_cacheable=False,
+                )
+                for name in owners
+            }
+        )
+    groups = kv_cache_utils.get_kv_cache_groups(config, specs | sides)
+    cache = kv_cache_utils.get_kv_cache_config_from_groups(config, groups, 1 << 30)
+    assert len(groups) == len(original_groups)
+    before = kv_cache_extents(original)
+    after = kv_cache_extents(cache)
+    group_of = {n: i for i, g in enumerate(groups) for n in g.layer_names}
+    assert set(after) == specs.keys() | sides.keys()
+    for left in owners:
+        assert group_of[left + ".conv"] == group_of[left]
+        for right in owners:
+            assert (after[left + ".conv"] == after[right + ".conv"]) == (
+                before[left] == before[right]
+            )
+    assert not any(name.endswith(".draft") for name in group_of)
+    assert all(g.kv_cache_spec.prefix_cacheable for g in groups)
+    for tensor in cache.kv_cache_tensors:
+        assert tensor.layer_stride == cache.num_blocks * tensor.block_stride
+    scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([cache])
+    before_scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([original])
+    assert [g.kv_cache_spec for g in scheduler.kv_cache_groups] == [
+        g.kv_cache_spec for g in before_scheduler.kv_cache_groups
+    ]
+
+
+@pytest.mark.parametrize("pp", [1, 2, 4])
+def test_owned_cache_engine_planning_preserves_capacity_and_pp_workspace(pp):
+    from vllm.v1.engine.core import get_kv_cache_configs
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+
+    from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+    config, specs = _config_and_specs(pp=pp, mode="align")
+    config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
+    config.speculative_config = None
+    config.num_prefill_lookahead_tokens = 0
+    config.model_config.original_max_model_len = 32768
+    config.model_config.max_model_len = 32768
+    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.cache_config.mamba_cache_mode = "align"
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    original_group_count = len(kv_cache_utils.get_kv_cache_groups(config, dict(specs)))
+    owners = {n: s for n, s in specs.items() if isinstance(s, MambaSpec)}
+    for name in owners:
+        specs[name + ".conv"] = RBLNBlockAuxSpec(name, (3, 8), torch.bfloat16)
+        specs[name + ".draft"] = RBLNBlockAuxSpec(
+            name,
+            (2, 8),
+            torch.bfloat16,
+            verify_only=True,
+            prefix_cacheable=False,
+        )
+    workers = []
+    for rank in range(pp):
+        start, end = get_pp_indices(45, rank, pp)
+        workers.append(
+            {n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end}
+        )
+    planned = get_kv_cache_configs(config, workers, [1 << 30] * pp)
+    for cache, worker in zip(planned, workers):
+        extents = kv_cache_extents(cache)
+        assert extents.keys() == worker.keys()
+        assert cache.num_blocks == 128
+        assert len(cache.kv_cache_groups) == original_group_count
+        assert all(
+            not n.endswith(".draft")
+            for g in cache.transfer_groups
+            for n in g.layer_names
+        )
+        total = sum(size for _, size in set(extents.values()))
+        assert total == max(t.size for t in cache.kv_cache_tensors)
+
+    budgets = [max(t.size for t in cache.kv_cache_tensors) for cache in planned]
+    config.cache_config.num_gpu_blocks_override = None
+    replanned = get_kv_cache_configs(config, workers, budgets)
+    assert [cache.num_blocks for cache in replanned] == [128] * pp
+
+
 @pytest.mark.parametrize("pp", [1, 2, 4])
 @pytest.mark.parametrize("shards", [1, 2, 4])
 @pytest.mark.parametrize("mtp", [False, True])
@@ -330,10 +441,13 @@ def test_nonperiodic_and_other_models_keep_upstream_grouping():
 
 
 @pytest.mark.parametrize("pp", [1, 2, 4])
-def test_kv_connectors_keep_the_existing_layer_to_group_mapping(pp):
+@pytest.mark.parametrize(
+    "connector", ["RblnNixlPullConnector", "LMCacheMPConnector", "MultiConnector"]
+)
+def test_kv_connectors_preserve_layer_loop_grouping(pp, connector):
     config, specs = _config_and_specs(pp=pp)
-    config.kv_transfer_config = SimpleNamespace(kv_connector="RblnNixlConnector")
-    expected = kv_cache_utils._get_kv_cache_groups_glm5_next.__wrapped__(config, specs)
+    expected = kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs)
+    config.kv_transfer_config = SimpleNamespace(kv_connector=connector)
     assert kv_cache_utils._get_kv_cache_groups_glm5_next(config, specs) == expected
 
 

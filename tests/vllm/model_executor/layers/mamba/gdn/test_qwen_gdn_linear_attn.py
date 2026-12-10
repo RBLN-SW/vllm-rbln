@@ -300,6 +300,8 @@ def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
     # on the device.
     import vllm.distributed.parallel_state as parallel_state
 
+    from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
     config = make_vllm_config(block_size=256, dtype="bfloat16")
     text = config.model_config.hf_text_config
     text.linear_num_key_heads = HEADS_K
@@ -316,9 +318,10 @@ def test_mtp_adds_a_verify_only_draft_buffer(monkeypatch):
     with set_current_vllm_config(config):
         RBLNQwenGatedDeltaNetAttention(text, config, PREFIX)
     specs = {
-        name.removeprefix(PREFIX): module.get_aux_cache_spec(config)
+        name.removeprefix(PREFIX): spec
         for name, module in config.compilation_config.static_forward_context.items()
-        if hasattr(module, "get_aux_cache_spec")
+        for spec in (module.get_kv_cache_spec(config),)
+        if isinstance(spec, RBLNBlockAuxSpec)
     }
     ring, drafts = specs[".conv_ring"], specs[".drafts"]
     # The ring holds the two drafts beside the taps.

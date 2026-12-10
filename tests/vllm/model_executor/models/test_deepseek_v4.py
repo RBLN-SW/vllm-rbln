@@ -382,7 +382,7 @@ def test_indexer_cache_specs_survive_engine_block_size_update(block_size, execut
     key_spec = key.get_kv_cache_spec(config)
     # EngineCore picks the smallest prefix-cacheable group before allocation.
     engine_cache_config.block_size = 64
-    scale_spec = scale.get_aux_cache_spec(config)
+    scale_spec = scale.get_kv_cache_spec(config)
 
     assert scale_spec.block_shape == (key_spec.block_size // key_spec.tokens_per_state,)
     assert key.get_kv_cache_spec(config) == key_spec
