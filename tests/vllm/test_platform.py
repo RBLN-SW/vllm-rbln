@@ -1182,6 +1182,41 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="requires max_num_seqs >= 2"):
             reconfigure(_ranks(pipeline_parallel_size=2, max_num_seqs=1))
 
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl_text", "qwen2_5_vl_text", "qwen3_vl_text", "qwen3_vl_moe_text"],
+    )
+    def test_mrope_is_allowed_for_the_qwen_vl_models(
+        self, reconfigure, monkeypatch, model_type
+    ):
+        from vllm.config import ModelConfig
+
+        monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
+
+        def qwen_vl(config):
+            config.model_config.hf_text_config.model_type = model_type
+
+        reconfigure(qwen_vl)
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5"],
+    )
+    def test_the_qwen_vl_models_take_tp_and_dp_but_not_pp(
+        self, reconfigure, model_type
+    ):
+        def qwen_vl(ranks):
+            def mutate(config):
+                config.model_config.hf_config.model_type = model_type
+                _ranks(**ranks)(config)
+
+            return mutate
+
+        reconfigure(qwen_vl({"tensor_parallel_size": 2}))
+        reconfigure(qwen_vl({"data_parallel_size": 2}))
+        with pytest.raises(ValueError, match="pipeline parallelism"):
+            reconfigure(qwen_vl({"pipeline_parallel_size": 2, "max_num_seqs": 2}))
+
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
             reconfigure(
