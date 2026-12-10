@@ -17,12 +17,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
+    EmbeddingCache,
+)
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.request import RequestStatus
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
     RblnECCPUConnector,
+    RblnECCPUScheduler,
 )
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
@@ -119,10 +125,25 @@ def test_a_queued_free_is_dropped_when_a_new_request_uses_the_image():
     assert scheduler.schedule().free_encoder_mm_hashes == ["img"]
 
 
-def _ec_connector(ec_role: str) -> Mock:
+def _ec_connector(ec_role: str, capacity_blocks: int = 16) -> Mock:
     connector = Mock(spec=RblnECCPUConnector)
     connector.is_producer = ec_role == "ec_producer"
     connector.is_consumer = ec_role == "ec_consumer"
+    ec_config = ECTransferConfig(
+        ec_connector="RblnECCPUConnector",
+        ec_role=ec_role,
+        ec_connector_extra_config={"ec_cpu_bytes": capacity_blocks * 4},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 1}
+    delegate = RblnECCPUScheduler.__new__(RblnECCPUScheduler)
+    delegate._vllm_config = SimpleNamespace(ec_transfer_config=ec_config)
+    delegate._is_producer = connector.is_producer
+    delegate._is_consumer = connector.is_consumer
+    delegate._dtype = torch.float32
+    delegate._region = SimpleNamespace(num_blocks=capacity_blocks, block_size_bytes=4)
+    delegate._cache = EmbeddingCache(capacity_blocks)
+    delegate._pending_saves = {}
+    connector.connector_scheduler = delegate
     connector.ensure_cache_available.return_value = True
     connector.has_cache_item.return_value = True
     connector.take_unavailable_requests.return_value = set()
@@ -219,6 +240,100 @@ def test_an_ec_consumer_reuses_an_image_the_worker_holds_until_it_is_freed():
     assert _scheduled(output) == []
     scheduler.update_from_output(output, create_model_runner_output(output))
     assert third.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+@pytest.mark.parametrize("lengths", [[9], [5, 4]], ids=["one-item", "whole-request"])
+def test_ec_capacity_errors_explain_how_to_increase_ec_cpu_bytes(
+    ec_role, lengths, caplog
+):
+    scheduler = create_scheduler(encoder_only=ec_role == "ec_producer")
+    connector = scheduler.ec_connector = _ec_connector(ec_role, capacity_blocks=8)
+    hashes = [f"img-{i}" for i in range(len(lengths))]
+    positions = []
+    offset = 0
+    for length in lengths:
+        positions.append(PlaceholderRange(offset=offset, length=length))
+        offset += length
+    failed, text_only = create_requests(
+        num_requests=2,
+        num_tokens=12,
+        mm_hashes_list=[hashes, []],
+        mm_positions=[positions, []],
+    )
+    failed.ec_transfer_params = {
+        h: {"peer_host": "producer", "size_bytes": length * 4}
+        for h, length in zip(hashes, lengths, strict=True)
+    }
+    for request in (failed, text_only):
+        scheduler.add_request(request)
+
+    step = scheduler.schedule()
+    assert _scheduled(step) == [text_only.request_id]
+    outputs = scheduler.update_from_output(step, create_model_runner_output(step))
+    error = next(
+        output.error
+        for output in outputs[0].outputs
+        if output.request_id == failed.request_id
+    )
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    assert error is not None and not error.retryable
+    assert "requires 36 bytes" in error.message
+    assert "ec_cpu_bytes=32" in error.message
+    assert "Increase ec_cpu_bytes" in error.message
+    assert "at least 36 bytes" in error.message
+    assert error.message in caplog.text
+    connector.update_state_after_alloc.assert_not_called()
+    assert not connector.connector_scheduler._cache.has_held_entries()
+
+
+def test_an_ec_producer_waits_for_space_without_partially_allocating_a_request():
+    scheduler = create_scheduler(encoder_only=True)
+    connector = scheduler.ec_connector = _ec_connector("ec_producer", capacity_blocks=8)
+    delegate = connector.connector_scheduler
+    connector.update_state_after_alloc.side_effect = delegate.update_state_after_alloc
+    delegate._cache.alloc("busy", 4, (4, 1))
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=3), PlaceholderRange(offset=3, length=3)]
+        ],
+    )
+    scheduler.add_request(request)
+
+    assert _scheduled(scheduler.schedule()) == []
+    connector.update_state_after_alloc.assert_not_called()
+    assert delegate._cache.get("a") is None
+    assert delegate._cache.get("b") is None
+
+    delegate._cache.mark_ready("busy")
+    assert _scheduled(scheduler.schedule()) == [request.request_id]
+    assert set(delegate._pending_saves) == {"a", "b"}
+
+
+def test_an_ec_producer_keeps_requested_cache_hits_while_allocating_new_outputs():
+    scheduler = create_scheduler(encoder_only=True)
+    connector = scheduler.ec_connector = _ec_connector("ec_producer", capacity_blocks=8)
+    delegate = connector.connector_scheduler
+    connector.update_state_after_alloc.side_effect = delegate.update_state_after_alloc
+    for mm_hash in ("a", "old"):
+        delegate._cache.alloc(mm_hash, 3, (3, 1))
+        delegate._cache.mark_ready(mm_hash)
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=3), PlaceholderRange(offset=3, length=4)]
+        ],
+    )
+    scheduler.add_request(request)
+
+    assert _scheduled(scheduler.schedule()) == [request.request_id]
+    assert delegate._cache.get("a") is not None
+    assert delegate._cache.get("b") is not None
+    assert delegate._cache.get("old") is None
+    assert delegate._cache.get("a").evictable
 
 
 def test_get_num_unfinished_requests():

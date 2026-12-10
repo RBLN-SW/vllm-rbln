@@ -41,10 +41,11 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics
 from vllm.v1.metrics.stats import KV_FETCH_STAGES, PrefixCacheStats
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
@@ -109,6 +110,7 @@ class RBLNOptimumScheduler(Scheduler):
         self.log_stats = log_stats
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
+        self._ec_cache_errors: dict[str, RequestError] = {}
         self.reset_preempted_req_ids: set[str] = set()
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -716,11 +718,37 @@ class RBLNOptimumScheduler(Scheduler):
         self._pending_free_mm_hashes = []
         return scheduler_output
 
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        errors, self._ec_cache_errors = self._ec_cache_errors, {}
+        outputs = super().update_from_output(scheduler_output, model_runner_output)
+        if not errors:
+            return outputs
+        for batch in outputs.values():
+            for output in batch.outputs:
+                if output.request_id in errors:
+                    output.error = errors[output.request_id]
+        return outputs
+
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
         connector = self.ec_connector
         if connector is None or not request.mm_features:
             return False
         assert isinstance(connector, RblnECCPUConnector)
+        delegate = connector.connector_scheduler
+        assert delegate is not None
+        required_blocks, error = delegate.get_cache_requirements(
+            request, local_cache_hashes=self._worker_mm_hashes
+        )
+        if error is not None:
+            logger.error(error.message)
+            self._ec_cache_errors[request.request_id] = error
+            self.encoder_cache_mismatch_reqs.add(request.request_id)
+            return True
+
+        if connector.is_producer and not delegate.can_allocate_cache(required_blocks):
+            return True
         # An output the worker holds needs no transfer.
         return not connector.ensure_cache_available(
             request, num_computed_tokens, local_cache_hashes=self._worker_mm_hashes
@@ -754,13 +782,16 @@ class RBLNOptimumScheduler(Scheduler):
     def _update_ec_state_after_admit(self, request: Request) -> None:
         connector = self.ec_connector
         assert isinstance(connector, RblnECCPUConnector)
-        for i, feature in enumerate(request.mm_features):
-            if feature.identifier in self._worker_mm_hashes:
-                # A producer still saves it; a consumer loads nothing.
-                connector.update_state_after_cache_hit(request, i)
-            else:
-                connector.update_state_after_alloc(request, i)
-            self._worker_mm_hashes.add(feature.identifier)
+        delegate = connector.connector_scheduler
+        assert delegate is not None
+        with delegate.protect_cache_entries(f.identifier for f in request.mm_features):
+            for i, feature in enumerate(request.mm_features):
+                if feature.identifier in self._worker_mm_hashes:
+                    # A producer still saves it; a consumer loads nothing.
+                    connector.update_state_after_cache_hit(request, i)
+                else:
+                    connector.update_state_after_alloc(request, i)
+                self._worker_mm_hashes.add(feature.identifier)
 
     def add_request(self, request: Request) -> None:
         is_new = request.request_id not in self.requests
