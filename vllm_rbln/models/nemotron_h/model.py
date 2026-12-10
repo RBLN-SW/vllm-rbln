@@ -145,6 +145,8 @@ def loop_aligned_kv_groups(
     past the loop; the slot count and no type's group count grow.
     """
     groups = get_kv_cache_groups(vllm_config, kv_cache_spec)
+    if not groups:
+        return groups
     kinds = vllm_config.model_config.hf_text_config.layers_block_type
     slots = max(len(group.layer_names) for group in groups)
     by_type: dict[type, list[KVCacheGroupSpec]] = {}

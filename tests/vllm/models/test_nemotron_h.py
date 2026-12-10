@@ -96,3 +96,16 @@ def test_a_pattern_with_no_fitting_repeat_keeps_upstream_s_groups(monkeypatch):
     upstream, groups = _groups("MEAMMEEA", monkeypatch)
 
     assert [g.layer_names for g in groups] == [g.layer_names for g in upstream]
+
+
+def test_an_encoder_only_instance_with_no_kv_cache_keeps_no_groups(monkeypatch):
+    monkeypatch.setattr(nemotron_h, "get_kv_cache_groups", lambda config, spec: [])
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                layers_block_type=[KINDS[k] for k in TRANSCRIBE]
+            )
+        )
+    )
+
+    assert nemotron_h.loop_aligned_kv_groups(config, {}) == []
