@@ -30,7 +30,23 @@ logger = init_logger(__name__)
 
 
 def patch_upstream() -> None:
+    from vllm.model_executor.models.gemma4_mm import (
+        Gemma4DummyInputsBuilder,
+        Gemma4ForConditionalGeneration,
+    )
+    from vllm.multimodal import MULTIMODAL_REGISTRY
     from vllm.v1.sample.ops import topk_topp_sampler
+
+    from vllm_rbln.model_executor.models.gemma4_processing import (
+        RBLNGemma4ECMultiModalProcessor,
+        RBLNGemma4ProcessingInfo,
+    )
+
+    MULTIMODAL_REGISTRY.register_processor(
+        RBLNGemma4ECMultiModalProcessor,
+        info=RBLNGemma4ProcessingInfo,
+        dummy_inputs=Gemma4DummyInputsBuilder,
+    )(Gemma4ForConditionalGeneration)
 
     # Upstream selects Triton filtering without a platform dispatch hook.
     # The optimum path does not apply the vllm path's patch registry.

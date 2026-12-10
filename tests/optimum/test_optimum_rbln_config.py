@@ -47,6 +47,53 @@ def test_the_flags_are_registered_on_this_path(parser):
     assert any(g.title == _GROUP_TITLE for g in parser._action_groups)
 
 
+def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch):
+    import torch
+    from transformers import Gemma4Config
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+    from vllm.multimodal.inputs import MultiModalKwargsItems
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    from vllm_rbln.platform.optimum_impl import patch_upstream
+
+    monkeypatch.setattr(
+        Gemma4ForConditionalGeneration,
+        "_processor_factory",
+        Gemma4ForConditionalGeneration._processor_factory,
+    )
+    monkeypatch.setattr(
+        topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
+    )
+    patch_upstream()
+    hf_processor = SimpleNamespace(image_token_id=2)
+    ctx = SimpleNamespace(
+        tokenizer=hf_processor,
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=True)
+        ),
+        get_hf_config=lambda *a: Gemma4Config(
+            audio_config=None, boi_token_id=3, eoi_token_id=4
+        ),
+        get_hf_processor=lambda *a, **kw: hf_processor,
+        call_hf_processor=Mock(
+            side_effect=AssertionError("Unexpected image processing")
+        ),
+    )
+    processor = Gemma4ForConditionalGeneration._processor_factory.build_processor(ctx)
+    items = processor.data_parser.parse_mm_data(
+        {"image": {"image_num_tokens": torch.tensor([[70], [63]])}}
+    )
+    processed = processor._apply_hf_processor_main(items, {})
+    kwargs = MultiModalKwargsItems.from_hf_inputs(
+        processed, processor._get_mm_fields_config(processed, {})
+    )
+    update = processor._get_prompt_updates(items, {}, kwargs)[0]
+
+    assert update.resolve(0).content.full == [3] + [2] * 70 + [4]
+    assert update.resolve(1).content.full == [3] + [2] * 63 + [4]
+    ctx.call_hf_processor.assert_not_called()
+
+
 def test_defaults_when_nothing_is_passed(parser):
     args = parser.parse_args([])
     assert _resolve(OptimumRBLNConfig, args.additional_config) == OptimumRBLNConfig()
