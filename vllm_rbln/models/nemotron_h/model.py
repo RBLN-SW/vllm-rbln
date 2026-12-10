@@ -223,7 +223,8 @@ class Nemotron3_5TranscribeForConditionalGeneration(
         past the loop; the slot count and no type's group count grow.
         """
         groups = get_kv_cache_groups(vllm_config, kv_cache_spec)
-        if not groups:
+        # A KV connector keeps upstream's layout, as GLM-5.3's grouping does.
+        if not groups or vllm_config.kv_transfer_config is not None:
             return groups
         kinds = vllm_config.model_config.hf_text_config.layers_block_type
         slots = max(len(group.layer_names) for group in groups)

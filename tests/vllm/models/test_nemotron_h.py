@@ -31,7 +31,7 @@ class _Attention:
     pass
 
 
-def _groups(pattern: str, monkeypatch) -> tuple[list, list]:
+def _groups(pattern: str, monkeypatch, kv_transfer_config=None) -> tuple[list, list]:
     """Upstream's strided groups for `pattern`, and the groups the model
     declares from them."""
     mamba = [f"model.layers.{i}.mixer" for i, k in enumerate(pattern) if k == "M"]
@@ -52,7 +52,8 @@ def _groups(pattern: str, monkeypatch) -> tuple[list, list]:
             hf_text_config=SimpleNamespace(
                 layers_block_type=[KINDS[k] for k in pattern]
             )
-        )
+        ),
+        kv_transfer_config=kv_transfer_config,
     )
     return (
         upstream,
@@ -99,6 +100,12 @@ def test_each_loop_position_keeps_one_group(monkeypatch):
 
 def test_a_pattern_with_no_fitting_repeat_keeps_upstream_s_groups(monkeypatch):
     upstream, groups = _groups("MEAMMEEA", monkeypatch)
+
+    assert [g.layer_names for g in groups] == [g.layer_names for g in upstream]
+
+
+def test_a_kv_connector_keeps_upstream_s_groups(monkeypatch):
+    upstream, groups = _groups(TRANSCRIBE, monkeypatch, kv_transfer_config=object())
 
     assert [g.layer_names for g in groups] == [g.layer_names for g in upstream]
 
