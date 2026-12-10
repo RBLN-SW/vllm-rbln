@@ -118,16 +118,17 @@ def _local_weights_fingerprint(model_path: Path) -> str | None:
         if path.name.endswith((".safetensors.index.json", ".bin.index.json")):
             index_bytes = path.read_bytes()
             shard_names = json.loads(index_bytes)["weight_map"].values()
-            # A safetensors-only download can retain the unused PyTorch index.
-            if (
-                path.name == WEIGHTS_INDEX_NAME
-                and (
-                    (model_path / SAFE_WEIGHTS_NAME).is_file()
-                    or (model_path / SAFE_WEIGHTS_INDEX_NAME).is_file()
+            # A Hub snapshot can contain pytorch_model.bin.index.json
+            # without the .bin shards it references.
+            if path.name == WEIGHTS_INDEX_NAME:
+                has_safetensors_checkpoint = any(
+                    (model_path / name).is_file()
+                    for name in (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME)
                 )
-                and any(not (model_path / name).exists() for name in shard_names)
-            ):
-                continue
+                if has_safetensors_checkpoint and any(
+                    not (model_path / name).exists() for name in shard_names
+                ):
+                    continue
             indexes[path.name] = hashlib.sha256(index_bytes).hexdigest()
             weight_paths.update(shard_names)
         elif path.suffix == ".safetensors" or (
