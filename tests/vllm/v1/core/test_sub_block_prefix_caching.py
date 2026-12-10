@@ -22,15 +22,20 @@ import pytest
 from vllm.v1.request import RequestStatus
 
 from tests.vllm.v1.core.utils import (
+    Arrival,
     ECConnectorInTransit,
+    EngineSim,
     MockKVConfig,
     _drain,
+    accept_none,
     create_rbln_scheduler,
+    create_sim_scheduler,
     full_attention_spec,
     image_at,
     make_kv_cache_config,
     make_model_runner_output,
     make_request,
+    random_prompt,
     sliding_window_spec,
 )
 
@@ -324,6 +329,37 @@ class TestSubBlockIndexingUnderAsyncScheduling:
         out = self._sharer_schedule_after_donor_prefill(async_scheduling)
         assert len(out.kv_cache_copy_ops) == 1
         assert out.kv_cache_copy_ops[0].num_tokens == 8
+
+    def test_a_request_freed_with_a_step_in_flight_keeps_its_tail_cached(self):
+        # Without a drafter, an EOS frees "a" while the step scheduled after it
+        # is still in flight. a's last partial block has to be marked cached
+        # then, or the pool hands it to "x" first and a later reader of a's
+        # whole sequence misses the sub-blocks below a's last token.
+        base = random_prompt(0, 37)
+        short = {}
+        for eos_at in range(28):
+            donor = Arrival(0, "a", base, max_tokens=40, eos_at=eos_at)
+            tail = [donor.token(i) for i in range(eos_at + 1)]
+            arrivals = [
+                donor,
+                Arrival(60, "x", random_prompt(1, 20), max_tokens=4),
+                Arrival(100, "d", base + tail + random_prompt(2, 6), max_tokens=4),
+            ]
+            sim = EngineSim(
+                create_sim_scheduler(
+                    async_scheduling=True,
+                    num_speculative_tokens=None,
+                    enable_prefix_caching=True,
+                    sub_block_size=SUB_BLOCK_SIZE,
+                ),
+                accept_none,
+                {arrival.req_id: arrival for arrival in arrivals},
+            )
+            sim.run(arrivals)
+            reachable = (len(base) + eos_at) // SUB_BLOCK_SIZE * SUB_BLOCK_SIZE
+            if sim.hits["d"] < reachable:
+                short[eos_at] = (sim.hits["d"], reachable)
+        assert not short, f"eos_at -> (hit, sub-blocks below the last token): {short}"
 
 
 class TestSubBlockHitUnderTheSchedulerBlock:
