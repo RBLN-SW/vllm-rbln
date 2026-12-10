@@ -432,7 +432,7 @@ class TestModeResolution:
             scheduler_config=SimpleNamespace(),
             device_config=SimpleNamespace(device=torch.device("cpu")),
             parallel_config=SimpleNamespace(rank=0),
-            model_config=SimpleNamespace(max_model_len=32),
+            model_config=SimpleNamespace(max_model_len=32, attn_type="decoder"),
             additional_config=SimpleNamespace(
                 compile_model=True,
                 use_custom_kernel=False,
