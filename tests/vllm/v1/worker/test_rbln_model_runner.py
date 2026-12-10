@@ -56,6 +56,7 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import (
 )
 
 import vllm_rbln.platform as platform
+import vllm_rbln.v1.spec_decode.eagle as eagle_module
 import vllm_rbln.v1.worker.dp_utils as dp_utils
 import vllm_rbln.v1.worker.rbln_model_runner as mr
 import vllm_rbln.v1.worker.utils as worker_utils
@@ -176,6 +177,87 @@ def test_sample_tokens_collects_deferred_store_in_the_same_output(
     events = output.kv_connector_output.kv_cache_events
     assert events.get_number_of_workers() == 1
     assert events.aggregate().get_all_events() == [event]
+
+
+def test_drafter_at_context_limit_runs_moe_passes_with_null_blocks(monkeypatch):
+    num_reqs, query_len = 2, 4
+    live_blocks = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    parallel_config = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
+    runner = _make_runner_stub(
+        execute_model_state=ExecuteModelState(
+            SimpleNamespace(total_num_scheduled_tokens=8),
+            None,
+            None,
+            SimpleNamespace(max_seq_len=98),
+            None,
+            None,
+            None,
+        ),
+        speculative_config=SimpleNamespace(use_eagle=lambda: True),
+        parallel_config=parallel_config,
+        is_prefill=False,
+        dp_status=DPStatus(
+            num_tokens=(8, 1),
+            num_reqs=(2, 1),
+            is_prefill=(False, False),
+            is_idle=(False, True),
+            num_tokens_across_dp=torch.tensor([8, 1], dtype=torch.int32),
+        ),
+        shape_config=ShapeConfig([1, 2], lambda n: n, 16, True),
+        input_batch=SimpleNamespace(
+            num_reqs=num_reqs,
+            req_ids=["long", "short"],
+            block_table=[SimpleNamespace(get_cpu_tensor=lambda: live_blocks)],
+        ),
+        num_spec_tokens=3,
+        effective_drafter_max_model_len=100,
+        arange_np=np.arange(num_reqs * query_len),
+        device=torch.device("cpu"),
+        sort_batch_by_length=False,
+        kv_connector_output=None,
+        ec_connector_output=None,
+        _sample=lambda *a: SamplerOutput(torch.tensor([[7], [8]]), None),
+        _bookkeeping_sync=lambda *a: (0, None, [[7], [8]], {}, [], {}, []),
+        bind_kv_cache_to_metadata=Mock(),
+        kv_cache_forward_context_kwargs=dict,
+    )
+    drafter = object.__new__(RBLNEagleProposer)
+    runner.drafter = drafter
+    drafter.runner = runner
+    drafter.vllm_config = SimpleNamespace(parallel_config=parallel_config)
+    drafter.dp_rank = 0
+    drafter.draft_has_moe = True
+    drafter.num_speculative_tokens = 3
+    drafter.max_num_tokens = num_reqs * query_len
+    drafter.kv_cache_gid = 0
+    drafter.positions = torch.zeros(8, dtype=torch.int64)
+    drafter.hidden_states = torch.zeros(8, 1)
+    drafter.arange = torch.arange(num_reqs + 1, dtype=torch.int32)
+    drafter.supports_mm_inputs = False
+    drafter.uses_mrope = False
+    drafter._preprocess = Mock(return_value=(None, None, None, None))
+    drafter.model_executable = Mock(return_value=(None, None))
+    build = Mock(return_value=object())
+    drafter.draft_attn_groups = [
+        SimpleNamespace(
+            get_metadata_builder=lambda: SimpleNamespace(build=build),
+            layer_names=["draft.layer"],
+        )
+    ]
+    monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(
+        eagle_module, "set_forward_context", lambda *a, **kw: nullcontext()
+    )
+
+    output = runner.sample_tokens(None)
+
+    assert drafter.model_executable.call_count == 3
+    assert [call.args[2] for call in drafter._preprocess.call_args_list] == [8, 2]
+    for call in build.call_args_list:
+        assert not call.kwargs["common_attn_metadata"].block_table_tensor.any()
+    assert live_blocks.tolist() == [[1, 2], [3, 4]]
+    assert runner._draft_token_ids.tolist() == [[0, 0, 0], [0, 0, 0]]
+    assert output.sampled_token_ids == [[7], [8]]
 
 
 def _sampling_metadata(

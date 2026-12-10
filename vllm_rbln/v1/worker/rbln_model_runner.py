@@ -2376,8 +2376,19 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             )
             # TODO(RBLN): supports mtp and extract hidden states
             if spec_config.use_eagle():
+                assert isinstance(self.drafter, DRAFT_MODEL_PROPOSERS)
                 if input_fits_in_drafter:
                     propose_draft_token_ids(sampler_output.sampled_token_ids)
+                elif (
+                    self.parallel_config.data_parallel_size > 1
+                    and self.drafter.draft_has_moe
+                ):
+                    # Peers still enter MoE collectives when this batch hits the limit.
+                    assert self.dp_status is not None
+                    dp_rank = self.parallel_config.data_parallel_rank
+                    num_reqs = self.input_batch.num_reqs
+                    query_len = self.dp_status.num_tokens[dp_rank] // num_reqs
+                    self.drafter.dummy_run(num_reqs, query_len, self.is_prefill)
             elif not self.is_strict_kv_producer:
                 # The proposers here hold no KV of their own, so on a producer
                 # they would only build drafts nobody verifies. The draft-model
