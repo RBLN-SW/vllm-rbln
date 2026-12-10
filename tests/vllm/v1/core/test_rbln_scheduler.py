@@ -15,6 +15,7 @@
 # RBLNScheduler differences from upstream schedule(): no mixed batching, prefill
 # batch of 1, capped decode batch, block-boundary spec, sub-block copy.
 
+import dataclasses
 import inspect
 from types import SimpleNamespace
 
@@ -59,6 +60,7 @@ from vllm_rbln.v1.core.rbln_scheduler import (
     RBLNSchedulerOutput,
 )
 from vllm_rbln.v1.core.utils import is_prefill, step_is_prefill
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 
 
 @pytest.mark.parametrize("draft", [False, True])
@@ -3387,3 +3389,22 @@ class TestFineGrainedPrefixHit:
         sched.add_request(make_request("sibling", prompt + [1] * 20, 16, max_tokens=1))
         self._step(sched)
         assert sched.requests["sibling"].num_computed_tokens == hit + 16
+
+
+def test_a_step_s_drafts_come_with_its_output():
+    sched = create_rbln_scheduler(max_num_batched_tokens=16, num_speculative_tokens=2)
+    sched.add_request(make_request("a", list(range(8)), 16, max_tokens=8))
+    out = sched.schedule()
+    base = make_model_runner_output(out, 7)
+
+    sched.update_from_output(
+        out,
+        RBLNModelRunnerOutput(
+            **{f.name: getattr(base, f.name) for f in dataclasses.fields(base)},
+            draft_token_ids=DraftTokenIds(["a"], [[5, 6]]),
+        ),
+    )
+
+    # The last prompt chunk sampled a token, so the request takes its drafts.
+    assert sched.requests["a"].spec_token_ids == [5, 6]
+    assert sched.schedule().scheduled_spec_decode_tokens == {"a": [5, 6]}
