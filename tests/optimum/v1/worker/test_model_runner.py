@@ -42,6 +42,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.outputs import ECConnectorOutput
+from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.model_executor.models.optimum.gemma3 import (
@@ -1860,6 +1861,27 @@ def test_sampling_states_follow_batch_order_and_reset_on_slot_reuse():
     input_batch = runner.prepare_inputs(batch_state)
     sampled, _, _ = runner.sample(logits[1:].expand_as(logits), input_batch, None)
     assert sampled.sampled_token_ids[:, 0].tolist() == [63, 63]
+
+
+def test_encoder_only_gemma4_model_state_needs_no_attention_manager():
+    config = SimpleNamespace(
+        is_mm_encoder_only=True,
+        model_config=SimpleNamespace(
+            is_encoder_decoder=False,
+            get_hidden_size=lambda: 2,
+            dtype=torch.float32,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
+    )
+    model = RBLNOptimumGemma4ForConditionalGeneration.__new__(
+        RBLNOptimumGemma4ForConditionalGeneration
+    )
+    torch.nn.Module.__init__(model)
+
+    state = OptimumModelState(config, model, EncoderCache(), torch.device("cpu"))
+
+    assert state.attention_manager is None
+    state.remove_request("finished")
 
 
 @pytest.mark.parametrize(

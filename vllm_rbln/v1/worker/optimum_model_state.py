@@ -59,7 +59,8 @@ class OptimumModelState:
         self.rope_state: RopeState | None = None
         self.attention_manager: MultimodalHybridAttentionStateManager | None = (
             model.attention_manager
-            if isinstance(model, RBLNOptimumGemma3ForConditionalGeneration)
+            if not vllm_config.is_mm_encoder_only
+            and isinstance(model, RBLNOptimumGemma3ForConditionalGeneration)
             else None
         )
         if encoder_cache is None or self.is_encoder_decoder:
