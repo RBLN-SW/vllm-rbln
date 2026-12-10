@@ -132,12 +132,12 @@ class EncoderInputBuffers:
                     "allowed to vary"
                 )
             length = tensor.shape[spec.axis]
-            if length == spec.shape[axis]:
+            if length == spec.shape[spec.axis]:
                 continue
             if not spec.allow_prefix_copy:
                 raise ValueError(
                     f"Encoder input {spec.name!r} requires a full "
-                    f"{spec.shape[axis]}-entry tensor "
+                    f"{spec.shape[spec.axis]}-entry tensor "
                     f"along axis {spec.axis}, got {length} entries"
                 )
             assert length == num_valid, (
