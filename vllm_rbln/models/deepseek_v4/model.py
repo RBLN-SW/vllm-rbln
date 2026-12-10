@@ -143,7 +143,7 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
         drafts = speculative.num_speculative_tokens if speculative is not None else 0
         scheduler = vllm_config.scheduler_config
         decode = self._blocks(drafts + 1)
-        prefill = self._blocks(scheduler.max_num_batched_tokens)
+        prefill = self._blocks(vllm_config.max_in_flight_tokens)
         pool = scheduler.max_num_seqs * decode + prefill
         if vllm_config.cache_config.enable_prefix_caching:
             pool *= 2

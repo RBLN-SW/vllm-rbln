@@ -370,6 +370,7 @@ def test_window_pools_admit_full_batches_through_prefill_and_rollback(
     RblnPlatform.register_custom_kv_cache_specs(None)
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=18432),
+        max_in_flight_tokens=chunk,
         speculative_config=SimpleNamespace(num_speculative_tokens=drafts),
         cache_config=SimpleNamespace(
             enable_prefix_caching=True,
