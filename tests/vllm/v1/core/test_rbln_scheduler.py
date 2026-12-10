@@ -2483,6 +2483,84 @@ class TestAdmissionCoversFirstDecodeStep:
         assert request.num_preemptions == 0
 
 
+@pytest.mark.parametrize("drafts", [None, 1, 3])
+@pytest.mark.parametrize("recurrent", [False, True])
+@pytest.mark.parametrize("accept_drafts", [False, True])
+def test_spec_decode_stops_before_the_physical_context_limit(
+    drafts, recurrent, accept_drafts
+):
+    full = full_attention_spec(16)
+    specs = [full]
+    if recurrent:
+        specs.append(
+            MambaSpec(
+                block_size=16,
+                shapes=((full.page_size_bytes,),),
+                dtypes=(torch.uint8,),
+                mamba_cache_mode="align",
+            )
+        )
+    sched = create_rbln_scheduler(
+        block_size=16,
+        max_num_batched_tokens=128,
+        num_speculative_tokens=drafts,
+        mamba_cache_mode="align" if recurrent else "none",
+        kv_cache_config=make_kv_cache_config(specs, 512),
+    )
+    capacity = sched.vllm_config.model_config.max_model_len
+    reserved = drafts + 1 if drafts is not None else 0
+    limit = capacity - reserved
+    request = make_request("boundary", [1] * (limit - 5), 16, max_tokens=32)
+    sched.add_request(request)
+    for _ in range(capacity):
+        if not sched.requests:
+            break
+        computed = request.num_computed_tokens
+        decoding = computed >= request.num_prompt_tokens
+        out = sched.schedule()
+        assert out.total_num_scheduled_tokens > 0
+        if decoding and reserved:
+            assert computed + drafts + 1 <= capacity
+        result = make_model_runner_output(out)
+        complete = request.num_computed_tokens >= request.num_prompt_tokens
+        accepted = len(out.scheduled_spec_decode_tokens.get("boundary", []))
+        result.sampled_token_ids = [
+            [7] * (1 + (accepted if accept_drafts else 0)) if complete else []
+        ]
+        sched.update_from_output(out, result)
+        if drafts:
+            sched.update_draft_token_ids(
+                DraftTokenIds(result.req_ids, [[7] * drafts if complete else []])
+            )
+
+    assert not sched.requests
+    assert request.num_tokens == limit
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert sched.kv_cache_manager.max_model_len == capacity
+
+
+def test_a_speculative_prefill_producer_keeps_the_full_context():
+    sched = create_rbln_scheduler(
+        max_num_batched_tokens=128,
+        num_speculative_tokens=3,
+        use_kv_connector=MockKVConfig(kv_role="kv_producer"),
+    )
+    capacity = sched.vllm_config.model_config.max_model_len
+    request = make_request("prefill", [1] * (capacity - 1), 16, max_tokens=1)
+    sched.add_request(request)
+    for _ in range(capacity):
+        if not sched.requests:
+            break
+        out = sched.schedule()
+        assert out.total_num_scheduled_tokens > 0
+        complete = request.num_computed_tokens == request.num_prompt_tokens
+        sched.update_from_output(
+            out, make_model_runner_output(out, 7 if complete else None)
+        )
+    assert not sched.requests
+    assert request.num_tokens == capacity
+
+
 class TestAdmissionCoversMambaBoundaryBlock:
     """A chunk crossing an align-mode Mamba block boundary holds the previous
     state block beside the new one until the next chunk. Admitted on the

@@ -1799,6 +1799,65 @@ def test_completion_refuses_prompt_logprobs(request_options, kv_sharing_fast_pre
     RblnPlatform.validate_request({}, params)
 
 
+@pytest.mark.parametrize(
+    ("recurrent", "method", "drafts"),
+    [
+        (False, None, None),
+        (True, None, None),
+        (False, "mtp", 1),
+        (True, "mtp", 1),
+        (False, "mtp", 3),
+        (True, "mtp", 3),
+        (False, "eagle", 3),
+        (False, "eagle3", 3),
+        (False, "ngram", 3),
+        (False, "suffix", 3),
+        (False, "dflash", 3),
+    ],
+)
+@pytest.mark.parametrize("embeds", [False, True])
+def test_speculative_verify_reserves_context_for_the_fixed_window(
+    reconfigure, recurrent, method, drafts, embeds
+):
+    from vllm.exceptions import VLLMValidationError
+    from vllm.sampling_params import SamplingParams
+
+    def mutate(config):
+        if recurrent:
+            _as_glm5_next(config)
+        if drafts is not None:
+            config.speculative_config = SimpleNamespace(
+                method=method, num_speculative_tokens=drafts
+            )
+        if method == "dflash":
+            config.scheduler_config.max_num_scheduled_tokens = (
+                config.scheduler_config.max_num_batched_tokens
+            )
+
+    config = reconfigure(mutate)
+    capacity = config.model_config.max_model_len
+    limit = capacity - (drafts + 1) if drafts is not None else capacity
+
+    def prompt(length):
+        if embeds:
+            return {"type": "embeds", "prompt_embeds": torch.zeros(length, 1)}
+        return {"type": "token", "prompt_token_ids": [1] * length}
+
+    params = SamplingParams(max_tokens=32)
+    RblnPlatform.validate_request(prompt(limit - 1), params)
+    assert params.max_tokens == 32
+    assert config.model_config.max_model_len == capacity
+    if drafts is None:
+        RblnPlatform.validate_request(prompt(capacity - 1), params)
+        return
+    with pytest.raises(VLLMValidationError, match="request context limit"):
+        RblnPlatform.validate_request(prompt(limit), params)
+    with pytest.raises(VLLMValidationError, match="min_tokens"):
+        RblnPlatform.validate_request(
+            prompt(limit - 1), SamplingParams(max_tokens=32, min_tokens=2)
+        )
+
+
 class TestStrictProducerRequests:
     # The config is built right before validating, since the hook keeps the
     # last config built in this process and reads its role per request.
@@ -1825,6 +1884,28 @@ class TestStrictProducerRequests:
 
     def test_a_producer_accepts_the_prefill_leg(self):
         self._validate("kv_producer", 1)
+
+    def test_a_speculative_producer_keeps_the_full_prompt_limit(self, reconfigure):
+        from vllm.config import KVTransferConfig
+        from vllm.sampling_params import SamplingParams
+
+        def mutate(config):
+            _as_glm5_next(config)
+            config.speculative_config = SimpleNamespace(
+                method="mtp", num_speculative_tokens=3
+            )
+            config.kv_transfer_config = KVTransferConfig(
+                kv_connector="RblnNixlConnector", kv_role="kv_producer"
+            )
+
+        config = reconfigure(mutate)
+        RblnPlatform.validate_request(
+            {
+                "type": "token",
+                "prompt_token_ids": [1] * (config.model_config.max_model_len - 1),
+            },
+            SamplingParams(max_tokens=1),
+        )
 
     def test_a_producer_leaves_pooling_alone(self):
         from vllm.config import KVTransferConfig

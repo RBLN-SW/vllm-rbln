@@ -284,6 +284,16 @@ class RBLNScheduler(Scheduler):
                 "to NULL_BLOCK_ID and would corrupt a live block."
             )
 
+        if self.num_spec_tokens and not self._strict_kv_producer:
+            self.max_model_len -= self.num_spec_tokens + 1
+            logger.warning(
+                "Speculative decoding limits prompt plus output to %d "
+                "tokens, reserving %d tokens of max_model_len=%d for its fixed window.",
+                self.max_model_len,
+                self.num_spec_tokens + 1,
+                self.vllm_config.model_config.max_model_len,
+            )
+
     def _mm_prefix_split(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> int:
@@ -1569,20 +1579,19 @@ class RBLNScheduler(Scheduler):
         num_local_computed_tokens = (
             request.num_computed_tokens + num_new_local_computed_tokens
         )
+        capacity = manager.max_model_len
         num_tokens_main_model = (
-            min(request.num_tokens + 1 + self.num_spec_tokens, self.max_model_len)
+            min(request.num_tokens + 1 + self.num_spec_tokens, capacity)
             if self.num_spec_tokens
             else request.num_tokens
         )
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
-            self.max_model_len,
+            capacity,
         )
         num_blocks = manager.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=min(
-                num_tokens_main_model + num_lookahead_tokens, self.max_model_len
-            ),
+            num_tokens=min(num_tokens_main_model + num_lookahead_tokens, capacity),
             new_computed_blocks=tuple(hit_blocks),
             num_encoder_tokens=num_encoder_tokens,
             total_computed_tokens=total_computed_tokens,

@@ -73,8 +73,10 @@ def validate_request(
     processed_inputs: "EngineInput", params: "SamplingParams | PoolingParams"
 ) -> None:
     from vllm.exceptions import VLLMValidationError
+    from vllm.inputs.engine import split_enc_dec_input
     from vllm.model_executor.model_loader import get_model_architecture
     from vllm.sampling_params import SamplingParams
+    from vllm.utils import length_from_prompt_token_ids_or_embeds
 
     from vllm_rbln.v1.core.utils import is_strict_kv_producer
 
@@ -109,7 +111,32 @@ def validate_request(
     if params.thinking_token_budget is not None:
         logger.warning("Ignoring thinking_token_budget on RBLN.")
         params.thinking_token_budget = None
-    if not is_strict_kv_producer(_vllm_config):
+    spec = _vllm_config.speculative_config
+    strict_kv_producer = is_strict_kv_producer(_vllm_config)
+    if spec is not None and spec.num_speculative_tokens and not strict_kv_producer:
+        request_limit = model_config.max_model_len - spec.num_speculative_tokens - 1
+        _, decoder_input = split_enc_dec_input(processed_inputs)
+        prompt_len = length_from_prompt_token_ids_or_embeds(
+            decoder_input.get("prompt_token_ids"), decoder_input.get("prompt_embeds")
+        )
+        if prompt_len >= request_limit:
+            raise VLLMValidationError(
+                f"The prompt has {prompt_len} tokens, but the request context limit "
+                f"is {request_limit}, including output tokens. Speculative "
+                f"decoding reserves {spec.num_speculative_tokens + 1} tokens of "
+                f"max_model_len={model_config.max_model_len} for its fixed window.",
+                parameter="prompt",
+                value=prompt_len,
+            )
+        if params.min_tokens > request_limit - prompt_len:
+            raise VLLMValidationError(
+                f"min_tokens={params.min_tokens} exceeds the "
+                f"{request_limit - prompt_len} output tokens available within "
+                f"the request context limit of {request_limit}.",
+                parameter="min_tokens",
+                value=params.min_tokens,
+            )
+    if not strict_kv_producer:
         return
     if params.max_tokens is None or params.max_tokens > 1:
         raise VLLMValidationError(
