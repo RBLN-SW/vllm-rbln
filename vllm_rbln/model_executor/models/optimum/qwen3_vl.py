@@ -25,7 +25,8 @@ from vllm.model_executor.models.qwen2_5_vl import (
 from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 
-from .base import ModelInputForRBLN, build_embedding_pooler
+from .base import build_embedding_pooler
+from .model_input import ModelInputForRBLN
 from .qwen2_vl import (
     RBLNOptimumQwen2_5_VLForConditionalGeneration,
     split_by_grid_thw,

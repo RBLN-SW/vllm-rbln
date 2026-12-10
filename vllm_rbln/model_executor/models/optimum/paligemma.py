@@ -22,7 +22,7 @@ from vllm.model_executor.models.paligemma import (
 )
 
 from optimum.rbln.configuration_utils import RBLNModelConfig
-from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.model_input import ModelInputForRBLN
 
 from .model_base import (
     RBLNOptimumDecoderMixin,
@@ -51,7 +51,7 @@ class RBLNOptimumPaliGemmaForConditionalGeneration(
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=getattr(
                 self.model.rbln_config.language_model, "use_multiple_decoder", False
             ),
@@ -147,9 +147,7 @@ class RBLNOptimumPaliGemmaForConditionalGeneration(
         """
         max_seq_len = rbln_model_config.max_seq_len
         seq_range = torch.arange(max_seq_len).unsqueeze(0)  # (1, max_seq_len,)
-        # We feed the runtime directly, so the mask must already be in the form
-        # optimum-rbln passes to the attention op -- it is used in the
-        # computation itself, hence the cast to the model's compute dtype.
-        attention_mask = (seq_range <= cache_position).to(self.dtype)
+        # The runtime feeds the mask into the compiled decoder's attention op.
+        attention_mask = (seq_range <= cache_position).to(rbln_model_config.dtype)
         position_ids = cache_position.clone()
         return attention_mask, position_ids

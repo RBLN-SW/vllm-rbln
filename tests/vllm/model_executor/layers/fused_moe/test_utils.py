@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 import vllm_rbln.model_executor.layers.fused_moe.utils as utils
 
@@ -98,3 +99,33 @@ class TestGetTokensMask:
         )
         with pytest.raises(AssertionError):
             utils.get_tokens_mask(4, dtype=torch.float32)
+
+
+class TestSplitGateUp:
+    def test_stacked(self):
+        w13 = torch.arange(8).reshape(1, 8)
+        gate, up = utils.split_gate_up(w13, MoEActivation.SILU)
+        assert gate.tolist() == [[0, 1, 2, 3]] and up.tolist() == [[4, 5, 6, 7]]
+
+    def test_interleaved(self):
+        w13 = torch.arange(8).reshape(1, 8)
+        gate, up = utils.split_gate_up(w13, MoEActivation.SWIGLUOAI)
+        assert gate.tolist() == [[0, 2, 4, 6]] and up.tolist() == [[1, 3, 5, 7]]
+
+    def test_non_gated_is_up_alone(self):
+        w13 = torch.arange(8).reshape(1, 8)
+        gate, up = utils.split_gate_up(w13, MoEActivation.RELU2_NO_MUL)
+        assert gate is None and up is w13
+
+
+@pytest.mark.parametrize(
+    ("activation", "name"),
+    [
+        (MoEActivation.SILU, "silu"),
+        (MoEActivation.SWIGLUOAI, "swigluoai"),
+        (MoEActivation.RELU2_NO_MUL, "relu2"),
+        (MoEActivation.GELU_NO_MUL, "gelu"),
+    ],
+)
+def test_custom_moe_act_drops_no_mul(activation, name):
+    assert utils.custom_moe_act(activation) == name

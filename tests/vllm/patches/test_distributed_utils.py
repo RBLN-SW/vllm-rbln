@@ -20,11 +20,9 @@ from __future__ import annotations
 import pytest
 import torch
 from torch import nn
-from transformers import DeepseekV3Config
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as distributed_utils
 from vllm.model_executor.models import utils as models_utils
-from vllm.model_executor.models.deepseek_v2 import get_spec_layer_idx_from_weight_name
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     is_pp_missing_parameter,
@@ -157,52 +155,3 @@ def test_pipeline_stages_split_the_kept_layers(monkeypatch):
 def test_fewer_layers_than_stages_is_rejected(monkeypatch):
     with pytest.raises(ValueError, match="pipeline_parallel_size=4"):
         build(monkeypatch, LIMIT, pp_size=4)
-
-
-# DeepSeek-V3's published config; DeepseekV3Config itself carries no
-# num_nextn_predict_layers, since HF's own implementation has no MTP.
-DEEPSEEK_V3 = dict(
-    num_hidden_layers=61, num_nextn_predict_layers=1, first_k_dense_replace=3
-)
-MTP_WEIGHT = "model.layers.61.mtp_block.self_attn.o_proj.weight"
-
-
-def deepseek_v3_config(**overrides) -> DeepseekV3Config:
-    return DeepseekV3Config(**{**DEEPSEEK_V3, **overrides})
-
-
-class TestDeepSeekV3MTP:
-    """The MTP block is built outside make_layers, at an index taken from
-    config.num_hidden_layers -- which this truncation deliberately never sets."""
-
-    def test_mtp_sits_past_the_kept_layers_and_the_stack(self, monkeypatch):
-        config = deepseek_v3_config()
-        _, end, layers = build(monkeypatch, LIMIT, total=config.num_hidden_layers)
-        mtp_index = get_spec_layer_idx_from_weight_name(config, MTP_WEIGHT)
-
-        # Where DeepSeekMultiTokenPredictor keys its block and where the loader
-        # looks for its weights -- one index, past the whole decoder stack.
-        assert mtp_index == config.num_hidden_layers == len(layers) == 61
-        assert mtp_index >= end
-
-    def test_a_kept_layer_is_not_claimed_by_the_drafter(self, monkeypatch):
-        config = deepseek_v3_config()
-        build(monkeypatch, LIMIT, total=config.num_hidden_layers)
-
-        for index in range(LIMIT):
-            name = f"model.layers.{index}.mlp.gate_proj.weight"
-            assert get_spec_layer_idx_from_weight_name(config, name) is None
-
-    def test_overriding_the_config_would_aim_the_mtp_at_a_real_layer(self):
-        """Why the truncation moved off hf_overrides: shrinking the config makes
-        the drafter claim layer 3 -- a real decoder layer -- and drops the
-        checkpoint's own MTP weights."""
-        overridden = deepseek_v3_config(num_hidden_layers=LIMIT)
-
-        assert (
-            get_spec_layer_idx_from_weight_name(
-                overridden, f"model.layers.{LIMIT}.mlp.gate_proj.weight"
-            )
-            == LIMIT
-        )
-        assert get_spec_layer_idx_from_weight_name(overridden, MTP_WEIGHT) is None

@@ -16,10 +16,7 @@ Sub-block prefix caching is automatically enabled when
 `enable_prefix_caching=True` and `--rbln-enable-sub-block-cache` (default)
 and all KV cache groups have an *eligible spec type* with
 `block_size > sub_block_size` and `block_size % sub_block_size == 0`.
-Without device tensors (`VLLM_RBLN_USE_DEVICE_TENSOR=0`), a sliding-window group
-whose window is smaller than its block and divides it also turns it off; see
-Step 5. A `sub_block_size` given for a configuration that turns it off is
-refused at startup.
+An explicit `sub_block_size` for an unsupported configuration is refused at startup.
 
 A KV cache spec is *eligible* if it stores per-token KV data, i.e.,
 if the KV cache tensor has a token dimension that can be sliced for partial copying.
@@ -30,7 +27,8 @@ if the KV cache tensor has a token dimension that can be sliced for partial copy
       This is not per-token data.
     * `CrossAttentionSpec`: Prefix caching is entirely disabled for this.
 
-A model with a `MambaSpec` group (GLM-5.3's KDA layers, Qwen3.5's GatedDeltaNet layers)
+A model with a `MambaSpec` group (GLM-5.3's KDA layers, Qwen3.5's GatedDeltaNet layers,
+Nemotron-H's Mamba-2 layers)
 therefore never runs this manager. It can hit below the block through upstream's
 fine-grained prefix hits instead, set with `--prefix-match-unit`, independent of
 `--rbln-enable-sub-block-cache`. On RBLN the unit has to be a multiple of the prefill
@@ -135,8 +133,8 @@ set the router's token processing block size to the sub-block size:
    * `RBLNScheduler.update_from_output`: Calls `super().update_from_output()`
      (updates `num_computed_tokens`, `free()`s finished requests),
      then `do_pending_indexing` and releases source-block refs from copy ops.
-* `vllm_rbln.v1.worker.rbln_model_runner`
-   * `_process_kv_cache_copy_ops`: Copies KV data between blocks before the forward pass.
+* `vllm_rbln.v1.worker.model_runner`
+   * `RBLNModelRunner.update_requests`: Copies KV data between blocks before the forward pass.
 
 ## How it works
 
@@ -214,7 +212,10 @@ window, once the page size is unified) have no such limit: upstream aligns their
 hit to the scheduler block, their least common multiple, which can leave the
 group with the smaller blocks several whole blocks short of what is cached.
 While upstream's EAGLE block drop is on, the extension keeps the limit. The
-cap at `num_tokens - 1` ensures the scheduler always schedules at least one
+drop is off by default: upstream hashes a block together with the token that
+follows it, which already proves the boundary token, and drops blocks only
+where it does not hash that way, such as under
+`disable_lookahead_block_hashes`. The cap at `num_tokens - 1` ensures the scheduler always schedules at least one
 token for computation (upstream requires the last token to be recomputed to
 produce logits).
 
@@ -241,8 +242,7 @@ kv_cache.select(block_axis, dst_block_id)[..., :num_tokens, :] = \
 
 A sliding-window layer whose kernel stays on the window views its buffer in
 kernel blocks, several to a manager block, so its copy takes all of the manager
-block's kernel blocks. Without device tensors the copy goes through the runtime,
-which cannot address them, so sub-block prefix caching is off for that model.
+block's kernel blocks.
 
 ### Block lifecycle
 
@@ -332,17 +332,13 @@ This is a consequence of position-chained hashing: if some other block holds
 `h_k`, that block also holds `h_0..h_{k-1}`.
 So we emit one event covering the fresh suffix.
 
-### Single-group only (for now)
+### One event stream per KV cache group
 
-Events are gated to single-group configs, matching upstream's current
-restriction (`need_disable_hybrid_kv_cache_manager` in `vllm/config/vllm.py`
-trips when events are enabled).  Our per-group dedup would otherwise emit
-the same bare hash from each group and consumers couldn't disambiguate.
-
-Upstream vLLM is lifting this: `vllm-project/vllm@cc07dad789` (#37688) drops
-the gate and adds `group_idx` to `BlockStored` / `BlockRemoved`.  Once that
-feature is released, we can lift our assert and pass `group_idx` in our
-emissions.
+The dedup above is per KV cache group, so the same bare hash can be stored and
+removed once in each group. As upstream does (#37688), every `BlockStored` and
+`BlockRemoved` carries the group's `group_idx`, and `BlockStored` also carries
+the group's spec kind and sliding window, so a consumer can tell the groups
+apart.
 
 ### No in-process consumer
 
@@ -424,11 +420,3 @@ a local memcpy of `block_size - sub_block_size` tokens + a remote transfer of 1 
 In the future, we can allow-list KV connectors
 that are verified to be compatible with sub-block caching,
 or patch existing connectors as needed.
-
-## Limitations
-
-- KV cache copy implementation (`_copy_kv_cache`) limitations
-    - **Per-tensor copy not yet implemented.**
-      Currently it copies for all layers, so it is not applicable to multi-group setups.
-    - **Synchronous.**
-      Currently it is blocking.

@@ -29,7 +29,6 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 
 def write_result(path: Path, result: dict) -> None:
@@ -540,24 +539,21 @@ def main() -> None:
         )
 
         result["stage"] = "device_initialization"
-        from vllm.v1.sample.logits_processor import LogitsProcessors
-        from vllm.v1.sample.metadata import SamplingMetadata
+        import numpy as np
 
         from vllm_rbln import envs
         from vllm_rbln.compilation import set_compile_stage
         from vllm_rbln.config import resolve_model_impl
-        from vllm_rbln.platform import _apply_model_impl, use_device_tensor
+        from vllm_rbln.platform import _apply_model_impl
 
         _apply_model_impl(resolve_model_impl(model_impl="vllm"))
-        if not use_device_tensor():
-            raise ValueError(
-                "device tensors are required; check VLLM_RBLN_USE_DEVICE_TENSOR"
-            )
         if envs.VLLM_RBLN_COMPILE_ONLY or torch.rbln.is_dummy_device():
             raise ValueError(
                 "compile-only and dummy-device execution cannot measure NPU performance"
             )
-        from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
+        from vllm_rbln.v1.worker.input_batch import InputBatch
+        from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
+        from vllm_rbln.v1.worker.states import RequestState
 
         device = torch.device("rbln:0")
         torch.rbln.set_device(device)
@@ -609,192 +605,99 @@ def main() -> None:
         with torch.inference_mode():
             pristine = original.to(device)
             work = torch.empty_like(pristine)
-            logitsprocs = LogitsProcessors()
-            if args.min_p or args.min_tokens or args.logit_bias:
-                from vllm import SamplingParams
-                from vllm.v1.sample.logits_processor import BatchUpdate
-
-                from vllm_rbln.v1.sample.rbln_logits_processor import (
-                    build_rbln_logitsprocs,
-                )
-
-                # Builtins need only batch capacity and speculative-mode status;
-                # constructing VllmConfig would invoke model configuration hooks.
-                processor_config = SimpleNamespace(
-                    scheduler_config=SimpleNamespace(max_num_seqs=batch),
-                    speculative_config=None,
-                )
-                logitsprocs = build_rbln_logitsprocs(
-                    processor_config,
-                    device,
-                    is_pin_memory=False,
-                    is_pooling_model=False,
-                )
-                update = BatchUpdate(
-                    batch_size=batch,
-                    removed=[],
-                    moved=[],
-                    added=[
-                        (
-                            index,
-                            SamplingParams(
-                                temperature=temperature,
-                                logit_bias=args.logit_bias,
-                                min_p=args.min_p,
-                                min_tokens=args.min_tokens,
-                                max_tokens=max(16, args.min_tokens),
-                                stop_token_ids=stop_ids[index],
-                            ),
-                            prompt_ids[index],
-                            output_ids[index],
-                        )
-                        for index in range(batch)
-                    ],
-                )
-                for processor in logitsprocs.all:
-                    processor.update_state(update)
-                result["sampling"]["processors"] = [
-                    type(processor).__name__ for processor in logitsprocs.all
-                ]
-            metadata = SamplingMetadata(
-                temperature=None
-                if greedy
-                else torch.full(
-                    (batch,), temperature, dtype=torch.float32, device=device
-                ),
-                all_greedy=greedy,
-                all_random=not greedy,
-                top_k=None
-                if args.top_k is None
-                else torch.full((batch,), args.top_k, dtype=torch.int32, device=device),
-                top_p=None
-                if args.top_p is None
-                else torch.full(
-                    (batch,), args.top_p, dtype=torch.float32, device=device
-                ),
-                generators={},
-                max_num_logprobs=None,
-                no_penalties=not has_penalty,
-                prompt_token_ids=torch.tensor(
-                    [
-                        ids + [vocab] * (max(map(len, prompt_ids)) - len(ids))
-                        for ids in prompt_ids
-                    ],
-                    dtype=torch.int64,
-                    device=device,
-                )
-                if has_penalty
-                else None,
-                frequency_penalties=torch.full(
-                    (batch if has_penalty else 0,),
-                    args.frequency_penalty,
-                    dtype=torch.float32,
-                    device=device,
-                ),
-                presence_penalties=torch.full(
-                    (batch if has_penalty else 0,),
-                    args.presence_penalty,
-                    dtype=torch.float32,
-                    device=device,
-                ),
-                repetition_penalties=torch.full(
-                    (batch if has_penalty else 0,),
-                    args.repetition_penalty,
-                    dtype=torch.float32,
-                    device=device,
-                ),
-                output_token_ids=output_ids,
-                allowed_token_ids_mask=None,
-                bad_words_token_ids={},
-                logitsprocs=logitsprocs,
-            )
-            result["metadata"] = {
-                "all_greedy": metadata.all_greedy,
-                "all_random": metadata.all_random,
-                "no_penalties": metadata.no_penalties,
-                **{
-                    name: None
-                    if getattr(metadata, name) is None
-                    else {
-                        "values": getattr(metadata, name).cpu().tolist(),
-                        "dtype": str(getattr(metadata, name).dtype),
-                        "device": str(getattr(metadata, name).device),
-                    }
-                    for name in (
-                        "temperature",
-                        "top_k",
-                        "top_p",
-                        "repetition_penalties",
-                        "presence_penalties",
-                        "frequency_penalties",
-                    )
-                },
-                "processors": [
-                    {
-                        "name": type(processor).__name__,
-                        **(
-                            {"min_p": processor.min_p.cpu().flatten().tolist()}
-                            if hasattr(processor, "min_p") and args.min_p
-                            else {}
-                        ),
-                        **(
-                            {"active_min_tokens_rows": sorted(processor.min_toks)}
-                            if hasattr(processor, "min_toks")
-                            else {}
-                        ),
-                    }
-                    for processor in logitsprocs.all
-                ],
-            }
             from vllm import SamplingParams
-            from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-            max_history = max(
-                1,
-                max(
-                    len(prompt) + len(output)
-                    for prompt, output in zip(prompt_ids, output_ids)
-                ),
+            # The runner's slot state: each row decodes from the last token of
+            # its fixed history. A row with none samples after one dummy token.
+            histories = [
+                (prompt or ([] if output else [0])) + output
+                for prompt, output in zip(prompt_ids, output_ids)
+            ]
+            req_states = RequestState(batch, max(map(len, histories)), vocab, device)
+            for index, history in enumerate(histories):
+                req_states.add_request(
+                    str(index),
+                    len(history) - len(output_ids[index]),
+                    history,
+                    len(history) - 1,
+                )
+            slots = np.array(
+                [req_states.req_id_to_index[str(i)] for i in range(batch)],
+                dtype=np.int32,
             )
+            lengths = np.array(list(map(len, histories)), dtype=np.int32)
+            prefill_len = req_states.prefill_len.np[slots]
             input_batch = InputBatch(
-                max_num_reqs=batch,
-                max_model_len=max_history,
-                max_num_batched_tokens=batch,
-                device=device,
-                vocab_size=vocab,
-                block_sizes=[16],
-                kernel_block_sizes=[16],
-                max_num_blocks_per_req=[math.ceil(max_history / 16)],
-                logitsprocs=logitsprocs,
+                req_ids=[str(i) for i in range(batch)],
+                num_reqs=batch,
+                num_reqs_after_padding=batch,
+                idx_mapping_np=slots,
+                expanded_idx_mapping_np=None,
+                expanded_local_pos_np=None,
+                num_scheduled_tokens=np.ones(batch, dtype=np.int32),
+                query_len_after_padding=1,
+                num_computed_tokens_np=lengths - 1,
+                prefill_len_np=prefill_len,
+                num_computed_prefill_tokens_np=np.minimum(lengths - 1, prefill_len),
+                is_prefilling_np=lengths - 1 < prefill_len,
+                has_prefill=bool((lengths - 1 < prefill_len).any()),
+                decode_graph_eligible=True,
+                input_ids=np.zeros((batch, 1), dtype=np.int32),
+                positions=np.zeros((batch, 1), dtype=np.int64),
+                window_offsets_np=None,
+                logits_indices=None,
+                cu_num_logits_np=None,
+                draft_sampled_np=None,
+            )
+            sampler = RBLNSampler(
+                batch,
+                vocab,
+                device,
+                req_states,
+                fused_sampling=bool(args.use_fused_sampling),
             )
             for index in range(batch):
-                input_batch.add_request(
-                    CachedRequestState(
-                        req_id=str(index),
-                        prompt_token_ids=prompt_ids[index],
-                        mm_features=None,
-                        sampling_params=SamplingParams(
-                            temperature=temperature,
-                            logit_bias=args.logit_bias,
-                            repetition_penalty=args.repetition_penalty,
-                            presence_penalty=args.presence_penalty,
-                            frequency_penalty=args.frequency_penalty,
-                        ),
-                        pooling_params=None,
-                        generator=None,
-                        block_ids=([0],),
-                        num_computed_tokens=0,
-                        output_token_ids=output_ids[index],
-                    )
+                sampler.add_request(
+                    int(slots[index]),
+                    SamplingParams(
+                        temperature=temperature,
+                        top_k=0 if args.top_k is None else args.top_k,
+                        top_p=1.0 if args.top_p is None else args.top_p,
+                        min_p=args.min_p,
+                        logit_bias=args.logit_bias,
+                        repetition_penalty=args.repetition_penalty,
+                        presence_penalty=args.presence_penalty,
+                        frequency_penalty=args.frequency_penalty,
+                        min_tokens=args.min_tokens,
+                        max_tokens=max(16, args.min_tokens),
+                        stop_token_ids=stop_ids[index],
+                    ),
                 )
-            sampler = RBLNSampler(fused_sampling=bool(args.use_fused_sampling))
+            result["metadata"] = {
+                "all_greedy": greedy,
+                "slots": slots.tolist(),
+                "history_lengths": lengths.tolist(),
+                "prompt_lengths": req_states.prompt_len.np[slots].tolist(),
+                "uses_logits_processors": sampler.uses_logits_processors[
+                    slots
+                ].tolist(),
+            }
+
+            idx_mapping_np = input_batch.idx_mapping_np
+            pos_np = input_batch.logit_positions_np
+            num_sampled_np = input_batch.num_sampled_np
 
             def restore() -> None:
                 work.copy_(pristine)
                 torch.rbln.synchronize(device)
 
             def invoke():
-                output = sampler(work, metadata, input_batch=input_batch)
+                output = sampler(
+                    work,
+                    idx_mapping_np=idx_mapping_np,
+                    pos_np=pos_np,
+                    num_sampled_np=num_sampled_np,
+                )
                 tokens = output.sampled_token_ids.to("cpu")
                 torch.rbln.synchronize(device)
                 return output, tokens
@@ -939,7 +842,7 @@ def main() -> None:
             result["measurement"] = {
                 "metric": "sampler call through result completion on CPU",
                 "includes": [
-                    "RBLNSampler.forward",
+                    "RBLNSampler.__call__",
                     "sampled token transfer to CPU",
                     "device completion wait",
                 ],

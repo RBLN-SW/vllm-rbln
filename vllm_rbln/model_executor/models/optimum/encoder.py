@@ -28,8 +28,9 @@ from vllm.tasks import PoolingTask
 from vllm.v1.outputs import PoolerOutput
 from vllm.v1.pool.metadata import PoolingMetadata
 
-from .base import ModelInputForRBLN, build_embedding_pooler
+from .base import build_embedding_pooler
 from .model_base import RBLNOptimumModelBase
+from .model_input import ModelInputForRBLN
 
 logger = init_logger(__name__)
 

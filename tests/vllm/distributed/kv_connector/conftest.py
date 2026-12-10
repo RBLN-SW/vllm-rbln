@@ -118,6 +118,8 @@ def make_worker(monkeypatch, tmp_path_factory):
         # Upstream builds an agent config only when this name is importable;
         # None takes the branch that passes no config at all.
         monkeypatch.setattr(up_worker, "nixl_agent_config", None)
+        # The agent above is fake, so the installed NIXL's version gates nothing.
+        monkeypatch.setattr(up_worker, "check_nixl_version", lambda _: None)
         monkeypatch.setattr(up_worker, "get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(
             up_worker, "get_tensor_model_parallel_world_size", lambda: 1

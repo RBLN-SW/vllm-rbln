@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,10 +22,12 @@ from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
+    ECConnectorWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.kv_events import EventPublisherFactory
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.outputs import RequestError
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -40,19 +42,32 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics
-from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.metrics.stats import KV_FETCH_STAGES, PrefixCacheStats
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
+    resolve_nixl_read_grants,
+)
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class OptimumECReadFailures(ECConnectorWorkerMetadata):
+    request_ids: set[str]
+
+    def aggregate(self, other: ECConnectorWorkerMetadata) -> "OptimumECReadFailures":
+        assert isinstance(other, OptimumECReadFailures)
+        return OptimumECReadFailures(self.request_ids | other.request_ids)
 
 
 @dataclass
@@ -103,7 +118,7 @@ class RBLNOptimumScheduler(Scheduler):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
-        self.grammar_compile_error_reqs: set[str] = set()
+        self.grammar_compile_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
         self.reset_preempted_req_ids: set[str] = set()
         self.observability_config = vllm_config.observability_config
@@ -164,12 +179,18 @@ class RBLNOptimumScheduler(Scheduler):
             self.parallel_config.data_parallel_rank,
         )
         self.ec_connector = None
-        if self.vllm_config.ec_transfer_config is not None:
+        ec_config = self.vllm_config.ec_transfer_config
+        self._ec_read_grants = resolve_nixl_read_grants(ec_config)
+        if ec_config is not None:
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
 
         self._pending_free_mm_hashes: list[str] = []
+        self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        # mm_hash -> unfinished requests using it. The worker's copy is freed
+        # with the last one: an EC consumer cannot re-encode it for the rest.
+        self._mm_hash_refs: Counter[str] = Counter()
 
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
@@ -193,6 +214,7 @@ class RBLNOptimumScheduler(Scheduler):
             ) from e
         # Priority queues for requests.
         self.waiting = create_request_queue(self.policy)
+        self.async_kv_waiting = create_request_queue(self.policy)
         self.kv_holding_waiting = create_request_queue(self.policy)
         self.deferred_waiting: set[Request] = set()
         self.running: list[Request] = []
@@ -226,6 +248,7 @@ class RBLNOptimumScheduler(Scheduler):
             image_prefill_chunk_size = rbln_config.image_prefill_chunk_size
 
         # Create the KV cache manager.
+        self.has_mamba_layers = kv_cache_config.has_mamba_layers
         if hash_block_size is None:
             hash_block_size = block_size
         self.kv_cache_manager = RBLNKVCacheManager(
@@ -286,11 +309,14 @@ class RBLNOptimumScheduler(Scheduler):
         self.dynamic_sd_lookup: list[int] | None = None
 
         self.use_pp = False
-        self.use_v2_model_runner = False
         self._pause_state: PauseState = PauseState.UNPAUSED
         # In-flight requests still prefilling (prefill chunks + in-progress
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
+        self._parked_reservations: dict[Request, int] = {}
+        self._parked_reserved_blocks = 0
+        self._kv_fetch_stages = None
+        self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -597,31 +623,19 @@ class RBLNOptimumScheduler(Scheduler):
             scheduled_running_reqs
         ) <= len(self.running)
 
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
-        with record_function_or_nullcontext("schedule: get_num_common_prefix_blocks"):
-            if self.running:
-                any_request = self.running[0]
-                num_common_prefix_blocks = (
-                    self.kv_cache_manager.get_num_common_prefix_blocks(
-                        any_request.request_id
-                    )
-                )
-
         # Construct the scheduler output.
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(),
+                req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )
-            for req in scheduled_new_reqs
+            for req in scheduled_new_reqs + scheduled_resumed_reqs
         ]
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
                 scheduled_running_reqs,
-                scheduled_resumed_reqs,
                 num_scheduled_tokens,
                 scheduled_spec_decode_tokens,
                 req_to_new_blocks,
@@ -650,15 +664,19 @@ class RBLNOptimumScheduler(Scheduler):
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs=None,
-            num_common_prefix_blocks=num_common_prefix_blocks,
+            scheduled_encoder_inputs={},
             preempted_req_ids={req.request_id for req in preempted_reqs},
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self._pending_free_mm_hashes,
+            # A request added since the free was queued may use the image again.
+            free_encoder_mm_hashes=[
+                h
+                for h in dict.fromkeys(self._pending_free_mm_hashes)
+                if h not in self._mm_hash_refs
+            ],
             new_block_ids_to_zero=None,  # It is used for Mamba models
             block_table_dict=block_table_dict,
             cached_block_table=cached_block_table,
@@ -673,11 +691,12 @@ class RBLNOptimumScheduler(Scheduler):
         # Also pre-fetch mm_hashes from the waiting queue so the consumer
         # can pull encoder caches in the background before they are needed.
         if self.ec_connector is not None:
-            for request in self.waiting:
-                if request.has_encoder_inputs:
-                    for i, feature in enumerate(request.mm_features):
-                        if self.ec_connector.has_cache_item(feature.identifier):
-                            self.ec_connector.update_state_after_alloc(request, i)
+            if not self._ec_read_grants:
+                for request in self.waiting:
+                    if request.has_encoder_inputs:
+                        for i, feature in enumerate(request.mm_features):
+                            if self.ec_connector.has_cache_item(feature.identifier):
+                                self.ec_connector.update_state_after_alloc(request, i)
 
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
@@ -691,6 +710,24 @@ class RBLNOptimumScheduler(Scheduler):
         self._pending_free_mm_hashes = []
         return scheduler_output
 
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        ec_output = model_runner_output.ec_connector_output
+        if ec_output is not None and isinstance(
+            ec_output.ec_connector_worker_meta, OptimumECReadFailures
+        ):
+            self.encoder_cache_mismatch_reqs.update(
+                ec_output.ec_connector_worker_meta.request_ids
+            )
+        return super().update_from_output(scheduler_output, model_runner_output)
+
+    def add_request(self, request: Request) -> None:
+        is_new = request.request_id not in self.requests
+        super().add_request(request)
+        if is_new and request.mm_features:
+            self._mm_hash_refs.update({f.identifier for f in request.mm_features})
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -700,9 +737,11 @@ class RBLNOptimumScheduler(Scheduler):
         if request.mm_features:
             if self.ec_connector is not None:
                 self.ec_connector.request_finished(request)
-            self._pending_free_mm_hashes.extend(
-                f.identifier for f in request.mm_features
-            )
+            for mm_hash in {f.identifier for f in request.mm_features}:
+                self._mm_hash_refs[mm_hash] -= 1
+                if self._mm_hash_refs[mm_hash] == 0:
+                    del self._mm_hash_refs[mm_hash]
+                    self._pending_free_mm_hashes.append(mm_hash)
         # A request aborted while WAITING was never admitted and holds no id.
         self._cache_slot_ids.pop(request.request_id, None)
         return super()._free_request(request, delay_free_blocks=delay_free_blocks)

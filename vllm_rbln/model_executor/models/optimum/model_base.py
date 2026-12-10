@@ -28,7 +28,6 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
-from vllm.v1.sample.metadata import SamplingMetadata
 
 import optimum.rbln
 from optimum.rbln.transformers.models.decoderonly import (
@@ -41,18 +40,10 @@ from vllm_rbln.utils.optimum.bucket import select_bucket_size
 from vllm_rbln.utils.optimum.configuration.rbln_config import has_packed_kv_cache
 from vllm_rbln.utils.optimum.registry import get_rbln_model_info
 
-from .base import ModelInputForRBLN
+from .ec_disaggregation import is_ec_producer_only, load_ec_model
+from .model_input import KVCacheCopyError, ModelInputForRBLN
 
 logger = init_logger(__name__)
-
-
-class KVCacheCopyError(RuntimeError):
-    """Raised when copying prefix-cached KV blocks fails (e.g. device OOM).
-
-    The copy is a pure optimization: the caller can always recover by
-    running a full prefill without the cached-prefix trim, so this error
-    must be caught at the copy call site instead of killing the engine.
-    """
 
 
 class KVCacheBlockAdapter:
@@ -120,24 +111,6 @@ class KVCacheBlockAdapter:
         return new_estimated
 
 
-class _ProducerOptimumModelProxy:
-    """Lightweight proxy replacing the full optimum model for EC producers.
-
-    Only the visual encoder submodule is loaded; LLM compiled models
-    (.rbln files for prefill/decode) are never touched.
-    """
-
-    def __init__(self, visual: Any, rbln_config: Any) -> None:
-        self.visual = visual
-        self.rbln_config = rbln_config
-
-    def get_kvcache_num_blocks(self) -> int:
-        return getattr(self.rbln_config, "kvcache_num_blocks", 1)
-
-    def get_attn_impl(self) -> None:
-        return None
-
-
 class RBLNOptimumModelBase(nn.Module):
     model: Any
     rbln_model_config: Any
@@ -186,43 +159,33 @@ class RBLNOptimumModelBase(nn.Module):
         artifact_path = additional_config.artifact_path
         optimum_overrides = additional_config.optimum_overrides
 
+        producer_only = self._is_ec_producer_only()
+        if producer_only and not additional_config.precompiled:
+            raise ValueError("Encoder disaggregation requires a pre-compiled model.")
+
         if additional_config.precompiled:
+            assert artifact_path is not None
             _, model_cls_name = get_rbln_model_info(self.model_config.hf_config)
             model_cls = getattr(optimum.rbln, model_cls_name)
-            ec_enabled_model = model_cls_name == "RBLNQwen3VLForConditionalGeneration"
-            assert model_cls is not None
-            # FIXME decouple producer logic from model_base.py
-            if self._is_ec_producer_only():
-                if not ec_enabled_model:
-                    raise ValueError("Disaggregation is not supported for this model.")
-                visual = model_cls.load_visual_encoder(artifact_path)
-                model = _ProducerOptimumModelProxy(visual, visual.rbln_config)
+            if producer_only or self._is_ec_consumer_only():
+                model = load_ec_model(
+                    model_cls,
+                    artifact_path,
+                    optimum_overrides,
+                    producer_only=producer_only,
+                )
             else:
-                # NOTE:
-                # ``sync_vllm_and_optimum`` already narrowed user overrides
-                # down to device-only keys; we forward only those here.
-                optimum_overrides = dict(optimum_overrides)
-                if self._is_ec_consumer_only():
-                    if not ec_enabled_model:
-                        raise ValueError(
-                            "Disaggregation is not supported for this model."
-                        )
-                    optimum_overrides["_load_visual_runtime"] = False
                 model = model_cls.from_pretrained(
                     artifact_path,
                     rbln_config=optimum_overrides,
                 )
         else:
-            assert not self._is_ec_producer_only(), (
-                "Disaggregated Encoder is only supported for pre-compiled model."
-            )
             # cache miss: compile the model and save it to the cache for reuse.
             compile_config = additional_config.compile_config
             assert compile_config is not None, (
                 "compile config must be resolved before loading"
             )
             hf_config = deepcopy(compile_config.hf_config)
-            _, model_cls_name = get_rbln_model_info(hf_config)
             model_cls = getattr(optimum.rbln, compile_config.model_cls)
             logger.info(
                 "Compiling %s via optimum-rbln (%s) with rbln_config:\n%s",
@@ -262,10 +225,6 @@ class RBLNOptimumModelBase(nn.Module):
             )
             model.save_pretrained(artifact_path)  # type: ignore[attr-defined]
 
-        self.supports_transcription_only = (
-            model_cls_name == "RBLNOptimumWhisperForConditionalGeneration"
-        )
-
         self.model = model
         self.rbln_model_config = model.rbln_config
         self.attn_impl = (
@@ -274,13 +233,8 @@ class RBLNOptimumModelBase(nn.Module):
             else None
         )
 
-    # ------------------------------------------------------------------
-    # EC disaggregation helpers
-    # ------------------------------------------------------------------
-
     def _is_ec_producer_only(self) -> bool:
-        ec = getattr(self.vllm_config, "ec_transfer_config", None)
-        return ec is not None and ec.is_ec_producer and not ec.is_ec_consumer
+        return is_ec_producer_only(self.vllm_config)
 
     def _is_ec_consumer_only(self) -> bool:
         ec = getattr(self.vllm_config, "ec_transfer_config", None)
@@ -399,11 +353,8 @@ class RBLNOptimumDecoderMixin(RBLNOptimumPrefixCacheMixin, VllmModelForTextGener
         )
         return padded_batch_size, slice(0, num_reqs)
 
-    # It is required for decoder models in openai api server
-    def compute_logits(
-        self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata
-    ) -> torch.Tensor:
-        return self.logits_processor(None, hidden_states, sampling_metadata)
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(None, hidden_states)
 
 
 class RBLNOptimumMultimodalMixin(SupportsMultiModal):

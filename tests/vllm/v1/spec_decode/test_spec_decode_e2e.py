@@ -14,7 +14,7 @@
 
 # Speculative decoding is a pure optimization: drafts are verified against the
 # target, so greedy output with a method ON must equal spec OFF. Covers ngram,
-# suffix, eagle, eagle3, medusa and mtp.
+# suffix, eagle, eagle3 and mtp.
 
 import json
 import warnings
@@ -26,12 +26,6 @@ from vllm.inputs import TokensPrompt
 
 from tests.vllm.model_specs import CompileModelSpec, apply_spec_envs, spec_params
 from tests.vllm.utils import TokensTextLogprobs, check_outputs_almost_equal
-from tests.vllm.v1.spec_decode.utils import (
-    _DRAFT,
-    MEDUSA_DRAFT,
-    MEDUSA_TARGET,
-    TARGET_MODEL,
-)
 from tests.vllm.vllm_config import local_weights_path
 from vllm_rbln import envs
 
@@ -43,6 +37,12 @@ PROMPT = _SENTENCE * 20
 _MTP_PROMPT = _SENTENCE * 25
 MAX_TOKENS = 16
 NUM_LOGPROBS = 5
+
+TARGET_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+_DRAFT = {
+    "eagle": "yuhuili/EAGLE-LLaMA3.1-Instruct-8B",
+    "eagle3": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+}
 
 _NGRAM_TARGET = "meta-llama/Llama-3.2-1B-Instruct"
 _NGRAM_CONFIG = {
@@ -81,18 +81,6 @@ SPEC_MODELS = [
         )
         for method, draft in _DRAFT.items()
     ],
-    CompileModelSpec(
-        MEDUSA_TARGET,
-        {
-            "max_model_len": 2048,
-            "speculative_config": {
-                "method": "medusa",
-                "model": MEDUSA_DRAFT,
-                "num_speculative_tokens": 3,
-            },
-        },
-        id="medusa",
-    ),
     # A GatedDeltaNet state fills one full-attention page at this block size.
     # The runner cannot size a GatedDeltaNet pool, so the engine sizes it.
     CompileModelSpec(
@@ -113,8 +101,6 @@ SAMPLED_NGRAM = CompileModelSpec(
 )
 
 # Methods whose draft path should land accepted tokens on the repetitive prompt.
-# medusa is excluded: its only small ungated checkpoint is random-init, so
-# acceptance there would measure model quality, not the code path.
 _EXPECT_ACCEPTANCE = {"ngram", "suffix", "eagle", "eagle3", "mtp"}
 
 

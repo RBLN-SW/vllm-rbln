@@ -30,8 +30,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.request import RequestStatus
 
-import vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.pull_scheduler as sm
 from tests.vllm.distributed.kv_connector.utils import (
+    KvGeometry,
+    engine_config,
     fake_sysfs_net,
     mock_vllm_config,
     set_shape,
@@ -70,7 +71,6 @@ class _NewReq:
 class _CachedReqs:
     req_ids: list = field(default_factory=list)
     new_block_ids: list = field(default_factory=list)
-    resumed_req_ids: set = field(default_factory=set)
 
 
 @dataclass
@@ -107,14 +107,11 @@ def _producer_request(num_prompt_tokens):
     )
 
 
-def _sched_output(
-    req_id, block_ids, num_scheduled_tokens, *, is_new=True, resumed=False
-):
-    """A minimal SchedulerOutput for yield_req_data: a fresh req carries its
-    block_ids on scheduled_new_reqs; a resumed chunk carries them on
-    scheduled_cached_reqs (None once no new blocks are added). `resumed` marks
-    a request coming back from preemption, whose block ids are its whole list
-    again rather than the step's delta."""
+def _sched_output(req_id, block_ids, num_scheduled_tokens, *, is_new=True):
+    """A minimal SchedulerOutput for yield_req_data: a fresh req, or one coming
+    back from preemption, carries its whole block list on scheduled_new_reqs; a
+    running one's next chunk carries the step's new blocks on
+    scheduled_cached_reqs (None once no new blocks are added)."""
     if is_new:
         return _SchedOutput(
             scheduled_new_reqs=[_NewReq(req_id, block_ids)],
@@ -126,7 +123,6 @@ def _sched_output(
         scheduled_cached_reqs=_CachedReqs(
             req_ids=[req_id],
             new_block_ids=[block_ids],
-            resumed_req_ids={req_id} if resumed else set(),
         ),
         num_scheduled_tokens={req_id: num_scheduled_tokens},
     )
@@ -185,6 +181,10 @@ def _scheduler(*, use_host_buffer=False, cls=RblnNixlPullConnectorScheduler):
     sched.decoder_kv_blocks_ttl = 480
     sched.kv_recompute_threshold = 64
     sched._has_mamba = False
+    # Upstream's __init__ state: no group replays a bounded prefix, and the
+    # handshake payload has not been republished since registration.
+    sched._bounded_replay = False
+    sched._registration_generation = 0
     sched.vllm_config.scheduler_config.max_num_batched_tokens = 512
     if cls is RblnNixlPushConnectorScheduler:
         sched._released_tokens = {}
@@ -201,23 +201,24 @@ def _scheduler(*, use_host_buffer=False, cls=RblnNixlPullConnectorScheduler):
 
 class TestInit:
     @pytest.mark.parametrize(
-        ("kv_buffer_device", "expected"),
+        "scheduler_cls",
+        [RblnNixlPullConnectorScheduler, RblnNixlPushConnectorScheduler],
+    )
+    @pytest.mark.parametrize(
+        ("kv_buffer_device", "stages_on_host"),
         [("cpu", True), ("rbln", False)],
     )
-    def test_use_host_buffer_follows_kv_buffer_device(
-        self, monkeypatch, kv_buffer_device, expected
+    def test_schedules_host_saves_only_for_cpu_buffers(
+        self, scheduler_cls, kv_buffer_device, stages_on_host
     ):
-        # host-bounce ("cpu") stages through host DRAM; D2D ("rbln") does not.
-        monkeypatch.setattr(
-            sm.NixlPullConnectorScheduler, "__init__", lambda self, *a, **k: None
-        )
-        vllm_config = mock_vllm_config()
-        vllm_config.kv_transfer_config.kv_buffer_device = kv_buffer_device
-        sched = object.__new__(RblnNixlPullConnectorScheduler)
-        RblnNixlPullConnectorScheduler.__init__(
-            sched, vllm_config, "eng", _kv_config([MagicMock()])
-        )
-        assert sched.use_host_buffer is expected
+        config = engine_config(kv_buffer_device=kv_buffer_device)
+        sched = scheduler_cls(config, "eng", KvGeometry().kv_cache_config())
+        block_size = config.cache_config.block_size
+        sched._reqs_need_save["prefill"] = _Request("prefill", block_size)
+
+        meta = sched.build_connector_meta(_sched_output("prefill", ([1],), block_size))
+
+        assert ("prefill" in meta.reqs_to_save) is stages_on_host
         assert sched._block_ids_need_save == {}
 
 
@@ -417,7 +418,6 @@ class TestStateBoundaryExchange:
             )
         sched._is_hma_required = True
         sched._has_mamba = True
-        sched._ssm_state_slots_are_positional = False
         sched.blocks_per_sw = [0, 0]
         sched._ssm_spec_blocks = [None, 0]
         sched.kv_cache_config.transfer_groups = (
@@ -586,6 +586,8 @@ class TestStateBoundaryExchange:
             prompt_token_ids=list(range(40)),
             _all_token_ids=list(range(40)),
             max_tokens=16,
+            skip_reading_external_kv=False,
+            truncate_block_hashes=lambda *_: None,
         )
 
         # Called again after a preemption, which must not overwrite it.
@@ -627,7 +629,10 @@ class TestStateBoundaryExchange:
             (40, [0, 7, 8], [8], None),
             (49, [6, 7, 8], [7, 8], 32),
             (33, [7, 8], [7, 8], 16),
-            (32, [7, 8], [8], None),
+            # The drop leaves the recomputed tokens, so a whole block before it
+            # is the boundary even when the prompt ends on a block.
+            (32, [7, 8], [7, 8], 16),
+            (31, [7, 8], [8], None),
         ],
     )
     def test_an_eagle_producer_names_the_boundary_before_the_drop(
@@ -722,6 +727,15 @@ class TestChunkAlignedFetch:
         sched = _scheduler()
         assert sched.get_num_new_matched_tokens(
             self._reverse_req(prompt=4096, remote=500), 0
+        ) == (0, False)
+
+    def test_recurrent_state_declines_an_unaligned_partial_hit(self):
+        # Recurrent state cannot be rewound to the chunk below, so the trim
+        # that suits attention would leave a state for the wrong position.
+        sched = _scheduler()
+        sched._has_mamba = True
+        assert sched.get_num_new_matched_tokens(
+            self._reverse_req(prompt=4096, remote=900), 0
         ) == (0, False)
 
     def test_whole_prompt_fetch_is_untouched(self):
@@ -1131,9 +1145,7 @@ class TestEarlyOfferOnTheWritePath:
         assert sched._released_tokens == {"preempted": 48}
 
         req.num_computed_tokens = 32
-        meta = sched.build_connector_meta(
-            _sched_output("preempted", ([7, 8, 9],), 32, is_new=False, resumed=True)
-        )
+        meta = sched.build_connector_meta(_sched_output("preempted", ([7, 8, 9],), 32))
 
         assert meta.reqs_to_save["preempted"].local_block_ids == ([7, 8],)
 

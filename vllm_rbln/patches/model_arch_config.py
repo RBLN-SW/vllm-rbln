@@ -70,7 +70,7 @@ def register_convertor(
 
 def register_mla_convertor(model_type: str) -> None:
     """Make ``model_type`` an MLA model by its ``kv_lora_rank``. Called from the
-    model's own registration, next to its ``ModelRegistry.register_model``."""
+    model's own registration, next to its config's."""
     register_convertor(model_type, KvLoraRankMLAConvertor)
 
 

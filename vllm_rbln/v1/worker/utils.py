@@ -14,6 +14,7 @@
 """Utilities for RBLN worker. (CPU affinity, batch reorder, ...)"""
 
 import contextlib
+import ctypes
 import json
 import math
 import os
@@ -24,9 +25,9 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar
+from typing import Any, Literal, NoReturn, TypeVar
 
-import numpy as np
+import numba
 import torch
 from rebel import profiler as rbln_profiler
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
@@ -38,25 +39,16 @@ from vllm.utils.cpu_resource_utils import (
     get_visible_memory_node,
 )
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    EncoderOnlyAttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
-from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_rbln import envs
 from vllm_rbln.config import RBLNConfig
 from vllm_rbln.logger import init_logger
-from vllm_rbln.v1.kv_cache import window_splits_block
+from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
 from vllm_rbln.v1.worker.kv_placement import ChipletMemory, Unit
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu_input_batch import InputBatch
 
 logger = init_logger(__name__)
 
@@ -359,11 +351,6 @@ def dynamic_kv_unsupported_reason(vllm_config: VllmConfig) -> str | None:
     is a hard failure in `DynamicKvSizer`. The optimum path is not among them --
     it installs neither the engine patch nor a worker that carries a sizer.
     """
-    if not envs.VLLM_RBLN_USE_DEVICE_TENSOR:
-        return (
-            "VLLM_RBLN_USE_DEVICE_TENSOR is off, so the artifact carries no "
-            "dynamic KV dimension"
-        )
     rbln_config: RBLNConfig = vllm_config.additional_config
     if rbln_config.use_custom_kernel:
         # rbln_triton_ops goes through the compiler's triton converter, so the
@@ -485,6 +472,19 @@ def rescale_kv_cache_config(cfg: KVCacheConfig, num_blocks: int) -> None:
     if old_num_blocks <= 0:
         raise ValueError(f"cannot rescale a KV cache config of {old_num_blocks} blocks")
     cfg.num_blocks = num_blocks
+    if any(isinstance(t, RBLNFixedKVCacheTensor) for t in cfg.kv_cache_tensors):
+        # A layer a region (the builder's window-pool layout): only the paged
+        # regions scale, and the offsets follow them.
+        offset = 0
+        for kv_tensor in cfg.kv_cache_tensors:
+            assert len(kv_tensor.layers) == 1, kv_tensor
+            if not isinstance(kv_tensor, RBLNFixedKVCacheTensor):
+                kv_tensor.layer_stride = kv_tensor.block_stride * num_blocks
+            kv_tensor.offset = offset
+            offset += kv_tensor.layer_stride
+        for kv_tensor in cfg.kv_cache_tensors:
+            kv_tensor.size = offset
+        return
     for kv_tensor in cfg.kv_cache_tensors:
         kv_tensor.size = (kv_tensor.size * num_blocks) // old_num_blocks
         kv_tensor.layer_stride = (kv_tensor.layer_stride * num_blocks) // old_num_blocks
@@ -1110,147 +1110,49 @@ def set_omp_num_threads(
     )
 
 
-def prepare_kernel_block_sizes(
-    kv_cache_config: KVCacheConfig,
-    attn_groups: list[list[AttentionGroup]],
-) -> list[int]:
+def sync_numba_threads() -> None:
+    """Launch numba's threading layer (once per process) at torch's thread count.
+
+    The calling thread keeps its torch thread count and OpenMP nesting state.
     """
-    Generate kernel_block_sizes that matches each block_size.
-
-    For attention backends that support virtual block splitting,
-    use the supported block sizes from the backend.
-    For other backends (like Mamba), use the same block size (no splitting).
-
-    Args:
-        kv_cache_config: The KV cache configuration.
-        attn_groups: Attention groups indexed by KV cache group id.
-
-    Returns:
-        List of kernel block sizes for each cache group.
-    """
-    kernel_block_sizes = []
-    for kv_cache_gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-        kv_cache_spec = kv_cache_group.kv_cache_spec
-        if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-            # All layers in the UniformTypeKVCacheSpecs have the same type,
-            # pick an arbitrary one to dispatch.
-            kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
-        if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
-            continue
-        if isinstance(kv_cache_spec, SlidingWindowSpec):
-            # The shift kernel holds one window per block; the append kernel
-            # gathers whole blocks around the window, whatever their size, so
-            # it takes the block where upstream's block table refuses a window
-            # that does not divide it.
-            if window_splits_block(kv_cache_spec):
-                kernel_block_sizes.append(kv_cache_spec.sliding_window)
-            else:
-                kernel_block_sizes.append(kv_cache_group.kv_cache_spec.block_size)
-        elif isinstance(kv_cache_spec, AttentionSpec):
-            # This is an attention backend that supports virtual block splitting.
-            kv_manager_block_size = kv_cache_group.kv_cache_spec.block_size
-            group_backends = [g.backend for g in attn_groups[kv_cache_gid]]
-            selected_kernel_size = select_common_block_size(
-                kv_manager_block_size, group_backends
-            )
-            kernel_block_sizes.append(selected_kernel_size)
-        elif isinstance(kv_cache_spec, MambaSpec):
-            # This is likely Mamba or other non-attention cache, no splitting.
-            kernel_block_sizes.append(kv_cache_spec.block_size)
-        else:
-            raise NotImplementedError(
-                f"unknown kv cache spec {kv_cache_group.kv_cache_spec}"
-            )
-    return kernel_block_sizes
-
-
-def reorder_input_batch(input_batch: "InputBatch", perm: np.ndarray) -> None:
-    """Permute every per-request field of ``input_batch`` in one vectorized
-    pass (new slot ``k`` takes old index ``perm[k]``).
-
-    Mirrors upstream ``InputBatch.swap_states`` (vllm 0.22.0) but reindexes each
-    field once instead of via N-1 pairwise swaps; the caller emits the
-    logits-processor move records. Keep the field set in sync with
-    ``swap_states`` on vLLM bumps -- ``test_reorder_matches_swap_states`` guards
-    equivalence.
-    """
-    ib = input_batch
-    n = len(perm)
-    # numpy index: valid for advanced indexing of both numpy arrays and tensors.
-    p = np.asarray(perm)
-
-    # token_ids_cpu / is_token_ids rows are max_model_len wide but only
-    # [:num_tokens + spec] is meaningful, so reindex just those columns. valid_w
-    # is permutation-invariant (max over the same values), so read it first.
-    max_spec = max((len(s) for s in ib.spec_token_ids[:n]), default=0)
-    valid_w = min(
-        int(ib.num_tokens_no_spec[:n].max()) + max_spec,
-        ib.token_ids_cpu.shape[1],
-    )
-
-    # request id / token bookkeeping (python lists + index dict)
-    ib._req_ids[:n] = [ib._req_ids[i] for i in p]
-    ib.req_output_token_ids[:n] = [ib.req_output_token_ids[i] for i in p]
-    ib.spec_token_ids[:n] = [ib.spec_token_ids[i] for i in p]
-    for k in range(n):
-        rid = ib._req_ids[k]
-        if rid is not None:
-            ib.req_id_to_index[rid] = k
-
-    # per-request scalars; RHS fancy-index copies, so in-place assign is alias-safe
-    for arr in (
-        ib.num_tokens_no_spec,
-        ib.num_prompt_tokens,
-        ib.num_computed_tokens_cpu,
-    ):
-        arr[:n] = arr[p]
-
-    ib.token_ids_cpu[:n, :valid_w] = ib.token_ids_cpu[p, :valid_w]
-    ib.is_token_ids[:n, :valid_w] = ib.is_token_ids[p, :valid_w]
-
-    if ib.req_prompt_embeds:
-        ib.req_prompt_embeds = {
-            k: ib.req_prompt_embeds[int(p[k])]
-            for k in range(n)
-            if int(p[k]) in ib.req_prompt_embeds
-        }
-
-    # block-table CPU rows + counts (device copy re-synced downstream)
-    for bt in ib.block_table.block_tables:
-        bt.num_blocks_per_row[:n] = bt.num_blocks_per_row[p]
-        bt.block_table.np[:n] = bt.block_table.np[p]
-
-    ib.request_lora_mapping[:n] = ib.request_lora_mapping[p]
-
-    # Pooling models carry no sampling / logits state.
-    if ib.is_pooling_model:
-        return
-
-    for arr in (
-        ib.temperature_cpu,
-        ib.top_p_cpu,
-        ib.top_k_cpu,
-        ib.frequency_penalties_cpu,
-        ib.presence_penalties_cpu,
-        ib.repetition_penalties_cpu,
-        ib.num_accepted_tokens_cpu,
-    ):
-        arr[:n] = arr[p]
-
-    # index-keyed dicts: new slot k inherits old slot p[k]'s entry
-    ib.generators = {
-        k: ib.generators[int(p[k])] for k in range(n) if int(p[k]) in ib.generators
-    }
-    ib.bad_words_token_ids = {
-        k: ib.bad_words_token_ids[int(p[k])]
-        for k in range(n)
-        if int(p[k]) in ib.bad_words_token_ids
-    }
-
-    if ib.allowed_token_ids_mask_cpu_tensor is not None:
-        ib.allowed_token_ids_mask_cpu_tensor[:n] = ib.allowed_token_ids_mask_cpu_tensor[
-            p
-        ]
+    # NOTE(RBLN): launching numba's threading layer also turns on OpenMP nested
+    # parallelism, which makes torch CPU ops spawn extra threads on every call.
+    # Save torch num thread and the nesting state of the OpenMP runtime torch uses
+    # here, and restore them after numba.set_num_threads below, even if that fails
+    num_threads = torch.get_num_threads()
+    omp = ctypes.CDLL(None)
+    # A torch build that does not load its OpenMP runtime globally hides these
+    # symbols, and numba then usually launches a runtime of its own
+    has_omp_get_nested = hasattr(omp, "omp_get_nested")
+    if has_omp_get_nested:
+        max_active_levels = omp.omp_get_max_active_levels()
+        nested_was_enabled = omp.omp_get_nested()
+    else:
+        logger.warning(
+            "OpenMP symbols are not visible, so whether launching numba's threading "
+            "layer turned on OpenMP nested parallelism cannot be checked"
+        )
+    try:
+        # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
+        # however accessing numba thread settings somewhat affects torch
+        # thread settings and cause global state change leading to recompilation.
+        # Thus the only solution for now is to set both thread settings to identical
+        # value in correct order like below
+        numba.set_num_threads(torch.get_num_threads())
+        torch.set_num_threads(numba.get_num_threads())
+    finally:
+        # Code below restores torch num thread and OpenMP nesting state changed by
+        # numba.set_num_threads. Runtimes older than OpenMP 5.0 share the level cap
+        # between threads and numba leaves it alone there, so only restore it where
+        # it is per thread
+        if torch.get_num_threads() != num_threads:
+            torch.set_num_threads(num_threads)
+        if has_omp_get_nested:
+            per_thread_cap = hasattr(omp, "omp_get_supported_active_levels")
+            if per_thread_cap and omp.omp_get_max_active_levels() != max_active_levels:
+                omp.omp_set_max_active_levels(max_active_levels)
+            if omp.omp_get_nested() != nested_was_enabled:
+                omp.omp_set_nested(nested_was_enabled)
 
 
 def get_kv_cache_names(cache_names: Iterable[str]) -> list[str]:
@@ -1278,7 +1180,7 @@ def copy_host_device_kv_blocks(
 ) -> None:
     """Copy KV blocks between the host xfer buffer and the device KV cache.
 
-    Requires VLLM_RBLN_USE_DEVICE_TENSOR=1. `block_axes` says which axis of a
+    `block_axes` says which axis of a
     layer's cache a block id indexes: dim 0 for MLA and SSM/conv, and for the
     attention cache the rbln_custom_ops kernels read, but dim 1 for the
     K/V-first one rbln_triton_ops reads, where dim 0 would select a K/V half.

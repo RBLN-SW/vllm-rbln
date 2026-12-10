@@ -127,6 +127,10 @@ def main() -> int:
     rendered = {
         key: value for key, value in pipeline.items() if not key.startswith("_")
     }
+    # A status the uploaded pipeline declares covers the jobs it uploads; one
+    # on the group that uploads it is not reported at all.
+    if context := os.environ.get("PYTEST_STATUS_CONTEXT"):
+        rendered["notify"] = [{"github_commit_status": {"context": context}}]
     args.output.write_text(json.dumps(rendered, indent=2) + "\n", encoding="utf-8")
     return 0
 
