@@ -140,6 +140,34 @@ class RBLNDeepseekV4HCABackend(_RBLNDeepseekV4CacheBackend):
         return "RBLN_DEEPSEEK_V4_HCA"
 
 
+class RBLNDeepseekV4PackedKeyBackend(RBLNDeepseekV4CSABackend):
+    """fp8 indexer key cache with each page's scales packed after its keys.
+
+    head_size is the key width plus 2 bytes of bf16 scale per key, so the spec
+    counts the scale bytes. One page row is 128 bytes: a block holds its pools
+    key rows, then one scale row per 64 keys (the scales of those 64 keys).
+    """
+
+    @staticmethod
+    def get_name() -> str:
+        return "RBLN_DEEPSEEK_V4_PACKED_KEY"
+
+    @classmethod
+    def get_kv_cache_shape(
+        cls,
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        blocks, pools, _ = super().get_kv_cache_shape(
+            num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
+        )
+        assert pools % 64 == 0 and head_size == 130, (pools, head_size)
+        return (blocks, pools + pools // 64, 128)
+
+
 def dsv4_paged_backend(compress_ratio: int) -> type[_RBLNDeepseekV4CacheBackend]:
     if compress_ratio == 4:
         return RBLNDeepseekV4CSABackend

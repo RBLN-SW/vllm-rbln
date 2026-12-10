@@ -418,6 +418,19 @@ def test_indexer_keeps_a_scale_cache_for_fp8_keys_only(
         )
     assert indexer.k_cache.dtype == key_dtype
     assert (indexer.k_scale is None) == (key_dtype == torch.bfloat16)
+    packed = key_dtype == torch.float8_e4m3fn
+    assert isinstance(indexer.k_cache, dsv4.RBLNDeepseekV4PackedKeyCache) == packed
+    assert indexer.k_cache.width == (130 if packed else 128)
+
+
+@pytest.mark.parametrize("block_size,rows", [(1024, 260), (2048, 520)])
+def test_packed_key_cache_holds_a_scale_row_per_64_keys(block_size, rows):
+    from vllm_rbln.models.deepseek_v4.attention import RBLNDeepseekV4PackedKeyBackend
+
+    # block_size / 4 pooled keys of 128 fp8 bytes, then one 128-byte row of
+    # bf16 scales per 64 keys.
+    shape = RBLNDeepseekV4PackedKeyBackend.get_kv_cache_shape(3, block_size, 1, 130)
+    assert shape == (3, rows, 128)
 
 
 def test_cache_inputs_use_names_in_the_rank_local_cache_order():
