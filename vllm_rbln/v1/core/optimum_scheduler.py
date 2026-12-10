@@ -55,7 +55,6 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import
     RblnECCPUConnector,
 )
 from vllm_rbln.logger import init_logger
-from vllm_rbln.utils.optimum import get_ec_cache_requirements
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
 logger = init_logger(__name__)
@@ -444,12 +443,9 @@ class RBLNOptimumScheduler(Scheduler):
                     and request.mm_features
                 ):
                     assert isinstance(connector, RblnECCPUConnector)
-                    delegate = connector.connector_scheduler
-                    assert delegate is not None
-                    required_blocks = get_ec_cache_requirements(
-                        request, connector, local_cache_hashes=self._worker_mm_hashes
-                    )
-                    if not delegate.can_allocate_cache(required_blocks):
+                    if not connector.can_allocate_request(
+                        request, local_cache_hashes=self._worker_mm_hashes
+                    ):
                         skip_request(request_queue)
                         continue
                 if self._ec_transfer_pending(request, request.num_computed_tokens):
@@ -763,32 +759,13 @@ class RBLNOptimumScheduler(Scheduler):
         if connector is None or not request.mm_features:
             return False
         assert isinstance(connector, RblnECCPUConnector)
-        delegate = connector.connector_scheduler
-        assert delegate is not None
-        required_blocks = get_ec_cache_requirements(
-            request, connector, local_cache_hashes=self._worker_mm_hashes
+        error = connector.get_cache_capacity_error(
+            request, local_cache_hashes=self._worker_mm_hashes
         )
-        num_required_blocks = sum(required_blocks.values())
-        if num_required_blocks <= delegate._region.num_blocks:
+        if error is None:
             return False
-        block_size = delegate._region.block_size_bytes
-        required_bytes = num_required_blocks * block_size
-        capacity = delegate._region.num_blocks * block_size
-        ec_config = delegate._vllm_config.ec_transfer_config
-        assert ec_config is not None
-        configured_bytes = ec_config.ec_connector_extra_config["ec_cpu_bytes"]
-        message = (
-            f"EC cache capacity exceeded for request {request.request_id}: "
-            f"requires {required_bytes} bytes, but ec_cpu_bytes={configured_bytes} "
-            f"provides {capacity} usable bytes on this "
-            f"{ec_config.ec_role} instance. "
-            "Increase ec_cpu_bytes in ec_connector_extra_config to "
-            f"at least {required_bytes} bytes and restart this instance."
-        )
-        logger.error(message)
-        self._pending_ec_rejections[request.request_id] = RequestError(
-            code="validation_error", message=message
-        )
+        logger.error(error.message)
+        self._pending_ec_rejections[request.request_id] = error
         return True
 
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
@@ -829,9 +806,7 @@ class RBLNOptimumScheduler(Scheduler):
     def _update_ec_state_after_admit(self, request: Request) -> None:
         connector = self.ec_connector
         assert isinstance(connector, RblnECCPUConnector)
-        delegate = connector.connector_scheduler
-        assert delegate is not None
-        with delegate.protect_cache_entries(f.identifier for f in request.mm_features):
+        with connector.protect_cache_entries(f.identifier for f in request.mm_features):
             for i, feature in enumerate(request.mm_features):
                 if feature.identifier in self._worker_mm_hashes:
                     # A producer still saves it; a consumer loads nothing.

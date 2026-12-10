@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -145,6 +146,15 @@ def _ec_connector(ec_role: str, capacity_blocks: int = 16) -> Mock:
     delegate._cache = EmbeddingCache(capacity_blocks)
     delegate._pending_saves = {}
     connector.connector_scheduler = delegate
+    connector.get_cache_capacity_error.side_effect = partial(
+        RblnECCPUConnector.get_cache_capacity_error, connector
+    )
+    connector.can_allocate_request.side_effect = partial(
+        RblnECCPUConnector.can_allocate_request, connector
+    )
+    connector.protect_cache_entries.side_effect = partial(
+        RblnECCPUConnector.protect_cache_entries, connector
+    )
     connector.ensure_cache_available.return_value = True
     connector.has_cache_item.return_value = True
     connector.take_unavailable_requests.return_value = set()
@@ -241,6 +251,27 @@ def test_an_ec_consumer_reuses_an_image_the_worker_holds_until_it_is_freed():
     assert _scheduled(output) == []
     scheduler.update_from_output(output, create_model_runner_output(output))
     assert third.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+def test_ec_cache_queries_do_not_allocate_or_reject_requests(ec_role):
+    connector = _ec_connector(ec_role, capacity_blocks=8)
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["img"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=9)]],
+    )
+    request.ec_transfer_params = {"img": {"peer_host": "producer", "size_bytes": 36}}
+
+    error = connector.get_cache_capacity_error(request)
+    assert error is not None and "requires 36 bytes" in error.message
+    assert not connector.can_allocate_request(request)
+    assert request.status == RequestStatus.WAITING
+    assert not connector.connector_scheduler._cache.has_held_entries()
+    assert connector.connector_scheduler._cache.get("img") is None
+
+    error = connector.get_cache_capacity_error(request, local_cache_hashes={"img"})
+    assert (error is None) == (ec_role == "ec_consumer")
 
 
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])

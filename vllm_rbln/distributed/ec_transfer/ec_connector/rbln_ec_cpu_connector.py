@@ -20,7 +20,7 @@ the call returns and reported on the same step.
 """
 
 from collections.abc import Collection, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,6 +31,10 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import ECCPUWorker
+from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    get_encoder_output_width,
+)
+from vllm.outputs import RequestError
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -45,7 +49,89 @@ class RblnECCPUScheduler(ECCPUScheduler):
         self._local_cache_hashes: Collection[str] = ()
         super().__init__(vllm_config)
 
-    def can_allocate_cache(self, required_blocks: dict[str, int]) -> bool:
+    def ensure_cache_available(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        local_cache_hashes: Collection[str] | None = None,
+    ) -> bool:
+        self._local_cache_hashes = local_cache_hashes or ()
+        try:
+            return super().ensure_cache_available(request, num_computed_tokens)
+        finally:
+            self._local_cache_hashes = ()
+
+    def _admit_item(
+        self,
+        request: "Request",
+        feature: "MultiModalFeatureSpec",
+        num_computed_tokens: int,
+        now: float,
+    ) -> bool:
+        # NOTE(RBLN): skip transfers for inputs already in the runner cache.
+        # Keep the connector's existing transfer polling and timeout handling.
+        if feature.identifier in self._local_cache_hashes:
+            self._deferred_since.pop((request.request_id, feature.identifier), None)
+            return True
+        return super()._admit_item(request, feature, num_computed_tokens, now)
+
+    def _get_cache_requirements(
+        self, request: "Request", local_cache_hashes: Collection[str] = ()
+    ) -> dict[str, int]:
+        block_size = self._region.block_size_bytes
+        required_blocks: dict[str, int] = {}
+        for feature in request.mm_features:
+            mm_hash = feature.identifier
+            if mm_hash in required_blocks or (
+                not self._is_producer and mm_hash in local_cache_hashes
+            ):
+                continue
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                required_blocks[mm_hash] = len(entry.block_ids)
+            elif self._is_producer:
+                shape = (
+                    feature.mm_position.get_num_embeds(),
+                    get_encoder_output_width(self._vllm_config, feature.modality),
+                )
+                required_blocks[mm_hash] = self._num_blocks(shape)
+            else:
+                remote = (request.ec_transfer_params or {}).get(mm_hash)
+                if isinstance(remote, dict):
+                    size = remote.get("size_bytes")
+                    # Unusable announcements are validated by the connector.
+                    if isinstance(size, int) and size > 0:
+                        required_blocks[mm_hash] = (size + block_size - 1) // block_size
+        return required_blocks
+
+    def get_cache_capacity_error(
+        self, request: "Request", local_cache_hashes: Collection[str] = ()
+    ) -> RequestError | None:
+        num_required_blocks = sum(
+            self._get_cache_requirements(request, local_cache_hashes).values()
+        )
+        if num_required_blocks <= self._region.num_blocks:
+            return None
+        block_size = self._region.block_size_bytes
+        required_bytes = num_required_blocks * block_size
+        capacity = self._region.num_blocks * block_size
+        ec_config = self._vllm_config.ec_transfer_config
+        assert ec_config is not None
+        configured_bytes = ec_config.ec_connector_extra_config["ec_cpu_bytes"]
+        message = (
+            f"EC cache capacity exceeded for request {request.request_id}: "
+            f"requires {required_bytes} bytes, but ec_cpu_bytes={configured_bytes} "
+            f"provides {capacity} usable bytes on this "
+            f"{ec_config.ec_role} instance. "
+            "Increase ec_cpu_bytes in ec_connector_extra_config to "
+            f"at least {required_bytes} bytes and restart this instance."
+        )
+        return RequestError(code="validation_error", message=message)
+
+    def can_allocate_request(
+        self, request: "Request", local_cache_hashes: Collection[str] = ()
+    ) -> bool:
+        required_blocks = self._get_cache_requirements(request, local_cache_hashes)
         entries = {h: self._cache.get(h) for h in required_blocks}
         missing_blocks = sum(
             n for h, n in required_blocks.items() if entries[h] is None
@@ -78,31 +164,11 @@ class RblnECCPUScheduler(ECCPUScheduler):
             for mm_hash in pinned:
                 self._cache.unpin(mm_hash)
 
-    def ensure_cache_available(
-        self,
-        request: "Request",
-        num_computed_tokens: int,
-        local_cache_hashes: Collection[str] | None = None,
-    ) -> bool:
-        self._local_cache_hashes = local_cache_hashes or ()
-        try:
-            return super().ensure_cache_available(request, num_computed_tokens)
-        finally:
-            self._local_cache_hashes = ()
-
-    def _admit_item(
-        self,
-        request: "Request",
-        feature: "MultiModalFeatureSpec",
-        num_computed_tokens: int,
-        now: float,
-    ) -> bool:
-        # NOTE(RBLN): skip transfers for inputs already in the runner cache.
-        # Keep the connector's existing transfer polling and timeout handling.
-        if feature.identifier in self._local_cache_hashes:
-            self._deferred_since.pop((request.request_id, feature.identifier), None)
-            return True
-        return super()._admit_item(request, feature, num_computed_tokens, now)
+    def update_state_after_cache_hit(self, request: "Request", index: int) -> None:
+        """Queue a save for a runner hit missing from shared memory."""
+        mm_hash = request.mm_features[index].identifier
+        if self._is_producer and self._cache.get(mm_hash) is None:
+            self.update_state_after_alloc(request, index)
 
 
 class RblnECCPUWorker(ECCPUWorker):
@@ -210,13 +276,28 @@ class RblnECCPUConnector(ECCPUConnector):
             if mm_hash in encoder_cache:
                 self.save_caches(encoder_cache, mm_hash)
 
+    def get_cache_capacity_error(
+        self, request: "Request", local_cache_hashes: Collection[str] = ()
+    ) -> RequestError | None:
+        scheduler = self.connector_scheduler
+        assert isinstance(scheduler, RblnECCPUScheduler)
+        return scheduler.get_cache_capacity_error(request, local_cache_hashes)
+
+    def can_allocate_request(
+        self, request: "Request", local_cache_hashes: Collection[str] = ()
+    ) -> bool:
+        scheduler = self.connector_scheduler
+        assert isinstance(scheduler, RblnECCPUScheduler)
+        return scheduler.can_allocate_request(request, local_cache_hashes)
+
+    def protect_cache_entries(
+        self, mm_hashes: Iterable[str]
+    ) -> AbstractContextManager[None]:
+        scheduler = self.connector_scheduler
+        assert isinstance(scheduler, RblnECCPUScheduler)
+        return scheduler.protect_cache_entries(mm_hashes)
+
     def update_state_after_cache_hit(self, request: "Request", index: int) -> None:
         scheduler = self.connector_scheduler
-        assert scheduler is not None
-        mm_hash = request.mm_features[index].identifier
-        if self.is_producer and scheduler._cache.get(mm_hash) is None:
-            # Producer: allocate shared-memory blocks and queue their IDs
-            # in _pending_saves, delivered to the worker as metadata.saves.
-            # Consumer: pin ready blocks and queue loads.
-            # ec_both: both.
-            scheduler.update_state_after_alloc(request, index)
+        assert isinstance(scheduler, RblnECCPUScheduler)
+        scheduler.update_state_after_cache_hit(request, index)
