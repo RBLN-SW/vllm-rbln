@@ -43,7 +43,7 @@ dependencies = [
     "torchaudio",
     "torchcodec",
     "torch-rbln>=0.13.0.dev0,<0.13.1 ; platform_machine == 'x86_64'",
-    "optimum-rbln>=0.13.0a0,<0.13.1",
+    "optimum-rbln>=0.13.0a5,<0.13.1",
     "numba==0.65.0",
 ]
 
@@ -158,7 +158,6 @@ ignore = [
 # FIXME: vllm_rbln.v1.sample is gone on the proto branch, so isort files these
 # imports as third-party. Remove once the optimum path port (#1619) restores it.
 "tests/optimum/**" = ["I001"]
-"benchmarks/benchmark_sampler.py" = ["I001"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -225,7 +224,6 @@ torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 torchcodec = { index = "pytorch-cpu" }
-optimum-rbln = { git = "https://github.com/rebel-eunji/optimum-rbln.git", rev = "d238fb6bf7db1a13a66b3cc353eecac02bf65014" }
 
 [tool.typos.default]
 binary = false

@@ -12,276 +12,143 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Benchmark RBLNSampler with synthetic logits and fixed token histories."""
+
 import argparse
 import time
 
 import numpy as np
 import torch
-from vllm.utils.torch_utils import make_tensor_with_pad
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.metadata import SamplingMetadata
+from vllm import SamplingParams
 
 from vllm_rbln.v1.metrics.performance import PerformanceContext, Phase
-from vllm_rbln.v1.sample import WARM_UP_CONFIGS, RBLNSampler
+from vllm_rbln.v1.worker.sample.fused_penalty import supports_vocab
+from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler
+from vllm_rbln.v1.worker.states import RequestState
 
 MAX_NUM_PROMPT_TOKENS = 64
-
-BENCHMARK_CONFIGS: list[dict] = [
-    *WARM_UP_CONFIGS,
-    {
-        "name": "penalty_greedy",
-        "no_penalties": False,
-        "frequency_penalties": 0.1,
-        "presence_penalties": 0.1,
-        "repetition_penalties": 1.0,
-        "all_greedy": True,
-        "all_random": False,
-        "temperature": 0.0,
-    },
-    {
-        "name": "penalty_topp",
-        "no_penalties": False,
-        "frequency_penalties": 0.1,
-        "presence_penalties": 0.1,
-        "repetition_penalties": 1.0,
-        "all_greedy": False,
-        "all_random": True,
+PENALTIES = {"frequency_penalty": 0.1, "presence_penalty": 0.1}
+BENCHMARK_CONFIGS: dict[str, dict[str, int | float]] = {
+    "greedy": {"temperature": 0.0},
+    "random": {"temperature": 0.5},
+    "topp": {"temperature": 0.5, "top_p": 0.9},
+    "topk": {"temperature": 0.5, "top_k": 1},
+    "topp_topk": {"temperature": 0.5, "top_p": 0.9, "top_k": 1},
+    "min_p": {"temperature": 0.5, "min_p": 0.1},
+    "repetition_penalty": {"temperature": 0.0, "repetition_penalty": 1.2},
+    "penalty_greedy": {"temperature": 0.0, **PENALTIES},
+    "penalty_topp": {"temperature": 0.5, "top_p": 0.9, **PENALTIES},
+    "penalty_topk": {"temperature": 0.5, "top_k": 1, **PENALTIES},
+    "penalty_topp_topk": {
+        "temperature": 0.5,
         "top_p": 0.9,
-        "temperature": 0.5,
+        "top_k": 1,
+        **PENALTIES,
     },
-    {
-        "name": "penalty_topk",
-        "no_penalties": False,
-        "frequency_penalties": 0.1,
-        "presence_penalties": 0.1,
-        "repetition_penalties": 1.0,
-        "all_greedy": False,
-        "all_random": True,
-        "top_k": 1.0,
-        "temperature": 0.5,
-    },
-    {
-        "name": "penalty_topp_topk",
-        "no_penalties": False,
-        "frequency_penalties": 0.1,
-        "presence_penalties": 0.1,
-        "repetition_penalties": 1.0,
-        "all_greedy": False,
-        "all_random": True,
-        "top_p": 0.9,
-        "top_k": 1.0,
-        "temperature": 0.5,
-    },
-]
+}
 
 
-def _create_penalty_tensor(
-    batch_size: int, penalty_value: float, device: torch.device
-) -> torch.Tensor:
-    return torch.full(
-        (batch_size,), fill_value=penalty_value, dtype=torch.float, device=device
-    )
-
-
-def _create_prompt_tokens_tensor(
-    prompt_token_ids: list[list[int]],
-    vocab_size: int,
-    device: torch.device,
-) -> torch.Tensor:
-    return make_tensor_with_pad(
-        prompt_token_ids,
-        pad=vocab_size,
-        device=device,
-        dtype=torch.int64,
-        pin_memory=False,
-    )
-
-
-def _create_sampling_metadata_from_config(
-    config: dict,
-    batch_size: int,
-    vocab_size: int,
-    device: torch.device,
-    num_output_tokens: int = 1,
-) -> SamplingMetadata:
-    output_token_ids: list[list[int]] = []
-    prompt_token_ids: list[list[int]] = []
-    for _ in range(batch_size):
-        output_token_ids.append(
-            np.random.randint(0, vocab_size, size=num_output_tokens).tolist()
-        )
-        prompt_token_ids.append(
-            np.random.randint(
-                0, vocab_size, size=np.random.randint(1, MAX_NUM_PROMPT_TOKENS)
-            ).tolist()
-        )
-
-    temperature = torch.full((batch_size,), config["temperature"], device=device)
-
-    top_p = None
-    if config.get("top_p") is not None:
-        top_p = torch.full(
-            (batch_size,), config["top_p"], dtype=torch.float32, device=device
-        )
-
-    top_k = None
-    if config.get("top_k") is not None:
-        top_k = torch.full(
-            (batch_size,), config["top_k"], dtype=torch.int32, device=device
-        )
-
-    no_penalties = config["no_penalties"]
-    freq_val = config.get("frequency_penalties", 0.0)
-    pres_val = config.get("presence_penalties", 0.0)
-    rep_val = config.get("repetition_penalties", 1.0)
-
-    prompt_tokens_tensor = None
-    if not no_penalties:
-        prompt_tokens_tensor = _create_prompt_tokens_tensor(
-            prompt_token_ids, vocab_size, device
-        )
-
-    fake_sampling_metadata = SamplingMetadata(
-        temperature=temperature,
-        all_greedy=config["all_greedy"],
-        all_random=config["all_random"],
-        top_p=top_p,
-        top_k=top_k,
-        generators={},
-        max_num_logprobs=0,
-        prompt_token_ids=prompt_tokens_tensor,
-        output_token_ids=output_token_ids,
-        spec_token_ids=[[] for _ in range(batch_size)],
-        frequency_penalties=_create_penalty_tensor(batch_size, freq_val, device),
-        presence_penalties=_create_penalty_tensor(batch_size, pres_val, device),
-        repetition_penalties=_create_penalty_tensor(batch_size, rep_val, device),
-        no_penalties=no_penalties,
-        allowed_token_ids_mask=None,
-        bad_words_token_ids={},
-        logitsprocs=LogitsProcessors(),
-    )
-    return fake_sampling_metadata
-
-
-def _create_logits(batch_size: int, vocab_size: int) -> torch.Tensor:
-    return torch.randn(batch_size, vocab_size, device="cpu")
-
-
+@torch.inference_mode()
 def run_benchmark(
-    benchmark_config: dict,
+    config_name: str,
     batch_size: int,
     vocab_size: int,
     warmup_iters: int,
     benchmark_iters: int,
-):
-    # At a fixed batch size the compiled ops need at most four dynamo entries
-    # each (the (top_k, top_p) None/tensor combinations), which every default
-    # recompile_limit already covers.
-    sampler = RBLNSampler()
-    sampler_metrics = PerformanceContext("SAMPLER")
-
-    reference_logits = _create_logits(batch_size, vocab_size)
-    logits = reference_logits.clone()
-
-    # warmup: iterate over all WARM_UP_CONFIGS, matching actual vllm-rbln behavior
-    for _ in range(warmup_iters):
-        for config in WARM_UP_CONFIGS:
-            sampling_metadata = _create_sampling_metadata_from_config(
-                config=config,
-                batch_size=batch_size,
-                vocab_size=vocab_size,
-                device=logits.device,
-            )
-            logits.copy_(reference_logits)
-            sampler(logits, sampling_metadata)
-
-    print(f"Running benchmark: {benchmark_config['name']}")
-    print(f"Batch size: {batch_size}, Vocab size: {vocab_size}")
-    print()
-
-    # benchmark run with the user-specified config
-    sampling_metadata = _create_sampling_metadata_from_config(
-        config=benchmark_config,
-        batch_size=batch_size,
-        vocab_size=vocab_size,
-        device=logits.device,
+    fused_sampling: bool = False,
+) -> None:
+    reference_logits = torch.randn(
+        batch_size, vocab_size, generator=torch.Generator().manual_seed(0), device="cpu"
     )
+    logits = reference_logits.clone()
+    req_states = RequestState(
+        batch_size, MAX_NUM_PROMPT_TOKENS + 1, vocab_size, logits.device
+    )
+    sampler = RBLNSampler(
+        batch_size, vocab_size, logits.device, req_states, fused_sampling=fused_sampling
+    )
+    sampling_params = SamplingParams(logprobs=0, **BENCHMARK_CONFIGS[config_name])
 
+    rng = np.random.default_rng(0)
+    idx_mapping_np = np.empty(batch_size, dtype=np.int32)
+    pos_np = np.empty(batch_size, dtype=np.int32)
+    num_sampled_np = np.ones(batch_size, dtype=np.int32)
+    for row in range(batch_size):
+        prompt_len = int(rng.integers(1, MAX_NUM_PROMPT_TOKENS))
+        history = rng.integers(vocab_size, size=prompt_len + 1).tolist()
+        req_id = str(row)
+        req_states.add_request(req_id, prompt_len, history, prompt_len)
+        req_idx = req_states.req_id_to_index[req_id]
+        sampler.add_request(req_idx, sampling_params)
+        idx_mapping_np[row] = req_idx
+        pos_np[row] = prompt_len
+
+    for _ in range(warmup_iters):
+        sampler.warm_up(reference_logits)
+
+    print(f"Running benchmark: {config_name}")
+    print(f"Fused sampling enabled: {fused_sampling}")
+    print(f"Batch size: {batch_size}, Vocab size: {vocab_size}")
+    print(f"Warmup iterations: {warmup_iters}, Benchmark iterations: {benchmark_iters}")
+
+    metrics = PerformanceContext("SAMPLER")
     for _ in range(benchmark_iters):
         logits.copy_(reference_logits)
-        sampler_metrics.start_pass()
-        sampler_metrics.mark_phase(Phase.DECODE)
-        start_time = time.perf_counter()
-        output = sampler(logits, sampling_metadata)
-        # The runtime can return before sampling finishes; read the output to wait.
+        metrics.start_pass()
+        metrics.mark_phase(Phase.DECODE)
+        start = time.perf_counter()
+        output = sampler(
+            logits,
+            idx_mapping_np=idx_mapping_np,
+            pos_np=pos_np,
+            num_sampled_np=num_sampled_np,
+        )
+        # Reading the tokens waits for sampling to finish before stopping the timer.
         output.sampled_token_ids.tolist()
-        sampler_metrics.add_graph_time(time.perf_counter() - start_time)
-        sampler_metrics.end_pass()
-    sampler_metrics.print_stats()
+        metrics.add_graph_time(time.perf_counter() - start)
+        metrics.end_pass()
+    metrics.print_stats()
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Benchmark Triton vs PyTorch sort-based top-k/top-p implementations"
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
+    parser.add_argument("--batch-size", type=int, default=1, help="Request count.")
     parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=1,
-        help="Batch size to test (default: 1)",
+        "--vocab-size", type=int, default=151936, help="Vocabulary size."
     )
+    parser.add_argument("--warmup-iters", type=int, default=8, help="Warm-up passes.")
+    parser.add_argument("--benchmark-iters", type=int, default=8, help="Timed calls.")
     parser.add_argument(
-        "--vocab-size",
-        type=int,
-        default=151936,
-        help="Vocabulary size to test (default: 151936)",
-    )
-    parser.add_argument(
-        "--warmup-iters",
-        type=int,
-        default=8,
-        help="Number of warmup iterations (default: 8)",
-    )
-    parser.add_argument(
-        "--benchmark-iters",
-        type=int,
-        default=8,
-        help="Number of benchmark iterations (default: 8)",
+        "--use-fused-sampling",
+        action="store_true",
+        help="Fuse supported penalties and min_p into sampling graphs.",
     )
     parser.add_argument(
         "--benchmark-config",
-        type=str,
-        choices=[c["name"] for c in BENCHMARK_CONFIGS],
+        choices=BENCHMARK_CONFIGS,
         default="greedy",
-        help=f"Benchmark config name (default: greedy). "
-        f"Choices: {[c['name'] for c in BENCHMARK_CONFIGS]}",
+        help="Sampling preset.",
     )
-
     args = parser.parse_args()
 
-    # Find the benchmark config by name
-    benchmark_config = None
-    for config in BENCHMARK_CONFIGS:
-        if config["name"] == args.benchmark_config:
-            benchmark_config = config
-            break
-    if benchmark_config is None:
-        raise ValueError(f"Unknown benchmark config: {args.benchmark_config}")
-
-    # Print configuration
-    print(f"Batch size: {args.batch_size}")
-    print(f"Vocab size: {args.vocab_size}")
-    print(f"Benchmark config: {args.benchmark_config}")
-    print(f"Warmup iterations: {args.warmup_iters}")
-    print(f"Benchmark iterations: {args.benchmark_iters}")
-    print()
+    if min(args.batch_size, args.vocab_size, args.benchmark_iters) < 1:
+        parser.error(
+            "batch size, vocabulary size, and benchmark iterations must be positive"
+        )
+    if args.warmup_iters < 0:
+        parser.error("warmup iterations must be nonnegative")
+    if args.use_fused_sampling and not supports_vocab(args.vocab_size):
+        parser.error("--vocab-size is unsupported with --use-fused-sampling")
 
     run_benchmark(
-        benchmark_config=benchmark_config,
-        batch_size=args.batch_size,
-        vocab_size=args.vocab_size,
-        warmup_iters=args.warmup_iters,
-        benchmark_iters=args.benchmark_iters,
+        args.benchmark_config,
+        args.batch_size,
+        args.vocab_size,
+        args.warmup_iters,
+        args.benchmark_iters,
+        fused_sampling=args.use_fused_sampling,
     )
 
 

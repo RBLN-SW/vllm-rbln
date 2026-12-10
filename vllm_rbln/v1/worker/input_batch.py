@@ -79,6 +79,11 @@ class InputBatch:
     # None on one rank.
     num_tokens_padded: int | None = None
 
+    @property
+    def logit_positions_np(self) -> np.ndarray:
+        """[num_reqs] the token position each row samples from."""
+        return self.num_computed_tokens_np + self.num_scheduled_tokens - 1
+
     @cached_property
     def num_sampled_np(self) -> np.ndarray:
         """[num_reqs] the tokens each request samples without drafts: none on

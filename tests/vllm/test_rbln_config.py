@@ -517,11 +517,8 @@ class TestResolveModelImpl:
         Refusing at resolution puts the failure on the flag the caller typed,
         before anything is built from it.
         """
-        from vllm_rbln import platform
 
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: device_name
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: device_name)
         if refused:
             with pytest.raises(ValueError, match=device_name.strip()):
                 resolve_model_impl(model_impl=model_impl)
@@ -550,21 +547,14 @@ class TestResolveModelImpl:
         A caller sent to --model-impl optimum by name lands on the refusal above
         this one whenever a config class chose the path.
         """
-        from vllm_rbln import platform
 
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CA25")
         with pytest.raises(ValueError, match=re.escape(remedy)):
             resolve_model_impl(**kwargs)
 
     def test_the_refusal_names_the_deprecated_variable(self, monkeypatch):
         # TODO(vllm-rbln>=0.14.0): delete with VLLM_RBLN_USE_VLLM_MODEL itself.
-        from vllm_rbln import platform
-
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CA25")
         monkeypatch.setattr(envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.setenv("VLLM_RBLN_USE_VLLM_MODEL", "1")
         with pytest.raises(
@@ -576,9 +566,8 @@ class TestResolveModelImpl:
 
     def test_a_host_that_cannot_name_its_npu_keeps_every_path(self, monkeypatch):
         """A compile-only worker names its target later, so nothing is refused."""
-        from vllm_rbln import platform
 
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: None)
         monkeypatch.delenv("RBLN_FORCE_NPU_NAME", raising=False)
         monkeypatch.delenv("RBLN_TARGET_SOC", raising=False)
         assert resolve_model_impl(model_impl="vllm") == "vllm"
@@ -695,11 +684,8 @@ class TestAutoReadsTheModel:
         """An unreadable config and an unsupported architecture are undone by
         different things, so the two outcomes cannot share one remedy.
         """
-        from vllm_rbln import platform
 
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CA25")
         (tmp_path / "config.json").write_text("not json")
 
         with pytest.raises(ValueError, match="Make the config readable"):
@@ -754,11 +740,8 @@ class TestAutoReadsTheModel:
         around that. The refusal names the architecture, since nothing the
         caller typed chose this path for them.
         """
-        from vllm_rbln import platform
 
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CA25")
         model = _model_dir(
             tmp_path, model_type="mixtral", architectures=["MixtralForCausalLM"]
         )

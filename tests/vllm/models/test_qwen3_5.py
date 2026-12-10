@@ -17,18 +17,10 @@ time, full attention with the padding masked) track upstream's vision tower on
 the same weights."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
-from vllm.config import set_current_vllm_config
-from vllm.distributed import (
-    destroy_distributed_environment,
-    destroy_model_parallel,
-    ensure_model_parallel_initialized,
-    init_distributed_environment,
-)
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -36,15 +28,13 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from tests.vllm.vllm_config import make_vllm_config
 from vllm_rbln.config import RBLNConfig
+from vllm_rbln.models.qwen2_vl import model as qwen2_vl
 from vllm_rbln.models.qwen3_5 import model as qwen3_5
 from vllm_rbln.models.qwen3_5.model import Qwen3_5ForConditionalGeneration as RBLNModel
-from vllm_rbln.models.qwen3_5.model import (
-    Qwen3NextAttention,
-    Qwen3NextSparseMoeBlock,
-    RBLNQwen3_5MultiModalProcessor,
-)
+from vllm_rbln.models.qwen3_5.model import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+from vllm_rbln.models.qwen3_vl import model as qwen3_vl
+from vllm_rbln.models.qwen3_vl.model import RBLNQwen3VLMultiModalProcessor
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
-from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 
 PATCH, MERGE, TEMPORAL = 16, 2, 2
 
@@ -96,38 +86,20 @@ def test_load_weights_moves_the_block_scales_with_the_qkv_rows(monkeypatch):
 
 
 @pytest.fixture
-def visual(tmp_path):
-    with set_current_vllm_config(make_vllm_config()):
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            distributed_init_method=f"file://{tmp_path}/dist",
-            local_rank=0,
-            backend="gloo",
-        )
-        ensure_model_parallel_initialized(1, 1)
-        try:
-            config = Qwen3_5VisionConfig(
-                depth=2,
-                hidden_size=64,
-                intermediate_size=128,
-                num_heads=4,
-                patch_size=PATCH,
-                spatial_merge_size=MERGE,
-                temporal_patch_size=TEMPORAL,
-                num_position_embeddings=64,
-                out_hidden_size=32,
-                hidden_act="gelu_pytorch_tanh",
-            )
-            torch.manual_seed(0)
-            tower = Qwen3_VisionTransformer(config, norm_eps=1e-6).float()
-            for param in tower.parameters():
-                param.data.normal_(0, 0.05)
-            yield tower
-        finally:
-            torch._dynamo.reset()
-            destroy_model_parallel()
-            destroy_distributed_environment()
+def visual(vision_tower):
+    config = Qwen3_5VisionConfig(
+        depth=2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        patch_size=PATCH,
+        spatial_merge_size=MERGE,
+        temporal_patch_size=TEMPORAL,
+        num_position_embeddings=64,
+        out_hidden_size=32,
+        hidden_act="gelu_pytorch_tanh",
+    )
+    return vision_tower(lambda: Qwen3_VisionTransformer(config, norm_eps=1e-6))
 
 
 def test_video_pruning_is_refused():
@@ -165,7 +137,7 @@ def _token_budgets(monkeypatch, budgets, *, max_tokens=256, prefill_chunk_size=5
     bounds = max_tokens if isinstance(max_tokens, dict) else {"image": max_tokens}
     info = SimpleNamespace(get_mm_max_tokens_per_item=lambda **kwargs: bounds)
     monkeypatch.setattr(
-        qwen3_5.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
+        qwen2_vl.MULTIMODAL_REGISTRY, "get_processing_info", lambda model_config: info
     )
     mm_config = SimpleNamespace(
         get_limit_per_prompt=lambda modality: int(modality in bounds)
@@ -250,7 +222,7 @@ def test_token_budgets_below_the_largest_image_are_refused(monkeypatch):
 def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
     # The engine starts with a limit of 256 output tokens for an image, 1024
     # patches, and of 64 for a video frame, 256 patches.
-    processor = RBLNQwen3_5MultiModalProcessor.__new__(RBLNQwen3_5MultiModalProcessor)
+    processor = RBLNQwen3VLMultiModalProcessor.__new__(RBLNQwen3VLMultiModalProcessor)
     processor.info = SimpleNamespace(
         ctx=SimpleNamespace(model_config=SimpleNamespace(max_model_len=8192)),
         get_mm_max_tokens_per_item=lambda **kwargs: {"image": 256, "video": 64},
@@ -263,7 +235,7 @@ def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
         "image_grid_thw": torch.tensor([[1, 32, 32]]),
     }
     monkeypatch.setattr(
-        qwen3_5.Qwen3VLMultiModalProcessor,
+        qwen3_vl.qwen3_vl.Qwen3VLMultiModalProcessor,
         "_apply_hf_processor_main",
         lambda self, mm_items, hf_kwargs: outputs,
     )
@@ -292,21 +264,10 @@ def test_a_request_frame_above_the_start_up_limit_is_refused(monkeypatch):
         processor._apply_hf_processor_main(None, {})
 
 
-def _encoder_graph_manager(visual, compile_fn=Mock):
-    """The model over `visual`, with patch buckets of 64 and 128, so
-    token budgets of 16 and 32, under its encoder graph manager."""
-    model = RBLNModel.__new__(RBLNModel)
-    torch.nn.Module.__init__(model)
-    model.visual = visual
-    manager = RBLNEncoderGraphManager(model, [16, 32], visual.device)
-    manager.compile(lambda encoder: compile_fn(wraps=encoder))
-    return manager
-
-
 def test_the_encoder_graph_manager_matches_upstream_for_images_and_video_frames(
-    visual,
+    visual, encoder_graph_manager
 ):
-    manager = _encoder_graph_manager(visual)
+    manager = encoder_graph_manager(RBLNModel, visual, [16, 32])
     assert manager.token_budgets == [16, 32]
     for key, grids in (
         ("image", [[1, 8, 12], [1, 6, 4]]),
@@ -332,8 +293,8 @@ def test_the_encoder_graph_manager_matches_upstream_for_images_and_video_frames(
     assert runs == [128, 64, 64, 64, 64, 128, 128]
 
 
-def test_the_key_mask_hides_the_rows_a_larger_frame_left(visual):
-    manager = _encoder_graph_manager(visual)
+def test_the_key_mask_hides_the_rows_a_larger_frame_left(visual, encoder_graph_manager):
+    manager = encoder_graph_manager(RBLNModel, visual, [16, 32])
     patch_dim = 3 * TEMPORAL * PATCH * PATCH
     with torch.inference_mode():
         for grid in ([1, 8, 8], [1, 6, 4]):
@@ -352,8 +313,8 @@ def test_the_key_mask_hides_the_rows_a_larger_frame_left(visual):
     assert (key_bias[..., :24] == 0).all() and (key_bias[..., 24:] == -30000).all()
 
 
-def test_a_frame_above_every_token_budget_is_refused(visual):
-    manager = _encoder_graph_manager(visual)
+def test_a_frame_above_every_token_budget_is_refused(visual, encoder_graph_manager):
+    manager = encoder_graph_manager(RBLNModel, visual, [16, 32])
     pixels = torch.zeros(8 * 24, 3 * TEMPORAL * PATCH * PATCH)
 
     with pytest.raises(ValueError, match="48 output tokens exceeds .* budget, 32"):
@@ -362,8 +323,8 @@ def test_a_frame_above_every_token_budget_is_refused(visual):
         )
 
 
-def test_warm_up_runs_the_compiled_encoder_once_a_budget(visual):
-    manager = _encoder_graph_manager(visual)
+def test_warm_up_runs_the_compiled_encoder_once_a_budget(visual, encoder_graph_manager):
+    manager = encoder_graph_manager(RBLNModel, visual, [16, 32])
 
     manager.warmup()
 
@@ -375,7 +336,7 @@ def test_vision_blocks_trace_as_regions_with_shared_weights(visual):
     from vllm_rbln.compilation.compiler import compile
 
     original_keys = list(visual.state_dict())
-    encoder = qwen3_5._RBLNQwen3VisionEncoder(visual).eval()
+    encoder = qwen3_vl._RBLNQwen3VisionEncoder(visual).eval()
     graphs = []
 
     def capture(graph, inputs, **kwargs):

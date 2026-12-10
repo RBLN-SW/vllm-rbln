@@ -25,12 +25,12 @@ from vllm.model_executor.models.qwen3_asr import _get_feat_extract_output_length
 from vllm.model_executor.models.whisper import ISO639_1_SUPPORTED_LANGS
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-from .base import ModelInputForRBLN
 from .model_base import (
     RBLNOptimumDecoderMixin,
     RBLNOptimumModelBase,
     RBLNOptimumMultimodalMixin,
 )
+from .model_input import ModelInputForRBLN
 
 
 class RBLNOptimumQwen3ASRForConditionalGeneration(
@@ -78,7 +78,7 @@ class RBLNOptimumQwen3ASRForConditionalGeneration(
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=getattr(
                 self.model.rbln_config, "use_multiple_decoder", False
             ),

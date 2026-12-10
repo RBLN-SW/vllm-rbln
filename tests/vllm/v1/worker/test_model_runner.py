@@ -45,7 +45,6 @@ from tests.vllm.v1.worker.utils import (
     schedule_cached,
     schedule_new,
 )
-from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.attn_utils import KVCaches
@@ -447,7 +446,10 @@ def test_a_step_inside_its_prefill_runs_neither_the_logits_nor_the_sampler(
         ran.append("logits")
         return hidden_states
 
-    def sampler(logits, input_batch):
+    def sampler(logits, *, idx_mapping_np, pos_np, num_sampled_np):
+        assert idx_mapping_np.tolist() == [0]
+        assert pos_np.tolist() == [3]
+        assert num_sampled_np.tolist() == [1]
         ran.append("sampler")
         return SimpleNamespace(num_sampled=None, num_rejected=None)
 
@@ -742,46 +744,6 @@ def test_a_copy_touches_only_its_own_group():
     )
     assert (window[2, :3] == 1).all()
     assert (full[2] == 2).all()
-
-
-@pytest.mark.parametrize(
-    "cache_dtype, indexer_kv_dtype, chunks, rejected",
-    [
-        ("fp8", "auto", [96], True),
-        ("fp8", "auto", [64, 96], True),
-        ("fp8_e4m3", "auto", [96], True),
-        ("fp8", "auto", [128], False),
-        ("fp8", "auto", [64, 128], False),
-        ("auto", "auto", [96], False),
-        # The check follows the indexer dtype, not --kv-cache-dtype.
-        ("auto", "fp8", [96], True),
-        ("fp8", "bf16", [96], False),
-    ],
-)
-def test_an_fp8_dsa_indexer_needs_every_prefill_chunk_to_divide_a_block(
-    make_model_runner, monkeypatch, cache_dtype, indexer_kv_dtype, chunks, rejected
-):
-    runner = make_model_runner(
-        kv_cache_dtype=cache_dtype,
-        attention_config={"indexer_kv_dtype": indexer_kv_dtype},
-        additional_config={"prefill_chunk_size": chunks},
-    )
-    layer = runner.vllm_config.compilation_config.static_forward_context["layer.0"]
-    monkeypatch.setattr(
-        layer, "get_attn_backend", lambda: RBLNDeepseekV32IndexerBackend
-    )
-    spec = MLAAttentionSpec(
-        block_size=BLOCK_SIZE,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=torch.float8_e4m3fn if rejected else torch.bfloat16,
-    )
-    with (
-        pytest.raises(ValueError, match="FP8 DSA indexer scale cache")
-        if rejected
-        else contextlib.nullcontext()
-    ):
-        runner.initialize_kv_cache(make_kv_cache_config(spec=spec))
 
 
 class TestStep:
@@ -2017,6 +1979,30 @@ def test_the_compiled_forward_merges_the_image_embeddings(
     assert merged["inputs_embeds"].view(-1).tolist() == [10.0, -1.0, 30.0]
     assert model.seen["input_ids"] is input_ids
     assert model.seen["inputs_embeds"] is None
+
+
+def test_the_staged_mm_embeds_take_the_model_state_s_width(make_model_runner):
+    """Qwen3-VL's rows carry the deepstack levels past the main embedding, so
+    the stager is told the state's width, not the hidden size."""
+    from vllm_rbln.models.qwen3_vl.model import Qwen3VLModelState
+
+    runner = make_model_runner()
+    state = object.__new__(Qwen3VLModelState)
+    state.model = SimpleNamespace(visual_dim=5, multiscale_dim=10)
+    runner.model_state = state
+    runner.input_stager.stage_mm_embeds = MagicMock(return_value=(None, None))
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        input_ids=torch.zeros(1, 3, dtype=torch.long),
+        query_len_after_padding=4,
+    )
+
+    runner._stage_mm_embeds(input_batch, [], torch.zeros(1, 3, 1))
+
+    (_, _, width, _), _ = runner.input_stager.stage_mm_embeds.call_args
+    assert width == 15
+    assert width != runner.model_config.get_hidden_size()
 
 
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):

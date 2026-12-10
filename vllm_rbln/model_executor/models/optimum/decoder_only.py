@@ -17,8 +17,9 @@ from vllm.model_executor.models.interfaces import SupportsLoRA
 
 from vllm_rbln.logger import init_logger
 
-from .base import ModelInputForRBLN, version_error
+from .base import version_error
 from .model_base import RBLNOptimumDecoderMixin, RBLNOptimumModelBase
+from .model_input import ModelInputForRBLN
 
 logger = init_logger(__name__)
 
@@ -34,7 +35,7 @@ class RBLNOptimumForCausalLM(
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=getattr(
                 self.model.rbln_config, "use_multiple_decoder", False
             ),

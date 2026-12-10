@@ -23,10 +23,8 @@ import torch
 import torch.nn as nn
 
 from vllm_rbln.model_executor.models.optimum import model_base
-from vllm_rbln.model_executor.models.optimum.model_base import (
-    KVCacheCopyError,
-    RBLNOptimumDecoderMixin,
-)
+from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumDecoderMixin
+from vllm_rbln.model_executor.models.optimum.model_input import KVCacheCopyError
 
 # Each layer's K and V in one tensor, and K and V as separate tensors.
 PACKED_SHAPE = [4, 2, 2, 1, 256, 64]

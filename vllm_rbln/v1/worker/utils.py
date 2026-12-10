@@ -14,6 +14,7 @@
 """Utilities for RBLN worker. (CPU affinity, batch reorder, ...)"""
 
 import contextlib
+import ctypes
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, Literal, NoReturn, TypeVar
 
+import numba
 import torch
 from rebel import profiler as rbln_profiler
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
@@ -1106,6 +1108,51 @@ def set_omp_num_threads(
         rank,
         local_rank,
     )
+
+
+def sync_numba_threads() -> None:
+    """Launch numba's threading layer (once per process) at torch's thread count.
+
+    The calling thread keeps its torch thread count and OpenMP nesting state.
+    """
+    # NOTE(RBLN): launching numba's threading layer also turns on OpenMP nested
+    # parallelism, which makes torch CPU ops spawn extra threads on every call.
+    # Save torch num thread and the nesting state of the OpenMP runtime torch uses
+    # here, and restore them after numba.set_num_threads below, even if that fails
+    num_threads = torch.get_num_threads()
+    omp = ctypes.CDLL(None)
+    # A torch build that does not load its OpenMP runtime globally hides these
+    # symbols, and numba then usually launches a runtime of its own
+    has_omp_get_nested = hasattr(omp, "omp_get_nested")
+    if has_omp_get_nested:
+        max_active_levels = omp.omp_get_max_active_levels()
+        nested_was_enabled = omp.omp_get_nested()
+    else:
+        logger.warning(
+            "OpenMP symbols are not visible, so whether launching numba's threading "
+            "layer turned on OpenMP nested parallelism cannot be checked"
+        )
+    try:
+        # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
+        # however accessing numba thread settings somewhat affects torch
+        # thread settings and cause global state change leading to recompilation.
+        # Thus the only solution for now is to set both thread settings to identical
+        # value in correct order like below
+        numba.set_num_threads(torch.get_num_threads())
+        torch.set_num_threads(numba.get_num_threads())
+    finally:
+        # Code below restores torch num thread and OpenMP nesting state changed by
+        # numba.set_num_threads. Runtimes older than OpenMP 5.0 share the level cap
+        # between threads and numba leaves it alone there, so only restore it where
+        # it is per thread
+        if torch.get_num_threads() != num_threads:
+            torch.set_num_threads(num_threads)
+        if has_omp_get_nested:
+            per_thread_cap = hasattr(omp, "omp_get_supported_active_levels")
+            if per_thread_cap and omp.omp_get_max_active_levels() != max_active_levels:
+                omp.omp_set_max_active_levels(max_active_levels)
+            if omp.omp_get_nested() != nested_was_enabled:
+                omp.omp_set_nested(nested_was_enabled)
 
 
 def get_kv_cache_names(cache_names: Iterable[str]) -> list[str]:
