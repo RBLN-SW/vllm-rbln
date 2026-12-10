@@ -20,7 +20,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.models.deepseek_eagle3 import Eagle3DeepseekV2ForCausalLM
 from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
-from vllm.v1.attention.backends.utils import CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, CommonAttentionMetadata
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
@@ -567,6 +567,10 @@ class RBLNEagleProposer(EagleProposer):
 
         common_attn_metadata = self._build_dummy_attn_metadata(
             num_reqs, num_tokens_per_req
+        )
+        # A dummy pass on a busy rank must leave the live requests' KV intact.
+        common_attn_metadata.block_table_tensor = torch.full_like(
+            common_attn_metadata.block_table_tensor, NULL_BLOCK_ID
         )
         batch_desc, num_tokens_across_dp = self._determine_batch_execution_and_padding(
             num_reqs,
