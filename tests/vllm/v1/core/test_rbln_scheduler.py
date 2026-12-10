@@ -1235,6 +1235,19 @@ class TestScheduleBasic:
         out = sched.schedule()
         assert out.num_scheduled_tokens[req.request_id] == 1
 
+    def test_a_step_stops_at_the_attention_chunk_boundary(self):
+        # Chunked local attention runs a step's queries from one chunk start.
+        sched = create_rbln_scheduler(max_num_batched_tokens=256, block_size=256)
+        sched._attention_chunk_size = 300
+        req = create_requests(1, num_tokens=500)[0]
+        sched.add_request(req)
+        scheduled = []
+        for sampled in (None, None, 0):
+            out = sched.schedule()
+            scheduled.append(out.num_scheduled_tokens[req.request_id])
+            sched.update_from_output(out, make_model_runner_output(out, sampled))
+        assert scheduled == [256, 44, 200]
+
 
 class TestSchedulePrefillBatchLimit:
     def test_only_one_prefill_per_step(self):

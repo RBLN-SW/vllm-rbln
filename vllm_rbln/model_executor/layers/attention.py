@@ -17,7 +17,7 @@ from dataclasses import replace
 import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention import Attention, ChunkedLocalAttention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.utils import replace_parameter
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVQuantMode
@@ -63,6 +63,11 @@ class RBLNAttention(Attention):
             output,
         )
         return output.view(*batch_shape, -1)
+
+
+class RBLNChunkedLocalAttention(RBLNAttention, ChunkedLocalAttention):
+    """Upstream's chunked local attention layer with the KV cache read as
+    `RBLNAttention` reads it, keeping upstream's chunked local KV cache spec."""
 
 
 class RBLNMLAAttention(MLAAttention):

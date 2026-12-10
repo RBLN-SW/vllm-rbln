@@ -267,6 +267,9 @@ class RBLNScheduler(Scheduler):
         self._steps_end_on_blocks = self.cache_config.enable_prefix_caching and (
             has_short_conv_ring(self.vllm_config.model_config)
         )
+        # A chunked local attention step runs all its queries from one chunk
+        # start (RBLNChunkedLocalAttentionMetadataBuilder).
+        self._attention_chunk_size = self.vllm_config.model_config.attention_chunk_size
 
         # NOTE(RBLN): a prompt's block-boundary state is kept by a producer and
         # allocated by a consumer only where the connector scheduler exchanges
@@ -329,6 +332,14 @@ class RBLNScheduler(Scheduler):
             "a step resuming inside an mm prefix range must run past it"
         )
         return end - num_computed_tokens
+
+    def _within_attention_chunk(
+        self, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        chunk = self._attention_chunk_size
+        if not chunk:
+            return num_new_tokens
+        return min(num_new_tokens, chunk - num_computed_tokens % chunk)
 
     def _splits_on_mm_prefix(self, request: Request) -> bool:
         # Past the prompt, every range is behind the cursor; a preempted request
@@ -513,6 +524,9 @@ class RBLNScheduler(Scheduler):
             # This is necessary when using spec decoding.
             num_new_tokens = min(
                 num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
+            )
+            num_new_tokens = self._within_attention_chunk(
+                request.num_computed_tokens, num_new_tokens
             )
 
             # Cut before scheduling encoder inputs, so that only the items this
@@ -912,6 +926,9 @@ class RBLNScheduler(Scheduler):
                     # full budget. Using token_budget here would clip the
                     # first prefill chunk short (e.g. 127 instead of 128).
                     num_new_tokens = min(num_new_tokens, prefill_token_budget)
+                    num_new_tokens = self._within_attention_chunk(
+                        num_computed_tokens, num_new_tokens
+                    )
                     assert num_new_tokens > 0
 
                     if is_prefill(

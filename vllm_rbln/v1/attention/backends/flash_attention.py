@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
@@ -24,6 +25,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     AttentionType,
     MultipleOf,
+    subclass_attention_backend,
 )
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
@@ -441,6 +443,85 @@ class RBLNFlashAttentionMetadataBuilder(
 
     def use_cascade_attention(self, *args, **kwargs) -> bool:
         return False
+
+
+class RBLNChunkedLocalAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
+    """Chunked local attention on the flash causal kernel.
+
+    A query attends to keys from its own chunk's start, so each row runs as a
+    causal sequence starting there: its block table shifted to the chunk's first
+    block, one null block past the chunk's end for the padded prefill store, and
+    its position made chunk-relative. The scheduler keeps a step inside a chunk.
+    """
+
+    attention_chunk_size: ClassVar[int]
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        chunk = self.attention_chunk_size
+        if chunk % self.block_size:
+            raise ValueError(
+                f"Chunked local attention on RBLN needs block_size "
+                f"({self.block_size}) to divide attention_chunk_size ({chunk}), "
+                f"as in --block-size {chunk}."
+            )
+        if vllm_config.speculative_config is not None:
+            raise NotImplementedError(
+                "Chunked local attention on RBLN runs a step's queries from one "
+                "chunk start, and a speculative decode step can cross a chunk "
+                "boundary; that needs a kernel taking a chunk start per query."
+            )
+        assert self.is_causal
+        # Every position sits in the first chunk: the parent's metadata as is.
+        self.shifts = self.model_config.max_model_len > chunk
+
+    def build(self, *args, defer_staging: bool = False, **kwargs):
+        metadata = super().build(*args, defer_staging=True, **kwargs)
+        if self.shifts:
+            seq_idx = metadata.seq_lens
+            start = seq_idx // self.attention_chunk_size * self.attention_chunk_size
+            span = self.attention_chunk_size // self.block_size + 1
+            tables = metadata.block_tables
+            rows = tables.view(-1, tables.shape[-1])
+            rows = torch.nn.functional.pad(rows, (0, span), value=NULL_BLOCK_ID)
+            index = start // self.block_size + torch.arange(span)
+            shifted = rows.gather(1, index.to(torch.int64).expand(len(rows), -1))
+            shifted[:, -1] = NULL_BLOCK_ID
+            metadata.block_tables = shifted.view(*tables.shape[:-1], span)
+            metadata.seq_lens = seq_idx - start
+        if not defer_staging:
+            self.stage(metadata)
+        return metadata
+
+    def stage(self, metadata: RBLNFlashAttentionMetadata) -> None:
+        if not self.shifts:
+            return super().stage(metadata)
+        # The chunk-relative positions are this group's own, not the shared slot.
+        seq_idx, metadata.seq_lens = metadata.seq_lens, None
+        super().stage(metadata)
+        metadata.seq_lens = self._stage(seq_idx, "chunk_seq_idx")
+
+
+@functools.lru_cache
+def chunked_local_attention_backend(
+    backend: type[AttentionBackend], attention_chunk_size: int
+) -> type[AttentionBackend]:
+    """`backend` with its metadata built by the RBLN chunked local builder. One
+    class per chunk size, so every chunked layer lands in one attention group."""
+    builder = type(
+        f"RBLNChunkedLocalAttention_{attention_chunk_size}_Builder",
+        (RBLNChunkedLocalAttentionMetadataBuilder,),
+        {"attention_chunk_size": attention_chunk_size},
+    )
+    return subclass_attention_backend(
+        f"RBLNChunkedLocalAttention_{attention_chunk_size}_", backend, builder
+    )
 
 
 class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
