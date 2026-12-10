@@ -33,6 +33,7 @@ from __future__ import annotations
 import pytest
 
 from tests.vllm.v1.core.utils import (
+    ACCEPTS,
     Accept,
     Arrival,
     EngineSim,
@@ -40,7 +41,9 @@ from tests.vllm.v1.core.utils import (
     accept_none,
     create_sim_scheduler,
     generated_token,
+    random_accept,
     random_prompt,
+    random_workload,
 )
 
 
@@ -55,6 +58,34 @@ def _simulate(
     sim = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
     sim.run(arrivals)
     return sim
+
+
+def _simulate_both(
+    arrivals: list[Arrival], accept: Accept, **config
+) -> tuple[EngineSim, EngineSim]:
+    """Run sync and async on the same arrivals and accept counts, and hold both
+    to the same stream. Returns ``(sync, async)``."""
+    sync = _simulate(arrivals, accept, async_scheduling=False, **config)
+    async_ = _simulate(arrivals, accept, async_scheduling=True, **config)
+    for arrival in arrivals:
+        req_id = arrival.req_id
+        expected = arrival.expected(sync.sched.max_model_len)
+        assert (sync.emitted[req_id], sync.finish_reason[req_id]) == expected
+        assert (async_.emitted[req_id], async_.finish_reason[req_id]) == expected
+    return sync, async_
+
+
+@pytest.mark.parametrize("accept", ACCEPTS)
+def test_a_structured_request_returns_from_a_prefill_step(accept):
+    # "a" decodes under a grammar when "b"'s prefill evicts it. a's output lands
+    # while b prefills, so a returns with nothing in flight, and the engine
+    # builds the bitmask of that step without waiting for any step before it.
+    arrivals = [
+        Arrival(0, "a", random_prompt(0, 20), max_tokens=30, structured=True),
+        Arrival(4, "b", random_prompt(1, 28), max_tokens=20),
+    ]
+    _, async_ = _simulate_both(arrivals, accept)
+    assert async_.num_undeferred_structured_decodes
 
 
 @pytest.mark.usefixtures("cr13")
@@ -110,3 +141,11 @@ def test_a_hit_reaches_the_tail_of_a_request_that_stopped_with_a_step_in_flight(
         if sim.hits["d"] < reachable:
             short[max_tokens] = (sim.hits["d"], reachable)
     assert not short, f"max_tokens -> (hit, sub-blocks below the last token): {short}"
+
+
+@pytest.mark.usefixtures("cr13")
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
+@pytest.mark.parametrize("seed", range(40))
+def test_random_workloads(seed, structured):
+    arrivals, config = random_workload(seed, structured=structured)
+    _simulate_both(arrivals, random_accept(seed), **config)

@@ -1970,7 +1970,18 @@ class RBLNAsyncScheduler(RBLNScheduler, AsyncScheduler):
     all_reduce only run after step N's output. AsyncScheduler fixes this by
     bumping num_output_placeholders at schedule time.
 
-    Empty by design: RBLNScheduler defines neither _update_after_schedule nor
+    RBLNScheduler defines neither _update_after_schedule nor
     _update_request_with_output, so both resolve to AsyncScheduler via the MRO
     RBLNAsyncScheduler -> RBLNScheduler -> AsyncScheduler -> Scheduler.
     """
+
+    def schedule(self, throttle_prefills: bool = False) -> RBLNSchedulerOutput:
+        # NOTE(RBLN): the engine builds a structured request's bitmask from the
+        # drafts the runner holds only in a step it defers, which takes such a
+        # request with an output in flight; otherwise every row after the first -1
+        # placeholder allows every token. A request with nothing in flight, as after
+        # sitting out a prefill step, therefore decodes one token without drafts.
+        for request in self.running:
+            if request.use_structured_output and not request.num_output_placeholders:
+                request.spec_token_ids = []
+        return super().schedule(throttle_prefills)
