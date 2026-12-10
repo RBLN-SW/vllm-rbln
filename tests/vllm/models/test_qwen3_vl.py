@@ -25,6 +25,7 @@ from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
 from vllm_rbln.models.qwen3_vl.model import (
     Qwen3VLForConditionalGeneration,
     Qwen3VLModelState,
+    RBLNQwen3VLMultiModalProcessor,
 )
 
 PATCH, MERGE, TEMPORAL = 16, 2, 2
@@ -121,3 +122,8 @@ def test_the_merge_hands_the_language_model_upstreams_levels():
         )
     # The layers past the last level add the zero row.
     assert not deepstack[LEVELS].any()
+
+
+def test_the_model_registers_the_rbln_processor():
+    factory = Qwen3VLForConditionalGeneration._processor_factory
+    assert factory.processor is RBLNQwen3VLMultiModalProcessor

@@ -205,11 +205,6 @@ class RBLNQwen3VLMultiModalProcessor(qwen3_vl.Qwen3VLMultiModalProcessor):
         return outputs
 
 
-@MULTIMODAL_REGISTRY.register_processor(
-    RBLNQwen3VLMultiModalProcessor,
-    info=qwen3_vl.Qwen3VLProcessingInfo,
-    dummy_inputs=qwen3_vl.Qwen3VLDummyInputsBuilder,
-)
 class Qwen3VLModelState(DefaultModelState):
     """Qwen3-VL: the encoder's rows carry the deepstack levels past the main
     embedding, so the merge splits them off and hands the model the levels
@@ -238,6 +233,11 @@ class Qwen3VLModelState(DefaultModelState):
         return model_inputs
 
 
+@MULTIMODAL_REGISTRY.register_processor(
+    RBLNQwen3VLMultiModalProcessor,
+    info=qwen3_vl.Qwen3VLProcessingInfo,
+    dummy_inputs=qwen3_vl.Qwen3VLDummyInputsBuilder,
+)
 class Qwen3VLForConditionalGeneration(
     qwen3_vl.Qwen3VLForConditionalGeneration, SupportsRBLNEncoderGraph
 ):
