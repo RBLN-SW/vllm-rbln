@@ -22,10 +22,11 @@ import re
 from copy import deepcopy
 from dataclasses import fields
 from pathlib import Path
-from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 
 from vllm import envs as vllm_envs
+from vllm.config import LoadConfig
+from vllm.model_executor.model_loader import DefaultModelLoader
 
 from vllm_rbln import envs
 from vllm_rbln.config import OptimumRBLNCompileConfig, OptimumWeightsIdentity
@@ -106,32 +107,27 @@ def _local_weights_fingerprint(model_path: Path) -> str | None:
     if not model_path.is_dir():
         return None
 
-    # The loader reads .bin only when there are no safetensors, and a snapshot
-    # fetched without *.bin keeps a .bin index whose shards are absent.
-    for suffix, prefixes in (
-        (".safetensors", ""),
-        (".bin", ("pytorch_model", "adapter_model")),
-    ):
-        weight_paths = set()
-        indexes = {}
-        # Some Optimum loaders glob safetensors directly instead of using an index.
-        for path in model_path.iterdir():
-            if path.name.endswith(f"{suffix}.index.json"):
-                index_bytes = path.read_bytes()
-                indexes[path.name] = hashlib.sha256(index_bytes).hexdigest()
-                weight_paths.update(json.loads(index_bytes)["weight_map"].values())
-            elif path.suffix == suffix and path.name.startswith(prefixes):
-                weight_paths.add(path.name)
-        if weight_paths:
-            break
-
-    weights = []
-    for name in sorted(weight_paths):
-        info = (model_path / name).stat()
-        if S_ISREG(info.st_mode):
-            weights.append((name, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    fingerprint = json.dumps((weights, indexes), sort_keys=True).encode()
-    return hashlib.sha256(fingerprint).hexdigest()
+    folder, files, use_safetensors, index_file = DefaultModelLoader(
+        LoadConfig()
+    )._prepare_weights(
+        str(model_path),
+        subfolder=None,
+        revision=None,
+        fall_back_to_pt=True,
+        allow_patterns_overrides=None,
+    )
+    weights = [
+        (path.name, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        for path in sorted(map(Path, files))
+        for info in [path.stat()]
+    ]
+    index = Path(folder, index_file)
+    index_digest = (
+        hashlib.sha256(index.read_bytes()).hexdigest()
+        if use_safetensors and index.is_file()
+        else None
+    )
+    return hashlib.sha256(json.dumps([weights, index_digest]).encode()).hexdigest()
 
 
 def _resolve_weights_identity(

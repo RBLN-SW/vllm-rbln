@@ -371,18 +371,15 @@ class TestCompileCacheName:
         assert cache_name() != initial
 
     def test_local_weight_index_changes_hash(self, tmp_path, vllm_config_factory):
-        shards = tmp_path / "shards"
-        shards.mkdir()
-        first = shards / "first.bin"
+        first = tmp_path / "model-00001-of-00002.safetensors"
+        second = tmp_path / "model-00002-of-00002.safetensors"
         first.write_bytes(b"first")
-        second = shards / "other.bin"
-        second.write_bytes(b"other")
-        index = tmp_path / "pytorch_model.bin.index.json"
-
+        second.write_bytes(b"second")
+        index = tmp_path / "model.safetensors.index.json"
+        weight_map = {"a": first.name, "b": second.name}
+        index.write_text(json.dumps({"weight_map": weight_map}))
         cfg = vllm_config_factory(sync_config=False)
         cfg.model_config.model = str(tmp_path)
-        weight_map = {"a": "shards/first.bin", "b": "shards/other.bin"}
-        index.write_text(json.dumps({"weight_map": weight_map}))
         initial = compile_cache_name(prepare_compile_config(cfg))
 
         first.write_bytes(b"larger shard")
@@ -393,23 +390,35 @@ class TestCompileCacheName:
         index.write_text(json.dumps({"weight_map": weight_map}))
         assert compile_cache_name(prepare_compile_config(cfg)) != resized
 
-    def test_unread_bin_index_is_ignored_next_to_safetensors(
-        self, tmp_path, vllm_config_factory
+    @pytest.mark.parametrize("indexed", [True, False], ids=["indexed", "globbed"])
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [
+            pytest.param(
+                "pytorch_model.bin.index.json",
+                json.dumps(
+                    {"weight_map": {"a": "pytorch_model-00001-of-00001.bin"}}
+                ).encode(),
+                id="bin-index-without-shards",
+            ),
+            pytest.param("pytorch_model.bin", b"weights", id="bin-shard"),
+        ],
+    )
+    def test_weights_the_loader_skips_do_not_change_hash(
+        self, tmp_path, vllm_config_factory, indexed, name, content
     ):
-        # A Hub snapshot fetched without *.bin keeps pytorch_model.bin.index.json
-        # but none of the shards it lists; the loader reads the safetensors.
-        shard = "model-00001-of-00001.safetensors"
-        (tmp_path / shard).write_bytes(b"weights")
-        (tmp_path / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": {"a": shard}})
-        )
+        shard = tmp_path / "model-00001-of-00001.safetensors"
+        shard.write_bytes(b"weights")
+        if indexed:
+            (tmp_path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"a": shard.name}})
+            )
         cfg = vllm_config_factory(sync_config=False)
         cfg.model_config.model = str(tmp_path)
         safetensors_only = compile_cache_name(prepare_compile_config(cfg))
 
-        (tmp_path / "pytorch_model.bin.index.json").write_text(
-            json.dumps({"weight_map": {"a": "pytorch_model-00001-of-00001.bin"}})
-        )
+        (tmp_path / name).write_bytes(content)
+
         assert compile_cache_name(prepare_compile_config(cfg)) == safetensors_only
 
     def test_npu_type_changes_hash(self, monkeypatch, vllm_config_factory):
