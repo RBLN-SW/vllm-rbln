@@ -290,6 +290,14 @@ class RblnPlatform(Platform):
             if model_impl == "vllm" and self.max_num_batched_tokens is None:
                 self.max_num_batched_tokens = RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
             _apply_model_impl(model_impl)
+            # The legacy prefill alias resolves and caches the frontend model
+            # before pre_register_and_update(), so EC support must land first.
+            if model_impl == "optimum":
+                from vllm_rbln.model_executor.models.gemma4_processing import (
+                    register_gemma4_ec_model,
+                )
+
+                register_gemma4_ec_model()
             # TODO(vllm-rbln>=0.14.0): delete the legacy chunk-size alias.
             if model_impl == "optimum" and self.max_num_batched_tokens is not None:
                 from vllm_rbln.config import build_optimum_rbln_config

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from vllm_rbln import envs
@@ -47,16 +47,15 @@ def test_the_flags_are_registered_on_this_path(parser):
     assert any(g.title == _GROUP_TITLE for g in parser._action_groups)
 
 
-@pytest.mark.parametrize("registration", ["platform", "plugin"])
+@pytest.mark.parametrize("registration", ["engine_args", "plugin"])
 def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration):
     import torch
     from transformers import Gemma4Config
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
     from vllm.multimodal.inputs import MultiModalKwargsItems
-    from vllm.v1.sample.ops import topk_topp_sampler
 
-    from vllm_rbln.platform.optimum_impl import patch_upstream
+    from vllm_rbln.platform import RblnPlatform
 
     monkeypatch.setitem(
         ModelRegistry.models,
@@ -66,14 +65,15 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration)
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration", Gemma4ForConditionalGeneration
     )
-    monkeypatch.setattr(
-        topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
-    )
-    if registration == "platform":
-        patch_upstream()
+    if registration == "engine_args":
+        monkeypatch.setattr(
+            EngineArgs, "_rbln_model_impl_patched", False, raising=False
+        )
+        monkeypatch.setattr(EngineArgs, "create_engine_config", Mock())
+        RblnPlatform._capture_model_impl()
+        EngineArgs(model="gemma4-test", model_impl="optimum").create_engine_config()
     else:
         import vllm_rbln
-        from vllm_rbln.platform import RblnPlatform
 
         monkeypatch.setattr(envs, "INHERITED_MODEL_IMPL", "optimum")
         monkeypatch.setattr(RblnPlatform, "_use_v1_model_runner", Mock())
