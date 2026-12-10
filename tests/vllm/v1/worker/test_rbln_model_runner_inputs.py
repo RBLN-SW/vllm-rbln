@@ -773,28 +773,47 @@ class TestPrepareInputsSpecDecode:
 
 
 class TestPrepareInputsReplaysAcceptedDrafts:
-    @pytest.mark.parametrize("num_spec_tokens", [2, 3, 5])
-    def test_context_end_reports_unsupported_replay_window(
-        self, make_model_runner, monkeypatch, num_spec_tokens
+    @pytest.mark.parametrize(
+        "num_spec_tokens, logical_tokens", [(1, 1), (3, 1), (3, 2), (3, 3), (5, 2)]
+    )
+    def test_context_end_preserves_replay_positions(
+        self, make_model_runner, monkeypatch, num_spec_tokens, logical_tokens
     ):
         runner = make_model_runner()
+        start = runner.max_model_len - logical_tokens
         _decode_ready(
             runner,
             monkeypatch,
             num_spec_tokens=num_spec_tokens,
-            num_computed=runner.max_model_len - 2,
+            num_computed=start,
         )
         runner.replays_accepted_drafts = True
+        runner.state_pos_by_req["a"] = start - 2
+        runner.input_batch.token_ids_cpu[0] = np.arange(
+            runner.input_batch.token_ids_cpu.shape[1]
+        )
+        drafts = {"a": list(range(logical_tokens - 1))} if logical_tokens > 1 else {}
 
-        with pytest.raises(
-            NotImplementedError, match="recurrent-state replay.*max_model_len"
-        ) as exc:
-            runner._prepare_inputs(
-                make_scheduler_output(num_scheduled_tokens={"a": 1}),
-                np.array([1], dtype=np.int32),
-            )
-        assert f"num_speculative_tokens={num_spec_tokens}" in str(exc.value)
-        assert f"max_model_len={runner.max_model_len}" in str(exc.value)
+        logits, _, lengths, total = runner._prepare_inputs(
+            make_scheduler_output(
+                num_scheduled_tokens={"a": logical_tokens}, spec_decode_tokens=drafts
+            ),
+            np.array([logical_tokens], dtype=np.int32),
+        )
+
+        window = num_spec_tokens + 1
+        expected = list(range(start, runner.max_model_len)) + [
+            runner.max_model_len - 1
+        ] * (window - logical_tokens)
+        assert lengths.tolist() == [window]
+        assert total == window
+        assert runner.positions[:window].tolist() == expected
+        assert runner.input_ids[:window].tolist() == expected
+        assert logits.tolist() == list(range(logical_tokens))
+        assert runner.decode_back_pad_np[0] == window - logical_tokens
+        assert runner.seq_lens[0] == runner.max_model_len
+        assert runner.state_load_pos[0] == start - 2
+        assert runner.state_pos_by_req["a"] == runner.max_model_len - 1
 
     def test_verify_resumes_from_the_previous_steps_state(
         self, make_model_runner, monkeypatch

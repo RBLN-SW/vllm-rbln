@@ -112,6 +112,8 @@ def _make_runner_stub(**attrs):
     runner.dp_status = None
     runner.is_strict_kv_producer = False
     runner.supports_mm_inputs = False
+    runner.replays_accepted_drafts = False
+    runner.num_spec_tokens = 0
     runner.model_config = SimpleNamespace(is_mm_prefix_lm=False)
     runner.mrope_positions = None
     runner.use_async_scheduling = False
@@ -859,6 +861,31 @@ def test_multimodal_warmup_keys_the_bundle_on_the_encoder_buckets(monkeypatch, b
     cache.load.assert_called_once_with("m3", expected)
     cache.save.assert_called_once_with("m3", expected)
     runner._warmup_mm_encoder.assert_called_once_with()
+
+
+@pytest.mark.parametrize("replays, num_spec", [(True, 3), (True, 0), (False, 3)])
+def test_recurrent_verify_does_not_reuse_bundles_without_null_stores(
+    monkeypatch, replays, num_spec
+):
+    cache = SimpleNamespace(config_signature=Mock(), load=Mock(), save=Mock())
+    monkeypatch.setattr(mr, "mega_cache", cache)
+    monkeypatch.setattr(mr, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+    runner = _make_runner_stub(
+        vllm_config=SimpleNamespace(is_mm_encoder_only=False),
+        model_config=SimpleNamespace(model="m"),
+        run_model_graphs=Mock(),
+        offload_context=nullcontext,
+        drafter=None,
+        replays_accepted_drafts=replays,
+        num_spec_tokens=num_spec,
+    )
+
+    runner.warmup_model()
+
+    expected = {"recurrent_verify_null_store": True} if replays and num_spec else {}
+    cache.config_signature.assert_called_once_with(
+        runner.vllm_config, extra_hash_factors=expected
+    )
 
 
 def test_warmup_compiles_prefill_at_every_prefill_chunk_size():

@@ -985,8 +985,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         # NOTE(RBLN): A decode query is one contiguous KV window, so a step that
         # stages the fixed num_spec_tokens + 1 query puts the slack behind the
-        # scheduled tokens. Only a window that would otherwise run past
-        # max_model_len shifts, by the overshoot, onto computed positions.
+        # scheduled tokens. Stateless attention can shift a window that runs
+        # past max_model_len; recurrent state must keep its original start.
         use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
         window_fixed = not self.is_prefill and (
             self.uses_fixed_decode_window or use_spec_decode
@@ -1003,14 +1003,10 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             front_pad = np.maximum(
                 0, num_computed + query_lengths - self.max_model_len
             ).astype(np.int32)
-            if self.replays_accepted_drafts and front_pad.any():
-                raise NotImplementedError(
-                    "RBLN speculative decoding with recurrent-state replay does not "
-                    "support shifting the fixed decode window at max_model_len. "
-                    f"num_speculative_tokens={self.num_spec_tokens}, "
-                    f"max_model_len={self.max_model_len}, "
-                    f"front_pad={front_pad.tolist()}."
-                )
+            if self.replays_accepted_drafts:
+                # Replaying earlier tokens would advance the recurrent state twice.
+                # The kernel sends out-of-table KV stores to the null block.
+                front_pad.fill(0)
             back_pad = slack - front_pad
         else:
             query_lengths = logical_num_tokens
@@ -1035,6 +1031,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
             arange,
             out=positions_np,
         )
+        if window_fixed and self.replays_accepted_drafts:
+            np.minimum(positions_np, self.max_model_len - 1, out=positions_np)
         if self.mrope_positions is not None:
             self._fill_mrope_positions(num_reqs, positions_np, cu_num_tokens)
 
@@ -4339,6 +4337,8 @@ class RBLNModelRunner(KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin):
         logger.info("Compile and warming up model.")
 
         extra_hash_factors: dict[str, object] = {}
+        if self.replays_accepted_drafts and self.num_spec_tokens > 0:
+            extra_hash_factors["recurrent_verify_null_store"] = True
         if self.supports_mm_inputs:
             buckets = cast(SupportsRBLNMultiModal, self.model).mm_encoder_patch_buckets
             if buckets:
