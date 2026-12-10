@@ -66,11 +66,10 @@ def compress_spkcache(
     """Upstream SortformerModules._compress_spkcache in ops the RBLN compiler
     runs on the device, picking the same frames.
 
-    The device `where` needs a last axis that is a multiple of 64 and the
-    compiler lowers neither int64 arithmetic nor bool logic, so the scores are
-    speaker-major with their frames padded to that multiple, indices are
-    int32, masks are 0/1 in the scores' dtype, and the boosts, the sort and the
-    gather are masks and 0/1 matmuls rather than upstream's indexed ops.
+    The compiler lowers neither int64 arithmetic nor bool logic, so the scores
+    are speaker-major, indices are int32, masks are 0/1 in the scores' dtype,
+    and the boosts, the sort and the gather are masks and 0/1 matmuls rather
+    than upstream's indexed ops.
     `preds_t` is upstream's `preds` transposed, `[batch, speakers, frames]`, as
     are the predictions returned.
     """
@@ -80,10 +79,10 @@ def compress_spkcache(
     strong_boost = math.floor(per_spk * modules.strong_boost_rate)
     weak_boost = math.floor(per_spk * modules.weak_boost_rate)
     min_pos_scores = math.floor(per_spk * modules.min_pos_scores_rate)
-    row = -(-(num_frames + sil_frames) // 64) * 64
+    row = num_frames + sil_frames
     dtype = preds_t.dtype
 
-    # [frames | silence | padding], each speaker a row; a zero prediction
+    # [frames | silence], each speaker a row; a zero prediction
     # scores -inf, as upstream scores a frame that is not speech.
     padded = F.pad(preds_t, (0, row - num_frames))
     threshold = modules.pred_score_threshold
@@ -130,7 +129,7 @@ def compress_spkcache(
     frame_rows = frame.unsqueeze(2).expand(-1, -1, num_frames)
     one_hot = (frame_rows == frames[:num_frames]).to(dtype)
     # A disabled pick selects no frame: silence for the cache, zero predictions.
-    # A silence or padding pick has no one-hot frame, and an unpicked one is
+    # A silence pick has no one-hot frame, and an unpicked one is
     # dropped; both in arithmetic, as the device fails a short bool cast here.
     keep = (1 - unpicked).to(dtype) * one_hot.sum(dim=2)
     select = torch.matmul(order * keep.unsqueeze(1), one_hot)
