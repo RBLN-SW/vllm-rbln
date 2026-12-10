@@ -393,6 +393,24 @@ class TestCompileCacheName:
         index.write_text(json.dumps({"weight_map": weight_map}))
         assert compile_cache_name(prepare_compile_config(cfg)) != resized
 
+    def test_safetensors_cache_ignores_bin_index_with_missing_shards(
+        self, tmp_path, vllm_config_factory
+    ):
+        shard = "model-00001-of-00001.safetensors"
+        (tmp_path / shard).write_bytes(b"weights")
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a": shard}})
+        )
+        cfg = vllm_config_factory(sync_config=False)
+        cfg.model_config.model = str(tmp_path)
+        initial = compile_cache_name(prepare_compile_config(cfg))
+
+        (tmp_path / "pytorch_model.bin.index.json").write_text(
+            json.dumps({"weight_map": {"a": "pytorch_model-00001-of-00001.bin"}})
+        )
+
+        assert compile_cache_name(prepare_compile_config(cfg)) == initial
+
     def test_npu_type_changes_hash(self, monkeypatch, vllm_config_factory):
         ca25 = compile_cache_name(
             vllm_config_factory().additional_config.compile_config
