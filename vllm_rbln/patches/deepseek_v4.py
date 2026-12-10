@@ -126,12 +126,15 @@ def _build_deepseek_v4_prefix_block_sizes():
         config.cache_config = copy(vllm_config.cache_config)
         config.cache_config.prefix_match_unit = None
         scheduler_size, hash_size = original(kv_cache_config, config)
-        if requested % minimum or scheduler_size % requested:
+        if requested % minimum or (
+            scheduler_size % requested and requested % scheduler_size
+        ):
             raise ValueError(
                 f"DeepSeek-V4 prefix_match_unit={requested} must be a multiple "
-                f"of {minimum} and divide the {scheduler_size}-token cache alignment."
+                f"of {minimum} and divide or be a multiple of the "
+                f"{scheduler_size}-token cache alignment."
             )
-        return scheduler_size, hash_size
+        return max(scheduler_size, requested), hash_size
 
     return resolve_kv_cache_block_sizes
 

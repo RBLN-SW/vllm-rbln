@@ -352,7 +352,11 @@ def test_exponent_scales_preserve_the_e8m0_value(dtype):
 
 @pytest.mark.parametrize(
     "block_size,ratio,expected",
-    [(2048, 4, 2048), (2048, 128, 8192), (8192, 128, 8192), (16384, 128, 16384)],
+    [
+        (size, ratio, max(size, 1024))
+        for size in (128, 512, 1024, 2048, 8192, 16384)
+        for ratio in (4, 128)
+    ],
 )
 def test_paged_block_size_follows_the_cache_shard_contract(block_size, ratio, expected):
     from vllm_rbln.models.deepseek_v4.model import _paged_block_size

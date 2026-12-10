@@ -587,6 +587,35 @@ def test_a_compressed_copy_cuts_states_and_takes_its_aux_rows(ratio, uniform):
     assert (window[2] == 2).all()
 
 
+def test_a_shared_compressed_group_copies_each_layers_prefix_rows():
+    from vllm_rbln.models.deepseek_v4.model import (
+        RBLNDeepseekV4ForCausalLM,
+        _paged_block_size,
+    )
+
+    config = SimpleNamespace(cache_config=SimpleNamespace(block_size=1024))
+    specs = {
+        name: MLAAttentionSpec(
+            block_size=_paged_block_size(config, ratio),
+            num_kv_heads=1,
+            head_size=2,
+            dtype=torch.float32,
+            tokens_per_state=ratio,
+        )
+        for name, ratio in [("csa", 4), ("hca", 128)]
+    }
+    (group,) = RBLNDeepseekV4ForCausalLM.get_kv_cache_groups(config, specs)
+    csa, hca, scale = torch.empty(4, 256, 2), torch.empty(4, 8, 2), torch.empty(4, 256)
+    _copy(
+        [(group.kv_cache_spec, 1024, [("csa", csa, 0), ("hca", hca, 0)])],
+        [KVCacheCopyOp(0, 1, 2, num_tokens=384)],
+        aux=(("scale", scale),),
+        aux_specs={"scale": RBLNBlockAuxSpec("csa", (256,), torch.float32)},
+    )
+    for cache, rows in [(csa, 96), (hca, 3), (scale, 96)]:
+        assert cache[2, :rows].eq(1).all() and cache[2, rows:].eq(2).all()
+
+
 def test_a_kv_shared_layer_is_copied_once_through_its_target(monkeypatch):
     # Gemma4 MTP's draft reads its target's cache, and upstream lists it in
     # the target's group: the cache they share is copied once.

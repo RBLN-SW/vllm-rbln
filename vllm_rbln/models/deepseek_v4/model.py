@@ -190,7 +190,9 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
 
 def _paged_block_size(vllm_config: VllmConfig, compress_ratio: int) -> int:
     block_size = vllm_config.cache_config.block_size
-    entries = 64 if compress_ratio == 128 else 256
+    # CSA needs 64 entries per chiplet; HCA pages are replicated and the kernel
+    # groups them into 64-key tiles. Both cover the same original-token interval.
+    entries = 8 if compress_ratio == 128 else 256
     unit = entries * compress_ratio
     if block_size % unit == 0:
         return block_size
@@ -1098,10 +1100,10 @@ class RBLNDeepseekV4ForCausalLM(nn.Module, SupportsPP):
     def get_kv_cache_groups(
         cls, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
     ) -> list[KVCacheGroupSpec]:
-        """The paged caches group by token block size, since HCA and CSA
-        compress at different rates and so need tables of their own; the
-        windows group by spec, each on its own bounded pool. Upstream groups
-        them for FlashMLA's packed block-outermost layout instead."""
+        """Paged caches covering the same token interval share block IDs and
+        tables, while keeping separate tensor storage and compression ratios.
+        Windows group by spec on bounded pools. Upstream groups them for
+        FlashMLA's packed block-outermost layout instead."""
         paged: dict[int, dict[str, KVCacheSpec]] = {}
         windows: dict[KVCacheSpec, list[str]] = {}
         for name, spec in kv_cache_spec.items():

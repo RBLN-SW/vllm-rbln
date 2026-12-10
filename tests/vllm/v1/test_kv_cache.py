@@ -117,6 +117,7 @@ class TestDeepseekV4Window:
         from dataclasses import replace
 
         from vllm.v1.core.kv_cache_manager import KVCacheManager
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
         from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
         from vllm.v1.kv_cache_interface import (
             KVCacheConfig,
@@ -124,23 +125,29 @@ class TestDeepseekV4Window:
             MLAAttentionSpec,
         )
 
+        from vllm_rbln.models.deepseek_v4.model import (
+            RBLNDeepseekV4ForCausalLM,
+            _paged_block_size,
+        )
         from vllm_rbln.platform import RblnPlatform
 
         register_all_kvcache_specs(None)
         RblnPlatform.register_custom_kv_cache_specs(None)
-        groups = [
-            KVCacheGroupSpec(
-                [f"compressed-{ratio}"],
-                MLAAttentionSpec(
-                    block_size=size,
+        config = SimpleNamespace(cache_config=SimpleNamespace(block_size=2048))
+        groups = RBLNDeepseekV4ForCausalLM.get_kv_cache_groups(
+            config,
+            {
+                f"compressed-{ratio}": MLAAttentionSpec(
+                    block_size=_paged_block_size(config, ratio),
                     num_kv_heads=1,
                     head_size=8,
                     dtype=torch.uint8,
                     tokens_per_state=ratio,
-                ),
-            )
-            for size, ratio in [(2048, 4), (8192, 128)]
-        ]
+                )
+                for ratio in (4, 128)
+            },
+        )
+        assert len(groups) == 1
         groups.extend(
             KVCacheGroupSpec(
                 [f"window-{size}"],
@@ -158,9 +165,9 @@ class TestDeepseekV4Window:
             prefix_cache_retention_interval=retention,
         )
         return KVCacheManager(
-            config,
+            generate_scheduler_kv_cache_config([config]),
             32768,
-            8192,
+            max(2048, prefix_unit or 2048),
             64,
             enable_caching=True,
             max_in_flight_tokens=512,
@@ -195,7 +202,7 @@ class TestDeepseekV4Window:
             is not None
         )
         copies, retained = manager.take_kv_cache_block_copies()
-        expected_copies = sum(hit % size != 0 for size in (2048, 8192))
+        expected_copies = int(hit % 2048 != 0)
         assert len(copies) == expected_copies
         assert len(retained) == 2 * expected_copies
 
