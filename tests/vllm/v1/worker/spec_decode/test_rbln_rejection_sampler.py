@@ -294,10 +294,10 @@ def test_a_custom_processor_verifies_on_the_unfused_graph():
     assert len(call.args) < 14  # no plan
 
 
-def test_warm_up_feeds_each_graph_its_own_logits_and_plan(monkeypatch):
-    # Serving makes the logits and the penalty plan anew each step. Under held
-    # PV, a graph warmed on a tensor another graph already ran on recompiles
-    # at the first real step.
+def test_warm_up_feeds_each_graph_its_own_inputs(monkeypatch):
+    # Under held PV, a graph warmed on a buffer another graph already ran on
+    # is compiled for a layout serving never feeds, and recompiles at the first
+    # real step.
     req_states = RequestState(MAX_REQS, 16, VOCAB, torch.device("rbln"))
     sampler = RBLNSampler(MAX_REQS, VOCAB, "rbln", req_states, fused_sampling=True)
     monkeypatch.setattr(sampler, "warm_up", lambda logits: None)
@@ -307,9 +307,8 @@ def test_warm_up_feeds_each_graph_its_own_logits_and_plan(monkeypatch):
     verifier.warm_up(VOCAB, torch.bfloat16)
 
     calls = verifier._graph.call_args_list
-    planned = [c.args for c in calls if len(c.args) == 14]
-    assert len(planned) == 2 * len(sampler._fused.k_buckets(VOCAB))
-    inputs = [a[1] for a in (c.args for c in calls)]
-    inputs += [c.args[9] for c in calls if c.args[9] is not None]
-    inputs += [t for a in planned for t in a[12:]]
+    assert sum(len(c.args) == 14 for c in calls) == 2 * len(
+        sampler._fused.k_buckets(VOCAB)
+    )
+    inputs = [t for c in calls for t in c.args if t is not None]
     assert len({t.data_ptr() for t in inputs}) == len(inputs)
