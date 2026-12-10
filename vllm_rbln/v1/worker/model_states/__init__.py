@@ -14,7 +14,9 @@
 
 import torch
 import torch.nn as nn
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_rbln.v1.worker.model_states.interface import ModelState
@@ -31,6 +33,15 @@ def init_model_state(
         cls = model.get_model_state_cls()
         # An upstream model names upstream's GPU state, which cannot run here.
         assert issubclass(cls, ModelState), f"{cls.__qualname__} is not an RBLN state"
+    elif any(
+        layer.attn_type == AttentionType.ENCODER_ONLY
+        for layer in get_layers_from_vllm_config(vllm_config, Attention).values()
+    ):
+        from vllm_rbln.v1.worker.model_states.encoder_only import (
+            EncoderOnlyModelState,
+        )
+
+        cls = EncoderOnlyModelState
     elif vllm_config.model_config.is_hybrid:
         from vllm_rbln.v1.worker.model_states.mamba_hybrid import (
             RBLNMambaHybridModelState,

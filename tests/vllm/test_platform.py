@@ -73,8 +73,19 @@ def _build(**engine_kwargs) -> VllmConfig:
     needs unset to observe the RBLN default.
     """
     return EngineArgs(
-        model=local_model_path(_MODEL), **{**_ENGINE_ARGS, **engine_kwargs}
+        **{"model": local_model_path(_MODEL), **_ENGINE_ARGS, **engine_kwargs}
     ).create_engine_config()
+
+
+def _build_encoder(**engine_kwargs) -> VllmConfig:
+    """An XLM-RoBERTa encoder: bidirectional attention and no KV cache."""
+    return _build(
+        model=local_model_path("BAAI/bge-m3"),
+        runner="pooling",
+        max_model_len=512,
+        block_size=512,
+        **engine_kwargs,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1202,6 +1213,25 @@ class TestRejectedConfigs:
             config.scheduler_config.enable_chunked_prefill = False
 
         reconfigure(mutate)
+
+    def test_an_encoder_only_model_runs_without_chunked_prefill(self):
+        # Upstream's default for bidirectional attention, which no chunk may split.
+        config = _build_encoder(max_num_batched_tokens=512, enable_chunked_prefill=None)
+
+        assert not config.scheduler_config.enable_chunked_prefill
+
+    def test_an_encoder_only_prompt_longer_than_the_longest_chunk(self):
+        with pytest.raises(ValueError, match="one prefill step"):
+            _build_encoder(max_num_batched_tokens=128)
+
+    def test_an_encoder_with_rotary_position_embeddings(self):
+        # Upstream serves it with JinaRobertaModel, which RBLN has no class for.
+        # Its config class is remote code, so the built config is edited.
+        config = _build_encoder(max_num_batched_tokens=512)
+        config.model_config.hf_config.position_embedding_type = "rotary"
+
+        with pytest.raises(ValueError, match="position_embedding_type='rotary'"):
+            RblnPlatform.check_and_update_config(config)
 
     def test_eagle3_runs_under_pipeline_parallelism(self, reconfigure):
         # The runner relays the aux hidden states across stages per key.

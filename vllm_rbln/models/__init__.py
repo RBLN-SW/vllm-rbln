@@ -73,4 +73,6 @@ SUPPORTED_MODELS: dict[str, str] = {
     "Qwen3_5MoeForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5MTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MTP",
     "Qwen3_5MoeMTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeMTP",
+    "XLMRobertaForSequenceClassification": "vllm_rbln.models.roberta.model:RobertaForSequenceClassification",
+    "XLMRobertaModel": "vllm_rbln.models.roberta.model:RobertaEmbeddingModel",
 }

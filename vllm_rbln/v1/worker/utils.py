@@ -395,6 +395,8 @@ def dynamic_kv_unsupported_reason(vllm_config: VllmConfig) -> str | None:
             )
     if vllm_config.is_mm_encoder_only:
         return "this instance runs the multimodal encoder only and holds no KV cache"
+    if vllm_config.model_config.attn_type == "encoder_only":
+        return "an encoder-only model holds no KV cache"
     return None
 
 
