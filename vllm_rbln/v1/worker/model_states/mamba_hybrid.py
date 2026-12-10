@@ -65,6 +65,7 @@ class RBLNMambaHybridModelState(DefaultModelState):
         )
         # The verify kernel takes the window on every decode step.
         self.fixed_decode_window = self.replays_accepted_drafts
+        self.can_shift_decode_window = not self.replays_accepted_drafts
 
     def preprocess_state(self, input_batch: InputBatch) -> None:
         if not self.replays_accepted_drafts:
@@ -72,16 +73,6 @@ class RBLNMambaHybridModelState(DefaultModelState):
         slots = input_batch.idx_mapping_np
         computed = input_batch.num_computed_tokens_np
         if input_batch.decode_graph_eligible:
-            front_pad = computed - input_batch.positions[:, 0]
-            if front_pad.any():
-                raise NotImplementedError(
-                    "RBLN speculative decoding with recurrent-state replay does "
-                    "not support shifting the fixed decode window at "
-                    "max_model_len. num_speculative_tokens="
-                    f"{input_batch.input_ids.shape[1] - 1}, max_model_len="
-                    f"{self.model_config.max_model_len}, "
-                    f"front_pad={front_pad.tolist()}."
-                )
             window = input_batch.input_ids.shape[1]
             self.step_build_kwargs = {
                 "back_pad": torch.from_numpy(

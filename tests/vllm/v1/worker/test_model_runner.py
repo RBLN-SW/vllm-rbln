@@ -363,12 +363,21 @@ def test_longer_rows_lead_and_ties_keep_the_scheduler_order():
     assert order == ["b", "a", "c", "d"]
 
 
-def _verifying_step(max_model_len: int, computed: list[int], drafts: list[list[int]]):
+def _verifying_step(
+    max_model_len: int,
+    computed: list[int],
+    drafts: list[list[int]],
+    *,
+    can_shift_decode_window: bool = True,
+):
     """A K=3 runner's verifying step: slot i at `computed[i]`, its token at
     position p being 100 + p, sends `drafts[i]`."""
     runner = object.__new__(RBLNModelRunner)
     runner.num_speculative_steps = 3
     runner.max_model_len = max_model_len
+    runner.model_state = SimpleNamespace(
+        can_shift_decode_window=can_shift_decode_window
+    )
     runner.req_states = RequestState(
         len(computed), max_model_len, 8, torch.device("cpu")
     )
@@ -416,6 +425,31 @@ def test_only_a_window_past_max_model_len_shifts_back_over_computed_positions():
     assert batch.window_offsets_np.tolist() == [2, 0]
     assert batch.positions.tolist() == [[12, 13, 14, 15], [5, 6, 7, 8]]
     assert batch.input_ids.tolist() == [[112, 113, 114, 1], [105, 2, 2, 2]]
+
+
+@pytest.mark.parametrize("remaining", [1, 2, 3])
+def test_a_recurrent_verify_keeps_its_start_at_max_model_len(remaining):
+    start = 16 - remaining
+    drafts = list(range(1, remaining))
+    runner, batch = _verifying_step(
+        16, [start, 5], [drafts, [2]], can_shift_decode_window=False
+    )
+
+    assert batch.window_offsets_np.tolist() == [0, 0]
+    assert batch.positions[:, 0].tolist() == [start, 5]
+    assert batch.positions.max() == 15
+    assert batch.input_ids[0, :remaining].tolist() == [100 + start, *drafts]
+    assert (batch.input_ids[0, remaining:] == batch.input_ids[0, remaining - 1]).all()
+    runner.compute_logits = lambda hidden: hidden
+    sampled = []
+
+    def verify(logits, _):
+        sampled.append(logits.flatten().tolist())
+        return SimpleNamespace(num_sampled=None, num_rejected=None)
+
+    runner.rejection_sampler = verify
+    runner.sample(torch.arange(8.0).view(8, 1), batch, None)
+    assert sampled == [[*range(remaining), 4, 5]]
 
 
 def test_a_verification_reads_each_request_s_own_rows_of_its_window():
@@ -937,6 +971,35 @@ class TestStep:
         with pytest.raises(RuntimeError, match="compile failed"):
             runner.warmup_model()
         assert calls == ["load"]
+
+    @pytest.mark.parametrize("can_shift, window", [(True, 4), (False, 4), (False, 1)])
+    def test_recurrent_verify_null_stores_do_not_reuse_the_old_bundle(
+        self, runner, monkeypatch, can_shift, window
+    ):
+        import vllm_rbln.v1.worker.model_runner as module
+
+        factors = []
+        monkeypatch.setattr(
+            module,
+            "mega_cache",
+            SimpleNamespace(
+                config_signature=lambda config, extra_hash_factors: factors.append(
+                    extra_hash_factors
+                ),
+                load=lambda model, sig: None,
+                save=lambda model, sig: None,
+            ),
+        )
+        runner.model_state.can_shift_decode_window = can_shift
+        runner.decode_query_lens = [window]
+        runner.run_model_graphs = lambda: []
+
+        runner.warmup_model()
+
+        expected = (
+            {} if can_shift or window == 1 else {"recurrent_verify_null_store": True}
+        )
+        assert factors == [expected]
 
     def test_warm_up_keys_the_bundle_on_the_encoder_graph_budgets(
         self, runner, monkeypatch

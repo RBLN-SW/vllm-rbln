@@ -49,14 +49,14 @@ def _hybrid_state(monkeypatch, *, spec=True):
     return state, calls
 
 
-def _hybrid_step(slots, computed, scheduled, *, window=3, decode=True, shift=0):
+def _hybrid_step(slots, computed, scheduled, *, window=3, decode=True):
     computed = np.array(computed)
     return SimpleNamespace(
         num_reqs=len(slots),
         idx_mapping_np=np.array(slots),
         num_computed_tokens_np=computed,
         num_scheduled_tokens=np.array(scheduled),
-        positions=(computed - shift)[:, None] + np.arange(window),
+        positions=computed[:, None] + np.arange(window),
         input_ids=np.zeros((len(slots), window), dtype=np.int64),
         decode_graph_eligible=decode,
     )
@@ -112,17 +112,21 @@ def test_a_new_request_in_a_reused_slot_replays_nothing(monkeypatch):
     assert calls[-1]["state_load_pos"].tolist() == [3]
 
 
-def test_a_verify_window_shifted_back_at_max_model_len_is_refused(monkeypatch):
-    # Rerunning computed positions would fold their tokens into the recurrent
-    # state a second time.
-    state, _ = _hybrid_state(monkeypatch)
-    state.add_request(0, _new_req(0))
+@pytest.mark.parametrize("max_len, window", [(16, 2), (16, 4), (13, 4)])
+def test_a_verify_past_the_context_end_keeps_state_positions(
+    monkeypatch, max_len, window
+):
+    state, calls = _hybrid_state(monkeypatch)
+    assert not state.can_shift_decode_window
+    state.add_request(0, _new_req(max_len - 1))
+    step = _hybrid_step([0], [max_len - 1], [1], window=window)
+    state.preprocess_state(step)
+    state.prepare_attn(step, (), [], None)
 
-    with pytest.raises(
-        NotImplementedError,
-        match=r"recurrent-state replay.*max_model_len.*front_pad=\[1\]",
-    ):
-        state.preprocess_state(_hybrid_step([0], [6], [3], shift=1))
+    kwargs = calls[0]
+    assert kwargs["back_pad"].tolist() == [window - 1]
+    assert kwargs["state_load_pos"].tolist() == [max_len - 2]
+    assert state.state_pos[0] == max_len - 1
 
 
 def test_a_warm_up_verify_replays_nothing(monkeypatch):
