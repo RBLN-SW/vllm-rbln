@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers import (
     LlamaConfig,
     PaliGemmaConfig,
@@ -884,6 +885,11 @@ def test_image_buckets_do_not_mutate_the_compile_config(vllm_config_factory):
     assert compile_cache_name(cfg.additional_config.compile_config) == original_key
 
 
+def _save_checkpoint(config: PretrainedConfig, model_dir: Path) -> None:
+    config.save_pretrained(model_dir)
+    save_file({"weight": torch.zeros(1)}, model_dir / "model.safetensors")
+
+
 @pytest.mark.parametrize(
     ("runner", "head_dtype", "compiled_dtype", "rejects"),
     [
@@ -902,9 +908,10 @@ def test_optimum_head_dtype(
     from vllm.engine.arg_utils import EngineArgs
 
     model_dir = tmp_path / "model"
-    Qwen3Config(
-        architectures=["Qwen3ForCausalLM"], max_position_embeddings=1024
-    ).save_pretrained(model_dir)
+    _save_checkpoint(
+        Qwen3Config(architectures=["Qwen3ForCausalLM"], max_position_embeddings=1024),
+        model_dir,
+    )
     additional_config: dict[str, object] = {"prefill_chunk_size": [128]}
     if compiled_dtype is not None:
         artifact = tmp_path / "artifact"
@@ -966,9 +973,10 @@ def _build_llama(tmp_path, **engine_kwargs):
     from vllm.engine.arg_utils import EngineArgs
 
     model_dir = tmp_path / "model"
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"], max_position_embeddings=1024
-    ).save_pretrained(model_dir)
+    _save_checkpoint(
+        LlamaConfig(architectures=["LlamaForCausalLM"], max_position_embeddings=1024),
+        model_dir,
+    )
     return EngineArgs(
         model=str(model_dir),
         model_impl="optimum",
@@ -1038,9 +1046,10 @@ def test_engine_args_resolve_legacy_and_explicit_chunks_identically(
     from vllm_rbln.config import OptimumRBLNConfig
 
     model_dir = tmp_path / "model"
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"], max_position_embeddings=1024
-    ).save_pretrained(model_dir)
+    _save_checkpoint(
+        LlamaConfig(architectures=["LlamaForCausalLM"], max_position_embeddings=1024),
+        model_dir,
+    )
     keys = []
     for legacy in [False, True]:
         config = {} if legacy else {"prefill_chunk_size": [256]}

@@ -69,6 +69,7 @@ def vllm_config_factory(compile_environment):
         cfg = SimpleNamespace(
             model_config=SimpleNamespace(
                 model="meta-llama/Llama-3.1-8B",
+                revision=None,
                 max_model_len=8192,
                 dtype=dtype,
                 hf_config=(

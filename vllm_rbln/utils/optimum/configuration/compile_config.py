@@ -103,7 +103,8 @@ def compile_cache_name(compile_config: OptimumRBLNCompileConfig) -> str:
     return f"{sanitized_name}_{config_hash}"
 
 
-def _local_weights_fingerprint(model_path: Path) -> str | None:
+def _local_weights_fingerprint(model_config: ModelConfig) -> str | None:
+    model_path = Path(model_config.model)
     if not model_path.is_dir():
         return None
 
@@ -112,7 +113,7 @@ def _local_weights_fingerprint(model_path: Path) -> str | None:
     )._prepare_weights(
         str(model_path),
         subfolder=None,
-        revision=None,
+        revision=model_config.revision,
         fall_back_to_pt=True,
         allow_patterns_overrides=None,
     )
@@ -134,7 +135,7 @@ def _resolve_weights_identity(
     model_config: ModelConfig,
 ) -> OptimumWeightsIdentity | None:
     model = str(model_config.model)
-    fingerprint = _local_weights_fingerprint(Path(model))
+    fingerprint = _local_weights_fingerprint(model_config)
     if fingerprint is not None:
         return OptimumWeightsIdentity(source="local", value=fingerprint)
     if vllm_envs.VLLM_USE_MODELSCOPE:
