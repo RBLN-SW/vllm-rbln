@@ -186,32 +186,40 @@ class RblnECCPUWorker(ECCPUWorker):
         mm_hash: str,
         connector_metadata: ECCPUConnectorMetadata,
     ) -> None:
+        """Copy encoder output bytes into the assigned shared-memory blocks."""
         if not self._is_save_rank:
             return
         block_ids = connector_metadata.saves.get(mm_hash)
         if block_ids is None:
             return
+
         src = encoder_cache[mm_hash]
+        # A load views the bytes back in the model dtype.
+        assert src.dtype == self._dtype, (
+            f"EC: encoder output dtype {src.dtype} does not match cache dtype "
+            f"{self._dtype} for mm_hash={mm_hash}."
+        )
         block_size = self._region.block_size_bytes
         total_bytes = src.numel() * src.element_size()
-        # A load views the bytes back in the model dtype.
-        assert (
-            src.dtype == self._dtype and total_bytes <= len(block_ids) * block_size
-        ), (
-            f"EC: the encoder output of mm_hash={mm_hash} ({src.dtype}, "
-            f"shape={list(src.shape)}) does not fit {len(block_ids)} blocks of "
-            f"{block_size} bytes in {self._dtype}."
+        allocated_bytes = len(block_ids) * block_size
+        assert total_bytes <= allocated_bytes, (
+            f"EC: encoder output for mm_hash={mm_hash} requires {total_bytes} bytes, "
+            f"but only {allocated_bytes} bytes are allocated "
+            f"({len(block_ids)} blocks of {block_size} bytes, shape={list(src.shape)})."
         )
-        # As upstream, one byte stream across the blocks, which a load reads
-        # back by the announced shape: an output row may span blocks.
-        data = src.reshape(-1).view(torch.int8)
-        num_full, tail = divmod(total_bytes, block_size)
-        if num_full:
-            self._region.blocks[block_ids[:num_full]] = data[
-                : num_full * block_size
-            ].view(num_full, block_size)
-        if tail:
-            self._region.blocks[block_ids[num_full], :tail] = data[-tail:]
+
+        # Store one byte stream; an encoder output row may span blocks.
+        src_bytes = src.reshape(-1).view(torch.int8)
+        num_full_blocks, tail_bytes = divmod(total_bytes, block_size)
+        full_bytes = num_full_blocks * block_size
+
+        if num_full_blocks:
+            full_blocks = src_bytes[:full_bytes].view(num_full_blocks, block_size)
+            self._region.blocks[block_ids[:num_full_blocks]] = full_blocks
+
+        if tail_bytes:
+            last_block_id = block_ids[num_full_blocks]
+            self._region.blocks[last_block_id, :tail_bytes] = src_bytes[full_bytes:]
         self._completed_saves.append(mm_hash)
 
     def start_load_caches(

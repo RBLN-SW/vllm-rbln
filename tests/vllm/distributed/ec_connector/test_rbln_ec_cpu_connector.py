@@ -425,7 +425,7 @@ def test_an_output_in_another_dtype_is_refused(connect):
     embeds = torch.ones(1, HIDDEN // 2, dtype=torch.float32)
     producer.bind_connector_metadata(ECCPUConnectorMetadata(saves={"img": [0]}))
 
-    with pytest.raises(AssertionError, match="does not fit"):
+    with pytest.raises(AssertionError, match="dtype torch.float32.*torch.bfloat16"):
         producer.save_caches({"img": embeds}, "img")
 
 
