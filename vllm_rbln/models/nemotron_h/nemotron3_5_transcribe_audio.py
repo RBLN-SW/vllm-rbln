@@ -29,6 +29,7 @@ from torch import nn
 from vllm.model_executor.models.nemotron3_5_transcribe_audio import (
     Nemotron3_5TranscribeAudioTower,
     SortformerModules,
+    SortformerSpeakerEncoder,
     TransformerBlock,
     TransformerEncoder,
     downsample_preds,
@@ -95,10 +96,48 @@ class _RBLNTransformerBlock(nn.Module):
         return x + block.ffn.net(block.norm2(x))
 
 
+class _RBLNTransformerEncoder(nn.Module):
+    """Upstream's TransformerEncoder over one window, after its pre-encode: the
+    padding stays in place, hidden by a key bias, rather than packed out."""
+
+    def __init__(self, encoder: TransformerEncoder):
+        super().__init__()
+        self.encoder = encoder
+        self.layers = nn.ModuleList(
+            _RBLNTransformerBlock(layer) for layer in encoder.layers
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        key_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: [frames, d_model] pre-encoded frames
+            cos, sin: [frames, rot_dim] rotary rows
+            key_valid: [1, 1, frames] 1.0 for a valid frame, 0.0 for padding
+
+        Returns:
+            [frames, d_model] states, where upstream's are (B, d_model, T').
+        """
+        encoder = self.encoder
+        if encoder.xscale:
+            x = x * encoder.xscale
+        x = encoder.embed_norm(x)
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        key_bias = (1.0 - key_valid) * torch.finfo(x.dtype).min
+        for layer in self.layers:
+            x = layer(x, cos, sin, key_bias)
+        return encoder.final_norm(x)
+
+
 class _RBLNSortformerModules(nn.Module):
-    """Upstream's SortformerModules.update for one clip, compression included,
-    at fixed shapes: every frame's place, score and pick is computed for all
-    frames, and the new state is gathered by one-hot matmuls.
+    """Upstream's SortformerModules for one clip at fixed shapes: every frame's
+    place, score and pick is computed for all frames, and the new state is
+    gathered by one-hot matmuls.
 
     Scores are the exponent of upstream's, so the speaker product is a
     product, not a log. Indices stay below 1024, which dlf16 holds exactly.
@@ -106,6 +145,12 @@ class _RBLNSortformerModules(nn.Module):
 
     def __init__(self, modules: SortformerModules, window: int):
         super().__init__()
+        self.encoder_proj = modules.encoder_proj
+        self.subpixel_upsample = modules.subpixel_upsample
+        self.first_hidden_to_hidden = modules.first_hidden_to_hidden
+        self.single_hidden_to_spks = modules.single_hidden_to_spks
+        self.learnable_sil_emb = modules.learnable_sil_emb
+        self.upsample_factor = modules.upsample_factor
         S, F_, K = modules.spkcache_len, modules.fifo_len, modules.n_spk
         sil = modules.sil_frames_per_spk
         L = S + F_ + window
@@ -184,13 +229,28 @@ class _RBLNSortformerModules(nn.Module):
         flat_pad[0, : Sp - S] = _BIG
         self.register_buffer("flat_pad", flat_pad, persistent=False)
         # The silence frames outscore every frame, so each top k grows by them.
-        self.boosts = []
-        for name, k, step in (("strong_pad", strong, 3.0), ("weak_pad", weak, 1.0)):
-            k += sil
+        self.strong_boost, self.weak_boost = strong + sil, weak + sil
+        for name, k in (
+            ("strong_pad", self.strong_boost),
+            ("weak_pad", self.weak_boost),
+        ):
             pad = torch.full((K, _LANES), -1.0)
             pad[:, : round_lanes(k) - k] = _BIG
             self.register_buffer(name, pad, persistent=False)
-            self.boosts.append((name, round_lanes(k), step))
+
+    def speaker_probs(self, hidden: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Upstream's speaker_probs over one window, `valid` a [1, frames] row
+        in place of its lengths. A padding frame's upsampled rows are not
+        masked: `step` masks the pooled frames, each the mean of its own rows.
+        """
+        # A column broadcast along lanes runs on the host; a row's does not.
+        hidden = hidden * valid.expand(hidden.shape[-1], -1).T
+        upsampled = self.subpixel_upsample(hidden.T.unsqueeze(0))[0].T
+        upsampled = upsampled.reshape(-1, hidden.shape[-1])
+        logits = self.single_hidden_to_spks(
+            F.relu(self.first_hidden_to_hidden(F.relu(upsampled)))
+        )
+        return torch.sigmoid(logits)
 
     def update(
         self,
@@ -199,7 +259,6 @@ class _RBLNSortformerModules(nn.Module):
         spkcache: torch.Tensor,
         fifo: torch.Tensor,
         spkcache_preds: torch.Tensor,
-        sil_emb: torch.Tensor,
         lengths: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
@@ -209,7 +268,6 @@ class _RBLNSortformerModules(nn.Module):
                 the FIFO and the core, each region at full length
             spkcache, fifo, spkcache_preds: the clip's state, valid frames
                 first; spkcache_preds [S, 64], its K speakers first
-            sil_emb: [D] the silence embedding of a disabled cache slot
             lengths: [64] float32, as `cache_lengths` of the window encoder
 
         Returns:
@@ -234,7 +292,7 @@ class _RBLNSortformerModules(nn.Module):
         fifo_rows = torch.where(jf < v["fc_len_f"], jf_row, float(self.zero_row))
 
         dim = chunk.shape[1]
-        sil_row = sil_emb.reshape(1, dim).to(spkcache.dtype)
+        sil_row = self.learnable_sil_emb.reshape(1, dim).to(spkcache.dtype)
         table = torch.cat(
             [
                 spkcache,
@@ -286,12 +344,12 @@ class _RBLNSortformerModules(nn.Module):
         scores = scores * (1.0 - (1.0 - above) * enough)
         scores = torch.where(late, scores * self.latest, scores)
         scores = scores * valid + self.tail
-        for name, k, step in self.boosts:
-            padded = torch.cat([scores, getattr(self, name)], 1)
-            kth = torch.topk(padded, k, dim=1, sorted=False).values.amin(
-                1, keepdim=True
-            )
-            scores = scores * (1.0 + step * (scores >= kth).float())
+        scores = self._boost_topk_scores(
+            scores, self.strong_pad, self.strong_boost, scale_factor=2
+        )
+        scores = self._boost_topk_scores(
+            scores, self.weak_pad, self.weak_boost, scale_factor=1
+        )
 
         # Upstream's top S of the flat scores, then sorted, by a rank one-hot.
         flat = torch.cat([scores.reshape(1, K * R), self.flat_pad], 1)
@@ -300,6 +358,79 @@ class _RBLNSortformerModules(nn.Module):
         rank = (across > across.T).float().sum(0, keepdim=True)
         order = (self.slot == rank).float()
         return torch.remainder(picks, R).to(torch.int16).float() @ order.T
+
+    @staticmethod
+    def _boost_topk_scores(
+        scores: torch.Tensor, pad: torch.Tensor, n_boost_per_spk: int, scale_factor: int
+    ) -> torch.Tensor:
+        """Upstream's _boost_topk_scores on the exponent of its scores: each
+        speaker's top `n_boost_per_spk` frames times 2**scale_factor, `pad`'s
+        dummies lifting k to a multiple of 64. A frame tied with the k-th is
+        boosted too, where upstream boosts exactly k."""
+        k = round_lanes(n_boost_per_spk)
+        padded = torch.cat([scores, pad], 1)
+        kth = torch.topk(padded, k, dim=1, sorted=False).values.amin(1, keepdim=True)
+        return scores * (1.0 + (2.0**scale_factor - 1.0) * (scores >= kth).float())
+
+
+class _RBLNSortformerSpeakerEncoder(nn.Module):
+    """Upstream's SortformerSpeakerEncoder over one window."""
+
+    def __init__(self, speaker: SortformerSpeakerEncoder, left: int, window: int):
+        super().__init__()
+        self.pre_encode = speaker.encoder.pre_encode
+        self.encoder = _RBLNTransformerEncoder(speaker.encoder)
+        self.sortformer_modules = _RBLNSortformerModules(
+            speaker.sortformer_modules, window
+        )
+        self.n_spk = speaker.n_spk
+        self.left, self.window = left, window
+
+    def step(
+        self,
+        features: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        valid: torch.Tensor,
+        lengths: torch.Tensor,
+        spkcache: torch.Tensor,
+        fifo: torch.Tensor,
+        spkcache_preds: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+        """Upstream's step, its state the three tensors and `lengths`.
+
+        Args:
+            features: [left + window + right, factor * n_mels] stacked mel
+            cos, sin: [S + F + left + window + right, rot_dim] rotary rows
+            valid: [1, frames] the speaker sequence's frames, zeros to a
+                multiple of 64
+            lengths, spkcache, fifo, spkcache_preds: as `update` takes them
+
+        Returns:
+            The new state, and the core frames' speaker probabilities
+            [1, window, K].
+        """
+        modules = self.sortformer_modules
+        left, window = self.left, self.window
+        context = modules.S + modules.F
+        chunk_embs = self.pre_encode.proj(features)
+        embs = torch.cat([spkcache, fifo, chunk_embs])
+        valid = valid[:, : embs.shape[0]]
+        states = self.encoder(embs, cos, sin, valid.unsqueeze(0))
+        hidden = modules.encoder_proj(states)
+        high_res_preds = modules.speaker_probs(hidden, valid)
+        preds = downsample_preds(high_res_preds.unsqueeze(0), modules.upsample_factor)
+        preds = preds * valid.expand(self.n_spk, -1).T
+        core = slice(context + left, context + left + window)
+        state = modules.update(
+            chunk_embs[left : left + window],
+            torch.cat([preds[0, :context], preds[0, core]]),
+            spkcache,
+            fifo,
+            spkcache_preds,
+            lengths,
+        )
+        return state, preds[:, core]
 
 
 class RBLNAudioWindowEncoder(nn.Module):
@@ -319,38 +450,11 @@ class RBLNAudioWindowEncoder(nn.Module):
         super().__init__()
         self.encoder = tower.encoder
         self.proj = tower.proj
-        self.asr_blocks = nn.ModuleList(
-            _RBLNTransformerBlock(layer) for layer in self.encoder.asr_encoder.layers
+        self.left, self.window, *_ = window_layout(tower)
+        self.asr_encoder = _RBLNTransformerEncoder(self.encoder.asr_encoder)
+        self.diarization_model = _RBLNSortformerSpeakerEncoder(
+            self.encoder.diarization_model, self.left, self.window
         )
-        self.speaker_blocks = nn.ModuleList(
-            _RBLNTransformerBlock(layer)
-            for layer in self.encoder.diarization_model.encoder.layers
-        )
-        self.left, self.window, self.right, self.spkcache_len, self.fifo_len = (
-            window_layout(tower)
-        )
-        self.sortformer_modules = _RBLNSortformerModules(
-            self.encoder.diarization_model.sortformer_modules, self.window
-        )
-
-    def _encode(
-        self,
-        encoder: TransformerEncoder,
-        blocks: nn.ModuleList,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        key_valid: torch.Tensor,
-    ) -> torch.Tensor:
-        """Upstream TransformerEncoder.forward after its pre-encode."""
-        if encoder.xscale:
-            x = x * encoder.xscale
-        x = encoder.embed_norm(x)
-        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-        key_bias = (1.0 - key_valid) * torch.finfo(x.dtype).min
-        for block in blocks:
-            x = block(x, cos, sin, key_bias)
-        return encoder.final_norm(x)
 
     def forward(
         self,
@@ -391,66 +495,27 @@ class RBLNAudioWindowEncoder(nn.Module):
         Returns:
             The core frames' embeddings, then the speaker state after the window.
         """
-        encoder = self.encoder
         left, window = self.left, self.window
-        context = self.spkcache_len + self.fifo_len
-
         # Upstream's FeatureStacking reshape runs on the host; its projection here.
         # A mask's last dimension is a multiple of 64: a graph input whose
         # last dimension is not is padded on the host.
-        asr = encoder.asr_encoder
         x = torch.cat([asr_context[:left], asr_core, asr_context[left:]])
         asr_valid = asr_valid[..., : x.shape[0]]
-        states = self._encode(
-            asr, self.asr_blocks, asr.pre_encode.proj(x), asr_cos, asr_sin, asr_valid
+        encoded = self.asr_encoder(
+            self.encoder.asr_encoder.pre_encode.proj(x), asr_cos, asr_sin, asr_valid
         )
-        asr_encoded = states[left : left + window]
+        asr_encoded = encoded[left : left + window]
 
-        speaker = encoder.diarization_model
-        modules = speaker.sortformer_modules
-        x = torch.cat([speaker_context[:left], speaker_core, speaker_context[left:]])
-        chunk = speaker.encoder.pre_encode.proj(x).unsqueeze(0)
-        embs = torch.cat([spkcache, fifo, chunk[0]])
-        speaker_valid = speaker_valid[:, : embs.shape[0]]
-        states = self._encode(
-            speaker.encoder,
-            self.speaker_blocks,
-            embs,
+        state, window_preds = self.diarization_model.step(
+            torch.cat([speaker_context[:left], speaker_core, speaker_context[left:]]),
             speaker_cos,
             speaker_sin,
-            speaker_valid.unsqueeze(0),
-        )
-        # Upstream's SortformerModules.speaker_probs, masking `speaker_valid`
-        # where upstream masks a prefix of each row's length. A column
-        # broadcast along lanes runs on the host; a row's, transposed, does not.
-        hidden = modules.encoder_proj(states)
-        hidden = hidden * speaker_valid.expand(hidden.shape[-1], -1).T
-        upsampled = modules.subpixel_upsample(hidden.T.unsqueeze(0))[0].T
-        upsampled = upsampled.reshape(-1, hidden.shape[-1])
-        logits = modules.single_hidden_to_spks(
-            F.relu(modules.first_hidden_to_hidden(F.relu(upsampled)))
-        )
-        # The pooling averages each frame's own upsampled rows, so masking the
-        # pooled frames masks the upsampled ones.
-        preds = downsample_preds(
-            torch.sigmoid(logits).unsqueeze(0), modules.upsample_factor
-        )
-        preds = preds * speaker_valid.expand(modules.n_spk, -1).T
-
-        fused = encoder._fuse(
-            asr_encoded.T.unsqueeze(0),
-            preds[:, context + left : context + left + window],
-        )
-        embeddings = self.proj(fused.transpose(1, 2))[0]
-        state = self.sortformer_modules.update(
-            chunk[0, left : left + window],
-            torch.cat(
-                [preds[0, :context], preds[0, context + left : context + left + window]]
-            ),
+            speaker_valid,
+            cache_lengths,
             spkcache,
             fifo,
             spkcache_preds,
-            modules.learnable_sil_emb,
-            cache_lengths,
         )
+        fused = self.encoder._fuse(asr_encoded.T.unsqueeze(0), window_preds)
+        embeddings = self.proj(fused.transpose(1, 2))[0]
         return embeddings, *state
