@@ -76,6 +76,7 @@ from vllm_rbln.model_executor.layers.quantization.deepseek_v4 import (
 from vllm_rbln.models.deepseek_v4.attention import (
     DSV4_INDEX_HEAD_DIM,
     DSV4_KV8_ROW_BYTES,
+    RBLNDeepseekV4PackedKeyBackend,
     RBLNDeepseekV4WindowBackend,
     dsv4_paged_backend,
 )
@@ -223,6 +224,13 @@ class RBLNDeepseekV4PagedCache(_RBLNDeepseekV4Cache):
         return resolve_kv_cache(metadata, self.prefix), metadata.block_tables
 
 
+class RBLNDeepseekV4PackedKeyCache(RBLNDeepseekV4PagedCache):
+    """fp8 indexer keys, page-packed with their bf16 scales (width = head_dim + 2)."""
+
+    def get_attn_backend(self):
+        return RBLNDeepseekV4PackedKeyBackend
+
+
 class RBLNDeepseekV4AuxCache(_RBLNDeepseekV4Cache):
     def __init__(
         self, prefix: str, owner: RBLNDeepseekV4PagedCache, dtype: torch.dtype
@@ -360,12 +368,17 @@ class RBLNDeepseekV4Indexer(nn.Module):
         )
         attention_config = get_current_vllm_config().attention_config
         fp8 = attention_config.resolve_indexer_kv_dtype("fp8") == "fp8"
-        self.k_cache = RBLNDeepseekV4PagedCache(
-            f"{prefix}.k_cache.{SLOT_IDX_K}",
-            4,
-            self.head_dim,
-            torch.float8_e4m3fn if fp8 else torch.bfloat16,
-        )
+        if fp8:
+            self.k_cache = RBLNDeepseekV4PackedKeyCache(
+                f"{prefix}.k_cache.{SLOT_IDX_K}",
+                4,
+                self.head_dim + 2,
+                torch.float8_e4m3fn,
+            )
+        else:
+            self.k_cache = RBLNDeepseekV4PagedCache(
+                f"{prefix}.k_cache.{SLOT_IDX_K}", 4, self.head_dim, torch.bfloat16
+            )
         self.k_scale = None
         if fp8:
             self.k_scale = RBLNDeepseekV4AuxCache(
