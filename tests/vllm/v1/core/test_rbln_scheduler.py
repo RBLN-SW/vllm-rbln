@@ -286,6 +286,7 @@ def test_single_request_window_pool_retains_both_mtp_replay_boundaries(
     register_all_kvcache_specs(None)
     RblnPlatform.register_custom_kv_cache_specs(None)
     config = SimpleNamespace(
+        max_in_flight_tokens=16,
         speculative_config=SimpleNamespace(num_speculative_tokens=drafts)
         if drafts
         else None,
