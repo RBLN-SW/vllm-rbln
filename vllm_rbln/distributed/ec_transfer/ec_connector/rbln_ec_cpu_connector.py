@@ -133,16 +133,16 @@ class RblnECCPUScheduler(ECCPUScheduler):
     def can_allocate_request(self, request: "Request") -> bool:
         """Check if missing outputs fit now without evicting required cache hits."""
         required_blocks = self._get_required_cache_blocks(request)
-        entries = {h: self._cache.get(h) for h in required_blocks}
-        missing_blocks = sum(
-            n for h, n in required_blocks.items() if entries[h] is None
-        )
-        # Requested hits must survive the allocations of this prefill.
-        protected_blocks = sum(
-            len(entry.block_ids)
-            for entry in entries.values()
-            if entry is not None and entry.evictable
-        )
+        missing_blocks = 0
+        protected_blocks = 0
+        for mm_hash, num_blocks in required_blocks.items():
+            entry = self._cache.get(mm_hash)
+            if entry is None:
+                missing_blocks += num_blocks
+            elif entry.evictable:
+                # Requested hits must survive the allocations of this prefill.
+                protected_blocks += len(entry.block_ids)
+
         available = (
             len(self._cache._free_blocks)
             + self._cache._evictable_block_count
