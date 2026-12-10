@@ -23,6 +23,7 @@ import msgspec
 import pytest
 import torch
 import zmq
+from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector import (
     ECNixlAck,
@@ -33,6 +34,38 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector impor
     RblnECNixlConnectorWorker,
     _allocate_transfer_buffer,
 )
+from vllm_rbln.model_executor.models.gemma4_processing import (
+    RBLNGemma4MultiModalDataParser,
+)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_request_finished_reports_image_placeholder_metadata(producer):
+    scheduler = object.__new__(RblnECNixlConnectorScheduler)
+    scheduler._is_producer = producer
+    scheduler._metadata_resolver = SimpleNamespace(
+        fields_for=RBLNGemma4MultiModalDataParser.placeholder_metadata_fields
+    )
+    items = MultiModalKwargsItems.from_hf_inputs(
+        {"image_num_tokens": torch.tensor([[256]])},
+        {"image_num_tokens": MultiModalFieldConfig.batched("image")},
+    )
+    request = SimpleNamespace(
+        mm_features=[
+            SimpleNamespace(
+                identifier="image-a", modality="image", data=items["image"][0]
+            )
+        ]
+    )
+
+    delay_free, params = scheduler.request_finished(request)
+
+    assert not delay_free
+    assert params == (
+        {"image-a": {"item_indices": [0], "metadata": {"image_num_tokens": [256]}}}
+        if producer
+        else None
+    )
 
 
 def test_allocate_transfer_buffer_rejects_unsupported_dtype():
