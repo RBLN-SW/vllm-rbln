@@ -106,6 +106,9 @@ def validate_request(
             "The RBLN sampler does not support prompt_logprobs yet.",
             parameter="prompt_logprobs",
         )
+    if params.thinking_token_budget is not None:
+        logger.warning("Ignoring thinking_token_budget on RBLN.")
+        params.thinking_token_budget = None
     if not is_strict_kv_producer(_vllm_config):
         return
     if params.max_tokens is None or params.max_tokens > 1:
