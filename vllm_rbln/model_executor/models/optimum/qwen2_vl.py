@@ -94,7 +94,7 @@ class RBLNOptimumQwenVLForConditionalGeneration(
         vllm_config: VllmConfig,
     ) -> None:
         super().__init__(vllm_config=vllm_config)
-        if self._is_ec_producer_only():
+        if self.vllm_config.is_mm_encoder_only:
             return
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(

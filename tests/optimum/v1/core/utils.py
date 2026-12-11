@@ -17,6 +17,7 @@ import torch
 from vllm.config import (
     CacheConfig,
     ModelConfig,
+    MultiModalConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
     VllmConfig,
@@ -59,6 +60,8 @@ def create_scheduler(
     enable_prefix_caching: bool = False,
     policy: str = "fcfs",
     max_num_active_seqs: int | None = None,
+    encoder_only: bool = False,
+    include_finished_set: bool = False,
 ) -> RBLNOptimumScheduler:
     """Create RBLNOptimumscheduler under test.
 
@@ -110,10 +113,18 @@ def create_scheduler(
             },
         },
     )
+    if encoder_only:
+        # Set after validation, which admits encoder-only for an EC producer only.
+        vllm_config.model_config.multimodal_config = MultiModalConfig(
+            mm_encoder_only=True
+        )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
         kv_cache_tensors=[],
-        kv_cache_groups=[
+        # An encoder-only runner reports no KV cache spec.
+        kv_cache_groups=[]
+        if encoder_only
+        else [
             KVCacheGroupSpec(
                 ["layer"],
                 FullAttentionSpec(
@@ -130,6 +141,7 @@ def create_scheduler(
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
+        include_finished_set=include_finished_set,
         log_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
@@ -206,7 +218,7 @@ def create_requests(
                 # Unique dummy hash for each mm item
                 identifier = f"hash{i}_{j}"
             mm_feature = MultiModalFeatureSpec(
-                data=MultiModalKwargsItem.dummy("dummy_m"),
+                data=MultiModalKwargsItem.dummy(),
                 mm_position=position,
                 identifier=identifier,
                 modality="image",

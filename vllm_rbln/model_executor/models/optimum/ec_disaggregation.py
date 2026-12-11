@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from transformers import PretrainedConfig
-from vllm.config import VllmConfig
 
 from optimum.rbln.modeling_base import RBLNBaseModel
 from vllm_rbln.utils.optimum.configuration.compile_config import merge_overrides
@@ -40,11 +39,6 @@ _EC_RUNTIME_OVERRIDES: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
 }
-
-
-def is_ec_producer_only(vllm_config: VllmConfig) -> bool:
-    ec = getattr(vllm_config, "ec_transfer_config", None)
-    return ec is not None and ec.is_ec_producer and not ec.is_ec_consumer
 
 
 class _ProducerOptimumModelProxy:

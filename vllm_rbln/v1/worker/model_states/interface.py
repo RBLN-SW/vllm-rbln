@@ -92,7 +92,7 @@ class ModelState(ABC):
             self.encoder_runner = EncoderRunner(
                 model=cast(SupportsMultiModal, model),
                 max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
-                hidden_size=self.model_config.get_inputs_embeds_size(),
+                hidden_size=self.mm_embeds_size(),
                 encoder_cache=encoder_cache,
                 dtype=self.model_config.dtype,
                 device=torch.device("cpu"),
@@ -103,6 +103,18 @@ class ModelState(ABC):
 
     # Upstream's, which reads only the model.
     get_supported_generation_tasks = upstream.ModelState.get_supported_generation_tasks
+
+    def mm_embeds_size(self) -> int:
+        """The width of a staged `mm_embeds` row: the language model's input
+        embedding, or more where the encoder's rows carry more."""
+        return self.model_config.get_inputs_embeds_size()
+
+    def text_embeds(self, model: nn.Module, input_ids: torch.Tensor) -> torch.Tensor:
+        """The language model's text embeddings, inside the forward graph."""
+        language_model = model
+        for name in self.language_model_path:
+            language_model = getattr(language_model, name)
+        return language_model.embed_input_ids(input_ids)
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
@@ -227,10 +239,7 @@ class ModelState(ABC):
         mm_embeds = model_inputs.pop("mm_embeds", None)
         if mm_embeds is None:
             return model_inputs
-        language_model = model
-        for name in self.language_model_path:
-            language_model = getattr(language_model, name)
-        text_embeds = language_model.embed_input_ids(model_inputs["input_ids"])
+        text_embeds = self.text_embeds(model, model_inputs["input_ids"])
         model_inputs["inputs_embeds"] = torch.where(
             model_inputs.pop("mm_mask") > 0.5, mm_embeds, text_embeds
         )

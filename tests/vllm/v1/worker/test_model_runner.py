@@ -1485,6 +1485,36 @@ class TestStrictKVProducer:
         assert attn["layer.0"].is_prefill
 
 
+class TestPoolingModel:
+    """A pooling request ends with its prompt, so the engine only prefills."""
+
+    @pytest.fixture
+    def runner(self, make_model_runner):
+        return make_model_runner(runner="pooling")
+
+    def test_it_compiles_no_decode_graph(self, runner):
+        assert runner.decode_graph_shapes() == []
+
+    def test_the_last_prompt_token_runs_as_a_prefill(self, runner):
+        from vllm.pooling_params import PoolingParams
+
+        scheduler_output = schedule_new(
+            "a", prompt_token_ids=[[5, 6, 7, 8]], num_scheduled_tokens=[3]
+        )
+        new_req = scheduler_output.scheduled_new_reqs[0]
+        new_req.sampling_params = None
+        new_req.pooling_params = PoolingParams(task="embed")
+        _step(runner, scheduler_output)
+        batch, attn = _step(
+            runner,
+            schedule_cached(
+                req_ids=["a"], num_computed_tokens=[3], num_scheduled_tokens={"a": 1}
+            ),
+        )
+        assert not batch.decode_graph_eligible
+        assert attn["layer.0"].is_prefill
+
+
 class TestDataParallel:
     """Rank 0 of a DP group whose peers report `peers`; the all-reduce is
     replaced, the rules that decide from it are the real ones."""
@@ -2042,6 +2072,30 @@ def test_the_compiled_forward_merges_the_image_embeddings(
     assert merged["inputs_embeds"].view(-1).tolist() == [10.0, -1.0, 30.0]
     assert model.seen["input_ids"] is input_ids
     assert model.seen["inputs_embeds"] is None
+
+
+def test_the_staged_mm_embeds_take_the_model_state_s_width(make_model_runner):
+    """Qwen3-VL's rows carry the deepstack levels past the main embedding, so
+    the stager is told the state's width, not the hidden size."""
+    from vllm_rbln.models.qwen3_vl.model import Qwen3VLModelState
+
+    runner = make_model_runner()
+    state = object.__new__(Qwen3VLModelState)
+    state.model = SimpleNamespace(visual_dim=5, multiscale_dim=10)
+    runner.model_state = state
+    runner.input_stager.stage_mm_embeds = MagicMock(return_value=(None, None))
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        input_ids=torch.zeros(1, 3, dtype=torch.long),
+        query_len_after_padding=4,
+    )
+
+    runner._stage_mm_embeds(input_batch, [], torch.zeros(1, 3, 1))
+
+    (_, _, width, _), _ = runner.input_stager.stage_mm_embeds.call_args
+    assert width == 15
+    assert width != runner.model_config.get_hidden_size()
 
 
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):

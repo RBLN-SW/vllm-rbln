@@ -53,6 +53,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -191,6 +192,7 @@ def image_at(offset: int, length: int) -> MultiModalFeatureSpec:
 def create_rbln_scheduler(
     *,
     model: str = "facebook/opt-125m",
+    runner: str = "auto",
     max_num_seqs: int = 16,
     max_num_active_seqs: int | None = None,
     max_num_batched_tokens: int = 16,
@@ -218,7 +220,11 @@ def create_rbln_scheduler(
     """Build an RBLNScheduler on CPU (ported from upstream tests/v1/core/utils):
     opt-125m config only, num_gpu_blocks set manually, no KV connector."""
     model_config = ModelConfig(
-        model=local_model_path(model), trust_remote_code=True, dtype="float16", seed=42
+        model=local_model_path(model),
+        runner=runner,
+        trust_remote_code=True,
+        dtype="float16",
+        seed=42,
     )
     if max_model_len is None:
         max_model_len = max_num_batched_tokens
@@ -319,9 +325,11 @@ def create_requests(
     prompt_logprobs: int | None = None,
     min_tokens: int = 0,
     priority: int = 0,
+    pooling_params: PoolingParams | None = None,
 ) -> list[Request]:
     """Requests with block hashers wired for prefix caching. same_prompt shares
-    tokens to force matching; priority (lower = higher) applies to all."""
+    tokens to force matching; priority (lower = higher) applies to all.
+    pooling_params makes them pooling requests."""
     _ensure_none_hash()
     block_hasher = get_request_block_hasher(block_size, sha256)
     sampling_params = SamplingParams(
@@ -343,8 +351,8 @@ def create_requests(
             Request(
                 request_id=req_ids[i],
                 prompt_token_ids=prompt_token_ids,
-                sampling_params=sampling_params,
-                pooling_params=None,
+                sampling_params=None if pooling_params else sampling_params,
+                pooling_params=pooling_params,
                 mm_features=None,
                 block_hasher=block_hasher,
                 priority=priority,
@@ -358,6 +366,7 @@ def make_model_runner_output(
     sampled_token_id: int | None = None,
     *,
     finished_recving: set[str] | None = None,
+    pooler_output: list[torch.Tensor | None] | None = None,
 ) -> ModelRunnerOutput:
     """Echoes the scheduled request ids, optionally with one sampled token each.
     ``finished_recving`` is the worker-side "remote KV arrived" signal that
@@ -370,7 +379,7 @@ def make_model_runner_output(
         ],
         logprobs=None,
         prompt_logprobs_dict={},
-        pooler_output=[],
+        pooler_output=pooler_output or [],
         kv_connector_output=(
             KVConnectorOutput(finished_recving=finished_recving)
             if finished_recving

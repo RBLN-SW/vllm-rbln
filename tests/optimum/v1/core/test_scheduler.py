@@ -13,14 +13,24 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from vllm.v1.outputs import ECConnectorOutput
+import torch
+from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
+    EmbeddingCache,
+)
+from vllm.multimodal.inputs import PlaceholderRange
+from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.request import RequestStatus
 
-from vllm_rbln.v1.core.optimum_scheduler import OptimumECReadFailures
+from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
+    RblnECCPUConnector,
+    RblnECCPUScheduler,
+)
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
 
@@ -116,25 +126,385 @@ def test_a_queued_free_is_dropped_when_a_new_request_uses_the_image():
     assert scheduler.schedule().free_encoder_mm_hashes == ["img"]
 
 
-def test_optimum_fails_only_the_request_reported_by_the_ec_worker():
+def _ec_connector(ec_role: str, capacity_blocks: int = 16) -> Mock:
+    connector = Mock(spec=RblnECCPUConnector)
+    connector.is_producer = ec_role == "ec_producer"
+    connector.is_consumer = ec_role == "ec_consumer"
+    ec_config = ECTransferConfig(
+        ec_connector="RblnECCPUConnector",
+        ec_role=ec_role,
+        ec_connector_extra_config={"ec_cpu_bytes": capacity_blocks * 4},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 1}
+    delegate = RblnECCPUScheduler.__new__(RblnECCPUScheduler)
+    delegate._vllm_config = SimpleNamespace(ec_transfer_config=ec_config)
+    delegate._is_producer = connector.is_producer
+    delegate._is_consumer = connector.is_consumer
+    delegate._dtype = torch.float32
+    delegate._region = SimpleNamespace(num_blocks=capacity_blocks, block_size_bytes=4)
+    delegate._cache = EmbeddingCache(capacity_blocks)
+    delegate._pending_saves = {}
+    connector.connector_scheduler = delegate
+    connector.get_cache_capacity_error.side_effect = partial(
+        RblnECCPUConnector.get_cache_capacity_error, connector
+    )
+    connector.can_allocate_request.side_effect = partial(
+        RblnECCPUConnector.can_allocate_request, connector
+    )
+    connector.protect_cache_entries.side_effect = partial(
+        RblnECCPUConnector.protect_cache_entries, connector
+    )
+    connector.ensure_cache_available.return_value = True
+    connector.has_cache_item.return_value = True
+    connector.take_unavailable_requests.return_value = set()
+    connector.request_finished.return_value = (False, None)
+    return connector
+
+
+def _image_requests(*mm_hashes: str | None):
+    """One request per entry: with that image, or text-only for None."""
+    return create_requests(
+        num_requests=len(mm_hashes),
+        mm_hashes_list=[[h] if h else [] for h in mm_hashes],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=4)] if h else [] for h in mm_hashes
+        ],
+    )
+
+
+def _scheduled(output):
+    return [req.req_id for req in output.scheduled_new_reqs]
+
+
+def test_an_encoder_only_instance_saves_each_image_and_stops_once_encoded():
+    scheduler = create_scheduler(num_blocks=1, encoder_only=True)
+    connector = scheduler.ec_connector = _ec_connector("ec_producer")
+    announced = {"img": {"peer_host": "producer"}}
+    connector.request_finished.return_value = (False, announced)
+    (request,) = _image_requests("img")
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: request.num_tokens}
+    connector.update_state_after_alloc.assert_called_once_with(request, 0)
+
+    outputs = scheduler.update_from_output(
+        output, make_empty_encoder_model_runner_output(output)
+    )
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    connector.request_finished.assert_called_once_with(request)
+    assert [o.ec_transfer_params for o in outputs[0].outputs] == [announced]
+
+
+def test_an_ec_consumer_admits_a_request_once_its_image_arrives():
     scheduler = create_scheduler()
-    failed, next_request = create_requests(num_requests=2)
-    for request in (failed, next_request):
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer")
+    connector.ensure_cache_available.return_value = False
+    pending, text_only = _image_requests("img", None)
+    for request in (pending, text_only):
         scheduler.add_request(request)
 
-    first_step = scheduler.schedule()
-    output = create_model_runner_output(first_step)
-    output.sampled_token_ids = [[]]
-    output.ec_connector_output = ECConnectorOutput(
-        ec_connector_worker_meta=OptimumECReadFailures({failed.request_id})
-    )
-    scheduler.update_from_output(first_step, output)
+    assert _scheduled(scheduler.schedule()) == [text_only.request_id]
+    connector.update_state_after_alloc.assert_not_called()
 
+    connector.ensure_cache_available.return_value = True
+    assert _scheduled(scheduler.schedule()) == [pending.request_id]
+    connector.update_state_after_alloc.assert_called_once_with(pending, 0)
+
+
+def test_an_ec_consumer_polls_once_per_step_when_its_only_slot_fills(monkeypatch):
+    scheduler = create_scheduler(max_num_seqs=1)
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer")
+    delegate = connector.connector_scheduler
+    transport = Mock()
+    transport.poll.return_value = {}
+    transport.poll_dead.return_value = []
+    delegate._nixl_enabled = True
+    delegate._first_in_batch = True
+    delegate._transport = transport
+    delegate._sessions = {}
+    delegate._step_completed = set()
+    delegate._pending_loads = {}
+    monkeypatch.setattr(delegate, "_nixl_consumer_admit", lambda *_: False)
+    connector.ensure_cache_available.side_effect = delegate.ensure_cache_available
+    connector.build_connector_meta.side_effect = delegate.build_connector_meta
+
+    pending, text_only = _image_requests("img", None)
+    scheduler.add_request(pending)
+    scheduler.add_request(text_only)
+
+    output = scheduler.schedule()
+    assert _scheduled(output) == [text_only.request_id]
+    transport.poll.assert_called_once()
+    scheduler.update_from_output(output, create_model_runner_output(output))
+
+    transport.poll.reset_mock()
+    connector.ensure_cache_available.reset_mock()
+    output = scheduler.schedule()
+    assert text_only.request_id in output.num_scheduled_tokens
+    assert pending.status == RequestStatus.WAITING
+    connector.ensure_cache_available.assert_not_called()
+    transport.poll.assert_called_once()
+
+
+def test_an_ec_consumer_fails_a_request_whose_image_it_cannot_get():
+    scheduler = create_scheduler()
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer")
+    connector.has_cache_item.return_value = False
+    failed, text_only = _image_requests("img", None)
+    for request in (failed, text_only):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert _scheduled(output) == [text_only.request_id]
+    scheduler.update_from_output(output, create_model_runner_output(output))
     assert failed.status == RequestStatus.FINISHED_ERROR
-    next_step = scheduler.schedule()
-    assert [request.req_id for request in next_step.scheduled_new_reqs] == [
-        next_request.request_id
-    ]
+
+
+def test_an_ec_consumer_reuses_an_image_the_worker_holds_until_it_is_freed():
+    scheduler = create_scheduler()
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer")
+    first, second, third = _image_requests("img", "img", "img")
+    for request in (first, second):
+        scheduler.add_request(request)
+    assert _scheduled(scheduler.schedule()) == [first.request_id]
+
+    # Shared memory evicted img, but the worker still holds the copy it loaded.
+    connector.has_cache_item.return_value = False
+    assert _scheduled(scheduler.schedule()) == [second.request_id]
+    connector.ensure_cache_available.assert_called_with(
+        second, 0, local_cache_hashes={"img"}
+    )
+    connector.update_state_after_cache_hit.assert_called_once_with(second, 0)
+
+    for request in (first, second):
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.schedule().free_encoder_mm_hashes == ["img"]
+    scheduler.add_request(third)
+    output = scheduler.schedule()
+    assert _scheduled(output) == []
+    scheduler.update_from_output(output, create_model_runner_output(output))
+    assert third.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+def test_ec_cache_queries_do_not_allocate_or_reject_requests(ec_role):
+    connector = _ec_connector(ec_role, capacity_blocks=8)
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["img"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=9)]],
+    )
+    request.ec_transfer_params = {"img": {"peer_host": "producer", "size_bytes": 36}}
+
+    error = connector.get_cache_capacity_error(request)
+    assert error is not None and "requires 36 bytes" in error.message
+    assert not connector.can_allocate_request(request)
+    assert request.status == RequestStatus.WAITING
+    assert not connector.connector_scheduler._cache.has_held_entries()
+    assert connector.connector_scheduler._cache.get("img") is None
+
+    error = connector.get_cache_capacity_error(request, worker_cache_hashes={"img"})
+    assert (error is None) == (ec_role == "ec_consumer")
+
+
+def test_ec_producer_admission_combines_free_and_evictable_blocks():
+    connector = _ec_connector("ec_producer", capacity_blocks=5)
+    cache = connector.connector_scheduler._cache
+    cache.alloc("old", 3, (3, 1))
+    cache.alloc("writing", 1, (1, 1))
+    (request,) = _image_requests("img")
+
+    assert not connector.can_allocate_request(request)
+
+    cache.mark_ready("old")
+    assert connector.can_allocate_request(request)
+
+    cache.pin("old")
+    assert not connector.can_allocate_request(request)
+
+    cache.unpin("old")
+    assert connector.can_allocate_request(request)
+    assert cache.get("old") is not None
+    assert cache.get("img") is None
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+@pytest.mark.parametrize("lengths", [[9], [5, 4]], ids=["one-item", "whole-request"])
+def test_ec_capacity_errors_explain_how_to_increase_ec_cpu_bytes(
+    ec_role, lengths, caplog, monkeypatch
+):
+    scheduler = create_scheduler(encoder_only=ec_role == "ec_producer")
+    connector = scheduler.ec_connector = _ec_connector(ec_role, capacity_blocks=8)
+    transfer_pending = Mock(return_value=False)
+    monkeypatch.setattr(scheduler, "_ec_transfer_pending", transfer_pending)
+    hashes = [f"img-{i}" for i in range(len(lengths))]
+    positions = []
+    offset = 0
+    for length in lengths:
+        positions.append(PlaceholderRange(offset=offset, length=length))
+        offset += length
+    failed, text_only = create_requests(
+        num_requests=2,
+        num_tokens=12,
+        mm_hashes_list=[hashes, []],
+        mm_positions=[positions, []],
+    )
+    failed.ec_transfer_params = {
+        h: {"peer_host": "producer", "size_bytes": length * 4}
+        for h, length in zip(hashes, lengths, strict=True)
+    }
+    for request in (failed, text_only):
+        scheduler.add_request(request)
+
+    step = scheduler.schedule()
+    assert _scheduled(step) == [text_only.request_id]
+    outputs = scheduler.update_from_output(step, create_model_runner_output(step))
+    error = next(
+        output.error
+        for output in outputs[0].outputs
+        if output.request_id == failed.request_id
+    )
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    assert error is not None and not error.retryable
+    assert "requires 36 bytes" in error.message
+    assert "ec_cpu_bytes=32" in error.message
+    assert "Increase ec_cpu_bytes" in error.message
+    assert "at least 36 bytes" in error.message
+    assert error.message in caplog.text
+    transfer_pending.assert_called_once_with(text_only, 0)
+    connector.update_state_after_alloc.assert_not_called()
+    assert not connector.connector_scheduler._cache.has_held_entries()
+
+
+@pytest.mark.parametrize(
+    "normal_client_index", [7, 0], ids=["same-client", "two-clients"]
+)
+@pytest.mark.parametrize("include_finished_set", [False, True])
+@pytest.mark.parametrize(
+    "capacity_exceeded", [True, False], ids=["capacity", "missing"]
+)
+def test_ec_rejection_merges_with_normal_scheduler_output(
+    normal_client_index, include_finished_set, capacity_exceeded
+):
+    scheduler = create_scheduler(include_finished_set=include_finished_set)
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer", capacity_blocks=8)
+    connector.has_cache_item.return_value = False
+    length = 9 if capacity_exceeded else 4
+    rejected, normal = create_requests(
+        num_requests=2,
+        mm_hashes_list=[["img"], []],
+        mm_positions=[[PlaceholderRange(offset=0, length=length)], []],
+    )
+    rejected.client_index = 7
+    normal.client_index = normal_client_index
+    rejected.ec_transfer_params = {
+        "img": {"peer_host": "producer", "size_bytes": length * 4}
+    }
+    for request in (rejected, normal):
+        scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert _scheduled(step) == [normal.request_id]
+    assert not scheduler.encoder_cache_mismatch_reqs
+    assert not scheduler.grammar_compile_error_reqs
+    # A connector failure drained in the same step must not emit a second error.
+    connector.take_unavailable_requests.return_value = {rejected.request_id}
+
+    outputs = scheduler.update_from_output(step, create_model_runner_output(step))
+
+    connector.take_unavailable_requests.assert_called_once_with()
+    assert rejected.status == RequestStatus.FINISHED_ERROR
+    assert rejected.request_id not in scheduler.requests
+    output_clients = sorted(
+        (client, output.request_id)
+        for client, batch in outputs.items()
+        for output in batch.outputs
+    )
+    assert output_clients == sorted(
+        [
+            (normal.client_index, normal.request_id),
+            (rejected.client_index, rejected.request_id),
+        ]
+    )
+    normal_output = next(
+        output
+        for output in outputs[normal.client_index].outputs
+        if output.request_id == normal.request_id
+    )
+    assert normal_output.new_token_ids == [0]
+    assert normal_output.finish_reason is None
+    rejected_batch = outputs[rejected.client_index]
+    expected_finished = {rejected.request_id} if include_finished_set else None
+    assert rejected_batch.finished_requests == expected_finished
+    output = next(
+        output
+        for output in rejected_batch.outputs
+        if output.request_id == rejected.request_id
+    )
+    assert output.new_token_ids == []
+    assert output.finish_reason == rejected.get_finished_reason()
+    assert output.error is not None
+    if capacity_exceeded:
+        assert "Increase ec_cpu_bytes" in output.error.message
+    else:
+        assert output.error.retryable
+        assert "EC connector could not supply" in output.error.message
+        assert "consumer has no local encoder" in output.error.message
+
+
+def test_an_ec_producer_waits_for_space_without_partially_allocating_a_request(
+    monkeypatch,
+):
+    scheduler = create_scheduler(encoder_only=True)
+    connector = scheduler.ec_connector = _ec_connector("ec_producer", capacity_blocks=8)
+    transfer_pending = Mock(return_value=False)
+    monkeypatch.setattr(scheduler, "_ec_transfer_pending", transfer_pending)
+    delegate = connector.connector_scheduler
+    connector.update_state_after_alloc.side_effect = delegate.update_state_after_alloc
+    delegate._cache.alloc("busy", 4, (4, 1))
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=3), PlaceholderRange(offset=3, length=3)]
+        ],
+    )
+    scheduler.add_request(request)
+
+    assert _scheduled(scheduler.schedule()) == []
+    transfer_pending.assert_not_called()
+    connector.update_state_after_alloc.assert_not_called()
+    assert delegate._cache.get("a") is None
+    assert delegate._cache.get("b") is None
+
+    delegate._cache.mark_ready("busy")
+    assert _scheduled(scheduler.schedule()) == [request.request_id]
+    transfer_pending.assert_called_once_with(request, 0)
+    assert set(delegate._pending_saves) == {"a", "b"}
+
+
+def test_an_ec_producer_keeps_requested_cache_hits_while_allocating_new_outputs():
+    scheduler = create_scheduler(encoder_only=True)
+    connector = scheduler.ec_connector = _ec_connector("ec_producer", capacity_blocks=8)
+    delegate = connector.connector_scheduler
+    connector.update_state_after_alloc.side_effect = delegate.update_state_after_alloc
+    for mm_hash in ("a", "old"):
+        delegate._cache.alloc(mm_hash, 3, (3, 1))
+        delegate._cache.mark_ready(mm_hash)
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=3), PlaceholderRange(offset=3, length=4)]
+        ],
+    )
+    scheduler.add_request(request)
+
+    assert _scheduled(scheduler.schedule()) == [request.request_id]
+    assert delegate._cache.get("a") is not None
+    assert delegate._cache.get("b") is not None
+    assert delegate._cache.get("old") is None
+    assert delegate._cache.get("a").evictable
 
 
 def test_get_num_unfinished_requests():

@@ -456,7 +456,7 @@ class TestRejectedConfigs:
         def role(ec_role, mm_encoder_only):
             def mutate(config):
                 config.ec_transfer_config = ECTransferConfig(
-                    ec_connector="RblnECNixlConnector", ec_role=ec_role
+                    ec_connector="RblnECCPUConnector", ec_role=ec_role
                 )
                 config.model_config.multimodal_config = SimpleNamespace(
                     mm_encoder_only=mm_encoder_only
@@ -1181,6 +1181,41 @@ class TestRejectedConfigs:
     def test_pp_needs_a_decode_slot_per_stage(self, reconfigure):
         with pytest.raises(ValueError, match="requires max_num_seqs >= 2"):
             reconfigure(_ranks(pipeline_parallel_size=2, max_num_seqs=1))
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl_text", "qwen2_5_vl_text", "qwen3_vl_text", "qwen3_vl_moe_text"],
+    )
+    def test_mrope_is_allowed_for_the_qwen_vl_models(
+        self, reconfigure, monkeypatch, model_type
+    ):
+        from vllm.config import ModelConfig
+
+        monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
+
+        def qwen_vl(config):
+            config.model_config.hf_text_config.model_type = model_type
+
+        reconfigure(qwen_vl)
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5"],
+    )
+    def test_the_qwen_vl_models_take_tp_and_dp_but_not_pp(
+        self, reconfigure, model_type
+    ):
+        def qwen_vl(ranks):
+            def mutate(config):
+                config.model_config.hf_config.model_type = model_type
+                _ranks(**ranks)(config)
+
+            return mutate
+
+        reconfigure(qwen_vl({"tensor_parallel_size": 2}))
+        reconfigure(qwen_vl({"data_parallel_size": 2}))
+        with pytest.raises(ValueError, match="pipeline parallelism"):
+            reconfigure(qwen_vl({"pipeline_parallel_size": 2, "max_num_seqs": 2}))
 
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
@@ -2192,6 +2227,14 @@ class TestModelImpl:
         the model sits on the EngineArgs the wrapper is called on. This one is
         an architecture optimum-rbln runs, and the suite runs on the vllm path.
         """
+        from vllm.v1.sample.ops import topk_topp_sampler
+
+        from vllm_rbln.platform import optimum_impl
+
+        monkeypatch.setattr(optimum_impl, "_vllm_config", None)
+        monkeypatch.setattr(
+            topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
+        )
         monkeypatch.setattr(platform.envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
         monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")

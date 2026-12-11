@@ -23,6 +23,7 @@ from typing import Any
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.model_executor.model_loader.utils import get_model_architecture
+from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -49,9 +50,6 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import
 )
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import iter_kv_connectors
 from vllm_rbln.logger import init_logger
-from vllm_rbln.models.interfaces import (
-    supports_rbln_multimodal_embeddings,
-)
 from vllm_rbln.v1.core.rbln_kv_cache_manager import (
     KVCacheCopyOp,
     RBLNKVCacheManager,
@@ -60,6 +58,7 @@ from vllm_rbln.v1.core.rbln_kv_cache_manager import (
 from vllm_rbln.v1.core.utils import (
     DecodeBatchBudget,
     has_short_conv_ring,
+    is_pooling,
     is_prefill,
     is_strict_kv_producer,
     should_defer_spec_step,
@@ -69,6 +68,7 @@ from vllm_rbln.v1.kv_cache import (
     RBLNDeepseekV4CacheCoordinator,
     RBLNMambaManager,
 )
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 
 logger = init_logger(__name__)
 
@@ -137,27 +137,15 @@ class RBLNScheduler(Scheduler):
             self.num_lookahead_tokens, self.num_spec_tokens
         )
 
-        self.mm_prefill_lookahead = 0
-        if (
-            self.num_prefill_lookahead
-            and self.vllm_config.model_config.supports_multimodal_inputs
-        ):
-            spec = self.vllm_config.speculative_config
-            assert spec is not None
-            draft_cls, _ = get_model_architecture(spec.draft_model_config)
-            if supports_rbln_multimodal_embeddings(draft_cls):
-                self.mm_prefill_lookahead = self.num_prefill_lookahead
-
-        if self.mm_prefill_lookahead:
-            if self.mm_prefill_lookahead != 1:
+        if self._uses_mm_encoder_lookahead():
+            if self.num_prefill_lookahead != 1:
                 raise NotImplementedError(
                     "Multimodal drafting requires num_prefill_lookahead_tokens=1; "
-                    f"got {self.mm_prefill_lookahead}. Multi-module multimodal "
+                    f"got {self.num_prefill_lookahead}. Multi-module multimodal "
                     "MTP is not supported."
                 )
-            # One-token lookahead can add a whole encoder item to the baseline
-            # demand. Each allowance already fits the largest item, so doubling
-            # provides a conservative bound.
+            # One-token lookahead can add a whole encoder item beyond the
+            # target window; retain an additional compute/cache allowance.
             encoder_compute_budget = self.max_num_encoder_input_tokens
             self.max_num_encoder_input_tokens *= 2
             manager = self.encoder_cache_manager
@@ -168,7 +156,7 @@ class RBLNScheduler(Scheduler):
                 "Multimodal draft prefill lookahead=%d: "
                 "max_num_encoder_input_tokens=%d -> %d, "
                 "encoder_cache_size=%d -> %d (embedding rows).",
-                self.mm_prefill_lookahead,
+                self.num_prefill_lookahead,
                 encoder_compute_budget,
                 self.max_num_encoder_input_tokens,
                 manager.cache_size,
@@ -255,6 +243,7 @@ class RBLNScheduler(Scheduler):
         # the soft cap a no-op. See v1/core/utils.py.
         self._pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
         self._strict_kv_producer = is_strict_kv_producer(self.vllm_config)
+        self._is_pooling = is_pooling(self.vllm_config)
 
         self._prefill_chunk_size = rbln_config.max_prefill_chunk_size
         self._is_mm_prefix_lm = self.vllm_config.model_config.is_mm_prefix_lm
@@ -351,7 +340,9 @@ class RBLNScheduler(Scheduler):
         num_running_decodes = sum(
             1
             for r in self.running
-            if not is_prefill(r, strict_kv_producer=self._strict_kv_producer)
+            if not is_prefill(
+                r, strict_kv_producer=self._strict_kv_producer, pooling=self._is_pooling
+            )
         )
         num_ready_remote_kv = len(self.finished_recving_kv_req_ids)
         return num_running_decodes + num_ready_remote_kv
@@ -458,7 +449,9 @@ class RBLNScheduler(Scheduler):
             len(self.running) - 1
             if self.running
             and is_prefill(
-                self.running[-1], strict_kv_producer=self._strict_kv_producer
+                self.running[-1],
+                strict_kv_producer=self._strict_kv_producer,
+                pooling=self._is_pooling,
             )
             else 0
         )
@@ -542,7 +535,7 @@ class RBLNScheduler(Scheduler):
                     request.num_computed_tokens,
                     num_new_tokens,
                     encoder_compute_budget,
-                    shift_computed_tokens=self.mm_prefill_lookahead,
+                    shift_computed_tokens=self.num_prefill_lookahead,
                 )
 
             if self.need_mamba_block_aligned_split:
@@ -696,6 +689,7 @@ class RBLNScheduler(Scheduler):
                 and is_prefill(
                     scheduled_running_reqs[0],
                     strict_kv_producer=self._strict_kv_producer,
+                    pooling=self._is_pooling,
                 )
             )
         ):
@@ -913,7 +907,9 @@ class RBLNScheduler(Scheduler):
                     assert num_new_tokens > 0
 
                     if is_prefill(
-                        request, strict_kv_producer=self._strict_kv_producer
+                        request,
+                        strict_kv_producer=self._strict_kv_producer,
+                        pooling=self._is_pooling,
                     ) and (
                         len(scheduled_new_reqs) > 0 or len(scheduled_resumed_reqs) > 0
                     ):
@@ -955,7 +951,7 @@ class RBLNScheduler(Scheduler):
                             num_computed_tokens,
                             num_new_tokens,
                             encoder_compute_budget,
-                            shift_computed_tokens=self.mm_prefill_lookahead,
+                            shift_computed_tokens=self.num_prefill_lookahead,
                         )
                         if num_new_tokens == 0:
                             # The request cannot be scheduled.
@@ -1156,7 +1152,11 @@ class RBLNScheduler(Scheduler):
                         duplicate_encoder_inputs,
                     )
 
-                if not is_prefill(request, strict_kv_producer=self._strict_kv_producer):
+                if not is_prefill(
+                    request,
+                    strict_kv_producer=self._strict_kv_producer,
+                    pooling=self._is_pooling,
+                ):
                     # NOTE(RBLN): A decode-ready request joins the decode batch
                     # here, regardless of how it became decode-ready -- a FULL
                     # remote-KV match promoted from WAITING_FOR_REMOTE_KVS, a full
@@ -1403,6 +1403,12 @@ class RBLNScheduler(Scheduler):
     ) -> dict[int, EngineCoreOutputs]:
         assert isinstance(scheduler_output, RBLNSchedulerOutput)
         result = super().update_from_output(scheduler_output, model_runner_output)
+        # The step's drafts come with its tokens (patches/engine_core.py), so
+        # they reach each request once its tokens are in.
+        if isinstance(model_runner_output, RBLNModelRunnerOutput) and (
+            model_runner_output.draft_token_ids is not None
+        ):
+            self.update_draft_token_ids(model_runner_output.draft_token_ids)
 
         if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
             # Now that execute_model has written KV data and
@@ -1451,6 +1457,18 @@ class RBLNScheduler(Scheduler):
             request, num_computed_tokens, local_cache_hashes=local_cache_hashes
         )
 
+    def _uses_mm_encoder_lookahead(self) -> bool:
+        if not self.num_prefill_lookahead:
+            return False
+        # Target model: MM inputs enabled by the serving configuration.
+        if not self.vllm_config.model_config.supports_multimodal_inputs:
+            return False
+        spec = self.vllm_config.speculative_config
+        assert spec is not None
+        draft_cls, _ = get_model_architecture(spec.draft_model_config)
+        # Draft model: support for externally supplied MM embeddings.
+        return supports_multimodal_embeddings(draft_cls)
+
     def _try_schedule_encoder_inputs(
         self,
         request: Request,
@@ -1459,6 +1477,9 @@ class RBLNScheduler(Scheduler):
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
+        if shift_computed_tokens and not self._uses_mm_encoder_lookahead():
+            shift_computed_tokens = 0
+
         cache_manager = self.encoder_cache_manager
         connector = self.ec_connector
         eviction_snapshot: AbstractContextManager[None] = nullcontext()

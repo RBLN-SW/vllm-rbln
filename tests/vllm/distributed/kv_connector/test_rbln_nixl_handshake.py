@@ -326,6 +326,7 @@ def _make_worker(
     w._remote_shard_layer_names = defaultdict(dict)
     w._remote_pp_size = {}
     w._overlapping_ranks = defaultdict(list)
+    w._dst_pairs = {}
     # Full-model consumer: owns every producer stage's layer, so every stage
     # overlaps (the fan-out default). _FakeSock advertises stage i as "layer.i".
     w.local_seen_layer_names = ["layer.0", "layer.1", "layer.2"]
@@ -370,6 +371,8 @@ class TestUpstreamReachesTheHandshake:
     @staticmethod
     def _worker(cls=RblnNixlPullConnectorWorker):
         w = _make_worker(cls=cls)
+        # The two-stage peer below holds layer.0 and layer.1, one each.
+        w.local_seen_layer_names = ["layer.0", "layer.1"]
         w._evict_stale_engines = lambda: None
         w._handshake_lock = threading.RLock()
         w._handshake_futures = {}
@@ -638,6 +641,7 @@ class TestPpHandshakeFanout:
         # so that shard must not be queried twice; at pp_size 1 the whole thing
         # reduces to upstream's single-shard shape, whose pair is (0, tp_rank).
         w = _make_worker()
+        w.local_seen_layer_names = [f"layer.{r}" for r in range(pp_size)]
         sock = _FakeSock(pp_size=pp_size)
 
         result = _handshake(w, sock)
@@ -699,12 +703,85 @@ class TestPpHandshakeFanout:
         assert w._overlapping_ranks["eng"] == [0, 1]  # only owned stages read
         assert w._register_shard_xfer_state.call_count == 2
 
+    def test_each_stage_pairs_through_upstream_and_none_stays(self):
+        # Upstream holds every rank of an engine to one pairing and each stage
+        # pairs its own layer, so the second stage must not meet the first's.
+        # Its descriptors are built after the pairing, so the test stops there.
+        w = _make_worker()
+        del w.add_remote_agent
+        names = ["layer.0", "layer.1"]
+        w.local_seen_layer_names = names
+        w.num_regions = len(names)
+        w.block_len_per_layer = [64] * len(names)
+        w._region_is_mla = [False] * len(names)
+        w._set_region_layers([[name] for name in names])
+        w.kv_cache_config = MagicMock(
+            transfer_group_index_by_layer=dict.fromkeys(names, 0)
+        )
+        w.pp_size = 1
+        w._has_mamba = False
+        w._packed_member_layouts = {}
+        w._head_sharded_draft_regions = set()
+        w._supports_pp_hma = False
+        w._remote_agents = {}
+        stages = [
+            _agent_meta(
+                engine_id="eng",
+                pp_size=2,
+                kv_caches_base_addr=[0x1000 * (rank + 1)],
+                block_lens=[64],
+                region_names=[name],
+                region_members=[[name]],
+                layer_group_ids={name: 0},
+            )
+            for rank, name in enumerate(names)
+        ]
+        paired = []
+
+        class Paired(Exception):
+            pass
+
+        def select(self, meta, remote_regions):
+            paired.append((meta.region_names, self._dst_pairs["eng"].partner))
+            raise Paired
+
+        def add_remote_agent(meta, rank, tp_size, dcp_size):
+            with pytest.raises(Paired):
+                RblnNixlPullConnectorWorker.add_remote_agent(
+                    w, meta, rank, tp_size, dcp_size
+                )
+            return f"agent-{rank}"
+
+        w.add_remote_agent = add_remote_agent
+        with (
+            patch.object(NixlBaseConnectorWorker, "_select_remote_regions", select),
+            patch.object(
+                RblnNixlPullConnectorWorker,
+                "_query_agent_meta",
+                lambda self, sock, pp_rank, *_: (stages[pp_rank], 0.0, 0.0),
+            ),
+        ):
+            agents, _ = _handshake(w, _FakeSock(pp_size=2))
+
+        assert agents == {(0, 0): "agent-0", (1, 0): "agent-1"}
+        assert paired == [(["layer.0"], [0]), (["layer.1"], [1])]
+        assert "eng" not in w._dst_pairs
+
+    def test_stages_that_leave_a_layer_of_ours_out_are_refused(self):
+        # Each stage pairs the layers it holds, so only the stages together can
+        # show that every layer of ours has a producer.
+        w = _make_worker()
+
+        with pytest.raises(RuntimeError, match=r"holds the KV layers \['layer.2'\]"):
+            _handshake(w, _FakeSock(pp_size=2))
+
     def test_a_retry_after_a_partial_handshake_does_not_double_the_stages(self):
         # A handshake that raises partway has already registered the stages
         # before the failure. Nothing cleans up after it -- upstream only clears
         # an engine it finished -- so the retry has to start from empty, or the
         # read path walks the surviving stages twice and moves every block twice.
         w = _make_worker()
+        w.local_seen_layer_names = ["layer.0", "layer.1"]
         w._register_shard_xfer_state.side_effect = [None, RuntimeError("boom")]
         with pytest.raises(RuntimeError, match="boom"):
             _handshake(w, _FakeSock(pp_size=2))
@@ -965,6 +1042,7 @@ class TestPpHandshakeFanout:
         # pinned: the peer's own layer names, the head geometry of that peer,
         # and its TP rank -- which is NOT the flat rank the stages are keyed by.
         w = _make_worker(tp_ratio=2, host_buffer=False)
+        w.local_seen_layer_names = ["layer.0", "layer.1"]
         w._add_remote_agent_head_matched = MagicMock(return_value="agent")
         plan = _stub_plan(2)
         w._head_matched_plan = MagicMock(return_value=plan)
@@ -1026,6 +1104,7 @@ class TestPpHandshakeFanout:
         # this rank counts its own stages, so a pipeline on each side pairs
         # stage for stage and both are registered.
         w = _make_worker()
+        w.local_seen_layer_names = ["layer.0", "layer.1"]
         w.vllm_config.parallel_config.pipeline_parallel_size = 2
 
         agents, _ = _handshake(w, _FakeSock(pp_size=2))
@@ -1296,6 +1375,94 @@ class TestPeerRegionView:
             self.DRAFT_LEN,
             self.DRAFT_LEN,  # region 3 = our 13 (draft, V)
         ]
+
+    @classmethod
+    def _sharing(cls, w):
+        """Make every layer's buffer one a sliding-window layer of another
+        cache group aliases, as registration names such a region."""
+        members = [
+            [name, f"{name}.swa"]
+            for name in w.local_seen_layer_names
+            for _ in range(cls.RPL)
+        ]
+        w._set_region_layers(members)
+        w.kv_cache_config.transfer_group_index_by_layer = {
+            name: group
+            for full, swa in members
+            for name, group in ((full, 0), (swa, 1))
+        }
+        return members
+
+    def test_a_buffer_two_groups_share_moves_at_each_group_s_blocks(self):
+        # One group's blocks alone leave the other group's on the producer:
+        # the decoder then generates from KV it never read, without an error.
+        w = self._consumer(uniform_lens=True)
+        members = self._sharing(w)
+        peer = _agent_meta(
+            engine_id="p",
+            kv_caches_base_addr=[self.PEER_BASE * (i + 1) for i in range(len(members))],
+            block_lens=[self.TARGET_LEN] * len(members),
+            num_blocks=2,
+            region_names=[full for full, _ in members],
+            region_group_ids=[0] * len(members),
+            region_members=members,
+            layer_group_ids=dict(w.kv_cache_config.transfer_group_index_by_layer),
+        )
+
+        pairs = w._pair_regions(peer)
+
+        every_region = list(range(w.num_regions))
+        assert sorted(zip(pairs.group, pairs.remote, pairs.local)) == [
+            (group, region, region) for group in (0, 1) for region in every_region
+        ]
+        # A region names one group, which is not every layer's on it; the
+        # layers' groups agree, so the block lists pair group for group.
+        assert pairs.groups_match
+
+    def test_a_layer_in_another_group_on_the_peer_is_told_apart(self):
+        w = self._consumer(uniform_lens=True)
+        members = self._sharing(w)
+        peer_groups = dict.fromkeys(w.kv_cache_config.transfer_group_index_by_layer, 0)
+        peer = _agent_meta(
+            engine_id="p",
+            kv_caches_base_addr=[self.PEER_BASE * (i + 1) for i in range(len(members))],
+            block_lens=[self.TARGET_LEN] * len(members),
+            num_blocks=2,
+            region_names=[full for full, _ in members],
+            region_group_ids=[0] * len(members),
+            region_members=members,
+            layer_group_ids=peer_groups,
+        )
+
+        assert not w._pair_regions(peer).groups_match
+
+    @pytest.mark.parametrize(
+        "placed",
+        [
+            pytest.param(lambda groups: {}, id="no-layer"),
+            pytest.param(
+                lambda groups: {n: g for n, g in groups.items() if g == 0},
+                id="no-window-layer",
+            ),
+        ],
+    )
+    def test_a_layer_the_peer_does_not_place_is_a_mismatch(self, placed):
+        # Block lists are indexed by each paired layer's group, so a peer that
+        # does not say where a paired layer is cannot be read group for group.
+        w = self._consumer(uniform_lens=True)
+        members = self._sharing(w)
+        peer = _agent_meta(
+            engine_id="p",
+            kv_caches_base_addr=[self.PEER_BASE * (i + 1) for i in range(len(members))],
+            block_lens=[self.TARGET_LEN] * len(members),
+            num_blocks=2,
+            region_names=[full for full, _ in members],
+            region_group_ids=[0] * len(members),
+            region_members=members,
+            layer_group_ids=placed(w.kv_cache_config.transfer_group_index_by_layer),
+        )
+
+        assert not w._pair_regions(peer).groups_match
 
     def test_the_peer_list_carries_the_chunk_range_at_equal_tp(self):
         """A peer with our TP degree is served by the list upstream builds,

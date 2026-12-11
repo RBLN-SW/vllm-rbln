@@ -100,8 +100,13 @@ from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
 )
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
-from vllm_rbln.v1.core.utils import decode_batch_size, is_strict_kv_producer
+from vllm_rbln.v1.core.utils import (
+    decode_batch_size,
+    is_pooling,
+    is_strict_kv_producer,
+)
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 from vllm_rbln.v1.worker import mega_cache
 from vllm_rbln.v1.worker.async_utils import AsyncOutput
 from vllm_rbln.v1.worker.attn_utils import (
@@ -245,12 +250,14 @@ class RBLNModelRunner:
         # A producer only prefills, its last prompt token included, so it runs
         # no decode step and compiles no decode graph.
         self.strict_kv_producer = is_strict_kv_producer(vllm_config)
+        # Nor does a pooling model: its requests end with their prompt.
+        self.is_pooling_model = is_pooling(vllm_config)
         # A decode step runs a token a request, or, verifying drafts, a window
         # of the drafts and the bonus row. EAGLE and MTP run the window on every
         # decode step, drafts or not; DFlash keeps its one-token graph.
         self.decode_query_lens = (
             []
-            if self.strict_kv_producer
+            if self.strict_kv_producer or self.is_pooling_model
             else [self.num_speculative_steps + 1]
             if spec is not None and spec.method in ("eagle", "eagle3", "mtp")
             else sorted({1, self.num_speculative_steps + 1})
@@ -306,7 +313,6 @@ class RBLNModelRunner:
                 ),
                 **sampler_kwargs,
             )
-        self.is_pooling_model = self.model_config.runner_type == "pooling"
         # Built with the model, on the last stage, as upstream.
         self.pooling_runner: RBLNPoolingRunner | None = None
         self.speculator: BaseSpeculator | None = None
@@ -997,6 +1003,7 @@ class RBLNModelRunner:
             & (num_scheduled_tokens == 1)
             & (num_computed_prefill_tokens_np > 0)
             & (not self.strict_kv_producer)
+            & (not self.is_pooling_model)
         )
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         draft_tokens = [spec_tokens.get(r, []) for r in req_ids]
@@ -1443,7 +1450,7 @@ class RBLNModelRunner:
         mm_embeds, mm_mask = self.input_stager.stage_mm_embeds(
             mm_rows,
             mm_mask,
-            self.model_config.get_hidden_size(),
+            self.model_state.mm_embeds_size(),
             InputLayout(
                 num_reqs=input_batch.num_reqs,
                 num_reqs_padded=input_batch.num_reqs_after_padding,
@@ -1584,7 +1591,7 @@ class RBLNModelRunner:
             hidden_states, input_batch, grammar_output
         )
         parallel_config = self.vllm_config.parallel_config
-        model_runner_output = ModelRunnerOutput(
+        model_runner_output = RBLNModelRunnerOutput(
             req_ids=input_batch.req_ids,
             sampled_token_ids=[],
             ec_connector_output=ec_connector_output,
@@ -1622,6 +1629,8 @@ class RBLNModelRunner:
                     self.draft_token_ids = DraftTokenIds(
                         input_batch.req_ids, drafts.tolist()
                     )
+                    # With the step's tokens, for the scheduler to apply.
+                    model_runner_output.draft_token_ids = self.draft_token_ids
             self.kv_connector.finalize_step()
         return async_output
 
