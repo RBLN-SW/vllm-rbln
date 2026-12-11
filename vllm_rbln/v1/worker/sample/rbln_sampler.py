@@ -24,9 +24,9 @@ penalties, the logit bias and min_p run in the graphs instead, on the vocab
 chunks they touch (see `fused_penalty`).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from types import FunctionType
-from typing import Literal
+from typing import Any, Literal, NamedTuple, TypeVar
 
 import numpy as np
 import torch
@@ -147,6 +147,65 @@ def _compile(op):
     )
 
 
+_T = TypeVar("_T")
+
+
+class GraphInputs:
+    """The sampling graphs' host-built inputs, on the device. A decode step
+    rarely changes its sampling params, and each small copy costs a sizable
+    share of a sampling step. The graphs only read these inputs."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._uploads: dict[str, tuple[np.ndarray, torch.Tensor]] = {}
+        self._casts: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._built: dict[str, tuple[Hashable, Any]] = {}
+
+    def upload(
+        self, name: str, host: np.ndarray, dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        """`host` on the device, copied again only when it changed, and cast
+        to `dtype` once a copy."""
+        uploaded = self._uploads.get(name)
+        if (
+            uploaded is None
+            or uploaded[0].dtype != host.dtype
+            or not np.array_equal(uploaded[0], host)
+        ):
+            uploaded = self._uploads[name] = (host.copy(), self._to_device(host))
+        device = uploaded[1]
+        if dtype is None or device.dtype == dtype:
+            return device
+        cast = self._casts.get(name)
+        if cast is None or cast[0] is not device:
+            cast = self._casts[name] = (device, device.to(dtype))
+        return cast[1]
+
+    def build(self, name: str, key: Hashable, build: Callable[[], _T]) -> _T:
+        """What `build` returns, built again only when `key` changed."""
+        built = self._built.get(name)
+        if built is None or built[0] != key:
+            built = self._built[name] = (key, build())
+        return built[1]
+
+    def invalidate(self) -> None:
+        """Forget what was built; the device copies stay."""
+        self._built.clear()
+
+    def _to_device(self, host: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(host).to(self.device)
+
+
+class _SampleInputs(NamedTuple):
+    # None when every row is greedy; the other inputs are None then too.
+    scale: torch.Tensor | None = None
+    k: torch.Tensor | None = None
+    p: torch.Tensor | None = None
+    log_min_p: torch.Tensor | None = None
+    # (temperature, min_p) for the min_p applied before the graph.
+    eager_min_p: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
 class RBLNSampler(Sampler):
     def __init__(self, *args, fused_sampling: bool = False, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -164,7 +223,7 @@ class RBLNSampler(Sampler):
             FusedPenaltyState() if fused_sampling and not self._eager else None
         )
         self._fused_graphs: dict[tuple, Callable[..., torch.Tensor]] = {}
-        self._graph_inputs: dict[str, tuple[np.ndarray, torch.Tensor]] = {}
+        self.graph_inputs = GraphInputs(self.device)
         self._min_p = _compile(rbln_min_p_sample) if self._fused is not None else None
         (self._logit_bias,) = (
             p for p in self.logits_processors if isinstance(p, LogitBiasState)
@@ -175,6 +234,8 @@ class RBLNSampler(Sampler):
 
     def add_request(self, req_idx: int, sampling_params) -> None:
         super().add_request(req_idx, sampling_params)
+        # A new request can take a slot without changing a batch's slot order.
+        self.graph_inputs.invalidate()
         if self._fused is not None:
             # The lanes kept under the slot are the previous request's.
             self._fused.forget([str(req_idx)])
@@ -290,43 +351,96 @@ class RBLNSampler(Sampler):
         the batch's requests are padding, sampled greedily."""
         if self._eager:
             return super().sample(logits, idx_mapping_np, pos_np)
-        rows, num_reqs = logits.shape[0], len(idx_mapping_np)
+        num_reqs = len(idx_mapping_np)
+        plan = self._fused_plan(logits, idx_mapping_np, pos_np)
+        fused = plan is not None
+        scale, k, p, log_min_p, eager_min_p = self.graph_inputs.build(
+            "sample",
+            (
+                idx_mapping_np.dtype,
+                idx_mapping_np.tobytes(),
+                logits.shape,
+                logits.dtype,
+                fused,
+            ),
+            lambda: self._sample_inputs(
+                idx_mapping_np, logits.shape, logits.dtype, fused
+            ),
+        )
+
+        # A view of the requests' rows: the processing writes through it.
+        req_logits = logits[:num_reqs]
+        self._process(req_logits, idx_mapping_np, pos_np, fused=fused)
+        if scale is None:
+            if plan is not None:
+                greedy = self._fused_graph("greedy", logits, plan)
+                return greedy(logits, plan.cidx, plan.lanes).view(-1), logits
+            return self._greedy(logits).view(-1), logits
+
+        if eager_min_p is not None:
+            temp, min_p_tensor = eager_min_p
+            req_logits.div_(temp.unsqueeze(dim=1))
+            probs = torch.nn.functional.softmax(req_logits, dim=-1)
+            max_probs = torch.amax(probs, dim=-1, keepdim=True)
+            threshold = max_probs * min_p_tensor[:, None]
+            req_logits.masked_fill_(probs < threshold, float("-inf"))
+
+        if log_min_p is not None:
+            assert k is not None and p is not None
+            assert self._min_p is not None
+            if plan is not None:
+                # min_p reads the penalized logits.
+                penalize = self._fused_graph("penalize", logits, plan)
+                logits = penalize(logits, plan.cidx, plan.lanes)
+            sampled = self._min_p(logits, scale, k, p, log_min_p)
+        elif plan is not None:
+            assert k is not None and p is not None
+            sampled = self._fused_graph("top_k_top_p", logits, plan)(
+                logits, plan.cidx, plan.lanes, scale, k, p
+            )
+        else:
+            sampled = self._top_k_top_p(logits, scale, k, p)
+        return sampled.view(-1), logits
+
+    def _sample_inputs(
+        self,
+        idx_mapping_np: np.ndarray,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        fused: bool,
+    ) -> _SampleInputs:
+        """The graph inputs of a batch: they follow its requests' sampling
+        params, the logits' shape and dtype, and whether the step is fused."""
+        (rows, vocab), num_reqs = shape, len(idx_mapping_np)
+        upload = self.graph_inputs.upload
         states = self.sampling_states
         temperature = states.temperature[idx_mapping_np]
         is_random = temperature >= _SAMPLING_EPS
+        if not is_random.any():
+            return _SampleInputs()
         if any(int(s) in states.generators for s in idx_mapping_np[is_random]):
             logger.warning_once(
                 "The RBLN sampling ops ignore per-request seeds; pass "
                 "--no-rbln-use-custom-sampler for seeded sampling."
             )
 
-        plan = self._fused_plan(logits, idx_mapping_np, pos_np)
-        # A view of the requests' rows: the processing writes through it.
-        req_logits = logits[:num_reqs]
-        self._process(req_logits, idx_mapping_np, pos_np, fused=plan is not None)
-        if not is_random.any():
-            if plan is not None:
-                greedy = self._fused_graph("greedy", logits, plan)
-                return greedy(logits, plan.cidx, plan.lanes).view(-1), logits
-            return self._greedy(logits).view(-1), logits
-
         scale = np.ones(rows, dtype=np.float32)
+        log_min_p = eager_min_p = None
         min_p = states.min_p[idx_mapping_np]
-        graph_min_p = (
-            self._min_p is not None
-            and supports_vocab(logits.shape[-1])
-            and bool(np.any(min_p != 0.0))
-        )
-        if np.any(min_p != 0.0) and not graph_min_p:
-            # min_p reads the temperature-scaled logits, so temperature is
-            # applied here and the graph divides by 1.
-            temp = np.where(is_random, temperature, 1.0).astype(np.float32)
-            req_logits.div_(self._to_device(temp).to(logits.dtype).unsqueeze(dim=1))
-            probs = torch.nn.functional.softmax(req_logits, dim=-1)
-            max_probs = torch.amax(probs, dim=-1, keepdim=True)
-            threshold = max_probs * self._to_device(min_p).to(logits.dtype)[:, None]
-            req_logits.masked_fill_(probs < threshold, float("-inf"))
-        else:
+        if np.any(min_p != 0.0):
+            if self._min_p is not None and supports_vocab(vocab):
+                log_min_p_np = np.full(rows, -np.inf, dtype=np.float32)
+                log_min_p_np[:num_reqs][min_p > 0] = np.log(min_p[min_p > 0])
+                log_min_p = upload("log_min_p", log_min_p_np)
+            else:
+                temp = np.where(is_random, temperature, 1.0).astype(np.float32)
+                eager_min_p = (
+                    upload("min_p_temperature", temp, dtype),
+                    upload("min_p", min_p, dtype),
+                )
+        if eager_min_p is None:
+            # Eager min_p reads the temperature-scaled logits, so it applies
+            # the temperature and the graph divides by 1.
             scale[:num_reqs][is_random] = temperature[is_random]
 
         top_k = states.top_k[idx_mapping_np]
@@ -335,7 +449,7 @@ class RBLNSampler(Sampler):
         p: np.ndarray | None = None
         if is_random.all() and rows == num_reqs:
             if (top_k < self.vocab_size).any():
-                k = top_k.astype(np.int32)
+                k = top_k
             if (top_p < 1.0).any():
                 p = top_p
         else:
@@ -346,61 +460,20 @@ class RBLNSampler(Sampler):
             if (top_p[is_random] < 1.0).any():
                 p = np.ones(rows, dtype=np.float32)
                 p[:num_reqs][is_random] = top_p[is_random]
-        if not (graph_min_p or plan is not None):
-            sampled = self._top_k_top_p(
-                logits,
-                self._graph_input("scale", scale),
-                None if k is None else self._graph_input("k", k),
-                None if p is None else self._graph_input("p", p),
+        if log_min_p is None and not fused:
+            return _SampleInputs(
+                upload("scale", scale),
+                None if k is None else upload("k", k),
+                None if p is None else upload("p", p),
+                eager_min_p=eager_min_p,
             )
-            return sampled.view(-1), logits
-
         # One graph for every filter combination: an unused one keeps all.
-        keep_k = np.full(rows, logits.shape[-1], dtype=np.int32) if k is None else k
+        keep_k = np.full(rows, vocab, dtype=np.int32) if k is None else k
         keep_p = np.ones(rows, dtype=np.float32) if p is None else p
-        filters = (
-            self._graph_input("keep_k", keep_k),
-            self._graph_input("keep_p", keep_p),
+        return _SampleInputs(
+            upload("scale", scale),
+            upload("keep_k", keep_k),
+            upload("keep_p", keep_p),
+            log_min_p,
+            eager_min_p,
         )
-        if graph_min_p:
-            assert self._min_p is not None
-            if plan is not None:
-                # min_p reads the penalized logits.
-                penalize = self._fused_graph("penalize", logits, plan)
-                logits = penalize(logits, plan.cidx, plan.lanes)
-            log_min_p = np.full(rows, -np.inf, dtype=np.float32)
-            log_min_p[:num_reqs][min_p > 0] = np.log(min_p[min_p > 0])
-            sampled = self._min_p(
-                logits,
-                self._graph_input("scale", scale),
-                *filters,
-                self._graph_input("log_min_p", log_min_p),
-            )
-        else:
-            assert plan is not None
-            sampled = self._fused_graph("top_k_top_p", logits, plan)(
-                logits,
-                plan.cidx,
-                plan.lanes,
-                self._graph_input("scale", scale),
-                *filters,
-            )
-        return sampled.view(-1), logits
-
-    def _to_device(self, host: np.ndarray) -> torch.Tensor:
-        return torch.from_numpy(host).to(self.device)
-
-    def _graph_input(self, name: str, host: np.ndarray) -> torch.Tensor:
-        """`host` on the device, copied again only when it changed. A decode
-        step rarely changes its sampling params, and each small copy costs a
-        sizable share of a sampling step. The graphs only read these inputs."""
-        cached = self._graph_inputs.get(name)
-        if (
-            cached is not None
-            and cached[0].dtype == host.dtype
-            and np.array_equal(cached[0], host)
-        ):
-            return cached[1]
-        device = self._to_device(host)
-        self._graph_inputs[name] = (host.copy(), device)
-        return device

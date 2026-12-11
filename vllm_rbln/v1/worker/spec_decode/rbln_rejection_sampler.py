@@ -24,6 +24,8 @@ and min_p leaves the draft rows alone. A step it cannot express
 verification it wraps.
 """
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 from vllm.sampling_params import _SAMPLING_EPS
@@ -189,6 +191,15 @@ def rbln_rejection_sample(
     return torch.where(bonus_mask, bonus.to(dtype=out.dtype), out)
 
 
+class _FilterInputs(NamedTuple):
+    top_k: torch.Tensor | None
+    top_p: torch.Tensor | None = None
+    bonus_temperature: torch.Tensor | None = None
+    # On the host, [max_num_reqs]: a step repeats it by its draft counts. None
+    # when every row is greedy.
+    row_temperature: np.ndarray | None = None
+
+
 class RBLNRejectionSampler(RejectionSampler):
     def __init__(
         self,
@@ -201,8 +212,6 @@ class RBLNRejectionSampler(RejectionSampler):
         self.sampler: RBLNSampler = sampler
         self.max_num_reqs = max_num_reqs
         self._graph = _compile(rbln_rejection_sample)
-        # The graph inputs in the logits' dtype, by the upload they came from.
-        self._cast: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
         sampler = self.sampler
@@ -256,7 +265,7 @@ class RBLNRejectionSampler(RejectionSampler):
             bonus_index = np.zeros(self.max_num_reqs, dtype=np.int64)
             bonus_index[:num_reqs] = cu_num_logits[1:] - 1
             bonus_logits = logits.index_select(
-                0, self._upload("rejection_bonus_index", bonus_index)
+                0, sampler.graph_inputs.upload("rejection_bonus_index", bonus_index)
             )
             sampled, _ = sampler.sample(bonus_logits, slots, pos[is_bonus])
             bonus_token_ids = sampled.to(torch.int32).view(-1, 1)
@@ -359,7 +368,7 @@ class RBLNRejectionSampler(RejectionSampler):
         request's last. The graph takes the targets packed then padded to
         max_num_reqs * k rows, and one bonus row a request unless
         `bonus_token_ids` brings the bonus tokens."""
-        upload = self._upload
+        upload = self.sampler.graph_inputs.upload
         batch, k = self.max_num_reqs, self.num_speculative_steps
         num_reqs, vocab_size = len(num_drafts), logits.shape[-1]
         num_targets = len(target_rows)
@@ -386,43 +395,31 @@ class RBLNRejectionSampler(RejectionSampler):
         counts[:num_reqs] = num_drafts
         cu_num_draft_tokens = np.cumsum(counts, dtype=np.int32)
 
-        states = self.sampler.sampling_states
-        temperature = states.temperature[slots]
-        is_random = temperature >= _SAMPLING_EPS
         dtype = logits.dtype
-        if not is_random.any():
-            greedy_top_k = np.full(batch, GREEDY_TOP_K, dtype=np.int32)
-            top_k = upload("rejection_greedy_top_k", greedy_top_k)
-            top_p = None
-            target_temperature = np.ones(batch * k, dtype=np.float32)
-            bonus_temperature = None
-        else:
-            row_temperature = np.ones(batch, dtype=np.float32)
-            row_temperature[:num_reqs] = np.where(is_random, temperature, 1.0)
-            target_temperature = np.ones(batch * k, dtype=np.float32)
+        fused, graph_bonus = plan is not None, bonus_token_ids is None
+        top_k, top_p, bonus_temperature, row_temperature = (
+            self.sampler.graph_inputs.build(
+                "rejection",
+                (
+                    slots.dtype,
+                    slots.tobytes(),
+                    vocab_size,
+                    dtype,
+                    fused,
+                    graph_bonus,
+                ),
+                lambda: self._filter_inputs(
+                    slots, vocab_size, dtype, fused, graph_bonus
+                ),
+            )
+        )
+
+        # Even with the same requests, the draft counts can change per step.
+        target_temperature = np.ones(batch * k, dtype=np.float32)
+        if row_temperature is not None:
             target_temperature[:num_targets] = np.repeat(
                 row_temperature[:num_reqs], num_drafts
             )
-            bonus_temperature = (
-                upload("rejection_bonus_temperature", row_temperature, dtype)
-                if bonus_token_ids is None
-                else None
-            )
-            top_k_np = np.full(batch, vocab_size, dtype=np.int32)
-            top_k_np[:num_reqs] = states.top_k[slots]
-            top_p_np = np.ones(batch, dtype=np.float32)
-            top_p_np[:num_reqs] = states.top_p[slots]
-            all_random = bool(is_random.all()) and num_reqs == batch
-            if not all_random:
-                # A greedy or padding row is a top-k of one.
-                greedy = np.ones(batch, dtype=bool)
-                greedy[:num_reqs] = ~is_random
-                top_k_np[greedy] = GREEDY_TOP_K
-            use_k = not all_random or bool(np.any(top_k_np < vocab_size))
-            use_p = plan is not None or bool(np.any(top_p_np < 1.0))
-            use_k = use_k or plan is not None
-            top_k = upload("rejection_top_k", top_k_np) if use_k else None
-            top_p = upload("rejection_top_p", top_p_np) if use_p else None
         return self._graph(
             upload("rejection_draft_token_ids", draft_token_ids),
             target_logits,
@@ -448,19 +445,51 @@ class RBLNRejectionSampler(RejectionSampler):
         draws = np.random.random_sample((len(counts), len(rates))) < rates
         drawn = np.cumprod(draws, axis=1).sum(axis=1)
         num_accepted = np.minimum(drawn, counts).astype(np.int32)
-        return self._upload("rejection_synthetic_num_accepted", num_accepted)
+        return self.sampler.graph_inputs.upload(
+            "rejection_synthetic_num_accepted", num_accepted
+        )
 
-    def _upload(
-        self, name: str, host: np.ndarray, dtype: torch.dtype | None = None
-    ) -> torch.Tensor:
-        """The RBLN sampler's cached graph input, cast to `dtype` once a copy."""
-        device = self.sampler._graph_input(name, host)
-        if dtype is None or device.dtype == dtype:
-            return device
-        cached = self._cast.get(name)
-        if cached is None or cached[0] is not device:
-            cached = self._cast[name] = (device, device.to(dtype))
-        return cached[1]
+    def _filter_inputs(
+        self,
+        slots: np.ndarray,
+        vocab_size: int,
+        dtype: torch.dtype,
+        fused: bool,
+        graph_bonus: bool,
+    ) -> _FilterInputs:
+        """The graph inputs that follow the requests' sampling params and not
+        the step's draft counts."""
+        upload = self.sampler.graph_inputs.upload
+        batch, num_reqs = self.max_num_reqs, len(slots)
+        states = self.sampler.sampling_states
+        temperature = states.temperature[slots]
+        is_random = temperature >= _SAMPLING_EPS
+        if not is_random.any():
+            greedy_top_k = np.full(batch, GREEDY_TOP_K, dtype=np.int32)
+            return _FilterInputs(upload("rejection_greedy_top_k", greedy_top_k))
+
+        row_temperature = np.ones(batch, dtype=np.float32)
+        row_temperature[:num_reqs] = np.where(is_random, temperature, 1.0)
+        top_k = np.full(batch, vocab_size, dtype=np.int32)
+        top_k[:num_reqs] = states.top_k[slots]
+        top_p = np.ones(batch, dtype=np.float32)
+        top_p[:num_reqs] = states.top_p[slots]
+        all_random = bool(is_random.all()) and num_reqs == batch
+        if not all_random:
+            # A greedy or padding row is a top-k of one.
+            greedy = np.ones(batch, dtype=bool)
+            greedy[:num_reqs] = ~is_random
+            top_k[greedy] = GREEDY_TOP_K
+        use_k = fused or not all_random or bool(np.any(top_k < vocab_size))
+        use_p = fused or bool(np.any(top_p < 1.0))
+        return _FilterInputs(
+            upload("rejection_top_k", top_k) if use_k else None,
+            upload("rejection_top_p", top_p) if use_p else None,
+            upload("rejection_bonus_temperature", row_temperature, dtype)
+            if graph_bonus
+            else None,
+            row_temperature,
+        )
 
     def warm_up(self, vocab_size: int, dtype: torch.dtype) -> None:
         """Compile every graph a verification step can reach, largest first."""

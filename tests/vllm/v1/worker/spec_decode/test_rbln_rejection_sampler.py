@@ -44,6 +44,20 @@ PROMPT = [11, 12, 13]
 GREEDY = SamplingParams(temperature=0.0)
 
 
+def _input_batch(drafts):
+    num_reqs = len(drafts)
+    lengths = np.array([len(d) + 1 for d in drafts])
+    return SimpleNamespace(
+        num_reqs=num_reqs,
+        idx_mapping_np=np.arange(num_reqs, dtype=np.int32),
+        num_computed_tokens_np=np.full(num_reqs, len(PROMPT)),
+        cu_num_logits_np=np.concatenate(([0], np.cumsum(lengths))),
+        expanded_idx_mapping_np=np.repeat(np.arange(num_reqs), lengths),
+        expanded_local_pos_np=np.concatenate([np.arange(n) for n in lengths]),
+        draft_sampled_np=np.concatenate([[*d, -1] for d in drafts]),
+    )
+
+
 def _verify(
     params,
     drafts,
@@ -58,7 +72,6 @@ def _verify(
     1, then `drafts`, which the runner wrote into the history. `logits` holds
     a row per draft and a bonus row, request by request. Returns (tokens per
     request, the graph verifier or None, the output)."""
-    num_reqs = len(params)
     req_states = RequestState(
         MAX_REQS, 16, VOCAB, torch.device("rbln") if graph else torch.device("cpu")
     )
@@ -79,17 +92,7 @@ def _verify(
         req_states.prompt_len.np[slot] = len(PROMPT)
         req_states.total_len.np[slot] = len(PROMPT) + 1
         sampler.add_request(slot, p)
-    lengths = np.array([len(d) + 1 for d in drafts])
-    cu_num_logits = np.concatenate(([0], np.cumsum(lengths)))
-    batch = SimpleNamespace(
-        num_reqs=num_reqs,
-        idx_mapping_np=np.arange(num_reqs, dtype=np.int32),
-        num_computed_tokens_np=np.full(num_reqs, len(PROMPT)),
-        cu_num_logits_np=cu_num_logits,
-        expanded_idx_mapping_np=np.repeat(np.arange(num_reqs), lengths),
-        expanded_local_pos_np=np.concatenate([np.arange(n) for n in lengths]),
-        draft_sampled_np=np.concatenate([[*d, -1] for d in drafts]),
-    )
+    batch = _input_batch(drafts)
     host = torch.tensor(logits, dtype=torch.float)
     if graph:
         verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, synthetic)
@@ -147,6 +150,32 @@ def test_a_random_row_of_top_k_one_samples_as_greedy():
         got, verifier, _ = _verify(params, drafts, logits, graph=True)
         assert got == want
         assert verifier._graph.call_count == 1
+
+
+def test_filter_inputs_survive_draft_count_changes_and_follow_slot_reuse():
+    params = [
+        SamplingParams(temperature=0.5, top_k=1, top_p=0.8),
+        SamplingParams(temperature=1.0, top_k=1, top_p=0.9),
+    ]
+    drafts = [[30, 40], [50]]
+    logits = _logits(drafts, random.Random(0))
+    _, verifier, _ = _verify(params, drafts, logits, graph=True)
+    inputs = verifier.sampler.graph_inputs
+    inputs.upload = MagicMock(wraps=inputs.upload)
+
+    host = torch.tensor(logits, dtype=torch.bfloat16, device="rbln")
+    verifier(host.clone(), _input_batch([[30], [50, 60]]))
+    uploaded = [call.args[0] for call in inputs.upload.call_args_list]
+    assert "rejection_top_k" not in uploaded
+    assert "rejection_top_p" not in uploaded
+    args = verifier._graph.call_args.args
+    assert args[5].cpu().tolist()[:3] == [0.5, 1.0, 1.0]
+
+    verifier.sampler.add_request(0, SamplingParams(temperature=0.25, top_k=2))
+    verifier(host.clone(), _input_batch(drafts))
+    args = verifier._graph.call_args.args
+    assert args[3].cpu().tolist()[:2] == [2, 1]
+    assert args[5].cpu().tolist()[:3] == [0.25, 0.25, 1.0]
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "random"])

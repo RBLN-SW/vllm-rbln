@@ -113,15 +113,34 @@ def test_graph_inputs_are_copied_again_only_when_they_change(logits):
     host[torch.arange(NUM_REQS), torch.tensor([4, 18, 41, 62])] = 7.9
     near_tied = host.to(torch.bfloat16).to("rbln")
     sampler = _sampler(*[SamplingParams(temperature=1.0, top_k=2)] * NUM_REQS)
-    sampler._to_device = MagicMock(wraps=sampler._to_device)
+    inputs = sampler.graph_inputs
+    inputs._to_device = MagicMock(wraps=inputs._to_device)
+    inputs.upload = MagicMock(wraps=inputs.upload)
     for _ in range(4):
         _sample(sampler, near_tied, NUM_REQS)
-    assert sampler._to_device.call_count == 2  # the scale and k, once
+    assert inputs._to_device.call_count == 2  # the scale and k, once
+    assert inputs.upload.call_count == 2
     for i in range(NUM_REQS):
         sampler.add_request(i, SamplingParams(temperature=1.0, top_k=1))
     for _ in range(8):
         assert _sample(sampler, near_tied, NUM_REQS) == [3, 17, 40, 63]
-    assert sampler._to_device.call_count == 3
+    assert inputs._to_device.call_count == 3
+    assert inputs.upload.call_count == 4
+
+
+def test_graph_inputs_follow_the_rows_of_the_logits():
+    # Two default random requests: in a batch of four the padding rows are a
+    # top-k of one, in a batch of two no row is filtered and no k is passed.
+    sampler = _sampler(*[SamplingParams(temperature=1.0)] * 2)
+    sampler._top_k_top_p = MagicMock(return_value=torch.zeros(NUM_REQS))
+    slots, pos = np.arange(2, dtype=np.int32), np.full(2, 3)
+    padded = torch.zeros(NUM_REQS, VOCAB, dtype=torch.bfloat16).to("rbln")
+    sampler.sample(padded, slots, pos)
+    _, scale, k, _ = sampler._top_k_top_p.call_args.args
+    assert len(scale) == NUM_REQS and k.cpu().tolist() == [VOCAB, VOCAB, 1, 1]
+    sampler.sample(padded[:2], slots, pos)
+    _, scale, k, _ = sampler._top_k_top_p.call_args.args
+    assert len(scale) == 2 and k is None
 
 
 def _graphs_only(sampler: RBLNSampler) -> RBLNSampler:
@@ -238,6 +257,46 @@ def test_fused_min_p_reads_the_penalized_logits():
         assert _sample(fused, _fused_logits(), NUM_REQS) == [2, 12, 22, 32]
     assert fused._min_p.call_count == 8
     assert [key[0] for key in fused._fused_graphs] == ["penalize"]
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["eager", "graph"])
+def test_min_p_inputs_are_built_again_only_for_a_new_request(fused):
+    # min_p 0.5 keeps each row's top token only.
+    min_p = SamplingParams(temperature=1.0, min_p=0.5)
+    sampler = _fused_sampler(*[min_p] * NUM_REQS, fused=fused)
+    inputs = sampler.graph_inputs
+    inputs.upload = MagicMock(wraps=inputs.upload)
+    assert _sample(sampler, _fused_logits(), NUM_REQS) == [1, 11, 21, 31]
+    built = inputs.upload.call_count
+    names = {call.args[0] for call in inputs.upload.call_args_list}
+    assert ("log_min_p" in names, "min_p" in names) == (fused, not fused)
+    for _ in range(3):
+        assert _sample(sampler, _fused_logits(), NUM_REQS) == [1, 11, 21, 31]
+    assert inputs.upload.call_count == built
+
+    # Without min_p, a top-k of two draws row 0's two best tokens.
+    sampler.add_request(0, SamplingParams(temperature=2.0, top_k=2))
+    drawn = {_sample(sampler, _fused_logits(), NUM_REQS)[0] for _ in range(64)}
+    assert drawn == {1, 2}
+
+
+def test_graph_inputs_follow_the_fused_state_of_a_step():
+    # The fused graph takes its filters as tensors at every step; the plain one
+    # takes none for a batch no row of which is filtered.
+    sampler = _fused_sampler(*[SamplingParams(temperature=1.0)] * NUM_REQS)
+    assert sampler._fused is not None
+    plan = sampler._fused.identity_plan(NUM_REQS, sampler.device, 64)
+    sampler._fused_plan = MagicMock(side_effect=[None, plan])
+    sampler._top_k_top_p = MagicMock(return_value=torch.zeros(NUM_REQS))
+    fused_graph = MagicMock(return_value=torch.zeros(NUM_REQS))
+    sampler._fused_graph = MagicMock(return_value=fused_graph)
+    slots, pos = np.arange(NUM_REQS, dtype=np.int32), np.full(NUM_REQS, 3)
+    sampler.sample(_fused_logits(), slots, pos)
+    assert sampler._top_k_top_p.call_args.args[2:] == (None, None)
+    sampler.sample(_fused_logits(), slots, pos)
+    k, p = fused_graph.call_args.args[4:]
+    assert k.cpu().tolist() == [FUSED_VOCAB] * NUM_REQS
+    assert p.cpu().tolist() == [1.0] * NUM_REQS
 
 
 def test_fused_random_rows_sample_on_the_penalizing_graph():
