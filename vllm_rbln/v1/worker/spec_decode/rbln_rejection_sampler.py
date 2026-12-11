@@ -36,7 +36,7 @@ from vllm_rbln.v1.worker.sample.fused_penalty import (
     apply_fused_penalty,
 )
 from vllm_rbln.v1.worker.sample.logprob import compute_topk_scores
-from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler, _compile
+from vllm_rbln.v1.worker.sample.rbln_sampler import RBLNSampler, _compile, _fresh
 from vllm_rbln.v1.worker.spec_decode.rejection_sampler import RejectionSampler
 
 logger = init_logger(__name__)
@@ -490,9 +490,9 @@ class RBLNRejectionSampler(RejectionSampler):
         )
 
         def run(k_, p_, bonus_t, plan=None, sampled_bonus=False):
-            self._graph(
+            args = (
                 draft_token_ids,
-                target_logits.clone(),
+                target_logits,
                 cu_num_draft_tokens,
                 k_,
                 p_,
@@ -500,11 +500,12 @@ class RBLNRejectionSampler(RejectionSampler):
                 draft_per_batch,
                 bonus_token_ids if sampled_bonus else None,
                 counts,
-                None if sampled_bonus else bonus_logits.clone(),
+                None if sampled_bonus else bonus_logits,
                 bonus_t,
                 synthetic,
                 *((plan.cidx, plan.lanes) if plan is not None else ()),
             )
+            self._graph(*map(_fresh, args))
 
         # Random bonus sampling needs the largest workspace: first.
         fused = sampler._fused
