@@ -748,6 +748,10 @@ class RBLNModelRunner:
     def warmup_model(self) -> None:
         logger.info("Compiling and warming up the model.")
         extra_hash_factors: dict[str, object] = {}
+        if not self.model_state.can_shift_decode_window and any(
+            q > 1 for q in self.decode_query_lens
+        ):
+            extra_hash_factors["recurrent_verify_null_store"] = True
         if self.fixed_kv_cache_tensors and self.cache_config.enable_prefix_caching:
             # Prefix caching enlarges these static inputs, but vLLM omits the
             # flag from its hash.
@@ -1089,12 +1093,17 @@ class RBLNModelRunner:
         verifies = batch_req_state.decode_graph_eligible and query_len > 1
         idx_mapping_np = batch_req_state.idx_mapping_np
         computed = batch_req_state.num_computed_tokens_np
-        # In the fixed decode window, a request with fewer drafts leaves the
-        # slack behind its tokens, and one that would run past max_model_len
-        # shifts back over computed positions by the overshoot.
+        # A recurrent model keeps its state aligned with the first token;
+        # the kernel routes out-of-table stores to the existing null block.
+        right_pad_only = verifies and not self.model_state.can_shift_decode_window
         offsets = np.maximum(computed + query_len - self.max_model_len, 0)
+        if right_pad_only:
+            offsets.fill(0)
         starts = computed - offsets
         positions = starts[:, None] + np.arange(query_len, dtype=np.int64)
+
+        if right_pad_only:
+            np.minimum(positions, self.max_model_len - 1, out=positions)
         if verifies:
             # The drafts join the history past its end, for the window to read
             # and for the sampling parameters of the rows after them.

@@ -48,6 +48,8 @@ class ModelState(ABC):
     # Whether every decode step runs the verification window, drafts or not,
     # as for EAGLE and MTP; else a step without drafts runs one token.
     fixed_decode_window = False
+    # Recurrent state cannot be rewound to replay an earlier input position.
+    can_shift_decode_window = True
     # M-RoPE positions, for a state whose model takes them.
     rope_state: RopeState | None = None
 
