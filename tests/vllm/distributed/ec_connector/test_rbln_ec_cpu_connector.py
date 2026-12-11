@@ -32,6 +32,7 @@ from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.outputs import ECConnectorOutput
 
 from tests.vllm.v1.core.utils import (
+    advance_to_decode,
     create_rbln_scheduler,
     image_at,
     make_model_runner_output,
@@ -324,6 +325,24 @@ def test_consumer_reuses_runner_hit_without_contacting_producer(ec_consumer, run
         assert (
             request.request_id not in manager.cached[request.mm_features[0].identifier]
         )
+
+
+def test_consumer_polls_when_text_decode_fills_the_batch(ec_consumer):
+    scheduler, transport = ec_consumer
+    scheduler.max_num_active_reqs = 1
+    text = make_request("text", list(range(8)), 16)
+    advance_to_decode(scheduler, text)
+
+    remote = _remote_request([image_at(0, 2)])
+    scheduler.add_request(remote)
+    transport.poll.reset_mock()
+
+    decode = scheduler.schedule()
+
+    assert decode.num_scheduled_tokens == {text.request_id: 1}
+    assert list(scheduler.waiting) == [remote]
+    transport.connect.assert_not_called()
+    transport.poll.assert_called_once_with()
 
 
 def test_consumer_still_fetches_uncached_inputs_in_a_mixed_request(ec_consumer):

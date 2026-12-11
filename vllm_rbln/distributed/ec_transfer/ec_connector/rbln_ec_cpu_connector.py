@@ -39,6 +39,7 @@ from vllm.outputs import RequestError
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.multimodal.inputs import MultiModalFeatureSpec
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
 
@@ -60,6 +61,21 @@ class RblnECCPUScheduler(ECCPUScheduler):
             return super().ensure_cache_available(request, num_computed_tokens)
         finally:
             self._local_cache_hashes = ()
+
+    def build_connector_meta(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> ECCPUConnectorMetadata:
+        # Poll even when the batch is full to avoid leaving ACKs queued
+        # until the producer's pin expires and its blocks can be reused.
+        # TODO: Remove when the pinned vLLM includes vllm-project/vllm#72683.
+        if (
+            self._is_consumer
+            and self._nixl_enabled
+            and self._first_in_batch
+            and self._transport is not None
+        ):
+            self._poll_step()
+        return super().build_connector_meta(scheduler_output)
 
     def _admit_item(
         self,

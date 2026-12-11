@@ -213,6 +213,41 @@ def test_an_ec_consumer_admits_a_request_once_its_image_arrives():
     connector.update_state_after_alloc.assert_called_once_with(pending, 0)
 
 
+def test_an_ec_consumer_polls_once_per_step_when_its_only_slot_fills(monkeypatch):
+    scheduler = create_scheduler(max_num_seqs=1)
+    connector = scheduler.ec_connector = _ec_connector("ec_consumer")
+    delegate = connector.connector_scheduler
+    transport = Mock()
+    transport.poll.return_value = {}
+    transport.poll_dead.return_value = []
+    delegate._nixl_enabled = True
+    delegate._first_in_batch = True
+    delegate._transport = transport
+    delegate._sessions = {}
+    delegate._step_completed = set()
+    delegate._pending_loads = {}
+    monkeypatch.setattr(delegate, "_nixl_consumer_admit", lambda *_: False)
+    connector.ensure_cache_available.side_effect = delegate.ensure_cache_available
+    connector.build_connector_meta.side_effect = delegate.build_connector_meta
+
+    pending, text_only = _image_requests("img", None)
+    scheduler.add_request(pending)
+    scheduler.add_request(text_only)
+
+    output = scheduler.schedule()
+    assert _scheduled(output) == [text_only.request_id]
+    transport.poll.assert_called_once()
+    scheduler.update_from_output(output, create_model_runner_output(output))
+
+    transport.poll.reset_mock()
+    connector.ensure_cache_available.reset_mock()
+    output = scheduler.schedule()
+    assert text_only.request_id in output.num_scheduled_tokens
+    assert pending.status == RequestStatus.WAITING
+    connector.ensure_cache_available.assert_not_called()
+    transport.poll.assert_called_once()
+
+
 def test_an_ec_consumer_fails_a_request_whose_image_it_cannot_get():
     scheduler = create_scheduler()
     connector = scheduler.ec_connector = _ec_connector("ec_consumer")
