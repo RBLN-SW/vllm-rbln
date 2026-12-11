@@ -242,6 +242,36 @@ class TestDeepseekV4Window:
                 )
                 assert manager.get_computed_blocks(changed)[1] < boundary
 
+    @pytest.mark.parametrize("retention", [128, 1024])
+    def test_retention_snapshots_evict_from_a_small_window_pool(self, retention):
+        # 17 slots hold one request's live window plus a few snapshots, far
+        # fewer than the request leaves behind.
+        manager = self._cache_manager(retention=retention, slots=17)
+        tokens = list(range(20001))
+        first = make_request("first", tokens, 64)
+        while first.num_computed_tokens < first.num_tokens:
+            count = min(512, first.num_tokens - first.num_computed_tokens)
+            assert manager.allocate_slots(first, count) is not None
+            first.num_computed_tokens += count
+        manager.free(first)
+
+        hits = {}
+        for boundary in range(retention, len(tokens) - 1, retention):
+            sibling = make_request("sibling", tokens[:boundary] + [-1] * 129, 64)
+            hits[boundary] = manager.get_computed_blocks(sibling)[1]
+            assert hits[boundary] <= boundary
+        # The newest snapshots survive, the oldest were evicted.
+        assert hits[max(hits)] == max(hits)
+        assert hits[retention] < retention
+
+        # Evicted and surviving snapshots never block a new request.
+        other = make_request("other", [-2] * 4096, 64)
+        while other.num_computed_tokens < other.num_tokens:
+            count = min(512, other.num_tokens - other.num_computed_tokens)
+            assert manager.allocate_slots(other, count) is not None
+            other.num_computed_tokens += count
+        manager.free(other)
+
     @pytest.mark.parametrize("retention", [64, 192, -128])
     def test_retention_must_align_with_window_hits(self, retention):
         with pytest.raises(ValueError, match="retention"):

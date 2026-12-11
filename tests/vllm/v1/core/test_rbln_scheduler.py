@@ -477,10 +477,10 @@ def test_window_pools_admit_full_batches_through_prefill_and_rollback(
                         64,
                         num_hash_lookahead_tokens=int(bool(drafts)),
                     )
-                    assert (
-                        scheduler.kv_cache_manager.get_computed_blocks(sibling)[1]
-                        == boundary
-                    )
+                    hit = scheduler.kv_cache_manager.get_computed_blocks(sibling)[1]
+                    # The pool keeps no room per retained snapshot: concurrent
+                    # requests evict each other's, a lone request keeps its own.
+                    assert hit == boundary if batch == 1 else hit <= boundary
     assert scheduler.kv_cache_manager.reset_prefix_cache()
 
 
