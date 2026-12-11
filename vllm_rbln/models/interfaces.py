@@ -27,7 +27,6 @@ from typing import (
 
 import torch
 from torch import nn
-from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
 if TYPE_CHECKING:
@@ -47,13 +46,6 @@ class EncoderInput(NamedTuple):
 
     def nbytes(self, default_dtype: torch.dtype) -> int:
         return prod(self.shape) * (self.dtype or default_dtype).itemsize
-
-
-def supports_rbln_multimodal_embeddings(model: object) -> bool:
-    # Scheduling needs the same opt-in before the draft is instantiated.
-    model_cls = model if isinstance(model, type) else type(model)
-    opted_in = getattr(model_cls, "supports_rbln_multimodal_embeddings", False) is True
-    return opted_in and supports_multimodal_embeddings(model_cls)
 
 
 @runtime_checkable
@@ -112,5 +104,4 @@ class SupportsRBLNEncoderGraph(Protocol):
 
 __all__ = [
     "SupportsRBLNEncoderGraph",
-    "supports_rbln_multimodal_embeddings",
 ]

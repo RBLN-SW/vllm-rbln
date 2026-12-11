@@ -22,7 +22,6 @@ layer is the RBLN one upstream builds through the plugin registry.
 """
 
 from collections.abc import Iterable
-from typing import ClassVar
 
 import torch
 from torch import nn
@@ -178,8 +177,6 @@ class Qwen3_5MTP(qwen3_5_mtp.Qwen3_5MTP):
     """Upstream's drafter with its layers numbered past the target's (the runner
     orders the KV caches by the number in a layer's name, one layer a number),
     built as the target's layers."""
-
-    supports_rbln_multimodal_embeddings: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
