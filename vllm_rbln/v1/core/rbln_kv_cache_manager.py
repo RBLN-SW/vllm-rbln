@@ -763,9 +763,14 @@ class RBLNKVCacheManager(KVCacheManager):
             mark_cached: Whether to assign a synthetic ``block_hash`` so the
                 upstream LRU preserves the block.
         """
+        # Async scheduling counts a step's tokens when it is scheduled; the
+        # placeholders are the part of that count whose output has not landed.
         # Multi-module MTP may still re-prefill the trailing tokens.
         num_computed_tokens = max(
-            0, request.num_computed_tokens - self.coordinator.num_reprefillable_tokens
+            0,
+            request.num_computed_tokens
+            - request.num_output_placeholders
+            - self.coordinator.num_reprefillable_tokens,
         )
         state = self._get_or_compute_sub_hashes(request)
         blocks = self.coordinator.get_blocks(request.request_id)

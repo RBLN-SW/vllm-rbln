@@ -1538,14 +1538,37 @@ class TestWorkerAndScheduler:
         assert config.scheduler_config.async_scheduling is False
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 
-    def test_async_scheduling_is_refused_with_speculative_decoding(self, reconfigure):
-        # The async path feeds one sampled token a step back into the next.
-        def mutate(config: VllmConfig) -> None:
-            config.scheduler_config.async_scheduling = True
-            config.additional_config.use_custom_sampler = True
-            config.speculative_config = _spec(method="eagle")
+    def test_async_scheduling_is_kept_with_a_drafter_without_a_kv_connector(
+        self, reconfigure
+    ):
+        # One test, so that the refusal beside the kept cases is not a test that
+        # would pass under a gate refusing every drafter.
+        def eagle(*more):
+            def mutate(config: VllmConfig) -> None:
+                config.scheduler_config.async_scheduling = True
+                config.additional_config.use_custom_sampler = True
+                config.speculative_config = _spec(method="eagle")
+                for change in more:
+                    change(config)
 
-        config = reconfigure(mutate)
+            return mutate
+
+        for ranks in (
+            (),
+            (_ranks(tensor_parallel_size=2),),
+            (_ranks(data_parallel_size=2),),
+        ):
+            config = reconfigure(eagle(*ranks))
+            assert config.scheduler_config.async_scheduling is True
+            assert config.scheduler_config.scheduler_cls.endswith("RBLNAsyncScheduler")
+
+        # The runner drafts a step after the connector finalized its saves.
+        def kv_connector(config: VllmConfig) -> None:
+            config.kv_transfer_config = SimpleNamespace(
+                kv_connector="RblnNixlConnector"
+            )
+
+        config = reconfigure(eagle(kv_connector))
         assert config.scheduler_config.async_scheduling is False
         assert config.scheduler_config.scheduler_cls.endswith("RBLNScheduler")
 

@@ -25,6 +25,9 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from vllm_rbln.v1.worker.spec_decode.rbln_rejection_sampler import (
+    PLACEHOLDER_TOKEN_ID,
+)
 from vllm_rbln.v1.worker.utils import worker_fail_fast
 
 
@@ -33,7 +36,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self,
         model_runner_output: ModelRunnerOutput,
         sampler_output: SamplerOutput,
-        num_sampled_tokens: np.ndarray,
+        # None when the sampler left its output on the device without reading
+        # it: the tokens then end at the first placeholder of each row.
+        num_sampled_tokens: np.ndarray | None,
         *,
         fail_fast: bool,
         rank: int,
@@ -59,9 +64,17 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self._copy_event.record()
 
     def sampled_token_ids(self) -> np.ndarray:
-        """[num_reqs, 1] sampled token ids, once they reach the host."""
+        """[num_reqs, 1] sampled token ids, once they reach the host; with
+        drafts verified, [num_reqs, num_speculative_tokens + 1]."""
         self._copy_event.synchronize()
         return self._sampled_cpu.numpy()
+
+    def num_sampled(self) -> np.ndarray:
+        """[num_reqs] the tokens each request sampled."""
+        if self.num_sampled_tokens is None:
+            valid = self.sampled_token_ids() != PLACEHOLDER_TOKEN_ID
+            self.num_sampled_tokens = valid.sum(axis=1, dtype=np.int32)
+        return self.num_sampled_tokens
 
     @worker_fail_fast
     def get_output(self) -> ModelRunnerOutput:
@@ -70,7 +83,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
             tokens[:n]
             for tokens, n in zip(
                 self.sampled_token_ids().tolist(),
-                self.num_sampled_tokens.tolist(),
+                self.num_sampled().tolist(),
                 strict=True,
             )
         ]
@@ -84,7 +97,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
             )
         if sampler_output.sampling_mask_tensors is not None:
             output.sampling_masks = sampler_output.sampling_mask_tensors.tolists(
-                self.num_sampled_tokens
+                self.num_sampled()
             )
         return output
 

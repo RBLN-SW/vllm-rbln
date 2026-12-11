@@ -52,12 +52,18 @@ def _verify(
     graph: bool,
     fused: bool = False,
     synthetic=None,
+    defers_read: bool = False,
+    windows: bool = False,
     **sampler_kwargs,
 ):
     """As the eager verification's tests: a 3-token prompt, one sampled token
     1, then `drafts`, which the runner wrote into the history. `logits` holds
     a row per draft and a bonus row, request by request. Returns (tokens per
-    request, the graph verifier or None, the output)."""
+    request, the graph verifier or None, the output).
+
+    With `windows` the rows reach `verify_windows` as the model writes them,
+    request r's from row r * (K + 1), and the tokens are None for a step it
+    leaves to the gathered rows."""
     num_reqs = len(params)
     req_states = RequestState(
         MAX_REQS, 16, VOCAB, torch.device("rbln") if graph else torch.device("cpu")
@@ -89,16 +95,30 @@ def _verify(
         expanded_idx_mapping_np=np.repeat(np.arange(num_reqs), lengths),
         expanded_local_pos_np=np.concatenate([np.arange(n) for n in lengths]),
         draft_sampled_np=np.concatenate([[*d, -1] for d in drafts]),
+        window_offsets_np=np.zeros(num_reqs, dtype=np.int64),
     )
     host = torch.tensor(logits, dtype=torch.float)
-    if graph:
-        verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, synthetic)
+    if windows:
+        verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, synthetic, defers_read)
+        verifier._windowed = MagicMock(wraps=verifier._windowed)
+        window = torch.zeros(MAX_REQS * (K + 1), VOCAB)
+        window[[r * (K + 1) + j for r, n in enumerate(lengths) for j in range(n)]] = (
+            host
+        )
+        out = verifier.verify_windows(window.to(torch.bfloat16).to("rbln"), batch)
+        if out is None:
+            return None, verifier, None
+    elif graph:
+        verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, synthetic, defers_read)
         verifier._graph = MagicMock(wraps=verifier._graph)
         out = verifier(host.to(torch.bfloat16).to("rbln"), batch)
     else:
         verifier = None
         out = RejectionSampler(sampler, K, synthetic)(host, batch)
     sampled = out.sampled_token_ids.cpu().tolist()
+    if out.num_sampled is None:
+        # An unread output: each row's tokens end at its first placeholder.
+        return [[t for t in row if t != -1] for row in sampled], verifier, out
     num_sampled = out.num_sampled.tolist()
     num_rejected = [len(d) + 1 - n for d, n in zip(drafts, num_sampled)]
     assert out.num_rejected.tolist() == num_rejected
@@ -217,13 +237,137 @@ def test_min_p_verifies_the_drafts_on_the_graph():
     assert _sampled_bonus(verifier)
 
 
-def test_logprobs_verify_the_drafts_on_the_graph():
+def test_a_deferred_read_hands_the_graph_output_over_unread():
+    rng = random.Random(0)
+    drafts = [[30, 40, 50], [60, 70], [], [80]]
+    logits = _logits(drafts, rng)
+    want, _, _ = _verify([GREEDY] * 4, drafts, logits, graph=True)
+    got, _, out = _verify([GREEDY] * 4, drafts, logits, graph=True, defers_read=True)
+    assert out.num_sampled is None and out.num_rejected is None
+    assert out.sampled_token_ids.device.type == "rbln"
+    assert got == want
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_window_verification_matches_the_eager_one(seed):
+    # Fewer requests than the graph's windows, and fewer drafts than K.
+    rng = random.Random(seed)
+    num_reqs = rng.randint(1, MAX_REQS)
+    drafts = [
+        [rng.randrange(20, 200) for _ in range(rng.randint(0, K))]
+        for _ in range(num_reqs)
+    ]
+    logits = _logits(drafts, rng)
+    want, _, _ = _verify([GREEDY] * num_reqs, drafts, logits, graph=False)
+    got, verifier, out = _verify(
+        [GREEDY] * num_reqs, drafts, logits, graph=True, defers_read=True, windows=True
+    )
+    assert got == want
+    assert out.num_sampled is None and out.sampled_token_ids.device.type == "rbln"
+    # An all-greedy step takes the argmax: no sampling parameters.
+    assert len(verifier._windowed.call_args.args) == 2
+
+
+def test_a_random_window_row_of_top_k_one_samples_as_greedy():
+    rng = random.Random(0)
+    drafts = [[30, 40, 50], [60, 70], [], [80]]
+    logits = _logits(drafts, rng)
+    params = [GREEDY, SamplingParams(temperature=0.7, top_k=1)] * 2
+    want, _, _ = _verify([GREEDY] * 4, drafts, logits, graph=False)
+    for _ in range(4):
+        got, verifier, _ = _verify(
+            params, drafts, logits, graph=True, defers_read=True, windows=True
+        )
+        assert got == want
+        _, _, temperature, top_k, top_p = verifier._windowed.call_args.args
+        assert temperature.shape == top_k.shape == (MAX_REQS * (K + 1),)
+        assert top_p is None
+
+
+@pytest.mark.parametrize(
+    ("params", "kwargs"),
+    [
+        (SamplingParams(temperature=0.0, logprobs=2), {}),
+        (SamplingParams(temperature=0.0, repetition_penalty=1.2), {}),
+        (SamplingParams(temperature=1.0, top_k=1, min_p=0.1), {}),
+        (SamplingParams(temperature=1.0, top_k=1, seed=0), {}),
+        (GREEDY, {"defers_read": False}),
+        (GREEDY, {"synthetic": np.array([1.0, 1.0, 0.0], dtype=np.float32)}),
+        (GREEDY, {"logprobs_mode": "processed_logprobs"}),
+        (GREEDY, {"return_sampling_mask": True}),
+        (GREEDY, {"enable_trace_replay": True}),
+    ],
+    ids=[
+        "logprobs",
+        "processor",
+        "min_p",
+        "seed",
+        "read-in-step",
+        "synthetic",
+        "processed-logprobs",
+        "sampling-mask",
+        "trace-replay",
+    ],
+)
+def test_a_step_the_windows_do_not_express_keeps_the_gathered_rows(params, kwargs):
+    rng = random.Random(0)
+    drafts = [[30, 40, 50], [60]]
+    logits = _logits(drafts, rng)
+    kwargs = {"defers_read": True} | kwargs
+    got, verifier, _ = _verify(
+        [GREEDY, params], drafts, logits, graph=True, windows=True, **kwargs
+    )
+    assert got is None
+    verifier._windowed.assert_not_called()
+
+
+@pytest.mark.parametrize("cause", ["bucket", "shifted", "nans"])
+def test_windows_the_graph_was_not_compiled_for_keep_the_gathered_rows(cause):
+    sampler = RBLNSampler(MAX_REQS, VOCAB, "rbln", MagicMock())
+    sampler.compute_nans = cause == "nans"
+    verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, defers_read=True)
+    batch = SimpleNamespace(
+        idx_mapping_np=np.arange(2, dtype=np.int32),
+        # A window past max_model_len starts behind its request's rows.
+        window_offsets_np=np.array([2 if cause == "shifted" else 0, 0]),
+    )
+    # A smaller decode bucket's logits.
+    num_windows = 2 if cause == "bucket" else MAX_REQS
+    logits = torch.zeros(num_windows * (K + 1), VOCAB, dtype=torch.bfloat16)
+    assert verifier.verify_windows(logits, batch) is None
+
+
+def test_warm_up_compiles_the_window_graph_of_every_filter_pattern():
+    sampler = RBLNSampler(MAX_REQS, VOCAB, "rbln", MagicMock())
+    verifier = RBLNRejectionSampler(sampler, K, MAX_REQS, defers_read=True)
+    verifier._windowed = MagicMock(wraps=verifier._windowed)
+
+    verifier.warm_up(VOCAB, torch.bfloat16)
+
+    patterns = {
+        tuple(arg is not None for arg in call.args[2:])
+        for call in verifier._windowed.call_args_list
+    }
+    assert patterns == {
+        (),
+        (True, False, False),
+        (True, False, True),
+        (True, True, False),
+        (True, True, True),
+    }
+
+
+# Logprobs gather at the sampled tokens, so the read is not deferred for them.
+@pytest.mark.parametrize("defers_read", [False, True])
+def test_logprobs_verify_the_drafts_on_the_graph(defers_read):
     rng = random.Random(1)
     drafts = [[30, 40], [60, 70, 80]]
     logits = _logits(drafts, rng)
     params = SamplingParams(temperature=0.0, logprobs=2)
     want, _, eager = _verify([params] * 2, drafts, logits, graph=False)
-    got, verifier, out = _verify([params] * 2, drafts, logits, graph=True)
+    got, verifier, out = _verify(
+        [params] * 2, drafts, logits, graph=True, defers_read=defers_read
+    )
     assert got == want
     assert _sampled_bonus(verifier)
     want_lp, got_lp = eager.logprobs_tensors, out.logprobs_tensors

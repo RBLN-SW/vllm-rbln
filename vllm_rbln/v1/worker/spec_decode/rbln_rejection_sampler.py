@@ -189,6 +189,67 @@ def rbln_rejection_sample(
     return torch.where(bonus_mask, bonus.to(dtype=out.dtype), out)
 
 
+def rbln_rejection_sample_windowed(
+    draft_token_ids: torch.Tensor,
+    logits: torch.Tensor,
+    temperature: torch.Tensor | None = None,
+    top_k: torch.Tensor | None = None,
+    top_p: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Draw a token from every row of the decode windows, then accept each
+    request's drafts up to the first draw that differs.
+
+    That is `rbln::rejection_sample`'s rule, a draft is accepted when the
+    target's own draw equals it, applied here rather than read from the kernel,
+    whose count and filler slots need host ops. The draw at the first miss is
+    the recovered token; with no miss, the bonus row's draw is the bonus token.
+    A draft outside [0, vocab_size) never equals a draw, so
+    `PLACEHOLDER_TOKEN_ID` in a request's unused slots ends its drafts there.
+
+    Args:
+        draft_token_ids: Shape is [B, K], int64.
+        logits: Raw, in decode windows. Shape is [B*(K+1), vocab_size].
+        temperature: Per-row divisor, 1.0 at greedy rows. None for an
+            all-greedy step, which takes the argmax instead.
+        top_k, top_p: Per row, as `rbln::top_k_top_p` takes them.
+
+    Returns:
+        The sampled token ids, `PLACEHOLDER_TOKEN_ID` after the accepted drafts
+        and the one token that follows them, shape [B, K+1], int32.
+    """
+    batch_size, num_spec_tokens = draft_token_ids.shape
+    width = num_spec_tokens + 1
+    if temperature is None:
+        drawn = torch.ops.rbln.argmax(logits)
+    else:
+        probs = (logits / temperature.unsqueeze(-1)).softmax(dim=-1)
+        drawn = torch.ops.rbln.top_k_top_p(probs, top_k, top_p)
+    drawn = drawn.reshape(batch_size, width)
+
+    # The drafts come in as int64, which has no device kernel: this pad runs on
+    # the host at the head of the graph and they stay a host buffer. As int32
+    # they would be a device input, copied over at the call after the device
+    # work in flight.
+    lanes = 64
+    drafts = torch.nn.functional.pad(
+        draft_token_ids, (0, lanes - num_spec_tokens), value=PLACEHOLDER_TOKEN_ID
+    ).to(torch.int32)
+    miss = torch.nn.functional.pad(drawn, (0, lanes - width)) != drafts
+    # The count is the first miss, at column K at the latest. Scored so the
+    # earliest is highest, an argmax over 64 lanes returns it as int32 on the
+    # device; an int32 reduction or an int<->float cast would run on the host.
+    rank = (lanes - torch.arange(lanes, device=logits.device)).to(torch.bfloat16)
+    num_accepted = torch.ops.rbln.argmax(
+        miss.to(torch.bfloat16) * rank.reshape(1, lanes)
+    )
+
+    column = torch.arange(width, dtype=torch.int32, device=logits.device)
+    keep = torch.clamp(
+        num_accepted.reshape(batch_size, 1) - column.reshape(1, width) + 1, 0, 1
+    )
+    return (drawn + 1) * keep - 1
+
+
 class RBLNRejectionSampler(RejectionSampler):
     def __init__(
         self,
@@ -196,11 +257,16 @@ class RBLNRejectionSampler(RejectionSampler):
         num_speculative_steps: int,
         max_num_reqs: int,
         synthetic_conditional_rates: np.ndarray | None = None,
+        defers_read: bool = False,
     ) -> None:
         super().__init__(sampler, num_speculative_steps, synthetic_conditional_rates)
         self.sampler: RBLNSampler = sampler
         self.max_num_reqs = max_num_reqs
+        # The graph's output is returned on the device, unread: its reader
+        # counts each row's tokens up to the first placeholder.
+        self.defers_read = defers_read
         self._graph = _compile(rbln_rejection_sample)
+        self._windowed = _compile(rbln_rejection_sample_windowed)
         # The graph inputs in the logits' dtype, by the upload they came from.
         self._cast: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -281,6 +347,16 @@ class RBLNRejectionSampler(RejectionSampler):
             bonus_token_ids,
         )
 
+        if self.defers_read and logprobs_dims is None:
+            # Upstream's counts are device tensors read with the tokens; here
+            # `AsyncOutput.num_sampled` counts them on the host.
+            return SamplerOutput(
+                sampled_token_ids=out[:num_reqs],
+                logprobs_tensors=None,
+                num_nans=num_nans,
+                num_sampled=None,  # type: ignore[arg-type]
+                num_rejected=None,  # type: ignore[arg-type]
+            )
         sampled_np = out.cpu().numpy().astype(np.int64)[:num_reqs]
         num_sampled = (sampled_np != PLACEHOLDER_TOKEN_ID).sum(axis=1).astype(np.int32)
         sampled_np[sampled_np == PLACEHOLDER_TOKEN_ID] = 0
@@ -310,6 +386,71 @@ class RBLNRejectionSampler(RejectionSampler):
                 (num_drafts + 1 - num_sampled).astype(np.int32)
             ),
             sampling_mask_tensors=None,
+        )
+
+    def verify_windows(
+        self, logits: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput | None:
+        """Verify on the logits as the model wrote them, a window of
+        num_speculative_steps + 1 rows a request with its drafts' rows first.
+        Nothing here waits for the device, where `__call__` gathers the rows
+        and stages the drafts behind the work in flight. None for a step the
+        windowed graph does not express, which `__call__` takes."""
+        sampler = self.sampler
+        slots = input_batch.idx_mapping_np
+        batch, k = self.max_num_reqs, self.num_speculative_steps
+        states = sampler.sampling_states
+        is_random = states.temperature[slots] >= _SAMPLING_EPS
+        if (
+            not self.defers_read
+            or sampler._eager
+            or sampler.return_sampling_mask
+            or sampler.trace_replay_state is not None
+            or sampler.compute_nans
+            or self.synthetic_conditional_rates is not None
+            or logits.shape[0] != batch * (k + 1)
+            or np.any(input_batch.window_offsets_np)
+            or np.any(sampler.uses_logits_processors[slots])
+            or np.any(states.min_p[slots][is_random] != 0.0)
+            or any(int(s) in states.generators for s in slots[is_random])
+            or sampler.get_logprobs_dims(slots) is not None
+        ):
+            return None
+        num_reqs = input_batch.num_reqs
+        cu_num_logits = input_batch.cu_num_logits_np
+        assert cu_num_logits is not None and input_batch.draft_sampled_np is not None
+        drafts = np.full((batch, k), PLACEHOLDER_TOKEN_ID, dtype=np.int64)
+        for req, (lo, hi) in enumerate(zip(cu_num_logits[:-1], cu_num_logits[1:])):
+            drafts[req, : hi - lo - 1] = input_batch.draft_sampled_np[lo : hi - 1]
+        args: list[torch.Tensor | None] = [
+            torch.from_numpy(drafts).to(logits.device),
+            logits,
+        ]
+        if is_random.any():
+            vocab_size = logits.shape[-1]
+            # A greedy row is a top-k of one; a padding window's draw is dropped.
+            temperature = np.ones(batch, dtype=np.float32)
+            temperature[:num_reqs] = np.where(is_random, states.temperature[slots], 1.0)
+            top_k = np.full(batch, vocab_size, dtype=np.int32)
+            top_k[:num_reqs] = np.where(is_random, states.top_k[slots], GREEDY_TOP_K)
+            top_p = np.ones(batch, dtype=np.float32)
+            top_p[:num_reqs] = states.top_p[slots]
+            upload = self._upload
+            args += [
+                upload("windowed_temperature", temperature.repeat(k + 1), logits.dtype),
+                upload("windowed_top_k", top_k.repeat(k + 1))
+                if np.any(top_k < vocab_size)
+                else None,
+                upload("windowed_top_p", top_p.repeat(k + 1))
+                if np.any(top_p < 1.0)
+                else None,
+            ]
+        return SamplerOutput(
+            sampled_token_ids=self._windowed(*args)[:num_reqs],
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=None,  # type: ignore[arg-type]
+            num_rejected=None,  # type: ignore[arg-type]
         )
 
     def _fused_plan(
@@ -522,3 +663,13 @@ class RBLNRejectionSampler(RejectionSampler):
         sampler.warm_up(bonus_logits.clone())
         for k_, p_ in filters:
             run(k_, p_, None, sampled_bonus=True)
+        if self.defers_read and self.synthetic_conditional_rates is None:
+            rows = batch * (k + 1)
+            logits = torch.zeros(rows, vocab_size, dtype=dtype, device=device)
+            drafts = torch.zeros(batch, k, dtype=torch.int64).to(device)
+            row_temperature = torch.ones(rows, dtype=dtype, device=device)
+            row_k = torch.full((rows,), vocab_size, dtype=torch.int32, device=device)
+            row_p = torch.ones(rows, dtype=torch.float32, device=device)
+            self._windowed(drafts, logits)
+            for k_, p_ in ((None, None), (None, row_p), (row_k, None), (row_k, row_p)):
+                self._windowed(drafts, logits, row_temperature, k_, p_)

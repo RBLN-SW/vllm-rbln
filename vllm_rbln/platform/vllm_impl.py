@@ -891,13 +891,20 @@ def _wire(vllm_config: "VllmConfig") -> None:
         )
         scheduler_config.async_scheduling = False
 
-    # TODO(yskim): Support speculative decoding on RBLN under async scheduling.
-    if scheduler_config.async_scheduling and vllm_config.speculative_config is not None:
+    # NOTE(RBLN): under async scheduling the runner drafts a step when the next
+    # one starts, after the KV connector has finalized that step's saves, which
+    # a drafter's own KV would then miss.
+    # TODO(yskim): Finalize the KV connector after that drafter.
+    if (
+        scheduler_config.async_scheduling
+        and vllm_config.speculative_config is not None
+        and vllm_config.kv_transfer_config is not None
+    ):
         logger.warning(
-            "Disabling asynchronous scheduling: speculative decoding is "
-            "not supported on RBLN under async scheduling, because the "
-            "async path feeds one sampled token per step back into the "
-            "next. Running synchronously."
+            "Disabling asynchronous scheduling: with speculative decoding it "
+            "runs on RBLN without a KV connector only (got %s). Running "
+            "synchronously.",
+            vllm_config.kv_transfer_config.kv_connector,
         )
         scheduler_config.async_scheduling = False
 

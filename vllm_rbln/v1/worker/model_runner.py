@@ -328,6 +328,7 @@ class RBLNModelRunner:
                     self.num_speculative_steps,
                     self.bucketing_manager.max_batch_size,
                     synthetic_rates,
+                    defers_read=self.scheduler_config.async_scheduling,
                 )
                 if isinstance(self.sampler, RBLNSampler)
                 else RejectionSampler(
@@ -335,6 +336,19 @@ class RBLNModelRunner:
                 )
             )
         self.draft_token_ids: DraftTokenIds | None = None
+        # Under async scheduling a step with a drafter returns before its tokens
+        # reach the host. They join the history, and the drafter runs, when the
+        # next step starts (resolve_spec_step).
+        self.defers_spec_step = (
+            self.speculator is not None and self.scheduler_config.async_scheduling
+        )
+        self.pending_spec_step: PendingSpecStep | None = None
+        # [max_num_reqs, num_speculative_steps] each slot's drafts of its last
+        # step, upstream's `req_states.draft_tokens` on the host. The async
+        # scheduler holds none and schedules a -1 for each.
+        self.draft_tokens_np = np.zeros(
+            (self.max_num_reqs, self.num_speculative_steps), dtype=np.int32
+        )
         # A stage between the first and the last passes on the aux states the
         # stages before it captured; set with the model.
         self.aux_relay_keys: tuple[str, ...] = ()
@@ -853,6 +867,17 @@ class RBLNModelRunner:
             strict=True,
         ):
             req_idx = self.req_states.req_id_to_index[req_id]
+            if self.defers_spec_step:
+                # NOTE(RBLN): the scheduler counted the drafts of this request's
+                # step still in flight as accepted, so a decode sits that many
+                # rejections behind its count; the history resolved for this
+                # step says where. A prefill chunk's count is behind the tail.
+                ahead = num_computed - (int(self.req_states.total_len.np[req_idx]) - 1)
+                assert ahead <= self.num_speculative_steps, (
+                    f"{req_id}: the scheduler counts {num_computed} computed "
+                    f"tokens, {ahead} past the last token the runner holds"
+                )
+                num_computed -= max(ahead, 0)
             self.req_states.num_computed_tokens_np[req_idx] = num_computed
             if new_block_ids is not None:
                 self.block_tables.append_block_ids(
@@ -997,6 +1022,11 @@ class RBLNModelRunner:
         )
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         draft_tokens = [spec_tokens.get(r, []) for r in req_ids]
+        if self.defers_spec_step:
+            draft_tokens = [
+                self.draft_tokens_np[slot, : len(placeholders)].tolist()
+                for slot, placeholders in zip(idx_mapping_np, draft_tokens, strict=True)
+            ]
         decode_graph_eligible = bool(
             (prefill_runs_as_decode_np | ~is_prefilling_np).all()
         )
@@ -1188,7 +1218,7 @@ class RBLNModelRunner:
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
-    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+    ) -> tuple[SamplerOutput, torch.Tensor | None, torch.Tensor | None]:
         offsets = input_batch.window_offsets_np
         verifies = offsets is not None
         if not verifies and not input_batch.num_sampled_np.any():
@@ -1212,6 +1242,15 @@ class RBLNModelRunner:
             self._sample_hidden_states(input_batch, hidden_states)
         )
         if offsets is not None:
+            # A grammar bitmask is laid out for the gathered rows.
+            if grammar_output is None and isinstance(
+                self.rejection_sampler, RBLNRejectionSampler
+            ):
+                sampler_output = self.rejection_sampler.verify_windows(
+                    logits, input_batch
+                )
+                if sampler_output is not None:
+                    return sampler_output, None, None
             # Each request's logical rows of its window, in request order.
             window = input_batch.input_ids.shape[1]
             rows = np.concatenate(
@@ -1249,8 +1288,8 @@ class RBLNModelRunner:
         num_sampled: np.ndarray,
     ) -> None:
         """Append each request's sampled tokens to its token history. The
-        speculator drafts from them at once, so with one they are waited for;
-        otherwise a placeholder holds each, which `apply_sampled` overwrites."""
+        speculator drafts from them, so with one they are waited for; otherwise
+        a placeholder holds each, which `apply_sampled` overwrites."""
         if self.speculator is not None:
             tokens = async_output.sampled_token_ids()
             all_token_ids = self.req_states.all_token_ids.np
@@ -1301,6 +1340,7 @@ class RBLNModelRunner:
         pinned_num_tokens_padded: int | None = None,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         assert self.execute_model_state is None, "sample_tokens() was not called"
+        self.resolve_spec_step()
         ec_connector_output: ECConnectorOutput | None = None
         if not dummy_run:
             if has_kv_transfer_group():
@@ -1584,15 +1624,25 @@ class RBLNModelRunner:
         async_output = AsyncOutput(
             model_runner_output,
             sampler_output,
-            num_sampled.numpy(),
+            None if num_sampled is None else num_sampled.numpy(),
             fail_fast=self.fail_fast,
             rank=parallel_config.rank,
             dp_rank=parallel_config.data_parallel_rank,
         )
-        self.postprocess_sampled(input_batch, async_output, num_sampled.numpy())
-        self.model_state.postprocess_state(
-            input_batch.idx_mapping_np, num_sampled.numpy()
-        )
+        if self.defers_spec_step:
+            self.pending_spec_step = PendingSpecStep(
+                async_output,
+                input_batch,
+                attn_metadata,
+                hidden_states if aux_hidden_states is None else aux_hidden_states,
+            )
+        else:
+            # Only a step that defers its drafter leaves the counts unread.
+            assert num_sampled is not None
+            self.postprocess_sampled(input_batch, async_output, num_sampled.numpy())
+            self.model_state.postprocess_state(
+                input_batch.idx_mapping_np, num_sampled.numpy()
+            )
         # As upstream: the transfer results now, the saves once the draft has
         # written its KV too.
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
@@ -1601,9 +1651,11 @@ class RBLNModelRunner:
         if self.speculator is not None:
             # A producer verifies no drafts. A draft model still runs, to write
             # the KV the consumer's drafter reads; a host drafter has nothing to do.
-            if not self.strict_kv_producer or isinstance(
-                self.speculator, DraftModelSpeculator
+            if not self.defers_spec_step and (
+                not self.strict_kv_producer
+                or isinstance(self.speculator, DraftModelSpeculator)
             ):
+                assert num_sampled is not None
                 drafts = self.speculator.propose(
                     input_batch,
                     attn_metadata,
@@ -1649,17 +1701,45 @@ class RBLNModelRunner:
             ec_connector_output=ec_connector_output,
         )
 
+    def resolve_spec_step(self) -> None:
+        """Finish the last step under async scheduling with a drafter, before
+        this one changes anything the drafter reads: its tokens join the
+        history once they reach the host, then it drafts from them, as a
+        synchronous step does inside `sample_tokens`."""
+        pending, self.pending_spec_step = self.pending_spec_step, None
+        if pending is None:
+            return
+        assert self.speculator is not None
+        input_batch = pending.input_batch
+        num_sampled = pending.async_output.num_sampled()
+        self.postprocess_sampled(input_batch, pending.async_output, num_sampled)
+        self.model_state.postprocess_state(input_batch.idx_mapping_np, num_sampled)
+        self.draft_tokens_np[input_batch.idx_mapping_np] = self.speculator.propose(
+            input_batch, pending.attn_metadata, pending.hidden_states, num_sampled
+        )
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         """The drafts the last step proposed, once. The scheduler takes real
         tokens, not upstream's draft counts: it checks them against a grammar."""
+        if self.defers_spec_step:
+            # The engine asks between this step's execute_model and its
+            # sample_tokens, for the drafts this step verifies: each request's
+            # own, which a batch that sat out a prefill step holds from before.
+            assert self.execute_model_state is not None
+            input_batch = self.execute_model_state.input_batch
+            return DraftTokenIds(
+                input_batch.req_ids,
+                self.draft_tokens_np[input_batch.idx_mapping_np].tolist(),
+            )
         draft_token_ids, self.draft_token_ids = self.draft_token_ids, None
         return draft_token_ids
 
     def wait_for_pending_sampled(self) -> None:
         """Wait for the last step's token copy, which only the next step reads."""
-        if self.pending_sampled is not None:
-            self.pending_sampled.async_output.sampled_token_ids()
-            self.pending_sampled = None
+        pending = self.pending_sampled or self.pending_spec_step
+        if pending is not None:
+            pending.async_output.sampled_token_ids()
+            self.pending_sampled = self.pending_spec_step = None
 
 
 class ExecuteModelState(NamedTuple):
@@ -1680,6 +1760,16 @@ class PendingSampled(NamedTuple):
     rows: np.ndarray
     slots: np.ndarray
     positions: np.ndarray
+
+
+class PendingSpecStep(NamedTuple):
+    """A step whose tokens are still on the device, and what its drafter takes."""
+
+    async_output: AsyncOutput
+    input_batch: InputBatch
+    attn_metadata: dict[str, Any]
+    # The target's hidden states, or its aux states for EAGLE3.
+    hidden_states: torch.Tensor
 
 
 class BatchReqState(NamedTuple):
