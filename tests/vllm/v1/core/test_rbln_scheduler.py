@@ -15,6 +15,7 @@
 # RBLNScheduler differences from upstream schedule(): no mixed batching, prefill
 # batch of 1, capped decode batch, block-boundary spec, sub-block copy.
 
+import dataclasses
 import inspect
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.pooling_params import PoolingParams
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -59,6 +61,7 @@ from vllm_rbln.v1.core.rbln_scheduler import (
     RBLNSchedulerOutput,
 )
 from vllm_rbln.v1.core.utils import is_prefill, step_is_prefill
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 
 
 @pytest.mark.parametrize("draft", [False, True])
@@ -284,6 +287,7 @@ def test_single_request_window_pool_retains_both_mtp_replay_boundaries(
     register_all_kvcache_specs(None)
     RblnPlatform.register_custom_kv_cache_specs(None)
     config = SimpleNamespace(
+        max_in_flight_tokens=16,
         speculative_config=SimpleNamespace(num_speculative_tokens=drafts)
         if drafts
         else None,
@@ -368,6 +372,7 @@ def test_window_pools_admit_full_batches_through_prefill_and_rollback(
     RblnPlatform.register_custom_kv_cache_specs(None)
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=18432),
+        max_in_flight_tokens=chunk,
         speculative_config=SimpleNamespace(num_speculative_tokens=drafts),
         cache_config=SimpleNamespace(
             enable_prefix_caching=True,
@@ -1025,18 +1030,18 @@ class TestIsPrefill:
         # num_computed < num_tokens - 1 is prefill; the last-token point is not.
         req = create_requests(1, num_tokens=10)[0]
         req.num_computed_tokens = 5
-        assert is_prefill(req, strict_kv_producer=False)
+        assert is_prefill(req, strict_kv_producer=False, pooling=False)
         req.num_computed_tokens = req.num_tokens - 1
-        assert not is_prefill(req, strict_kv_producer=False)
+        assert not is_prefill(req, strict_kv_producer=False, pooling=False)
 
     def test_is_prefill_boundary_on_a_strict_producer(self):
         # A producer has no decode graph, so the last-token point is a prefill
         # too; only a fully computed request is left on the decode side.
         req = create_requests(1, num_tokens=10)[0]
         req.num_computed_tokens = req.num_tokens - 1
-        assert is_prefill(req, strict_kv_producer=True)
+        assert is_prefill(req, strict_kv_producer=True, pooling=False)
         req.num_computed_tokens = req.num_tokens
-        assert not is_prefill(req, strict_kv_producer=True)
+        assert not is_prefill(req, strict_kv_producer=True, pooling=False)
 
     def test_a_one_token_prompt_runs_alone_as_a_prefill(self):
         sched = create_rbln_scheduler(max_num_seqs=4, block_size=16, num_blocks=10000)
@@ -1046,7 +1051,7 @@ class TestIsPrefill:
         out = sched.schedule()
 
         assert list(out.num_scheduled_tokens) == ["one"]
-        assert step_is_prefill(out, strict_kv_producer=False)
+        assert step_is_prefill(out, strict_kv_producer=False, pooling=False)
 
 
 class TestScheduleBasic:
@@ -1884,7 +1889,9 @@ class TestPortDriftConformance:
 # check the invariants hold at every step.
 
 
-def _check_phase_agrees(sched, out, *, strict_kv_producer: bool = False) -> bool:
+def _check_phase_agrees(
+    sched, out, *, strict_kv_producer: bool = False, pooling: bool = False
+) -> bool:
     """The scheduler's phase for a step against the phase the runner derives from
     it, and that the step carries only one of the two. Returns the phase.
 
@@ -1901,12 +1908,13 @@ def _check_phase_agrees(sched, out, *, strict_kv_producer: bool = False) -> bool
                     num_tokens=req.num_tokens,
                 ),
                 strict_kv_producer=strict_kv_producer,
+                pooling=pooling,
             )
         )
     assert len(phases) <= 1, "a step mixed prefill and decode"
-    assert step_is_prefill(out, strict_kv_producer=strict_kv_producer) is (
-        phases == {True}
-    ), (
+    assert step_is_prefill(
+        out, strict_kv_producer=strict_kv_producer, pooling=pooling
+    ) is (phases == {True}), (
         f"phase {phases} but chunks {out.num_scheduled_tokens} "
         f"(spec {out.scheduled_spec_decode_tokens})"
     )
@@ -1965,6 +1973,37 @@ class TestFullRunInvariants:
             TestAsyncMaxTokensSkip._drain_async(sched, per_step=check)
         else:
             _drain(sched, per_step=check)
+        assert all(r.is_finished() for r in reqs)
+
+    def test_a_pooling_engine_prefills_one_request_a_step_through_a_full_drain(self):
+        # 17 against a 16-token step leaves every prompt a one-token tail. With
+        # no decode graph to batch them on, each tail is a prefill of its own.
+        sched = create_rbln_scheduler(
+            runner="pooling",
+            max_num_seqs=4,
+            block_size=16,
+            num_blocks=10000,
+            max_num_batched_tokens=16,
+            max_model_len=64,
+        )
+        reqs = create_requests(
+            6, num_tokens=17, pooling_params=PoolingParams(task="embed")
+        )
+        for r in reqs:
+            sched.add_request(r)
+
+        while sched.requests:
+            out = sched.schedule()
+            assert _check_phase_agrees(sched, out, pooling=True)
+            assert len(out.num_scheduled_tokens) == 1
+            # As the runner: a request is pooled on the step that ends its prompt.
+            pooled = [
+                torch.zeros(1) if req.num_computed_tokens == req.num_tokens else None
+                for req in map(sched.requests.get, out.num_scheduled_tokens)
+            ]
+            sched.update_from_output(
+                out, make_model_runner_output(out, pooler_output=pooled)
+            )
         assert all(r.is_finished() for r in reqs)
 
     @pytest.mark.parametrize(
@@ -2255,12 +2294,12 @@ class TestNoSpecDuringPrefill:
         )[0]
         sched.add_request(req)
         out = sched.schedule()  # first prefill chunk
-        assert is_prefill(req, strict_kv_producer=False)
+        assert is_prefill(req, strict_kv_producer=False, pooling=False)
         sched.update_from_output(out, make_model_runner_output(out, 0))
 
         req.spec_token_ids = [1] * 4  # spec present, but still prefilling
         out2 = sched.schedule()
-        assert is_prefill(req, strict_kv_producer=False)
+        assert is_prefill(req, strict_kv_producer=False, pooling=False)
         assert out2.num_scheduled_tokens[req.request_id] == 32  # a full prefill chunk
         assert req.request_id not in out2.scheduled_spec_decode_tokens
 
@@ -2360,7 +2399,9 @@ class TestDecodeCapMachinery:
         for r in reqs:
             advance_to_decode(sched, r)
         running_decodes = sum(
-            1 for r in sched.running if not is_prefill(r, strict_kv_producer=False)
+            1
+            for r in sched.running
+            if not is_prefill(r, strict_kv_producer=False, pooling=False)
         )
         out = sched.schedule()
         # At most ceil(active / pp) decodes admitted this step, and at least one.
@@ -3387,3 +3428,22 @@ class TestFineGrainedPrefixHit:
         sched.add_request(make_request("sibling", prompt + [1] * 20, 16, max_tokens=1))
         self._step(sched)
         assert sched.requests["sibling"].num_computed_tokens == hit + 16
+
+
+def test_a_step_s_drafts_come_with_its_output():
+    sched = create_rbln_scheduler(max_num_batched_tokens=16, num_speculative_tokens=2)
+    sched.add_request(make_request("a", list(range(8)), 16, max_tokens=8))
+    out = sched.schedule()
+    base = make_model_runner_output(out, 7)
+
+    sched.update_from_output(
+        out,
+        RBLNModelRunnerOutput(
+            **{f.name: getattr(base, f.name) for f in dataclasses.fields(base)},
+            draft_token_ids=DraftTokenIds(["a"], [[5, 6]]),
+        ),
+    )
+
+    # The last prompt chunk sampled a token, so the request takes its drafts.
+    assert sched.requests["a"].spec_token_ids == [5, 6]
+    assert sched.schedule().scheduled_spec_decode_tokens == {"a": [5, 6]}

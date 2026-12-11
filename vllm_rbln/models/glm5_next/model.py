@@ -125,6 +125,7 @@ from vllm_rbln.forward_context import is_prefill_step
 from vllm_rbln.models.glm5_next.attention import (
     KDA_CONV,
     KDA_DRAFT,
+    KDA_RESIDUAL,
     KDA_STATE,
     RBLNGlm5NextCacheBackend,
     RBLNGlm5NextIndexerBackend,
@@ -453,6 +454,12 @@ class RBLNGlm5NextKDA(nn.Module):
             )
             for j in range(self.num_groups)
         )
+        self.residuals = nn.ModuleList(
+            RBLNGlm5NextStateCache(
+                kda_cache_name(prefix, KDA_RESIDUAL, j, self.num_groups)
+            )
+            for j in range(self.num_groups)
+        )
         self.positions_from = self.states[0].prefix
         spec = vllm_config.speculative_config
         self.num_drafts = spec.num_speculative_tokens if spec is not None else 0
@@ -593,13 +600,38 @@ class RBLNGlm5NextKDA(nn.Module):
             if pad:
                 qj, kj, vj, gj = (F.pad(x, (0, 0, 0, pad)) for x in (qj, kj, vj, gj))
                 bj = F.pad(bj, (0, pad))
+            residual, low_load, low_store, _ = self.residuals[j].inputs()
+            residual = residual.view_as(state)
             if metadata.is_prefill:
                 o = torch.ops.rbln_custom_ops.kda_prefill(
-                    qj, kj, vj, gj, bj, state, load, has_initial_state, None, store
+                    qj,
+                    kj,
+                    vj,
+                    gj,
+                    bj,
+                    state,
+                    load,
+                    has_initial_state,
+                    None,
+                    store,
+                    residual,
+                    low_load,
+                    low_store,
                 )[:, :, :tokens]
             elif self.drafts is None:
                 o = torch.ops.rbln_custom_ops.kda_decode(
-                    qj, kj, vj, gj, bj, state, load, None, store
+                    qj,
+                    kj,
+                    vj,
+                    gj,
+                    bj,
+                    state,
+                    load,
+                    None,
+                    store,
+                    residual,
+                    low_load,
+                    low_store,
                 )
             else:
                 assert tokens == self.num_drafts + 1, tokens
@@ -617,6 +649,9 @@ class RBLNGlm5NextKDA(nn.Module):
                     load,
                     store,
                     store,
+                    residual,
+                    low_load,
+                    low_store,
                 )
             o = o.transpose(1, 2)  # [B, T, h, D]
             o = self.o_norm(o) * torch.sigmoid(gate[:, :, heads].float()).to(o.dtype)
@@ -1192,31 +1227,56 @@ class Glm5NextKVCacheGrouping(SupportsKVCacheGrouping):
             if all(kind == layer_types[i % p] for i, kind in enumerate(layer_types))
         )
         phases = sorted({(layer % period, slot) for layer, slot, _ in states})
-        names: list[list[str]] = [[] for _ in range(num_groups)]
-        if len(phases) > num_groups or vllm_config.kv_transfer_config is not None:
-            for index, name in enumerate(state_specs):
-                names[index % num_groups].append(name)
-        else:
+        # Residual slots follow the convolution and draft slots.
+        slots = {slot for _, slot, _ in states}
+        residual_slots = slots - set(range(len(slots)))
+        names: list[list[str]] | None = None
+        if len(phases) <= num_groups and (
+            residual_slots or vllm_config.kv_transfer_config is None
+        ):
+            names = [[] for _ in range(num_groups)]
             phase_ids = {phase: i for i, phase in enumerate(phases)}
+            extra_groups = num_groups - len(phases)
             for start, end in stages:
                 capacity = sum(start <= layer < end for layer in mla_layers)
+                by_phase: list[list[tuple[int, int, str]]] = [[] for _ in phases]
+                for layer, slot, name in states:
+                    if start <= layer < end:
+                        by_phase[phase_ids[layer % period, slot]].append(
+                            (layer, slot, name)
+                        )
+                excesses = [max(0, len(members) - capacity) for members in by_phase]
+                if any(excess > capacity for excess in excesses) or (
+                    any(excesses) and not extra_groups
+                ):
+                    names = None
+                    break
                 local: list[list[str]] = [[] for _ in range(num_groups)]
                 overflow = []
-                for layer, slot, name in states:
-                    if not start <= layer < end:
-                        continue
-                    group_id = phase_ids[layer % period, slot]
-                    if len(local[group_id]) < capacity:
-                        local[group_id].append(name)
-                    else:
-                        overflow.append(name)
-                extra_groups = num_groups - len(phases)
-                assert not overflow or extra_groups > 0
-                for i, name in enumerate(overflow):
+                for group_id, ((_, slot), members, excess) in enumerate(
+                    zip(phases, by_phase, excesses)
+                ):
+                    kept, spilled = members[:capacity], members[capacity:]
+                    if slot in residual_slots and excess:
+                        # Move residual overflow to the front and put the tail in
+                        # its place. Interior layers keep matching high/low pools,
+                        # and a tail's two planes still have distinct block tables.
+                        kept = members[capacity:] + members[excess:capacity]
+                        spilled = members[:excess]
+                    overflow += spilled
+                    local[group_id] = [name for _, _, name in kept]
+                for i, (_, _, name) in enumerate(sorted(overflow)):
                     local[len(phases) + i % extra_groups].append(name)
                 assert all(len(group) <= capacity for group in local)
                 for selected, stage_names in zip(names, local):
                     selected.extend(stage_names)
+        if names is None:
+            # A layer's two planes sit next to each other in `states`, so the
+            # stride puts them in different groups.
+            order = (
+                [name for _, _, name in states] if residual_slots else list(state_specs)
+            )
+            names = [order[i::num_groups] for i in range(num_groups)]
         padded = {
             name: replace(spec, page_size_padded=mla_page)
             for name, spec in state_specs.items()

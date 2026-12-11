@@ -29,10 +29,8 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
-from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
-
 if TYPE_CHECKING:
-    from vllm.config import AttentionConfig, ModelConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -56,10 +54,17 @@ def is_strict_kv_producer(vllm_config: VllmConfig) -> bool:
     )
 
 
-def is_prefill(request: Request, *, strict_kv_producer: bool) -> bool:
-    # A strict producer compiles no decode graph, so a step with one token left is
-    # a prefill too; the prefill graph takes it, padded to prefill_chunk_size.
-    if strict_kv_producer:
+def is_pooling(vllm_config: VllmConfig) -> bool:
+    """Whether this engine serves a pooling model, whose requests end with their
+    prompt."""
+    return vllm_config.model_config.runner_type == "pooling"
+
+
+def is_prefill(request: Request, *, strict_kv_producer: bool, pooling: bool) -> bool:
+    # Neither a strict producer nor a pooling model compiles a decode graph, so a
+    # step with one token left is a prefill too; the prefill graph takes it,
+    # padded to prefill_chunk_size.
+    if strict_kv_producer or pooling:
         return request.num_computed_tokens < request.num_tokens
     return (
         request.num_computed_tokens == 0
@@ -68,14 +73,14 @@ def is_prefill(request: Request, *, strict_kv_producer: bool) -> bool:
 
 
 def step_is_prefill(
-    scheduler_output: SchedulerOutput, *, strict_kv_producer: bool
+    scheduler_output: SchedulerOutput, *, strict_kv_producer: bool, pooling: bool
 ) -> bool:
     if any(req.num_computed_tokens == 0 for req in scheduler_output.scheduled_new_reqs):
         return True
     if 0 in scheduler_output.scheduled_cached_reqs.num_computed_tokens:
         # Resumed from preemption, recomputing from the start.
         return True
-    min_base_tokens = 1 if strict_kv_producer else 2
+    min_base_tokens = 1 if strict_kv_producer or pooling else 2
     return any(
         num_base_tokens(
             scheduler_output.num_scheduled_tokens,
@@ -230,8 +235,6 @@ def sub_block_size_in_use(
     prefill_chunk_sizes: list[int],
     kv_cache_config: KVCacheConfig,
     model_config: ModelConfig,
-    cache_dtype: str,
-    attention_config: AttentionConfig,
     sub_block_size: int | None = None,
 ) -> int | None:
     """The sub-block size prefix caching runs at (None takes the longest prefill
@@ -311,20 +314,5 @@ def sub_block_size_in_use(
             f"{prefill_chunk_size} makes a prefill chunk span two blocks, "
             "which needs the multi-block store that only REBEL CR13 carries; "
             f"this is {current_platform.get_device_name()}."
-        )
-    # DSA constructors select the indexer by index_topk. Its FP8 scale store
-    # cannot span blocks; apply this limit only after sub-blocks are in use.
-    if (
-        is_fp8_rbln_indexer(cache_dtype, attention_config)
-        and has_dsa_indexer(model_config)
-        and sub_block_size < prefill_chunk_size
-    ):
-        raise ValueError(
-            "The FP8 DSA indexer scale cache requires sub_block_size to "
-            "equal the largest prefill bucket "
-            f"({prefill_chunk_size}); got {sub_block_size} "
-            f"with prefill_chunk_size={prefill_chunk_sizes}. "
-            f"Set --rbln-sub-block-size to {prefill_chunk_size} "
-            "and use a --block-size that is a larger multiple of it."
         )
     return sub_block_size

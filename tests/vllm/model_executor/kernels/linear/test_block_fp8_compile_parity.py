@@ -12,19 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Compile parity for the W8A16 block-FP8 kernel: CPU eager is the oracle, and the
-# rbln-compiled graph (plus device eager on the device lane) must agree.
+# Compile parity for the W8A16 and W8A8 block-FP8 kernels: CPU eager is the
+# oracle, and the rbln-compiled graph (plus device eager on the device lane)
+# must agree.
 #
-# Three shapes here are dictated by what the compiler accepts, not by taste:
+# Two shapes here are dictated by what the compiler accepts, not by taste:
 #
 #   - The fp8 weight is a module buffer, never a graph argument: a 1-byte dtype
 #     cannot be a graph input at all. It is also what a real model holds.
-#   - Every graph ends in the linear; a dequant with no matmul is rejected. The
-#     dequant test therefore reads out through F.linear(I, W), which is W
-#     transposed -- one output element per weight element, nothing to hide in.
 #   - The weight spans more than one block per axis: a 128x128 weight, a 1x1
 #     scale grid, fails to compile.
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,6 +34,7 @@ from tests.vllm.model_specs import REBEL
 from tests.vllm.utils import host_chip
 from vllm_rbln.compilation.compiler import compile as rbln_compile
 from vllm_rbln.model_executor.kernels.linear.block_fp8 import (
+    RBLNW8A8BlockFp8LinearKernel,
     RBLNW8A16BlockFp8LinearKernel,
 )
 
@@ -64,6 +64,18 @@ _ACT_DTYPE_IDS = ["fp16", "bf16"]
 # as a constant instead of tracing the (untraceable) object construction.
 _KERNEL: Any = object.__new__(RBLNW8A16BlockFp8LinearKernel)
 _KERNEL.weight_group_shape = (_BLOCK_N, _BLOCK_K)
+
+
+def _w8a8_kernel(out_dtype) -> Any:
+    kernel: Any = object.__new__(RBLNW8A8BlockFp8LinearKernel)
+    kernel.weight_group_shape = (_BLOCK_N, _BLOCK_K)
+    kernel.config = SimpleNamespace(out_dtype=out_dtype)
+    # The module below holds the params itself, in place of a vLLM layer.
+    kernel._get_layer_params = lambda layer: layer
+    return kernel
+
+
+_W8A8_KERNELS = {dtype: _w8a8_kernel(dtype) for dtype in _ACT_DTYPES}
 
 
 def _agrees(actual, reference) -> bool:
@@ -101,20 +113,6 @@ def _fp8_weight(out_features, in_features):
     )
 
 
-class _Dequant(torch.nn.Module):
-    def __init__(self, weight, scale, act_dtype):
-        super().__init__()
-        self.act_dtype = act_dtype
-        self.register_buffer("weight", weight)
-        self.register_buffer("scale", scale)
-
-    def forward(self, readout):
-        dequantized = _KERNEL._dequantize_block_fp8_weight(
-            self.weight, self.scale, self.act_dtype
-        )
-        return torch.nn.functional.linear(readout, dequantized)
-
-
 class _Apply(torch.nn.Module):
     def __init__(self, weight, scale):  # act dtype follows the activation
         super().__init__()
@@ -123,18 +121,6 @@ class _Apply(torch.nn.Module):
 
     def forward(self, activation):
         return _KERNEL.apply_block_scaled_mm(activation, self.weight, None, self.scale)
-
-
-@pytest.mark.parametrize("act_dtype", _ACT_DTYPES, ids=_ACT_DTYPE_IDS)
-def test_dequantize_block_weight_matches_rbln_compiled(act_dtype):
-    _assert_parity(
-        lambda: _Dequant(
-            _fp8_weight(_OUT_FEATURES, _IN_FEATURES),
-            torch.tensor(_SCALE),
-            act_dtype,
-        ),
-        torch.eye(_IN_FEATURES, dtype=act_dtype),
-    )
 
 
 @pytest.mark.parametrize("act_dtype", _ACT_DTYPES, ids=_ACT_DTYPE_IDS)
@@ -147,5 +133,32 @@ def test_apply_block_scaled_mm_matches_rbln_compiled(act_dtype):
     )
     _assert_parity(
         lambda: _Apply(_fp8_weight(_OUT_FEATURES, _IN_FEATURES), torch.tensor(_SCALE)),
+        activation,
+    )
+
+
+class _ApplyW8A8(torch.nn.Module):
+    def __init__(self, weight, scale):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("weight_scale", scale)
+        self.weight_scale_inv = None
+
+    def forward(self, activation):
+        kernel = _W8A8_KERNELS[activation.dtype]
+        return kernel.apply_weights(self, activation)
+
+
+@pytest.mark.parametrize("act_dtype", _ACT_DTYPES, ids=_ACT_DTYPE_IDS)
+def test_w8a8_apply_weights_matches_rbln_compiled(act_dtype):
+    activation = (
+        torch.linspace(-3.0, 3.0, _NUM_TOKENS * _IN_FEATURES)
+        .reshape(_NUM_TOKENS, _IN_FEATURES)
+        .to(act_dtype)
+    )
+    _assert_parity(
+        lambda: _ApplyW8A8(
+            _fp8_weight(_OUT_FEATURES, _IN_FEATURES), torch.tensor(_SCALE)
+        ),
         activation,
     )

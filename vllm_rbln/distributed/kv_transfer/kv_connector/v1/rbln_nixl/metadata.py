@@ -57,7 +57,8 @@ if TYPE_CHECKING:
 # bumps are `git log -L` on this line.
 #   10: per logical region, its cut axis and the slice each chiplet area holds
 #   11: indivisible block state and auxiliary regions retain their owner groups
-RBLN_NIXL_CONNECTOR_VERSION: int = 11
+#   12: a region lists every layer aliasing its buffer
+RBLN_NIXL_CONNECTOR_VERSION: int = 12
 
 # Prefix a push completion notification carries when it names the half-open
 # range this write filled: ``RBLNS:<writer>:<lo>:<hi>:<per_block>:`` ahead of

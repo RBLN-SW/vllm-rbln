@@ -48,6 +48,7 @@ from vllm_rbln.v1.worker.sample.sampler import Sampler
 
 logger = init_logger(__name__)
 
+
 _DROP = -1e4
 
 
@@ -122,6 +123,13 @@ def _fused_graph_fn(
     return FunctionType(code, fn.__globals__, code.co_name, None, fn.__closure__)
 
 
+def _fresh(t: torch.Tensor | None) -> torch.Tensor | None:
+    """`t` in a buffer no graph has run on. Under held PV, a variant compiled on
+    one accepts what serving feeds: a new upload, or a buffer the graph laid out
+    itself. One compiled on another graph's leftover layout accepts neither."""
+    return None if t is None else t.clone()
+
+
 def _compile(op):
     return compile(
         op,
@@ -186,7 +194,7 @@ class RBLNSampler(Sampler):
         p = torch.full((rows,), 0.9, device=self.device)
         self._greedy(logits.clone())
         for top_k, top_p in ((None, None), (None, p), (k, None), (k, p)):
-            self._top_k_top_p(logits.clone(), temperature, top_k, top_p)
+            self._top_k_top_p(*map(_fresh, (logits, temperature, top_k, top_p)))
         if self._fused is None or not supports_vocab(logits.shape[-1]):
             return
         assert self._min_p is not None
@@ -195,15 +203,15 @@ class RBLNSampler(Sampler):
         )
         keep_p = torch.ones(rows, device=self.device)
         no_min_p = torch.full((rows,), float("-inf"), device=self.device)
-        self._min_p(logits.clone(), temperature, keep_k, keep_p, no_min_p)
+        self._min_p(*map(_fresh, (logits, temperature, keep_k, keep_p, no_min_p)))
         # Largest first, as the model graphs.
         for chunks in reversed(self._fused.k_buckets(logits.shape[-1])):
             plan = self._fused.identity_plan(rows, self.device, chunks)
-            cidx, lanes = plan.cidx, plan.lanes
-            self._fused_graph("greedy", logits, plan)(logits.clone(), cidx, lanes)
-            self._fused_graph("penalize", logits, plan)(logits.clone(), cidx, lanes)
+            inputs = (logits, plan.cidx, plan.lanes)
+            self._fused_graph("greedy", logits, plan)(*map(_fresh, inputs))
+            self._fused_graph("penalize", logits, plan)(*map(_fresh, inputs))
             self._fused_graph("top_k_top_p", logits, plan)(
-                logits.clone(), cidx, lanes, temperature, keep_k, keep_p
+                *map(_fresh, (*inputs, temperature, keep_k, keep_p))
             )
 
     def apply_sampling_params(

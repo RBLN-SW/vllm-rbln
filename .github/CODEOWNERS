@@ -9,7 +9,7 @@
 /vllm_rbln/model_executor @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
 /vllm_rbln/model_executor/model_loader @rebel-eunji @rebel-jonghewk
 /vllm_rbln/model_executor/models/optimum @rebel-eunji @rebel-jonghewk
-/vllm_rbln/models @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
+/vllm_rbln/models @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk @rebel-kblee
 /vllm_rbln/patches @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook
 /vllm_rbln/platform @rebel-cjlee @rebel-eunik @rebel-jongholee @rebel-sungwook @rebel-eunji @rebel-jonghewk
 /vllm_rbln/platform/optimum_impl.py @rebel-eunji @rebel-jonghewk
@@ -19,6 +19,7 @@
 /vllm_rbln/v1/**/optimum_* @rebel-eunji @rebel-jonghewk
 /vllm_rbln/v1/core/prefix_cache_manager @rebel-eunji @rebel-jonghewk
 /vllm_rbln/v1/metrics @rebel-eunji @rebel-jonghewk @rebel-cjlee
+/vllm_rbln/v1/worker/sample @rebel-eunji @rebel-jonghewk @rebel-cjlee @rebel-eunik
 /vllm_rbln/v1/worker/dynamic_kv_sizer.py @rebel-eunji @rebel-jonghewk
 /vllm_rbln/v1/worker/kv_placement.py @rebel-eunji @rebel-jonghewk
 /vllm_rbln/v1/worker/mega_cache.py @rebel-eunji @rebel-jonghewk

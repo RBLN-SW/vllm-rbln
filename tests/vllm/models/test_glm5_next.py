@@ -411,7 +411,7 @@ def test_kda_states_carry_their_boundary_over_a_transfer(monkeypatch):
     context = config.compilation_config.static_forward_context
     specs = [
         context[f"model.layers.0.self_attn.attn.{j}"].get_kv_cache_spec(config)
-        for j in (0, 1)
+        for j in (0, 1, 5, 6)
     ]
     assert all(type(spec) is RBLNMambaSpec for spec in specs)
 
@@ -428,7 +428,7 @@ def test_aux_cache_flags_and_an_unallocated_draft(monkeypatch):
         for spec in (module.get_aux_cache_spec(config),)
     }
     assert flags == {
-        # KDA: two state groups, then the conv ring and a draft cache per group.
+        # KDA conv ring and verify-only drafts.
         "model.layers.0.self_attn.attn.2": (True, False),
         "model.layers.0.self_attn.attn.3": (False, True),
         "model.layers.0.self_attn.attn.4": (False, True),
@@ -980,6 +980,117 @@ def test_short_pp_stages_align_kda_groups_and_cache_pools(
                     )
 
 
+@pytest.mark.parametrize(
+    "layers, pp, shards",
+    [(4, 1, 1), (45, 1, 1), (45, 1, 2), (45, 1, 4), (45, 4, 2), (45, 8, 1)],
+)
+@pytest.mark.parametrize("with_transfer", [False, True])
+@pytest.mark.parametrize("mtp", [False, True])
+def test_kda_planes_use_independent_block_tables_in_the_mla_pool(
+    monkeypatch, layers, pp, shards, with_transfer, mtp
+):
+    from vllm.distributed.utils import get_pp_indices
+    from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+
+    from vllm_rbln import envs
+    from vllm_rbln.models.glm5_next.model import Glm5NextForConditionalGeneration
+    from vllm_rbln.v1.core.kv_cache_config_builder import RBLNKVCacheConfigBuilder
+    from vllm_rbln.v1.worker.utils import kv_cache_extents
+
+    monkeypatch.setattr(envs, "VLLM_RBLN_NUM_HIDDEN_LAYERS", 0)
+    layer_types = ["dsa" if i % 4 == 3 else "kda" for i in range(layers)]
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="glm5_next_text", layer_types=layer_types
+            ),
+            get_total_num_hidden_layers=lambda: layers,
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        kv_transfer_config=object() if with_transfer else None,
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=128, prefix_cache_retention_interval=None
+        ),
+    )
+    specs = {}
+    pairs = {}
+    for layer in range(layers + int(mtp)):
+        prefix = f"model.layers.{layer}.self_attn.attn."
+        if layer % 4 == 3 or layer == layers:
+            for slot, head_size, tokens_per_state in ((0, 512, 1), (1, 128, 4)):
+                specs[prefix + str(slot)] = MLAAttentionSpec(
+                    block_size=1024,
+                    num_kv_heads=1,
+                    head_size=head_size,
+                    dtype=torch.uint8,
+                    tokens_per_state=tokens_per_state,
+                )
+            continue
+        state = MambaSpec(
+            block_size=16384, shapes=((1024, 512),), dtypes=(torch.uint8,)
+        )
+        for shard in range(shards):
+            specs[prefix + str(shard)] = state
+        for shard in range(shards):
+            high, low = prefix + str(shard), prefix + str(2 * shards + 1 + shard)
+            specs[low] = state
+            pairs[high] = low
+
+    # PP workers may contribute specs in a different registration order.
+    low_names = set(pairs.values())
+    reordered = dict(sorted(specs.items(), key=lambda item: item[0] in low_names))
+    groups = Glm5NextForConditionalGeneration.get_kv_cache_groups(config, specs)
+    reordered_groups = Glm5NextForConditionalGeneration.get_kv_cache_groups(
+        config, reordered
+    )
+    assert [g.layer_names for g in groups] == [g.layer_names for g in reordered_groups]
+    group_of = {n: i for i, group in enumerate(groups) for n in group.layer_names}
+    for high, low in pairs.items():
+        assert group_of[high] != group_of[low]
+    if (layers, pp, shards) == (45, 1, 1):
+        for phase in range(3):
+            for slot in (0, 3):
+                names = [
+                    f"model.layers.{layer}.self_attn.attn.{slot}"
+                    for layer in range(8 + phase, 44, 4)
+                ]
+                assert len({group_of[name] for name in names}) == 1
+        if not mtp:
+            assert (
+                group_of["model.layers.0.self_attn.attn.3"]
+                == group_of["model.layers.44.self_attn.attn.0"]
+            )
+    for rank in range(pp):
+        start, end = get_pp_indices(layers, rank, pp)
+        if rank == pp - 1:
+            end += int(mtp)
+        local = {n: s for n, s in specs.items() if start <= int(n.split(".")[2]) < end}
+        projected = _project_kv_cache_groups_to_worker(groups, local)
+        extents = kv_cache_extents(
+            RBLNKVCacheConfigBuilder().get_kv_cache_config_from_groups(
+                config, projected, 128
+            )
+        )
+        mla = {
+            extents[n]
+            for n, s in local.items()
+            if type(s) is MLAAttentionSpec and s.tokens_per_state == 1
+        }
+        for high, low in pairs.items():
+            if high in local:
+                assert {extents[high], extents[low]} <= mla
+        if (layers, pp, mtp) == (45, 1, False):
+            # Residual overflow leaves the front, so the trailing four-layer
+            # periods keep pools no other layer uses.
+            for first in range(44 - 4 * {1: 9, 2: 7, 4: 3}[shards], 44, 4):
+                period = {n for n in specs if first <= int(n.split(".")[2]) < first + 4}
+                assert {extents[n] for n in period}.isdisjoint(
+                    extents[n] for n in specs.keys() - period
+                ), first
+
+
 def test_nvfp4_dispatch_preserves_checkpoint_exclusions(monkeypatch):
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.linear import (
@@ -1060,3 +1171,33 @@ def test_the_moe_block_scales_the_routed_experts_and_adds_the_clamped_shared(lim
         gate, up = hidden.clamp(max=limit), hidden.clamp(min=-limit, max=limit)
     assert routed == [torch.float32]
     torch.testing.assert_close(out, hidden * 2.5 + torch.nn.functional.silu(gate) * up)
+
+
+def test_a_glm5_next_mtp_draft_counts_its_mtp_layers(monkeypatch):
+    # Upstream renames a GLM-5.3 target's config for its MTP draft and keeps the
+    # target's num_hidden_layers there; the base convertor would report that.
+    from transformers import Glm5NextConfig
+    from vllm.config import SpeculativeConfig
+    from vllm.transformers_utils.config import get_hf_text_config
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        MODEL_ARCH_CONFIG_CONVERTORS,
+        ModelArchConfigConvertorBase,
+    )
+
+    from vllm_rbln.patches.models import register_glm5_next_mtp_convertor
+
+    monkeypatch.delitem(MODEL_ARCH_CONFIG_CONVERTORS, "glm5_next_mtp", raising=False)
+    config = Glm5NextConfig(
+        architectures=["Glm5NextForCausalLM"],
+        text_config={"num_hidden_layers": 45, "num_nextn_predict_layers": 2},
+    )
+    draft = SpeculativeConfig.hf_config_override(config)
+
+    register_glm5_next_mtp_convertor()
+
+    # The lookup ModelConfig.get_model_arch_config makes.
+    convertor_cls = MODEL_ARCH_CONFIG_CONVERTORS.get(
+        draft.model_type, ModelArchConfigConvertorBase
+    )
+    convertor = convertor_cls(draft, get_hf_text_config(draft))
+    assert convertor.get_num_hidden_layers() == 2

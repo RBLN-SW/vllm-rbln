@@ -13,10 +13,12 @@
 # limitations under the License.
 """The per-bucket staging buffers a vision encoder's inputs are copied into."""
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+import torch.nn as nn
+from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
 from vllm_rbln.models.interfaces import EncoderInput
 from vllm_rbln.v1.worker.encoder_graph import EncoderInputBuffers
@@ -264,3 +266,62 @@ def test_an_input_may_carry_its_own_dtype():
     assert positions.dtype == torch.long and (positions == -1).all()
     assert padding.dtype == torch.bool and padding.all()
     assert patches.dtype == torch.bfloat16
+
+
+class _FrameModel:
+    """Items of `rows` patches a run, two rows a token, whose encoder input is
+    the item's rows; precomputed embeddings carry no pixels."""
+
+    rbln_encoder_input_keys = ("pixel_values",)
+
+    def __init__(self, runs):
+        self.runs = runs
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs):
+        return [
+            EncoderItemSpec(input_size=sum(runs), output_tokens=sum(runs) // 2)
+            for runs in self.runs
+        ]
+
+    def select_encoder_cudagraph_items(self, mm_kwargs, indices):
+        return {"runs": self.runs[indices[0]]}
+
+    def get_rbln_encoder_module(self):
+        return nn.Linear(1, 1)
+
+    def get_rbln_encoder_input_specs(self, token_budget):
+        return [EncoderInput("pixels", (2 * token_budget, 1), axis=0, pad=0.0)]
+
+    def prepare_rbln_encoder_replay_buffers(self, mm_kwargs):
+        return [[torch.ones(rows, 1)] for rows in mm_kwargs["runs"]]
+
+
+def test_each_encoder_run_takes_the_smallest_budget_holding_its_rows():
+    from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
+
+    # A segment shorter than the others closes the second item.
+    manager = RBLNEncoderGraphManager(
+        _FrameModel([[8], [16, 16, 4]]), [4, 8], torch.device("cpu")
+    )
+    budgets = []
+
+    def encoder(pixels):
+        budgets.append(pixels.shape[0] // 2)
+        return pixels[::2, 0]
+
+    manager.encoder = encoder
+
+    outputs = manager.execute({"pixel_values": None})
+
+    assert budgets == [4, 8, 8, 4]
+    assert [output.shape[0] for output in outputs] == [4, 18]
+
+
+def test_precomputed_embeddings_bypass_the_compiled_encoder():
+    from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
+
+    manager = RBLNEncoderGraphManager(_FrameModel([[8]]), [4], torch.device("cpu"))
+    manager.encoder = MagicMock()
+
+    assert manager.execute({"image_embeds": torch.zeros(4, 8)}) is None
+    manager.encoder.assert_not_called()

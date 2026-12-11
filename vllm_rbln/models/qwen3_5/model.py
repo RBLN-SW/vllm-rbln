@@ -12,41 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen3.5 (and its MoE member) for the RBLN model runner: upstream's models,
-with RBLN forwards and a compiled vision encoder.
+"""Qwen3.5 (and its MoE member) for the RBLN model runner: Qwen3-VL's RBLN
+vision path and in-graph merge over upstream's GatedDeltaNet models.
 
 Upstream builds the full-attention layer and the sparse MoE block with no hook
 to swap them, so once the model is built, each is made the RBLN class below,
 which replaces one method, and the attention layer is RBLN's. The GatedDeltaNet
 layer is the RBLN one upstream builds through the plugin registry.
-
-The vision tower runs as its own compiled graph at fixed token budgets, one
-image or video temporal patch a run, its rotary and learned position
-embeddings built on the host and a key mask hiding the padding.
 """
 
-import math
-from collections.abc import Iterable, Mapping
-from typing import Any, ClassVar
+from collections.abc import Iterable
+from typing import ClassVar
 
 import torch
-import torch.nn.functional as F
 from torch import nn
-from transformers import BatchFeature
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.models import qwen3_5, qwen3_5_mtp, qwen3_next
-from vllm.model_executor.models.qwen3_vl import (
-    Qwen3VLDummyInputsBuilder,
-    Qwen3VLMultiModalProcessor,
-    pos_embed_interpolate_native,
-)
+from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.parse import MultiModalDataItems
 
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
-from vllm_rbln.models.interfaces import EncoderInput, SupportsRBLNEncoderGraph
-from vllm_rbln.platform import RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
+from vllm_rbln.models.qwen3_vl.model import (
+    Qwen3VLForConditionalGeneration,
+    RBLNQwen3VLMultiModalProcessor,
+)
 from vllm_rbln.v1.attention.backends.gdn_attn import grouped_qkv_rows
 
 
@@ -105,144 +95,26 @@ def use_rbln_layers(layer: nn.Module) -> None:
         layer.mlp.__class__ = Qwen3NextSparseMoeBlock
 
 
-class _RBLNQwen3VisionBlock(nn.Module):
-    def __init__(self, block: nn.Module, num_heads: int, head_dim: int):
-        super().__init__()
-        self.block = block
-        self.num_heads = num_heads
-        self.head_dim = head_dim
-
-    def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-        x1, x2 = x.chunk(2, dim=-1)
-        return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
-
-    @torch.compiler.nested_compile_region
-    def forward(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        key_bias: torch.Tensor,
-    ) -> torch.Tensor:
-        n = x.shape[0]
-        block = self.block
-        qkv, _ = block.attn.qkv(block.norm1(x))
-        qkv = qkv.view(n, 3, self.num_heads, self.head_dim)
-        q = self._rotate(qkv[:, 0], cos, sin).transpose(0, 1)
-        k = self._rotate(qkv[:, 1], cos, sin).transpose(0, 1)
-        v = qkv[:, 2].transpose(0, 1)
-        scores = torch.matmul(q, k.transpose(1, 2)) * self.head_dim**-0.5 + key_bias
-        out = torch.matmul(torch.softmax(scores, dim=-1), v)
-        out, _ = block.attn.proj(out.transpose(0, 1).reshape(n, -1))
-        x = x + out
-        return x + block.mlp(block.norm2(x))
-
-
-class _RBLNQwen3VisionEncoder(nn.Module):
-    """Run Qwen3-VL's vision transformer on one frame with padded keys masked."""
-
-    def __init__(self, visual: nn.Module):
-        super().__init__()
-        self.visual = visual
-        attn = visual.blocks[0].attn
-        num_heads = attn.num_attention_heads_per_partition
-        head_dim = attn.hidden_size_per_attention_head
-        self.blocks = nn.ModuleList(
-            _RBLNQwen3VisionBlock(block, num_heads, head_dim) for block in visual.blocks
-        )
-        proj = visual.patch_embed.proj
-        self.patch_weight = proj.weight.view(proj.weight.shape[0], -1)
-        self.patch_bias = proj.bias
-
-    def forward(
-        self,
-        patches: torch.Tensor,
-        pos_embeds: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        key_bias: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Args:
-            patches: [N, C * T * P * P] the image's patches, padded to N rows
-            pos_embeds: [N, hidden] the interpolated learned position embedding
-            cos, sin: [N, head_dim / 2] the 2-D rotary embedding
-            key_bias: [1, 1, N] 0 on the image's patches, -30000 on the padding
-        """
-        x = F.linear(patches, self.patch_weight, self.patch_bias) + pos_embeds
-        cos = cos.unsqueeze(1)
-        sin = sin.unsqueeze(1)
-        for block in self.blocks:
-            x = block(x, cos, sin, key_bias)
-        return self.visual.merger(x)
-
-
-class RBLNQwen3_5MultiModalProcessor(Qwen3VLMultiModalProcessor):
-    """Upstream's processor, refusing per request an image or a video frame
-    above the engine's start-up limit, which the vision encoder budgets are
-    sized to hold."""
-
-    def _apply_hf_processor_main(
-        self,
-        mm_items: MultiModalDataItems,
-        hf_kwargs: Mapping[str, object],
-    ) -> BatchFeature:
-        outputs = super()._apply_hf_processor_main(mm_items, hf_kwargs)
-        merge = self.info.get_hf_config().vision_config.spatial_merge_size
-        for modality, pixels in (
-            ("image", "pixel_values"),
-            ("video", "pixel_values_videos"),
-        ):
-            # An input sent as embeddings has a grid too, but skips the encoder.
-            if pixels not in outputs:
-                continue
-            # NOTE: upstream's video bound is the token count of one 3:4 frame,
-            # so with a start-up max_pixels other than the default a frame of
-            # another shape can exceed it and is refused here.
-            limit = (
-                self.info.get_mm_max_tokens_per_item(
-                    seq_len=self.info.ctx.model_config.max_model_len,
-                    mm_counts={modality: 1},
-                )[modality]
-                * merge**2
-            )
-            for grid in outputs[f"{modality}_grid_thw"].tolist():
-                if grid[1] * grid[2] > limit:
-                    raise ValueError(
-                        f"The {modality} grid {grid} has {grid[1] * grid[2]} patches "
-                        f"per frame, more than the {limit} the RBLN vision encoder "
-                        "is compiled for. Lower the request's max_pixels, or raise "
-                        "it at start-up in --mm-processor-kwargs (and add a budget "
-                        "that reaches it if encoder_token_budgets is set)."
-                    )
-        return outputs
-
-
 @MULTIMODAL_REGISTRY.register_processor(
-    RBLNQwen3_5MultiModalProcessor,
+    RBLNQwen3VLMultiModalProcessor,
     info=qwen3_5.Qwen3_5ProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration(
-    qwen3_5.Qwen3_5ForConditionalGeneration, SupportsRBLNEncoderGraph
+    Qwen3VLForConditionalGeneration, qwen3_5.Qwen3_5ForConditionalGeneration
 ):
-    # The compiled vision encoder takes the patches normalized, as the
-    # processor emits them when the device does not normalize.
-    supports_mm_device_do_normalize = False
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
-        # Pruning changes the embeddings' width and a video's token count and
-        # positions after the encoder, none of which the RBLN runner follows.
-        mm_config = vllm_config.model_config.get_multimodal_config()
-        if mm_config.is_multimodal_pruning_enabled():
-            raise NotImplementedError(
-                "Qwen3.5 video pruning is not supported on RBLN. Leave "
-                "--video-pruning-rate unset."
-            )
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
+    def use_rbln_layers(self) -> None:
         model = self.language_model.model
         for layer in model.layers[model.start_layer : model.end_layer]:
             use_rbln_layers(layer)
+
+    @staticmethod
+    def get_model_state_cls():
+        from vllm_rbln.v1.worker.model_states.mamba_hybrid import (
+            RBLNMambaHybridModelState,
+        )
+
+        return RBLNMambaHybridModelState
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = super().load_weights(weights)
@@ -289,107 +161,9 @@ class Qwen3_5ForConditionalGeneration(
             ),
         )
 
-    # The encoder graph manager's: item specs and selection are upstream's.
-    @classmethod
-    def get_rbln_encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:
-        """The output tokens of a frame the encoder compiles one graph each
-        for, which must reach the largest frame the processor emits. Unset,
-        powers of two from the default prefill chunk counted in patches up to
-        the longest prefill chunk, none above that largest frame, the last."""
-        model_config = vllm_config.model_config
-        mm_config = model_config.get_multimodal_config()
-        modalities = [
-            m for m in ("image", "video") if mm_config.get_limit_per_prompt(m) > 0
-        ]
-        if not modalities:
-            return []
-        per_item = MULTIMODAL_REGISTRY.get_processing_info(
-            model_config
-        ).get_mm_max_tokens_per_item(
-            seq_len=model_config.max_model_len, mm_counts=dict.fromkeys(modalities, 1)
-        )
-        max_tokens = max(per_item[m] for m in modalities)
-        rbln_config = vllm_config.additional_config
-        budgets = sorted(rbln_config.encoder_token_budgets)
-        if not budgets:
-            merge = model_config.hf_config.vision_config.spatial_merge_size
-            top = max(
-                RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS, rbln_config.max_prefill_chunk_size
-            )
-            budgets = [RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS // merge**2]
-            while budgets[-1] * 2 < top:
-                budgets.append(budgets[-1] * 2)
-            budgets.append(top)
-            budgets = [b for b in budgets if b < max_tokens] + [max_tokens]
-        if budgets[-1] < max_tokens:
-            raise ValueError(
-                f"encoder_token_budgets {budgets} must reach {max_tokens} output "
-                "tokens, the processor's upper bound for an image or a video "
-                "frame. Add a budget that large, or lower max_pixels in "
-                "--mm-processor-kwargs."
-            )
-        return budgets
-
-    def get_rbln_encoder_module(self) -> nn.Module:
-        return _RBLNQwen3VisionEncoder(self.visual)
-
-    def get_rbln_encoder_input_specs(self, token_budget: int) -> list[EncoderInput]:
-        visual = self.visual
-        num_patches = token_budget * visual.spatial_merge_size**2
-        patch_dim = math.prod(visual.patch_embed.proj.weight.shape[1:])
-        rotary_dim = visual.blocks[0].attn.hidden_size_per_attention_head // 2
-        return [
-            EncoderInput(
-                "patches",
-                (num_patches, patch_dim),
-                axis=0,
-                pad=0.0,
-                use_registered_host_buffer=True,
-            ),
-            EncoderInput(
-                "pos_embeds", (num_patches, visual.hidden_size), axis=0, pad=0.0
-            ),
-            EncoderInput("cos", (num_patches, rotary_dim), axis=0, pad=1.0),
-            EncoderInput("sin", (num_patches, rotary_dim), axis=0, pad=0.0),
-            EncoderInput(
-                "key_bias",
-                (1, 1, num_patches),
-                axis=2,
-                pad=-30000.0,
-                allow_prefix_copy=False,
-            ),
-        ]
-
-    def prepare_rbln_encoder_replay_buffers(
-        self, mm_kwargs: dict[str, Any]
-    ) -> list[list[torch.Tensor]]:
-        """Each temporal patch of the item is a frame of its own, as the RBLN
-        encoder keeps attention inside one."""
-        visual = self.visual
-        merge = visual.spatial_merge_size
-        ((_, h, w),) = self._get_grid_thw_by_modality(mm_kwargs)
-        pos_embeds = pos_embed_interpolate_native(
-            visual.pos_embed.weight.cpu(),
-            1,
-            h,
-            w,
-            visual.num_grid_per_side,
-            merge,
-            visual.dtype,
-        )
-        pos_ids = visual.rot_pos_ids(h, w, merge)
-        cos_table, sin_table = visual.rotary_pos_emb.get_cos_sin(max(h, w))
-        cos = cos_table.cpu()[pos_ids].flatten(1)
-        sin = sin_table.cpu()[pos_ids].flatten(1)
-        key_bias = torch.zeros(1, 1, h * w)
-        return [
-            [frame, pos_embeds, cos, sin, key_bias]
-            for frame in self._get_pixel_values_by_modality(mm_kwargs).split(h * w)
-        ]
-
 
 @MULTIMODAL_REGISTRY.register_processor(
-    RBLNQwen3_5MultiModalProcessor,
+    RBLNQwen3VLMultiModalProcessor,
     info=qwen3_5.Qwen3_5MoeProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )

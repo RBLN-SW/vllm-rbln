@@ -1,4 +1,4 @@
-# Copyright 2025 Rebellions Inc. All rights reserved.
+# Copyright 2026 Rebellions Inc. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,751 +12,578 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
 import pytest
 import torch
-from vllm.platforms import current_platform
-from vllm.v1.sample.logits_processor.builtin import (
-    LogitBiasLogitsProcessor,
-    MinPLogitsProcessor,
-)
+from vllm.config import CacheConfig
+from vllm.config.watermarking import WatermarkConfig
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, NewRequestData
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor
 
-from vllm_rbln.v1.sample.rbln_logits_processor import (
-    RBLNLogitBiasLogitsProcessor,
-    RBLNMinPLogitsProcessor,
-)
+from vllm_rbln.compilation import backends
+from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
 
-from .utils import (
-    _schedule_cached_reqs,
-    _schedule_new_request_from_request,
-    create_model_runner,
-    forward_steps,
-    make_request,
-    prefill_requests,
-    run_decode_steps,
-    sampled_token,
-)
-
-DEVICE = current_platform.device_type
+VOCAB_SIZE = 8192
+PROMPT = [1, 2, 3]
 
 
 @pytest.fixture
-def rbln_sampler_env(monkeypatch):
-    """RBLN sampler on, strict compile, no warm-up — the setup every test
-    here shares unless it parametrizes one of these itself."""
-    monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1")
+def make_sampler_runner(monkeypatch):
     monkeypatch.setenv("VLLM_RBLN_COMPILE_STRICT_MODE", "1")
-    monkeypatch.setenv("VLLM_RBLN_ENABLE_WARM_UP", "False")
 
-
-def set_fixed_logits(runner, favored: dict[int, float]):
-    """Make every forward return the same logits: `favored` token values on a
-    zero background, for every request row. Greedy sampling then picks the
-    highest favored token, letting tests assert exact penalty effects."""
-    vocab_size = runner.model_config.get_vocab_size()
-
-    def fixed_forward(model_input, **kwargs):
-        logits = torch.zeros(
-            (runner.input_batch.num_reqs, 1, vocab_size), dtype=torch.float32
+    def make_runner(
+        sampler_mode,
+        favored,
+        dtype=torch.bfloat16,
+        decoder_batch_sizes=(2, 4),
+        watermark_config=None,
+        logits_processors=None,
+    ):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                runner_type="generate",
+                is_encoder_decoder=False,
+                max_model_len=16,
+                get_vocab_size=lambda: VOCAB_SIZE,
+                dtype=dtype,
+                rswa_window=None,
+                logprobs_mode="raw_logprobs",
+                use_fp64_gumbel=False,
+                logits_processors=logits_processors,
+            ),
+            cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=max(decoder_batch_sizes), max_num_batched_tokens=16
+            ),
+            additional_config=OptimumRBLNConfig(
+                use_custom_sampler=sampler_mode != "eager",
+                use_fused_sampling=sampler_mode == "rbln-fused",
+            ),
+            lora_config=None,
+            reasoning_config=None,
+            watermark_config=watermark_config,
         )
-        for token_id, value in favored.items():
-            logits[:, :, token_id] = value
-        return logits
+        runner = RBLNOptimumModelRunner(config, torch.device("cpu"))
 
-    runner.model.forward = fixed_forward
+        def forward(model_input):
+            logits = torch.zeros(
+                model_input.padded_batch_size, 1, VOCAB_SIZE, dtype=dtype
+            )
+            for token, value in favored.items():
+                logits[..., token] = value
+            return logits
 
-
-@pytest.mark.parametrize("use_rbln_sampler", [True, False])
-@pytest.mark.parametrize("use_structured_output", [True, False])
-def test_forward_sampler_mode_and_structured_output(
-    monkeypatch, use_rbln_sampler, use_structured_output
-):
-    """Test sampler logic for both use_rbln_sampler=True and False."""
-    monkeypatch.setenv("VLLM_RBLN_COMPILE_STRICT_MODE", "1")
-    monkeypatch.setenv("VLLM_RBLN_SAMPLER", "1" if use_rbln_sampler else "0")
-    reqs = []
-    for i in range(3):
-        reqs.append(
-            make_request(
-                request_id=f"req_{i}",
-                prompt_token_ids=[1, 2, 3],
-                use_structured_output=use_structured_output,
-                top_p=0.7,
+        runner.load_model(
+            model=Mock(
+                side_effect=forward,
+                model=None,
+                decoder_batch_sizes=decoder_batch_sizes,
+                decode_layout=lambda slots, _: (
+                    max(decoder_batch_sizes),
+                    slice(0, len(slots)),
+                ),
             )
         )
-    forward_steps(reqs)
+        return runner
+
+    return make_runner
 
 
-@pytest.mark.parametrize("top_p", [0.7, 1.0])
-@pytest.mark.parametrize("top_k", [0, 3])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
-@pytest.mark.parametrize("logprobs", [0, 3])
-# The three penalties travel one code path (no_penalties on/off), so one
-# all-on case suffices here; exact penalty effects have dedicated tests.
-@pytest.mark.parametrize(
-    "presence_penalty, frequency_penalty, repetition_penalty",
-    [(0.0, 0.0, 1.0), (2.0, 2.0, 2.0)],
-    ids=["no_penalty", "all_penalty"],
-)
-@pytest.mark.parametrize(
-    "warm_up", [True, False], ids=["warm_up_true", "warm_up_false"]
-)
-def test_forward_sampling_parameters(
-    monkeypatch,
-    top_p,
-    top_k,
-    temperature,
-    logprobs,
-    presence_penalty,
-    frequency_penalty,
-    repetition_penalty,
-    warm_up,
-):
-    monkeypatch.setenv("VLLM_RBLN_COMPILE_STRICT_MODE", "1")
-    monkeypatch.setenv("VLLM_RBLN_ENABLE_WARM_UP", "True" if warm_up else "False")
-    reqs = []
-    for i in range(3):
-        reqs.append(
-            make_request(
-                request_id=f"req_{i}",
-                prompt_token_ids=[1, 2, 3],
-                top_p=top_p,
-                top_k=top_k,
-                temperature=temperature,
-                logprobs=logprobs,
-                presence_penalty=presence_penalty,
-                frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty,
-            )
+def prefill(runner, req_id, params, grammar_output=None, outputs=()):
+    """Prefill `req_id`; `outputs` resumes it with those tokens already out."""
+    prefill_token_ids = PROMPT + list(outputs)
+    output = RBLNSchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=PROMPT,
+            mm_features=[],
+            sampling_params=params,
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=prefill_token_ids,
         )
-    forward_steps(reqs)
-
-
-# TODO mix the requests with different sampling parameters
-
-
-@pytest.mark.parametrize(
-    "use_rbln_sampler", ["1", "0"], ids=["rbln_sampler", "vllm_sampler"]
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-def test_forward_min_tokens_masks_stop_tokens(monkeypatch, dtype, use_rbln_sampler):
-    """min_tokens must mask stop tokens until min_tokens tokens are
-    generated, then release them. The bf16 + RBLN sampler case is a
-    regression test for the mixed-dtype index_put_ crash.
-    """
-    monkeypatch.setenv("VLLM_RBLN_SAMPLER", use_rbln_sampler)
-    monkeypatch.setenv("VLLM_RBLN_COMPILE_STRICT_MODE", "1")
-    monkeypatch.setenv("VLLM_RBLN_ENABLE_WARM_UP", "False")
-
-    runner = create_model_runner(max_num_seqs=1, dtype=dtype)
-
-    stop_token_id = 9
-    runner_up_token_id = 5
-    min_tokens = 3
-
-    # Greedy picks the stop token unless min_tokens masks it.
-    def rigged_forward(model_input, **kwargs):
-        num_rows = model_input.padded_batch_size
-        vocab_size = runner.model_config.get_vocab_size()
-        logits = torch.full((num_rows, 1, vocab_size), -10.0, dtype=dtype)
-        logits[..., stop_token_id] = 10.0
-        logits[..., runner_up_token_id] = 5.0
-        return logits
-
-    runner.model.forward = rigged_forward
-
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        min_tokens=min_tokens,
-        stop_token_ids=[stop_token_id],
-    )
-
-    scheduler_output = _schedule_new_request_from_request(
-        req, block_ids=([0],), outer_block_ids=[0]
-    )
-    runner.execute_model(scheduler_output)
-    output = runner.sample_tokens(grammar_output=None)
-    sampled = [output.sampled_token_ids[0][0]]
-
-    req.num_computed_tokens = len(req.prompt_token_ids)
-    for _ in range(min_tokens):
-        scheduler_output = _schedule_cached_reqs([req], new_block_ids=[None])
-        runner.execute_model(scheduler_output)
-        output = runner.sample_tokens(grammar_output=None)
-        sampled.append(output.sampled_token_ids[0][0])
-        req.num_computed_tokens += 1
-
-    assert sampled[:min_tokens] == [runner_up_token_id] * min_tokens
-    assert sampled[min_tokens] == stop_token_id
-
-
-@pytest.mark.parametrize(
-    "use_rbln_sampler", ["1", "0"], ids=["rbln_sampler", "vllm_sampler"]
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-def test_forward_logit_bias_overrides_argmax(monkeypatch, dtype, use_rbln_sampler):
-    """logit_bias must lift a losing token above the raw argmax under
-    greedy sampling. The bf16 + RBLN sampler case is a regression test
-    for bias_tensor staying float32 against model-dtype logits.
-    """
-    monkeypatch.setenv("VLLM_RBLN_SAMPLER", use_rbln_sampler)
-    monkeypatch.setenv("VLLM_RBLN_COMPILE_STRICT_MODE", "1")
-    monkeypatch.setenv("VLLM_RBLN_ENABLE_WARM_UP", "False")
-
-    runner = create_model_runner(max_num_seqs=1, dtype=dtype)
-
-    top_token_id = 9
-    biased_token_id = 5
-    num_decodes = 3
-
-    # The top token wins greedy sampling unless the +20 bias lifts the
-    # biased token (5 + 20) above it (10).
-    def rigged_forward(model_input, **kwargs):
-        num_rows = model_input.padded_batch_size
-        vocab_size = runner.model_config.get_vocab_size()
-        logits = torch.full((num_rows, 1, vocab_size), -10.0, dtype=dtype)
-        logits[..., top_token_id] = 10.0
-        logits[..., biased_token_id] = 5.0
-        return logits
-
-    runner.model.forward = rigged_forward
-
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        logit_bias={biased_token_id: 20.0},
-    )
-
-    scheduler_output = _schedule_new_request_from_request(
-        req, block_ids=([0],), outer_block_ids=[0]
-    )
-    runner.execute_model(scheduler_output)
-    output = runner.sample_tokens(grammar_output=None)
-    sampled = [output.sampled_token_ids[0][0]]
-
-    req.num_computed_tokens = len(req.prompt_token_ids)
-    for _ in range(num_decodes):
-        scheduler_output = _schedule_cached_reqs([req], new_block_ids=[None])
-        runner.execute_model(scheduler_output)
-        output = runner.sample_tokens(grammar_output=None)
-        sampled.append(output.sampled_token_ids[0][0])
-        req.num_computed_tokens += 1
-
-    assert sampled == [biased_token_id] * (num_decodes + 1)
-
-    bias_proc = next(
-        p
-        for p in runner.input_batch.logitsprocs.all
-        if isinstance(p, LogitBiasLogitsProcessor)
-    )
-    if use_rbln_sampler == "1":
-        assert isinstance(bias_proc, RBLNLogitBiasLogitsProcessor)
-        assert bias_proc.bias_tensor.dtype == dtype
-    else:
-        # The fallback keeps the builtin float32 processor because the
-        # default vLLM sampler upcasts logits to float32.
-        assert not isinstance(bias_proc, RBLNLogitBiasLogitsProcessor)
-        assert bias_proc.bias_tensor.dtype == torch.float32
-
-
-@pytest.mark.parametrize(
-    "use_rbln_sampler", ["1", "0"], ids=["rbln_sampler", "vllm_sampler"]
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-def test_forward_min_p_masks_low_probability_tokens(
-    monkeypatch, dtype, use_rbln_sampler
-):
-    """min_p must mask every token below min_p * max_prob. The bf16 +
-    RBLN sampler case is a regression test for min_p staying float32
-    against model-dtype logits.
-    """
-    monkeypatch.setenv("VLLM_RBLN_SAMPLER", use_rbln_sampler)
-    monkeypatch.setenv("VLLM_RBLN_COMPILE_STRICT_MODE", "1")
-    monkeypatch.setenv("VLLM_RBLN_ENABLE_WARM_UP", "False")
-
-    runner = create_model_runner(max_num_seqs=1, dtype=dtype)
-
-    top_token_id = 5
-    num_decodes = 4
-
-    # The top token holds only ~5% probability; min_p=0.5 masks all other
-    # tokens, so random sampling becomes deterministic only when min_p is
-    # actually applied.
-    def rigged_forward(model_input, **kwargs):
-        num_rows = model_input.padded_batch_size
-        vocab_size = runner.model_config.get_vocab_size()
-        logits = torch.zeros((num_rows, 1, vocab_size), dtype=dtype)
-        logits[..., top_token_id] = 8.0
-        return logits
-
-    runner.model.forward = rigged_forward
-
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=1.0,
-        min_p=0.5,
-    )
-
-    scheduler_output = _schedule_new_request_from_request(
-        req, block_ids=([0],), outer_block_ids=[0]
-    )
-    runner.execute_model(scheduler_output)
-    output = runner.sample_tokens(grammar_output=None)
-    sampled = [output.sampled_token_ids[0][0]]
-
-    req.num_computed_tokens = len(req.prompt_token_ids)
-    for _ in range(num_decodes):
-        scheduler_output = _schedule_cached_reqs([req], new_block_ids=[None])
-        runner.execute_model(scheduler_output)
-        output = runner.sample_tokens(grammar_output=None)
-        sampled.append(output.sampled_token_ids[0][0])
-        req.num_computed_tokens += 1
-
-    assert sampled == [top_token_id] * (num_decodes + 1)
-
-    min_p_proc = next(
-        p
-        for p in runner.input_batch.logitsprocs.all
-        if isinstance(p, MinPLogitsProcessor)
-    )
-    if use_rbln_sampler == "1":
-        assert isinstance(min_p_proc, RBLNMinPLogitsProcessor)
-        assert min_p_proc.min_p.dtype == dtype
-    else:
-        # The fallback keeps the builtin float32 processor because the
-        # default vLLM sampler upcasts logits to float32.
-        assert not isinstance(min_p_proc, RBLNMinPLogitsProcessor)
-        assert min_p_proc.min_p.dtype == torch.float32
-
-
-@pytest.mark.parametrize("top_p", [0.7, 1.0])
-@pytest.mark.parametrize("top_k", [0, 3])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
-@pytest.mark.parametrize(
-    "presence_penalty, frequency_penalty, repetition_penalty",
-    [(0.0, 0.0, 1.0), (2.0, 2.0, 2.0)],
-    ids=["no_penalty", "all_penalty"],
-)
-def test_no_nan_logits_with_padded_bucket(
-    rbln_sampler_env,
-    top_p,
-    top_k,
-    temperature,
-    presence_penalty,
-    frequency_penalty,
-    repetition_penalty,
-):
-    """When use_rbln_sampler=True and num_reqs < bucket_size, the pooled tensor
-    holding padded logits has unused rows that the sampler still processes with
-    padded sampling metadata. RBLNInputBatch must explicitly initialize every
-    sampling-param tensor's pad rows to safe defaults — otherwise a NaN/garbage
-    value from torch.empty() propagates through penalty / top_k / top_p ops
-    into NaN logits and out-of-vocab sampled tokens.
-
-    To make this deterministic regardless of allocator state, torch.empty is
-    patched during runner construction so every uninitialized float tensor
-    starts as NaN. Any missing init guard in RBLNInputBatch will then surface.
-    """
-    # max_num_seqs=4 with 3 reqs -> decode uses bucket_size=4, one padded row.
-    # Force torch.empty to return NaN-filled float tensors during init so the
-    # test does not rely on lucky zero-page allocations.
-    real_empty = torch.empty
-
-    def empty_nan(*args, **kwargs):
-        t = real_empty(*args, **kwargs)
-        if t.is_floating_point():
-            t.fill_(float("nan"))
-        return t
-
-    torch.empty = empty_nan
-    try:
-        runner = create_model_runner(max_num_seqs=4)
-    finally:
-        torch.empty = real_empty
-
-    vocab_size = runner.model_config.get_vocab_size()
-
-    reqs = [
-        make_request(
-            request_id=f"req_{i}",
-            prompt_token_ids=[1, 2, 3],
-            top_p=top_p,
-            top_k=top_k,
-            temperature=temperature,
-            presence_penalty=presence_penalty,
-            frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty,
-        )
-        for i in range(3)
     ]
-
-    def assert_no_nan_in_pooled(output):
-        # No row of the pooled logits tensor — active or padded — should
-        # contain NaN. NaN in pad rows can still propagate into the active
-        # sampled token ids through any cross-row sampler op.
-        pooled = runner.pooled_tensors[runner.bucket_size]
-        assert not torch.isnan(pooled).any(), (
-            f"NaN found in pooled logits (bucket_size={runner.bucket_size})"
-        )
-        for sampled_ids in output.sampled_token_ids:
-            for token_id in sampled_ids:
-                assert 0 <= token_id < vocab_size, (
-                    f"Out-of-vocab sampled token id {token_id} "
-                    f"(vocab_size={vocab_size})"
-                )
-
-    # Prefill is single-req per step (no padding); just run it.
-    prefill_requests(runner, reqs)
-
-    # Decode all together: num_reqs=3, bucket_size=4 -> row 3 is padding.
-    # Several steps, so the reused pad rows of the pooled buffer and the
-    # growing output_token_ids are exercised, not just the first step.
-    for output in run_decode_steps(runner, reqs, num_steps=3):
-        assert_no_nan_in_pooled(output)
+    output.num_scheduled_tokens = {req_id: len(prefill_token_ids)}
+    output.total_num_scheduled_tokens = len(prefill_token_ids)
+    output.cache_slot_id_dict = {req_id: runner.req_states.num_reqs}
+    output.has_structured_output_requests = grammar_output is not None
+    runner.execute_model(output)
+    return runner.sample_tokens(grammar_output)
 
 
-def test_sampler_logits_reshape_keeps_shape_and_stride_stable(
-    rbln_sampler_env, monkeypatch
+def decode_output(runner, req_ids, num_outputs, finished_req_ids=()):
+    if isinstance(num_outputs, int):
+        num_outputs = [num_outputs] * len(req_ids)
+    output = RBLNSchedulerOutput.make_empty()
+    output.finished_req_ids = set(finished_req_ids)
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=req_ids,
+        new_token_ids=[],
+        new_block_ids=[None] * len(req_ids),
+        num_computed_tokens=[len(PROMPT) + count - 1 for count in num_outputs],
+        num_output_tokens=num_outputs,
+    )
+    output.num_scheduled_tokens = dict.fromkeys(req_ids, 1)
+    output.total_num_scheduled_tokens = len(req_ids)
+    output.cache_slot_id_dict = {
+        req_id: runner.req_states.req_id_to_index[req_id] for req_id in req_ids
+    }
+    output.dummy_block = 7
+    runner.execute_model(output)
+    return runner.sample_tokens(None)
+
+
+def decode(runner, req_ids, num_outputs, finished_req_ids=()):
+    result = decode_output(runner, req_ids, num_outputs, finished_req_ids)
+    return dict(zip(result.req_ids, result.sampled_token_ids, strict=True))
+
+
+class StagedTarget(LogitsProcessor):
+    """Forces the `target_token` extra arg of a request that gives one. It
+    takes a new request's target only in apply_staged_writes, as upstream's
+    processors stage their writes."""
+
+    def __init__(self, vllm_config, req_states):
+        self.targets = np.full(req_states.max_num_reqs, -1)
+        self.staged: dict[int, int] = {}
+
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        target = (sampling_params.extra_args or {}).get("target_token", -1)
+        self.staged[req_idx] = target
+        return target >= 0
+
+    def apply_staged_writes(self) -> None:
+        for req_idx, target in self.staged.items():
+            self.targets[req_idx] = target
+        self.staged.clear()
+
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        targets = self.targets[ctx.expanded_idx_mapping.cpu().numpy()]
+        others = np.arange(logits.shape[-1]) != targets[:, None]
+        mask = torch.from_numpy((targets[:, None] >= 0) & others)
+        return logits.masked_fill_(mask.to(logits.device), -1e4)
+
+
+def test_eager_sampling_repeats_the_seeded_sequence(make_sampler_runner):
+    def draw(seed):
+        runner = make_sampler_runner("eager", {})
+        params = SamplingParams(temperature=1.0, seed=seed)
+        tokens = prefill(runner, "request", params).sampled_token_ids[0]
+        for num_outputs in range(1, 4):
+            tokens.extend(decode(runner, ["request"], num_outputs)["request"])
+        return tokens
+
+    tokens = draw(123)
+    assert len(tokens) == 4
+    assert draw(123) == tokens
+    assert draw(456) != tokens
+
+
+@pytest.mark.parametrize("sampler_mode", ["eager", "rbln", "rbln-fused"])
+def test_a_custom_logits_processor_forces_only_the_request_it_took(
+    make_sampler_runner, sampler_mode
 ):
-    """
-    Test to ensure that the sampler always receives the same shape and stride
-    even when `compute_logits` returns logits with different strides.
-
-    The sampler ops are compiled for the RBLN device, and dynamo guards on
-    stride, so a varying stride would recompile them on every other step. This
-    test forces `compute_logits` to alternate strides while keeping
-    batch_size=1, and asserts the reshape in `sample_tokens` absorbs it.
-    """
-    # Keep max_num_seqs=1 so we always take the non-padding path.
-    runner = create_model_runner(max_num_seqs=1)
-
-    # Record what the sampler is actually handed on each step. Patch `forward`
-    # rather than the module itself: the runner also reaches the sampler for
-    # `compute_logprobs` / `gather_logprobs`.
-    seen: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-    real_forward = runner.sampler.forward
-
-    def recording_forward(logits, sampling_metadata, *args, **kwargs):
-        seen.append((tuple(logits.shape), tuple(logits.stride())))
-        return real_forward(logits, sampling_metadata, *args, **kwargs)
-
-    monkeypatch.setattr(runner.sampler, "forward", recording_forward)
-
-    # Alternate logits rank across steps.
-    call_count = 0
-    real_compute_logits = runner.model.compute_logits
-
-    def compute_logits_flaky(hidden_states, sampling_metadata):
-        nonlocal call_count
-        call_count += 1
-        logits_2d = real_compute_logits(hidden_states, sampling_metadata)
-        if call_count % 2 == 1:
-            vocab_size = logits_2d.shape[-1]
-            # Change stride from (vocab_size, 1) to (vocab_size * 2, 1)
-            logits_2d = logits_2d.as_strided(
-                size=(1, vocab_size), stride=(2 * vocab_size, 1)
-            )
-        return logits_2d
-
-    runner.model.compute_logits = compute_logits_flaky
-
-    def run_step(i):
-        req = make_request(request_id=f"req_{i}", prompt_token_ids=[1, 2, 3])
-        scheduler_output = _schedule_new_request_from_request(
-            req, block_ids=([0],), outer_block_ids=[0]
-        )
-        runner.execute_model(scheduler_output)
-        _ = runner.sample_tokens(grammar_output=None)
-
-    # 1st iter: stride-changed logits. 2nd iter: normal-stride logits.
-    run_step(0)
-    run_step(1)
-
-    assert len(seen) == 2, f"sampler should have run once per step, got {seen}"
-    assert seen[0] == seen[1], (
-        f"sampler input changed across stride change: {seen[0]} -> {seen[1]}"
-    )
+    runner = make_sampler_runner(sampler_mode, {7: 3}, logits_processors=[StagedTarget])
+    forced = SamplingParams(temperature=0, extra_args={"target_token": 11})
+    assert prefill(runner, "forced", forced).sampled_token_ids == [[11]]
+    greedy = SamplingParams(temperature=0)
+    assert prefill(runner, "greedy", greedy).sampled_token_ids == [[7]]
+    assert decode(runner, ["forced", "greedy"], 1) == {"forced": [11], "greedy": [7]}
 
 
-def test_penalty_decode_steps_do_not_recompile(rbln_sampler_env, monkeypatch):
-    """Penalties feed SamplingMetadata.output_token_ids into the sampler — a
-    list[list[int]] that grows by one token every decode step. The penalty
-    path runs eagerly, fully outside torch.compile, so no dynamo frame may
-    specialize on that list: the sampler ops compile once at prefill and
-    every decode step after that must hit the cache. A frame that guards on
-    the list would recompile per token and eventually kill the engine with
-    FailOnRecompileLimitHit.
-    """
-    # One bucket only, so a changed shape can't excuse a recompile.
-    runner = create_model_runner(max_num_seqs=1)
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        presence_penalty=2.0,
-        frequency_penalty=2.0,
-        repetition_penalty=2.0,
-    )
-    # Prefill runs the sampler once: the only legitimate compile.
-    prefill_requests(runner, [req])
-
-    # Each decode step grows output_token_ids; any recompile on any step
-    # means something specialized on it.
-    monkeypatch.setattr(torch._dynamo.config, "error_on_recompile", True)
-    run_decode_steps(runner, [req], num_steps=4)
-
-
-@pytest.mark.parametrize("use_penalty", [True, False], ids=["penalty", "no_penalty"])
-def test_presence_frequency_penalty_changes_greedy_pick(rbln_sampler_env, use_penalty):
-    """Presence/frequency penalties must actually reach the logits: with
-    greedy sampling and fixed logits, the top token wins until it has been
-    generated once, after which the penalties push it below the runner-up.
-    Without penalties the top token wins every step.
-    """
-    runner = create_model_runner(max_num_seqs=1)
-    # Gaps below 4.0, so presence 2.0 + frequency 2.0 demotes a generated
-    # token below the next one.
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0, 23: 0.5})
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        presence_penalty=2.0 if use_penalty else 0.0,
-        frequency_penalty=2.0 if use_penalty else 0.0,
-    )
-
-    # Prefill has no output tokens yet, so both cases pick the top token.
-    (prefill_output,) = prefill_requests(runner, [req])
-    assert sampled_token(prefill_output, "req_0") == 7
-
-    step1, step2 = run_decode_steps(runner, [req], num_steps=2)
-    if use_penalty:
-        # 7 was generated at prefill: 3.0 - 4.0 < 1.0, so 11 wins, then 23.
-        assert sampled_token(step1, "req_0") == 11
-        assert sampled_token(step2, "req_0") == 23
-    else:
-        assert sampled_token(step1, "req_0") == 7
-        assert sampled_token(step2, "req_0") == 7
-
-
-@pytest.mark.parametrize(
-    "repetition_penalty", [2.0, 1.0], ids=["penalty", "no_penalty"]
-)
-def test_repetition_penalty_applies_to_prompt_tokens(
-    rbln_sampler_env, repetition_penalty
+@pytest.mark.parametrize("watermarking", [True, False])
+def test_a_watermarked_token_follows_the_context_not_the_seed(
+    make_sampler_runner, watermarking
 ):
-    """Repetition penalty covers prompt tokens, not just generated ones: a
-    prompt token holding the top logit must lose to the runner-up already at
-    the prefill sample when the penalty halves its positive logit.
-    """
-    runner = create_model_runner(max_num_seqs=1)
-    # Token 3 is in the prompt: 2.0 / 2.0 = 1.0 < 1.5, so 11 wins.
-    set_fixed_logits(runner, {3: 2.0, 11: 1.5})
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        repetition_penalty=repetition_penalty,
-    )
-
-    (prefill_output,) = prefill_requests(runner, [req])
-    expected = 11 if repetition_penalty == 2.0 else 3
-    assert sampled_token(prefill_output, "req_0") == expected
+    watermark_config = WatermarkConfig(key=7, context_width=2)
+    sampled = set()
+    for seed in range(8):
+        runner = make_sampler_runner("eager", {}, watermark_config=watermark_config)
+        params = SamplingParams(temperature=1.0, seed=seed, watermarking=watermarking)
+        # The two output tokens are the context the watermark keys on.
+        result = prefill(runner, "request", params, outputs=[4, 5])
+        sampled.add(result.sampled_token_ids[0][0])
+    assert (len(sampled) == 1) is watermarking
 
 
-def test_mixed_penalty_batch_isolates_requests(rbln_sampler_env):
-    """One penalized request in a batch must not disturb the others: the
-    batch-level no_penalties flag turns the penalty path on for every row,
-    and the unpenalized rows rely on their 0.0/1.0 defaults being no-ops.
-    """
-    # 3 reqs pad to bucket_size=4, covering the padded-metadata path too.
-    runner = create_model_runner(max_num_seqs=4)
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0, 23: 0.5})
-
-    penalized = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        presence_penalty=2.0,
-        frequency_penalty=2.0,
-    )
-    plain = [
-        make_request(request_id=f"req_{i}", prompt_token_ids=[1, 2, 3], temperature=0.0)
-        for i in (1, 2)
-    ]
-    reqs = [penalized, *plain]
-
-    prefill_requests(runner, reqs)
-
-    step1, step2 = run_decode_steps(runner, reqs, num_steps=2)
-    for output in (step1, step2):
-        for req in plain:
-            assert sampled_token(output, req.request_id) == 7
-    assert sampled_token(step1, "req_0") == 11
-    assert sampled_token(step2, "req_0") == 23
-
-
-@pytest.mark.parametrize("restricted", [True, False], ids=["allowed", "unrestricted"])
-def test_allowed_token_ids_masks_greedy_pick(rbln_sampler_env, restricted):
-    """allowed_token_ids must mask every other token to -inf: the top token
-    loses to an allowed runner-up, at prefill and on decode steps alike.
-    """
-    runner = create_model_runner(max_num_seqs=1)
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0})
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        allowed_token_ids=[11, 23] if restricted else None,
-    )
-
-    expected = 11 if restricted else 7
-    (prefill_output,) = prefill_requests(runner, [req])
-    assert sampled_token(prefill_output, "req_0") == expected
-    (step1,) = run_decode_steps(runner, [req], num_steps=1)
-    assert sampled_token(step1, "req_0") == expected
-
-
-def test_allowed_token_ids_in_padded_batch(rbln_sampler_env):
-    """A restricted request in a padded batch keeps its mask to itself: the
-    other rows and the pad row of the bucket-sized mask stay unrestricted.
-    """
-    runner = create_model_runner(max_num_seqs=4)
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0})
-
-    restricted = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        allowed_token_ids=[11],
-    )
-    plain = [
-        make_request(request_id=f"req_{i}", prompt_token_ids=[1, 2, 3], temperature=0.0)
-        for i in (1, 2)
-    ]
-    reqs = [restricted, *plain]
-
-    prefill_requests(runner, reqs)
-    for output in run_decode_steps(runner, reqs, num_steps=2):
-        assert sampled_token(output, "req_0") == 11
-        for req in plain:
-            assert sampled_token(output, req.request_id) == 7
-
-
-@pytest.mark.parametrize("banned", [True, False], ids=["bad_word", "no_bad_word"])
-def test_bad_words_single_token_masked_from_prefill(rbln_sampler_env, banned):
-    """A single-token bad word is masked unconditionally, so the top token
-    already loses at the prefill sample."""
-    runner = create_model_runner(max_num_seqs=1)
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0})
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        bad_words_token_ids=[[7]] if banned else None,
-    )
-
-    (prefill_output,) = prefill_requests(runner, [req])
-    assert sampled_token(prefill_output, "req_0") == (11 if banned else 7)
-
-
-def test_bad_words_multi_token_masks_continuation(rbln_sampler_env):
-    """A multi-token bad word only masks its last token when the output
-    history ends with the preceding tokens, so the pick alternates: the top
-    token, then the runner-up while [7] is banned from continuing to [7, 7],
-    then the top token again once the history no longer matches.
-    """
-    runner = create_model_runner(max_num_seqs=1)
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0})
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=0.0,
-        bad_words_token_ids=[[7, 7]],
-    )
-
-    (prefill_output,) = prefill_requests(runner, [req])
-    assert sampled_token(prefill_output, "req_0") == 7
-
-    step1, step2 = run_decode_steps(runner, [req], num_steps=2)
-    assert sampled_token(step1, "req_0") == 11
-    assert sampled_token(step2, "req_0") == 7
-
-
-def test_mixed_greedy_random_batch(rbln_sampler_env):
-    """vLLM RBLN does not split a mixed batch: greedy requests ride the
-    random-sampling path with a tiny temperature. With fixed logits the
-    greedy row must still get the argmax token, next to a random row
-    constrained to top_k=1.
-    """
-    runner = create_model_runner(max_num_seqs=4)
-    set_fixed_logits(runner, {7: 3.0, 11: 1.0})
-
-    greedy = make_request(
-        request_id="req_0", prompt_token_ids=[1, 2, 3], temperature=0.0
-    )
-    random_req = make_request(
-        request_id="req_1", prompt_token_ids=[1, 2, 3], temperature=1.0, top_k=1
-    )
-    reqs = [greedy, random_req]
-
-    prefill_requests(runner, reqs)
-    for output in run_decode_steps(runner, reqs, num_steps=2):
-        assert sampled_token(output, "req_0") == 7
-        assert sampled_token(output, "req_1") == 7
-
-
-def test_logprobs_match_log_softmax_reference(rbln_sampler_env):
-    """gather_logprobs must return the sampled token first, then the top-k
-    tokens, with raw log-softmax values (before penalties/temperature) and a
-    1-based rank."""
-    runner = create_model_runner(max_num_seqs=1)
-    favored = {7: 3.0, 11: 1.0, 23: 0.5}
-    set_fixed_logits(runner, favored)
-    req = make_request(
-        request_id="req_0", prompt_token_ids=[1, 2, 3], temperature=0.0, logprobs=3
-    )
-
-    (output,) = prefill_requests(runner, [req])
-    lp = output.logprobs
-
-    assert list(lp.logprob_token_ids[0]) == [7, 7, 11, 23]
-    assert lp.sampled_token_ranks[0] == 1
-
-    row = torch.zeros(runner.model_config.get_vocab_size())
-    for token_id, value in favored.items():
-        row[token_id] = value
-    reference = torch.log_softmax(row, dim=-1)
-    expected = reference[torch.tensor(lp.logprob_token_ids[0])]
-    assert torch.allclose(torch.tensor(lp.logprobs[0]), expected, atol=1e-5)
-
-
+@pytest.mark.parametrize("sampler_mode", ["eager", "rbln", "rbln-fused"])
 @pytest.mark.parametrize(
-    "sampling_kwargs, favored",
+    ("kwargs", "favored", "expected"),
     [
-        # top_k=1 leaves only the argmax in the candidate set.
-        pytest.param({"top_k": 1}, {7: 3.0, 11: 1.0}, id="top_k_1"),
-        # The top token holds ~all probability mass, so a 0.5 nucleus is
-        # exactly {top token}.
-        pytest.param({"top_p": 0.5}, {7: 20.0, 11: 10.0}, id="top_p_singleton"),
+        pytest.param(
+            {"min_tokens": 3, "stop_token_ids": [7]},
+            {7: 3, 11: 1},
+            [11, 11, 11, 7],
+            id="min-tokens",
+        ),
+        pytest.param({"logit_bias": {11: 4}}, {7: 3, 11: 1}, [11] * 4, id="logit-bias"),
+        pytest.param(
+            {"repetition_penalty": 2.0},
+            {3: 2, 11: 1.5},
+            [11, 3, 3, 3],
+            id="prompt-repetition",
+        ),
+        pytest.param(
+            {"allowed_token_ids": [11, 23]},
+            {7: 3, 11: 1},
+            [11] * 4,
+            id="allowed-token-ids",
+        ),
+        pytest.param(
+            {"_bad_words_token_ids": [[7]]},
+            {7: 3, 11: 1},
+            [11] * 4,
+            id="single-token-bad-word",
+        ),
+        pytest.param(
+            {"_bad_words_token_ids": [[7, 7]]},
+            {7: 3, 11: 1},
+            [7, 11, 7, 11],
+            id="multi-token-bad-word",
+        ),
     ],
 )
-def test_top_k_top_p_deterministic_cases(rbln_sampler_env, sampling_kwargs, favored):
-    """Deterministic corners of the RBLN top-k/top-p op: when the candidate
-    set collapses to a single token, random sampling must return it on every
-    step."""
-    runner = create_model_runner(max_num_seqs=1)
-    set_fixed_logits(runner, favored)
-    req = make_request(
-        request_id="req_0",
-        prompt_token_ids=[1, 2, 3],
-        temperature=1.0,
-        **sampling_kwargs,
+def test_greedy_sampling_constraints_across_steps(
+    make_sampler_runner, sampler_mode, kwargs, favored, expected
+):
+    runner = make_sampler_runner(sampler_mode, favored)
+    params = SamplingParams(temperature=0, **kwargs)
+    assert prefill(runner, "request", params).sampled_token_ids == [[expected[0]]]
+    for num_outputs, token in enumerate(expected[1:], start=1):
+        assert decode(runner, ["request"], num_outputs) == {"request": [token]}
+
+
+@pytest.mark.parametrize("sampler_mode", ["eager", "rbln", "rbln-fused"])
+@pytest.mark.parametrize(
+    ("sampling_filter", "leading_logit"),
+    [
+        pytest.param({"top_k": 1}, 3.0, id="top-k"),
+        pytest.param({"top_p": 0.5}, 9.25, id="top-p"),
+        pytest.param({"min_p": 0.5}, 3.0, id="min-p"),
+    ],
+)
+def test_random_sampling_filters_leave_one_candidate(
+    make_sampler_runner, sampler_mode, sampling_filter, leading_logit
+):
+    runner = make_sampler_runner(sampler_mode, {7: leading_logit})
+    params = SamplingParams(temperature=1.0, **sampling_filter)
+    assert prefill(runner, "request", params).sampled_token_ids == [[7]]
+    for num_outputs in range(1, 8):
+        assert decode(runner, ["request"], num_outputs) == {"request": [7]}
+
+
+@pytest.mark.parametrize("sampler_mode", ["eager", "rbln", "rbln-fused"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_raw_logprobs_match_log_softmax(make_sampler_runner, sampler_mode, dtype):
+    runner = make_sampler_runner(sampler_mode, {7: 3, 11: 1, 23: 0.5}, dtype=dtype)
+    params = SamplingParams(temperature=0, logprobs=3, logit_bias={11: 4})
+    result = prefill(runner, "request", params)
+    logprobs = result.logprobs
+    assert result.sampled_token_ids == [[11]]
+    assert logprobs.logprob_token_ids.tolist() == [[11, 7, 11, 23]]
+    assert logprobs.sampled_token_ranks.tolist() == [2]
+    logits = torch.zeros(VOCAB_SIZE)
+    logits[[7, 11, 23]] = torch.tensor([3.0, 1.0, 0.5])
+    torch.testing.assert_close(
+        torch.from_numpy(logprobs.logprobs[0]),
+        logits.log_softmax(dim=-1)[[11, 7, 11, 23]],
     )
 
-    (prefill_output,) = prefill_requests(runner, [req])
-    assert sampled_token(prefill_output, "req_0") == 7
-    for output in run_decode_steps(runner, [req], num_steps=3):
-        assert sampled_token(output, "req_0") == 7
+
+@pytest.mark.parametrize("sampler_mode", ["rbln", "rbln-fused"])
+def test_padded_decode_logprobs_follow_reordered_requests(
+    make_sampler_runner, sampler_mode
+):
+    runner = make_sampler_runner(sampler_mode, {})
+    candidates = {
+        "a": ([7, 11, 12], 9.0, 0),
+        "b": ([13, 17, 18], 11.0, 1),
+        "c": ([19, 23, 24], 13.0, 2),
+    }
+    reference_logits = {}
+    for req_id, (ranked_ids, score, sampled_index) in candidates.items():
+        logits = torch.zeros(VOCAB_SIZE)
+        logits[ranked_ids] = torch.tensor([score, score - 2, score - 4])
+        reference_logits[req_id] = logits
+        prefill(
+            runner,
+            req_id,
+            SamplingParams(
+                temperature=0, logprobs=2, logit_bias={ranked_ids[sampled_index]: 6}
+            ),
+        )
+
+    # The graph writes requests out of order and leaves a hole in row 1.
+    runner.model.decode_layout = lambda slots, _: (4, torch.tensor([2, 0, 3]))
+
+    def decode_logits(model_input):
+        logits = torch.zeros(4, 1, VOCAB_SIZE, dtype=torch.bfloat16)
+        logits[1, 0, 29] = 100
+        for req_id, row in zip(
+            model_input.running_requests_ids, model_input.batch_rows, strict=True
+        ):
+            logits[row, 0].copy_(reference_logits[req_id])
+        return logits
+
+    runner.model.side_effect = decode_logits
+    req_ids = ["c", "a", "b"]
+    result = decode_output(runner, req_ids, 1)
+    assert result is not None
+    assert result.req_ids == req_ids
+    logprobs = result.logprobs
+    assert logprobs is not None
+
+    expected_ids = []
+    expected_ranks = []
+    expected_scores = []
+    for req_id in req_ids:
+        ranked_ids, _, sampled_index = candidates[req_id]
+        token_ids = [ranked_ids[sampled_index], *ranked_ids[:2]]
+        expected_ids.append(token_ids)
+        expected_ranks.append(sampled_index + 1)
+        expected_scores.append(reference_logits[req_id].log_softmax(dim=-1)[token_ids])
+
+    assert result.sampled_token_ids == [[ids[0]] for ids in expected_ids]
+    assert logprobs.logprob_token_ids.tolist() == expected_ids
+    assert logprobs.sampled_token_ranks.tolist() == expected_ranks
+    torch.testing.assert_close(
+        torch.from_numpy(logprobs.logprobs), torch.stack(expected_scores)
+    )
+
+
+@pytest.mark.parametrize("sampler_mode", ["eager", "rbln", "rbln-fused"])
+@pytest.mark.parametrize("min_tokens", [0, 2])
+def test_structured_output_masks_sampler_candidates(
+    make_sampler_runner, sampler_mode, min_tokens
+):
+    runner = make_sampler_runner(sampler_mode, {7: 3, 11: 1})
+    params = SamplingParams(
+        temperature=0.8,
+        top_k=1,
+        min_tokens=min_tokens,
+        stop_token_ids=[7, 11] if min_tokens else None,
+        logit_bias={7: 4, 11: 2} if min_tokens else None,
+        structured_outputs=StructuredOutputsParams(choice=["test"]),
+    )
+    mask = np.zeros((1, VOCAB_SIZE // 32), dtype=np.int32)
+    mask[0, 0] = 1 << 11
+    result = prefill(runner, "request", params, GrammarOutput(["request"], mask))
+    assert result.sampled_token_ids == [[11]]
+
+
+@pytest.mark.parametrize("logprobs", [None, 1])
+def test_allowed_token_ids_only_mask_their_row_in_a_padded_batch(
+    make_sampler_runner, logprobs
+):
+    runner = make_sampler_runner("rbln-fused", {7: 3, 11: 1})
+    for req_id, allowed_ids in (("plain", None), ("masked", [11]), ("other", None)):
+        params = SamplingParams(
+            temperature=0, allowed_token_ids=allowed_ids, logprobs=logprobs
+        )
+        result = prefill(runner, req_id, params)
+        if logprobs is not None and allowed_ids:
+            assert result.logprobs.logprob_token_ids.tolist() == [[11, 7]]
+
+    assert decode(runner, ["other", "masked", "plain"], 1) == {
+        "plain": [7],
+        "masked": [11],
+        "other": [7],
+    }
+
+
+def test_single_request_prefill_reuses_graph_for_different_logits_strides(
+    make_sampler_runner, monkeypatch
+):
+    runner = make_sampler_runner("rbln", {7: 3})
+    params = SamplingParams(temperature=0)
+    assert prefill(runner, "one-position", params).sampled_token_ids == [[7]]
+
+    forward = runner.model.side_effect
+
+    def logits_for_two_positions(model_input):
+        logits = forward(model_input)
+        return torch.cat((torch.zeros_like(logits), logits), dim=1)
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail("A different prefill logits stride must reuse the sampler graph")
+
+    runner.model.side_effect = logits_for_two_positions
+    monkeypatch.setattr(backends, "rbln_torch_compile_backend", unexpected_compile)
+    assert prefill(runner, "two-positions", params).sampled_token_ids == [[7]]
+
+
+@pytest.mark.parametrize("sampler_mode", ["rbln", "rbln-fused"])
+def test_min_p_and_padding_follow_decode_bucket_transitions(
+    make_sampler_runner, monkeypatch, sampler_mode
+):
+    runner = make_sampler_runner(
+        sampler_mode, {7: 3, 11: 1}, decoder_batch_sizes=(4, 8)
+    )
+    runner.model.decode_layout = lambda slots, _: (
+        4 if len(slots) <= 4 else 8,
+        slice(0, len(slots)),
+    )
+    forward = runner.model.side_effect
+
+    def logits_with_dirty_padding(model_input):
+        logits = forward(model_input)
+        if not model_input.is_prompt:
+            logits[len(model_input.running_requests_ids) :].fill_(torch.nan)
+            # Strided outputs force all three decode steps to reuse the same buffer.
+            return torch.stack((logits, logits), dim=-1)[..., 0]
+        return logits
+
+    runner.model.side_effect = logits_with_dirty_padding
+    buffer = runner._padded_logits_buffer
+    assert buffer is not None
+    buffer.fill_(torch.nan)
+    sample = runner.sampler.sample
+    buckets = []
+
+    def check_padding(logits, idx_mapping_np, pos_np):
+        num_reqs = len(idx_mapping_np)
+        if num_reqs > 1:
+            buckets.append(logits.shape[0])
+            assert logits.data_ptr() == buffer.data_ptr()
+            assert logits[num_reqs:].count_nonzero().item() == 0
+        return sample(logits, idx_mapping_np, pos_np)
+
+    monkeypatch.setattr(runner.sampler, "sample", check_padding)
+    params = SamplingParams(temperature=0.7, min_p=0.5)
+    for req_id in ("a", "b", "c"):
+        assert prefill(runner, req_id, params).sampled_token_ids == [[7]]
+
+    assert decode(runner, ["a", "b", "c"], 1) == {"a": [7], "b": [7], "c": [7]}
+
+    for req_id in ("d", "e"):
+        assert prefill(runner, req_id, params).sampled_token_ids == [[7]]
+    five_requests = ["a", "b", "c", "d", "e"]
+    assert decode(runner, five_requests, [2, 2, 2, 1, 1]) == dict.fromkeys(
+        five_requests, [7]
+    )
+
+    remaining = ["a", "c", "d"]
+    assert decode(runner, remaining, [3, 3, 2], finished_req_ids=("b", "e")) == (
+        dict.fromkeys(remaining, [7])
+    )
+    assert set(runner.req_states.req_id_to_index) == set(remaining)
+    assert buckets == [4, 8, 4]
+
+
+@pytest.mark.parametrize("sampler_mode", ["rbln", "rbln-fused"])
+def test_first_prefill_and_decode_reuse_warmed_sampler_graphs(
+    make_sampler_runner, monkeypatch, sampler_mode
+):
+    torch._dynamo.reset()
+    runner = make_sampler_runner(
+        sampler_mode, {7: 12, 11: 11}, decoder_batch_sizes=(2,)
+    )
+    compiler = Mock(wraps=backends.rbln_torch_compile_backend)
+    monkeypatch.setattr(backends, "rbln_torch_compile_backend", compiler)
+    runner.dummy_sampler_run()
+    assert compiler.called
+    compiler.reset_mock()
+    compiler.side_effect = AssertionError("Sampling compiled a graph after warm-up")
+
+    configurations: list[tuple[SamplingParams, int | None]]
+    if sampler_mode == "rbln-fused":
+        configurations = [
+            (SamplingParams(temperature=1.0, presence_penalty=2.0, min_p=0.5), 11)
+        ]
+    else:
+        configurations = [
+            (SamplingParams(temperature=0.0), 7),
+            (SamplingParams(temperature=1.0), None),
+            (SamplingParams(temperature=1.0, top_k=1), 7),
+            (SamplingParams(temperature=1.0, top_p=0.5), 7),
+            (SamplingParams(temperature=1.0, top_k=1, top_p=0.5), 7),
+        ]
+
+    for params, expected_decode_token in configurations:
+        for req_id in ("a", "b"):
+            tokens = prefill(runner, req_id, params).sampled_token_ids[0]
+            assert len(tokens) == 1 and 0 <= tokens[0] < VOCAB_SIZE
+            if expected_decode_token is not None:
+                assert tokens == [7]
+
+        result = decode(runner, ["a", "b"], 1)
+        assert set(result) == {"a", "b"}
+        for tokens in result.values():
+            assert len(tokens) == 1 and 0 <= tokens[0] < VOCAB_SIZE
+            if expected_decode_token is not None:
+                assert tokens == [expected_decode_token]
+
+        finished = RBLNSchedulerOutput.make_empty()
+        finished.finished_req_ids = {"a", "b"}
+        runner.finish_requests(finished)
+
+    compiler.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("sampler_mode", "warm_up"),
+    [("eager", False), ("rbln", False), ("rbln-fused", False), ("rbln-fused", True)],
+)
+def test_penalties_and_mixed_sampling_on_reused_bucket(
+    make_sampler_runner, monkeypatch, sampler_mode, warm_up
+):
+    runner = make_sampler_runner(sampler_mode, {7: 3, 11: 1, 23: 0.5})
+    if warm_up:
+        runner.dummy_sampler_run()
+        assert runner.req_states.num_reqs == 0
+    requests = {
+        "penalized": SamplingParams(
+            temperature=0, presence_penalty=2, frequency_penalty=2
+        ),
+        "random": SamplingParams(temperature=0.8, top_k=1),
+        "plain": SamplingParams(temperature=0),
+    }
+    for req_id, params in requests.items():
+        assert prefill(runner, req_id, params).sampled_token_ids == [[7]]
+
+    req_ids = list(reversed(requests))
+    buckets_checked = []
+    if sampler_mode != "eager":
+        runner._padded_logits_buffer.fill_(torch.nan)
+        sample = runner.sampler.sample
+
+        def check_padding(logits, *args, **kwargs):
+            assert logits[3:].count_nonzero().item() == 0
+            buckets_checked.append(logits.shape[0])
+            return sample(logits, *args, **kwargs)
+
+        monkeypatch.setattr(runner.sampler, "sample", check_padding)
+    assert decode(runner, req_ids, 1) == {
+        "penalized": [11],
+        "random": [7],
+        "plain": [7],
+    }
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail("Decode must reuse the sampler graph")
+
+    forward = runner.model.side_effect
+
+    def strided_logits(model_input):
+        logits = forward(model_input)
+        logits[3:].fill_(torch.nan)
+        return logits.repeat_interleave(2, dim=-1)[..., ::2]
+
+    runner.model.side_effect = strided_logits
+    monkeypatch.setattr(backends, "rbln_torch_compile_backend", unexpected_compile)
+    assert decode(runner, req_ids, 2) == {
+        "penalized": [23],
+        "random": [7],
+        "plain": [7],
+    }
+    if sampler_mode != "eager":
+        assert buckets_checked == [4, 4]

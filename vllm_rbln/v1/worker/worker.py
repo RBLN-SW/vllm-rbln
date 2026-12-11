@@ -17,7 +17,6 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
-import numba
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -83,6 +82,7 @@ from vllm_rbln.v1.worker.utils import (
     rescale_kv_cache_config,
     set_cpu_affinity,
     set_omp_num_threads,
+    sync_numba_threads,
     worker_fail_fast,
 )
 
@@ -182,6 +182,7 @@ class RBLNWorker(WorkerBase):
             current_platform.dist_backend,
         )
         set_random_seed(self.model_config.seed)
+        torch._dynamo.config.recompile_limit = 64
         runner_cls = (
             RBLNMMEncoderModelRunner
             if self.vllm_config.is_mm_encoder_only
@@ -551,14 +552,7 @@ class RBLNWorker(WorkerBase):
             self.local_rank,
             num_threads,
         )
-
-        # NOTE(RBLN): numba is used throughout vllm code base (especially in spec-dec)
-        # however accessing numba thread settings somewhat affects torch
-        # thread settings and cause global state change leading to recompilation.
-        # Thus the only solution for now is to set both thread settings to identical
-        # value in correct order like below
-        numba.set_num_threads(torch.get_num_threads())
-        torch.set_num_threads(numba.get_num_threads())
+        sync_numba_threads()
 
         self._rbln_host_threads_before_compile_ready = True
 
