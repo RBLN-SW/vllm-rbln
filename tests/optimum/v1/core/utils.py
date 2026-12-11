@@ -16,6 +16,7 @@
 import torch
 from vllm.config import (
     CacheConfig,
+    ECTransferConfig,
     ModelConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
@@ -59,6 +60,7 @@ def create_scheduler(
     enable_prefix_caching: bool = False,
     policy: str = "fcfs",
     max_num_active_seqs: int | None = None,
+    ec_transfer_config: ECTransferConfig | None = None,
 ) -> RBLNOptimumScheduler:
     """Create RBLNOptimumscheduler under test.
 
@@ -103,6 +105,7 @@ def create_scheduler(
         model_config=model_config,
         cache_config=cache_config,
         structured_outputs_config=structured_outputs_config,
+        ec_transfer_config=ec_transfer_config,
         additional_config={
             "sub_block_size": block_size,
             "optimum_overrides": {

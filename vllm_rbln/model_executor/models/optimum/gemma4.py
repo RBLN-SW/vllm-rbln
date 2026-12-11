@@ -13,24 +13,34 @@
 # limitations under the License.
 import torch
 import torch.nn.functional as F
+from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.gemma4_mm import (
+    Gemma4DummyInputsBuilder,
+    Gemma4ForConditionalGeneration,
     Gemma4ImageInputs,
     Gemma4ImagePixelInputs,
     Gemma4VideoInputs,
 )
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
+from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from .gemma3 import RBLNOptimumGemma3ForConditionalGeneration
+from .gemma4_processing import RBLNGemma4MultiModalProcessor, RBLNGemma4ProcessingInfo
 
 
+@MULTIMODAL_REGISTRY.register_processor(
+    RBLNGemma4MultiModalProcessor,
+    info=RBLNGemma4ProcessingInfo,
+    dummy_inputs=Gemma4DummyInputsBuilder,
+)
 class RBLNOptimumGemma4ForConditionalGeneration(
     RBLNOptimumGemma3ForConditionalGeneration
 ):
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality.startswith("video"):
-            return "<|video|>"
-        return super().get_placeholder_str(modality, i)
+        if modality in ("image_embeds", "video_embeds"):
+            modality = modality.removesuffix("_embeds")
+        return Gemma4ForConditionalGeneration.get_placeholder_str(modality, i)
 
     def _image_token_id(self) -> int:
         # Gemma4Config names the image placeholder `image_token_id`
@@ -139,3 +149,10 @@ class RBLNOptimumGemma4ForConditionalGeneration(
             pixel_values=pixel_values,
             pixel_position_ids=pixel_position_ids,
         )
+
+
+def register_gemma4_model() -> None:
+    """Use the optimum Gemma4 model for frontend processing and execution."""
+    ModelRegistry.register_model(
+        "Gemma4ForConditionalGeneration", RBLNOptimumGemma4ForConditionalGeneration
+    )

@@ -58,3 +58,9 @@ def register_ops():
 
         apply_registrations()
         apply_registered_patches()
+    elif envs.INHERITED_MODEL_IMPL == "optimum":
+        from vllm_rbln.model_executor.models.optimum.gemma4 import (
+            register_gemma4_model,
+        )
+
+        register_gemma4_model()

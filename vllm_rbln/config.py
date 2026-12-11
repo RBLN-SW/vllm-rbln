@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     # `Field` here is pydantic's, which a field definition below calls.
     from dataclasses import Field as DataclassField
 
+    from transformers import PretrainedConfig
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
@@ -542,6 +543,30 @@ def resolve_model_impl(
     return resolved
 
 
+def get_hf_config(engine_args: Any) -> "PretrainedConfig":
+    """Read the HF config without resolving a vLLM model class."""
+    from vllm.transformers_utils.config import get_config
+    from vllm.transformers_utils.utils import maybe_model_redirect
+
+    overrides = engine_args.hf_overrides
+    overrides_fn = overrides if callable(overrides) else None
+    overrides_kw = (
+        {}
+        if overrides_fn
+        else {k: v for k, v in (overrides or {}).items() if not isinstance(v, dict)}
+    )
+    return get_config(
+        maybe_model_redirect(engine_args.hf_config_path or engine_args.model),
+        engine_args.trust_remote_code,
+        engine_args.revision,
+        engine_args.code_revision,
+        engine_args.config_format,
+        hf_overrides_kw=overrides_kw,
+        hf_overrides_fn=overrides_fn,
+        token=engine_args.hf_token,
+    )
+
+
 def _model_impl_for(engine_args: Any) -> tuple[ModelImpl, str, str]:
     """The path `auto` takes for this model, with the wording a refusal needs.
 
@@ -550,7 +575,6 @@ def _model_impl_for(engine_args: Any) -> tuple[ModelImpl, str, str]:
     ones `ModelConfig` reads the same config with a moment later, `hf_overrides`
     included, since an override can rewrite the `architectures` this reads.
     """
-    from vllm.transformers_utils.config import get_config
     from vllm.transformers_utils.utils import maybe_model_redirect
 
     # Owned by the optimum path, and imported here so that a run which named
@@ -567,24 +591,8 @@ def _model_impl_for(engine_args: Any) -> tuple[ModelImpl, str, str]:
         )
         return "optimum", "", ""
 
-    overrides = engine_args.hf_overrides
-    overrides_fn = overrides if callable(overrides) else None
-    overrides_kw = (
-        {}
-        if overrides_fn
-        else {k: v for k, v in (overrides or {}).items() if not isinstance(v, dict)}
-    )
     try:
-        hf_config = get_config(
-            model,
-            engine_args.trust_remote_code,
-            engine_args.revision,
-            engine_args.code_revision,
-            engine_args.config_format,
-            hf_overrides_kw=overrides_kw,
-            hf_overrides_fn=overrides_fn,
-            token=engine_args.hf_token,
-        )
+        hf_config = get_hf_config(engine_args)
     except (ValueError, OSError) as exc:
         # Not a path this cannot run, just one this cannot read. `ModelConfig`
         # fetches the same config next and says what is wrong with it.

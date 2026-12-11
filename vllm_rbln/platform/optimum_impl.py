@@ -32,6 +32,12 @@ logger = init_logger(__name__)
 def patch_upstream() -> None:
     from vllm.v1.sample.ops import topk_topp_sampler
 
+    from vllm_rbln.model_executor.models.optimum.gemma4 import (
+        register_gemma4_model,
+    )
+
+    register_gemma4_model()
+
     # Upstream selects Triton filtering without a platform dispatch hook.
     # The optimum path does not apply the vllm path's patch registry.
     topk_topp_sampler.apply_top_k_top_p = topk_topp_sampler.apply_top_k_top_p_pytorch

@@ -25,6 +25,10 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
+)
 from vllm.distributed.kv_events import EventPublisherFactory
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.v1.core.encoder_cache_manager import (
@@ -184,6 +188,13 @@ class RBLNOptimumScheduler(Scheduler):
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
+        self._ec_metadata_resolver = (
+            PlaceholderMetadataResolver(vllm_config.model_config)
+            if ec_config is not None
+            and ec_config.is_ec_producer
+            and ec_config.ec_connector == "RblnECNixlConnector"
+            else None
+        )
 
         self._pending_free_mm_hashes: list[str] = []
         # mm_hash -> unfinished requests using it. The worker's copy is freed
@@ -737,6 +748,11 @@ class RBLNOptimumScheduler(Scheduler):
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        ec_metadata = (
+            collect_ec_item_metadata(request.mm_features, self._ec_metadata_resolver)
+            if self._ec_metadata_resolver is not None
+            else None
+        )
         # Capture mm hashes and notify the EC connector before super()
         # tears the request down — base._free_blocks deletes self.requests[id]
         # so we can't recover mm_features afterwards.
@@ -750,7 +766,10 @@ class RBLNOptimumScheduler(Scheduler):
                     self._pending_free_mm_hashes.append(mm_hash)
         # A request aborted while WAITING was never admitted and holds no id.
         self._cache_slot_ids.pop(request.request_id, None)
-        return super()._free_request(request, delay_free_blocks=delay_free_blocks)
+        kv_xfer_params, ec_xfer_params = super()._free_request(
+            request, delay_free_blocks=delay_free_blocks
+        )
+        return kv_xfer_params, ec_metadata or ec_xfer_params
 
     def update_block_table_dict(
         self, request: Request, block_table_dict: dict[str, torch.Tensor]

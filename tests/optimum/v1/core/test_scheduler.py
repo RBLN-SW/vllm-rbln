@@ -17,9 +17,16 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from transformers import LlavaConfig
+from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
+from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import RequestStatus
 
+from vllm_rbln.model_executor.models.optimum.gemma4_processing import (
+    RBLNGemma4MultiModalDataParser,
+)
 from vllm_rbln.v1.core.optimum_scheduler import OptimumECReadFailures
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
@@ -45,6 +52,83 @@ def test_finish_request():
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         assert request.request_id not in scheduler.requests
         assert len(scheduler.waiting) == 9 - i
+
+
+@pytest.mark.parametrize(
+    "connector, role",
+    [
+        ("RblnECNixlConnector", "ec_producer"),
+        ("RblnECNixlConnector", "ec_consumer"),
+        ("ECCPUConnector", "ec_producer"),
+        (None, None),
+    ],
+)
+@pytest.mark.parametrize(
+    "modality, metadata",
+    [
+        ("image", {"image_num_tokens": [256]}),
+        ("video", {"video_num_soft_tokens": [70, 63], "video_timestamps": [0.0, 62.5]}),
+    ],
+)
+def test_only_nixl_producers_report_ec_metadata(
+    monkeypatch, tmp_path, connector, role, modality, metadata
+):
+    from vllm_rbln.v1.core import optimum_scheduler
+
+    from . import utils
+
+    monkeypatch.setattr(utils, "StructuredOutputManager", Mock())
+    original_params = {"other-item": {"existing": True}}
+    if connector == "ECCPUConnector":
+        monkeypatch.setattr(
+            optimum_scheduler.ECConnectorFactory,
+            "create_connector",
+            Mock(
+                return_value=Mock(
+                    request_finished=Mock(return_value=(False, original_params))
+                )
+            ),
+        )
+    monkeypatch.setattr(
+        PlaceholderMetadataResolver,
+        "fields_for",
+        lambda _, modality: RBLNGemma4MultiModalDataParser.placeholder_metadata_fields(
+            modality
+        ),
+    )
+    LlavaConfig(architectures=["LlavaForConditionalGeneration"]).save_pretrained(
+        tmp_path
+    )
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        ec_transfer_config=ECTransferConfig(ec_connector=connector, ec_role=role)
+        if connector
+        else None,
+    )
+    items = MultiModalKwargsItems.from_hf_inputs(
+        {key: [value] for key, value in metadata.items()},
+        {key: MultiModalFieldConfig.batched(modality) for key in metadata},
+    )
+    request = create_requests(num_requests=1)[0]
+    request.mm_features = [
+        SimpleNamespace(identifier="item-a", modality=modality, data=items[modality][0])
+    ]
+    scheduler.add_request(request)
+    assert scheduler.waiting.pop_request() is request
+    request.status = RequestStatus.FINISHED_STOPPED
+
+    kv_params, ec_params = scheduler._free_request(request)
+
+    assert kv_params is None
+    if connector == "RblnECNixlConnector" and role == "ec_producer":
+        assert ec_params == {"item-a": {"item_indices": [0], "metadata": metadata}}
+    elif connector == "ECCPUConnector":
+        assert ec_params is original_params
+    else:
+        assert ec_params is None
+    assert request.request_id not in scheduler.requests
+    assert not scheduler._mm_hash_refs
+    assert scheduler._pending_free_mm_hashes == ["item-a"]
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])

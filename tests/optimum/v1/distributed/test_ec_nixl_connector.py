@@ -23,6 +23,8 @@ import msgspec
 import pytest
 import torch
 import zmq
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector import (
     ECNixlAck,
@@ -33,6 +35,43 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector impor
     RblnECNixlConnectorWorker,
     _allocate_transfer_buffer,
 )
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize(
+    "modality, metadata",
+    [
+        ("image", {"image_num_tokens": [256]}),
+        ("video", {"video_num_soft_tokens": [70, 63], "video_timestamps": [0.0, 62.5]}),
+    ],
+)
+def test_request_finished_does_not_publish_placeholder_metadata(
+    producer, modality, metadata
+):
+    scheduler = RblnECNixlConnectorScheduler(
+        SimpleNamespace(
+            ec_transfer_config=SimpleNamespace(
+                is_ec_producer=producer, is_ec_consumer=not producer
+            )
+        ),
+        ECConnectorRole.SCHEDULER,
+    )
+    items = MultiModalKwargsItems.from_hf_inputs(
+        {key: [value] for key, value in metadata.items()},
+        {key: MultiModalFieldConfig.batched(modality) for key in metadata},
+    )
+    request = SimpleNamespace(
+        mm_features=[
+            SimpleNamespace(
+                identifier="item-a", modality=modality, data=items[modality][0]
+            )
+        ]
+    )
+
+    delay_free, params = scheduler.request_finished(request)
+
+    assert not delay_free
+    assert params is None
 
 
 def test_allocate_transfer_buffer_rejects_unsupported_dtype():
