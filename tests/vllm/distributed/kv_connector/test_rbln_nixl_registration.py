@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlBaseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlHandshakePayload,
     compute_nixl_compatibility_hash,
 )
 from vllm.v1.kv_cache_interface import (
@@ -53,6 +54,7 @@ from tests.vllm.distributed.kv_connector.utils import (
     mock_vllm_config,
     patch_in_package,
     patched_in_package,
+    per_block_rows,
     set_shape,
     sliding_window_spec,
     window_mode,
@@ -80,7 +82,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import (
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology import (
     RblnTransferTopology,
 )
-from vllm_rbln.v1.attention.backends.minimax_m3 import RBLNMiniMaxM3SparseBackend
+from vllm_rbln.models.minimax_m3.attention import RBLNMiniMaxM3SparseBackend
 
 
 def _impl_layer_spec(page_size_bytes=4096, num_kv_heads=8):
@@ -349,6 +351,10 @@ def _prep_impl_worker(
     worker.kv_cache_config.kv_cache_groups = [opted_out, transferring]
     worker.kv_cache_config.transfer_groups = [transferring]
     worker.kv_cache_config.transfer_group_index_by_layer = dict.fromkeys(names, 0)
+    worker.kv_cache_config.kv_cache_tensors = [
+        KVCacheTensor(size=0, layers=[name], layer_stride=1, block_stride=1, offset=i)
+        for i, name in enumerate(names)
+    ]
     return worker
 
 
@@ -359,7 +365,6 @@ class TestRegisterKvCaches:
         worker.register_kv_caches({"layer0": "tensor"})
         assert worker._pending_kv_caches == {"layer0": "tensor"}
 
-    @pytest.mark.parametrize("kv_buffer_device", ["rbln", "cpu"])
     @pytest.mark.parametrize(
         "names, expected",
         [
@@ -368,17 +373,12 @@ class TestRegisterKvCaches:
         ],
     )
     def test_a_buffer_is_registered_once_through_its_full_attention_layer(
-        self, monkeypatch, kv_buffer_device, names, expected
+        self, monkeypatch, names, expected
     ):
         # The runner hands over every layer. A sliding-window layer whose view
         # aliases a full-attention layer's buffer counts blocks differently, so
         # the buffer is registered once, through the full-attention layer.
-        worker = build_worker(
-            monkeypatch,
-            kv_buffer_device=kv_buffer_device,
-            nixl_available=kv_buffer_device == "rbln",
-            layer_names=names,
-        )
+        worker = build_worker(monkeypatch, kv_buffer_device="rbln", layer_names=names)
         # Two tensors from byte 0: the layers at one position share a buffer.
         worker.kv_cache_config.kv_cache_tensors = [
             KVCacheTensor(size=0, layers=["swa0"], layer_stride=1, block_stride=1),
@@ -409,15 +409,40 @@ class TestRegisterKvCaches:
 
         worker.register_kv_caches(dict.fromkeys(names, "tensor"))
 
-        if kv_buffer_device == "cpu":
-            upstream_register.assert_called_once()
-            registered = upstream_register.call_args.args[0]
-            assert worker._pending_kv_caches is None
-        else:
-            upstream_register.assert_not_called()
-            registered = worker._pending_kv_caches
-        assert list(registered) == expected
+        upstream_register.assert_not_called()
+        assert list(worker._pending_kv_caches) == expected
         assert worker.local_seen_layer_names == expected
+
+    def test_host_staging_refuses_a_layer_without_a_buffer_of_its_own(
+        self, monkeypatch
+    ):
+        # Upstream copies each transfer group through every one of its layers'
+        # staging buffers, and a layer aliasing another's buffer is given none:
+        # the receive would raise KeyError on it after the transfer.
+        names = ("swa0", "full0")
+        worker = build_worker(
+            monkeypatch, kv_buffer_device="cpu", nixl_available=False, layer_names=names
+        )
+        worker.kv_cache_config.kv_cache_tensors = [
+            KVCacheTensor(size=0, layers=[name], layer_stride=1, block_stride=1)
+            for name in names
+        ]
+        worker.kv_cache_config.transfer_group_index_by_layer = {"swa0": 1, "full0": 0}
+        worker._layer_specs = {
+            "swa0": MagicMock(
+                spec=SlidingWindowSpec, page_size_bytes=4096, num_kv_heads=8
+            ),
+            "full0": _impl_layer_spec(),
+        }
+        worker.tp_rank = 0
+        upstream_register = MagicMock()
+        monkeypatch.setattr(
+            NixlBaseConnectorWorker, "register_kv_caches", upstream_register
+        )
+
+        with pytest.raises(NotImplementedError, match=r"\['swa0'\]"):
+            worker.register_kv_caches(dict.fromkeys(names, "tensor"))
+        upstream_register.assert_not_called()
 
     def test_a_kv_sharing_layer_is_not_registered(self, monkeypatch):
         # A layer reading another's cache (kv_sharing_target_layer_name) owns no
@@ -789,7 +814,95 @@ class TestRegisterKvCachesImpl:
             worker._register_kv_caches_impl(kv_caches)
 
         assert worker.region_group_ids == [0, 0, 0, 0]
-        assert worker._uses_region_group_mapping is False
+
+    @staticmethod
+    def _aliased(monkeypatch):
+        """l0.swa, of group 1, aliases l0's buffer and registers no region of
+        its own; the cache groups alias from one offset, as the builder lays
+        them out. The metadata is published for real, as a peer receives it."""
+        worker = _prep_impl_worker(monkeypatch)
+        # Upstream's value with no Mamba layer, which a real decode checks.
+        worker._mamba_ssm_size = (0, 0)
+        spec = _impl_layer_spec()
+        worker._layer_specs = {"l0": spec, "l1": spec}
+        worker.kv_cache_config.kv_cache_tensors = [
+            KVCacheTensor(
+                size=0, layers=[name], layer_stride=1, block_stride=1, offset=at
+            )
+            for name, at in (("l0", 0), ("l0.swa", 0), ("l1", 1))
+        ]
+        worker.kv_cache_config.transfer_group_index_by_layer = {
+            "l0": 0,
+            "l1": 0,
+            "l0.swa": 1,
+        }
+        with (
+            _registering(worker, _impl_topo(_split_kv(worker.num_blocks))),
+            patch_in_package(
+                NixlAgentMetadata=NixlAgentMetadata,
+                NixlHandshakePayload=NixlHandshakePayload,
+                msgspec=msgspec,
+            ),
+        ):
+            worker._register_kv_caches_impl(
+                _impl_kv_caches(num_blocks=worker.num_blocks)
+            )
+        return worker
+
+    def test_a_region_names_every_layer_aliasing_its_buffer(self, monkeypatch):
+        # Upstream moves a region at the blocks of each group one of its layers
+        # is in. Naming the registered layer alone leaves out the group of a
+        # layer that aliases the same buffer.
+        worker = self._aliased(monkeypatch)
+
+        assert worker.region_members == [["l0", "l0.swa"]] * 2 + [["l1"]] * 2
+        assert worker.region_group_ids == [0, 0, 0, 0]
+
+    def test_a_shared_buffer_moves_at_both_groups_blocks(self, monkeypatch):
+        # What a peer decodes from the published metadata, paired and turned
+        # into descriptor ids by upstream: the buffer l0 and l0.swa share moves
+        # at group 0's block and at group 1's, and l1's at group 0's alone.
+        worker = self._aliased(monkeypatch)
+        peer = msgspec.msgpack.decode(
+            worker.xfer_handshake_metadata.agent_metadata_bytes,
+            type=RblnNixlAgentMetadata,
+        )
+
+        pairs = worker._pair_regions(peer)
+        ids = worker._compute_desc_ids(
+            block_ids=([5], [9]),
+            dst_num_blocks=worker.num_blocks,
+            block_size_ratio=None,
+            physical_blocks_per_logical=1,
+            pairs=(pairs.local, pairs.group),
+        )
+
+        n = worker.num_blocks
+        assert pairs.groups_match
+        assert sorted(ids.tolist()) == sorted(
+            [r * n + 5 for r in range(4)] + [r * n + 9 for r in (0, 1)]
+        )
+
+    def test_a_layer_with_regions_of_its_own_is_named_by_those_alone(self, monkeypatch):
+        # Block-state layers register every layer, aliases included. Naming an
+        # alias on its neighbour's regions as well would count them twice, and
+        # a pipeline stage and a whole engine would then count differently.
+        worker = _prep_impl_worker(monkeypatch)
+        spec = _impl_layer_spec()
+        worker._layer_specs = {"l0": spec, "l1": spec}
+        worker.kv_cache_config.kv_cache_tensors = [
+            KVCacheTensor(
+                size=0, layers=[name], layer_stride=1, block_stride=1, offset=0
+            )
+            for name in ("l0", "l1")
+        ]
+        worker.kv_cache_config.transfer_group_index_by_layer = {"l0": 0, "l1": 1}
+        kv_caches = _impl_kv_caches(num_blocks=worker.num_blocks)
+
+        with _registering(worker, _impl_topo(_split_kv(worker.num_blocks))):
+            worker._register_kv_caches_impl(kv_caches)
+
+        assert worker.region_members == [["l0"]] * 2 + [["l1"]] * 2
 
     def test_registers_with_vram_segment_and_captures_xfer_tables(self, monkeypatch):
         worker = _prep_impl_worker(monkeypatch)
@@ -1167,7 +1280,6 @@ class TestRegisterKvCachesImpl:
         # bypasses both.
         worker.local_seen_layer_names = list(names)
         worker._group_spec_types = [FullAttentionSpec]
-        worker._transfer_layer_region_indices = []
         worker._register_shard_xfer_state(
             "peer",
             0,
@@ -1196,8 +1308,10 @@ class TestRegisterKvCachesImpl:
         # What the equal-TP branch asks of a peer before it registers one.
         worker._check_d2d_region_pairing(peer, 1)
         worker._check_split_axis_constraints(peer, 1)
-        remote = worker._build_fa_remote(
-            MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0), peer, 1
+        remote = per_block_rows(
+            worker._build_fa_remote(
+                MagicMock(source_ranks_per_group=[(0,)], rank_offset_factor=0), peer, 1
+            )
         )
 
         bases = [
@@ -1326,10 +1440,16 @@ class TestRegisterKvCachesImpl:
         spec = _impl_layer_spec(page_size_bytes=4096)
         worker._layer_specs = {"l0": spec, "l1": spec}
         worker.kv_cache_config = MagicMock(
-            kv_cache_tensors=[object(), object()],
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=0, layers=[name], layer_stride=1, block_stride=1, offset=i
+                )
+                for i, name in enumerate(("l0", "l1"))
+            ],
             kv_cache_groups=[
                 SimpleNamespace(layer_names=["l0", "l1"], kv_cache_spec=None)
             ],
+            transfer_group_index_by_layer={"l0": 0, "l1": 0},
         )
         kv_caches = _impl_kv_caches(num_blocks=worker.num_blocks)
 
@@ -1786,6 +1906,11 @@ class TestPublishHandshakeMetadata:
             attn_backend_name="RBLN",
             physical_blocks_per_logical_kv_block=1,
             region_names=names,
+            # The fields below, at values other than their defaults.
+            region_members=[[name] for name in names],
+            layer_group_ids=dict.fromkeys(names, 0),
+            ple_block_len=64,
+            packed_member_layouts={names[0]: (0, 4096)},
         )
 
     def _publish(
@@ -2042,6 +2167,10 @@ class TestPublishHandshakeMetadata:
         assert decoded.engine_id == "eng"
         assert decoded.block_lens == [8192, 8192]
         assert decoded.kv_caches_base_addr == [0x1000, 0x2000]
+        assert decoded.region_members == [["l7"], ["l8"]]
+        assert decoded.layer_group_ids == {"l7": 0, "l8": 0}
+        assert decoded.ple_block_len == 64
+        assert decoded.packed_member_layouts == {"l7": (0, 4096)}
         # ... and PP fields populated.
         assert (decoded.pp_rank, decoded.pp_size) == (1, 2)
         assert decoded.registered_layer_names == ["l7", "l8"]
@@ -2071,6 +2200,7 @@ class TestPublishHandshakeMetadata:
             ],
             # No sliding-window group, so nothing names a window frame.
             transfer_groups=[],
+            transfer_group_index_by_layer=dict.fromkeys(kv_caches, 0),
         )
         # Registration reads the layer specs and the transfer table upstream
         # fills, to record each region's head count.
@@ -2181,6 +2311,33 @@ class TestD2dRegistrationReachesTheAdapterAndThePeer:
         )
         assert list(decoded.registered_layer_names) == ["l0", "l1"]
         assert decoded.kv_area_slices == [[0, 1, 2, 3]] * 2
+        # Upstream pairs a peer's regions with ours through the layers each
+        # holds, so an equal-TP peer of the same shape pairs one for one.
+        assert w._pair_regions(decoded).partner == list(range(8))
+        assert decoded.layer_group_ids == {"l0": 0, "l1": 0}
+
+    def test_a_block_aux_cache_pairs_as_part_of_its_owner(self, make_worker):
+        # No cache group names a block-aux cache, so pairing by its own name
+        # finds no group to read its blocks at.
+        from tests.vllm.distributed.kv_connector.utils import _on_device
+        from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+
+        geometry = KvGeometry(layers=("l0", "l1"))
+        w = make_worker(kv_cache=geometry, register=False)
+        w.register_block_aux_kv_caches(
+            {"l0.aux": RBLNBlockAuxSpec("l0", (64,), torch.bfloat16)}
+        )
+        aux = _on_device((geometry.num_blocks, 64), torch.bfloat16)
+        w.register_kv_caches({**geometry.kv_caches(), "l0.aux": aux})
+        w.finalize_kv_cache_registration()
+        decoded = msgspec.msgpack.Decoder(RblnNixlAgentMetadata).decode(
+            w.xfer_handshake_metadata.agent_metadata_bytes
+        )
+
+        pairs = w._pair_regions(decoded)
+
+        assert pairs.partner == list(range(len(w.region_names)))
+        assert pairs.groups_match
 
 
 class TestTopologyAccess:

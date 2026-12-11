@@ -53,6 +53,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -123,10 +124,8 @@ class MockKVConnector(KVConnectorBase_V1):
 
     def build_connector_meta(self, scheduler_output):
         meta = _MockKVConnectorMetadata()
-        cached = scheduler_output.scheduled_cached_reqs
-        meta.req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs] + [
-            req_id for req_id in cached.req_ids if req_id in cached.resumed_req_ids
-        ]
+        # A resumed request comes back among the new ones.
+        meta.req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs]
         return meta
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -193,6 +192,7 @@ def image_at(offset: int, length: int) -> MultiModalFeatureSpec:
 def create_rbln_scheduler(
     *,
     model: str = "facebook/opt-125m",
+    runner: str = "auto",
     max_num_seqs: int = 16,
     max_num_active_seqs: int | None = None,
     max_num_batched_tokens: int = 16,
@@ -204,6 +204,7 @@ def create_rbln_scheduler(
     block_size: int = 16,
     max_model_len: int | None = None,
     num_speculative_tokens: int | None = None,
+    speculative_method: str = "ngram",
     pipeline_parallel_size: int = 1,
     sub_block_size: int | None = None,
     policy: str = "fcfs",
@@ -219,7 +220,11 @@ def create_rbln_scheduler(
     """Build an RBLNScheduler on CPU (ported from upstream tests/v1/core/utils):
     opt-125m config only, num_gpu_blocks set manually, no KV connector."""
     model_config = ModelConfig(
-        model=local_model_path(model), trust_remote_code=True, dtype="float16", seed=42
+        model=local_model_path(model),
+        runner=runner,
+        trust_remote_code=True,
+        dtype="float16",
+        seed=42,
     )
     if max_model_len is None:
         max_model_len = max_num_batched_tokens
@@ -292,6 +297,10 @@ def create_rbln_scheduler(
             ],
         )
     cache_config.num_gpu_blocks = num_blocks
+    if speculative_config is not None:
+        speculative_config.method = speculative_method
+        if speculative_method == "mtp":
+            speculative_config.disable_eagle_block_drop = True
     scheduler_cls = RBLNAsyncScheduler if async_scheduling else RBLNScheduler
     return scheduler_cls(
         vllm_config=vllm_config,
@@ -316,9 +325,11 @@ def create_requests(
     prompt_logprobs: int | None = None,
     min_tokens: int = 0,
     priority: int = 0,
+    pooling_params: PoolingParams | None = None,
 ) -> list[Request]:
     """Requests with block hashers wired for prefix caching. same_prompt shares
-    tokens to force matching; priority (lower = higher) applies to all."""
+    tokens to force matching; priority (lower = higher) applies to all.
+    pooling_params makes them pooling requests."""
     _ensure_none_hash()
     block_hasher = get_request_block_hasher(block_size, sha256)
     sampling_params = SamplingParams(
@@ -340,8 +351,8 @@ def create_requests(
             Request(
                 request_id=req_ids[i],
                 prompt_token_ids=prompt_token_ids,
-                sampling_params=sampling_params,
-                pooling_params=None,
+                sampling_params=None if pooling_params else sampling_params,
+                pooling_params=pooling_params,
                 mm_features=None,
                 block_hasher=block_hasher,
                 priority=priority,
@@ -355,6 +366,7 @@ def make_model_runner_output(
     sampled_token_id: int | None = None,
     *,
     finished_recving: set[str] | None = None,
+    pooler_output: list[torch.Tensor | None] | None = None,
 ) -> ModelRunnerOutput:
     """Echoes the scheduled request ids, optionally with one sampled token each.
     ``finished_recving`` is the worker-side "remote KV arrived" signal that
@@ -362,13 +374,12 @@ def make_model_runner_output(
     req_ids = list(scheduler_output.num_scheduled_tokens.keys())
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[
             [sampled_token_id] if sampled_token_id is not None else [] for _ in req_ids
         ],
         logprobs=None,
         prompt_logprobs_dict={},
-        pooler_output=[],
+        pooler_output=pooler_output or [],
         kv_connector_output=(
             KVConnectorOutput(finished_recving=finished_recving)
             if finished_recving
@@ -473,22 +484,29 @@ def make_request(
     cache_salt: str | None = None,
     lora_request: LoRARequest | None = None,
     prompt_logprobs: int | None = None,
+    prompt_logprob_start: int | None = None,
+    skip_reading_prefix_cache: bool | None = None,
     mm_features: Any = None,
     prompt_embeds: torch.Tensor | None = None,
+    num_hash_lookahead_tokens: int = 0,
 ) -> Request:
     _ensure_none_hash()
+    hasher = get_request_block_hasher(block_size, sha256, num_hash_lookahead_tokens)
     return Request(
         request_id=request_id,
         prompt_token_ids=prompt_token_ids,
         mm_features=mm_features,
         sampling_params=SamplingParams(
-            max_tokens=max_tokens, prompt_logprobs=prompt_logprobs
+            max_tokens=max_tokens,
+            prompt_logprobs=prompt_logprobs,
+            prompt_logprob_start=prompt_logprob_start,
+            skip_reading_prefix_cache=skip_reading_prefix_cache,
         ),
         pooling_params=None,
         cache_salt=cache_salt,
         lora_request=lora_request,
         prompt_embeds=prompt_embeds,
-        block_hasher=get_request_block_hasher(block_size, sha256),
+        block_hasher=hasher,
     )
 
 

@@ -15,7 +15,7 @@
 """The vllm model path's half of the platform hooks."""
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.logger import init_logger
@@ -77,31 +77,51 @@ def validate_request(
     from vllm.model_executor.model_loader import get_model_architecture
     from vllm.sampling_params import SamplingParams
 
+    from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
     from vllm_rbln.v1.core.utils import is_strict_kv_producer
+    from vllm_rbln.v1.worker.sample.sampler import unsupported_sampling_params
 
     assert _vllm_config is not None, "validate_request ran before check_and_update"
     model_config = _vllm_config.model_config
     # A range longer than the model's longest has no encoder graph or would be
     # split by a step; either is an engine assert, so refuse the request here.
     # Image and video ranges only, the ones the scheduler keeps whole.
-    if model_config.is_mm_prefix_lm and processed_inputs.get("mm_placeholders"):
+    placeholders = (
+        processed_inputs.get("mm_placeholders") or {}
+        if model_config.is_mm_prefix_lm
+        else {}
+    )
+    ranges = [
+        (modality, last + 1 - first)
+        for modality in ("image", "video")
+        for placeholder in placeholders.get(modality, [])
+        for first, last in placeholder.extract_embeds_range()
+    ]
+    if ranges:
         model_cls, _ = get_model_architecture(model_config)
-        longest = model_cls.max_mm_prefix_range_len(_vllm_config)
-        for modality in ("image", "video"):
-            for placeholder in processed_inputs["mm_placeholders"].get(modality, []):
-                for first, last in placeholder.extract_embeds_range():
-                    if last + 1 - first > longest:
-                        raise VLLMValidationError(
-                            f"{modality.capitalize()} range of "
-                            f"{last + 1 - first} tokens is above {longest}, the "
-                            "longest the compiled graphs hold. Request a smaller "
-                            "one, or restart with a larger compiled encoder "
-                            "budget.",
-                            parameter="mm_processor_kwargs",
-                            value=last + 1 - first,
-                        )
+        # An image at the largest compiled encoder budget is the longest range.
+        longest = max(
+            cast(
+                type[SupportsRBLNEncoderGraph], model_cls
+            ).get_rbln_encoder_token_budgets(_vllm_config)
+        )
+        for modality, length in ranges:
+            if length > longest:
+                raise VLLMValidationError(
+                    f"{modality.capitalize()} range of {length} tokens is above "
+                    f"{longest}, the longest the compiled graphs hold. Request a "
+                    "smaller one, or restart with a larger compiled encoder "
+                    "budget.",
+                    parameter="mm_processor_kwargs",
+                    value=length,
+                )
     if not isinstance(params, SamplingParams):
         return
+    if unsupported := unsupported_sampling_params(params):
+        raise VLLMValidationError(
+            f"The RBLN sampler does not support {', '.join(unsupported)} yet.",
+            parameter=unsupported[0],
+        )
     if not is_strict_kv_producer(_vllm_config):
         return
     if params.max_tokens is None or params.max_tokens > 1:
@@ -134,12 +154,19 @@ def _runs_gated_delta_net(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _runs_mamba2(vllm_config: "VllmConfig") -> bool:
+    text_config = vllm_config.model_config.hf_text_config
+    return text_config.model_type == "nemotron_h" and not vllm_config.is_mm_encoder_only
+
+
 def _keeps_recurrent_state(vllm_config: "VllmConfig") -> bool:
     """A language model with a recurrent state a request beside its KV cache:
-    GLM-5.3's KDA layers or GatedDeltaNet ones."""
+    GLM-5.3's KDA layers, GatedDeltaNet ones or Mamba-2 ones."""
     text_config = vllm_config.model_config.hf_text_config
-    return text_config.model_type == "glm5_next_text" or _runs_gated_delta_net(
-        vllm_config
+    return (
+        text_config.model_type == "glm5_next_text"
+        or _runs_gated_delta_net(vllm_config)
+        or _runs_mamba2(vllm_config)
     )
 
 
@@ -186,6 +213,58 @@ def _validate(vllm_config: "VllmConfig") -> None:
     if vllm_config.lora_config is not None:
         raise ValueError("LoRA is not supported on RBLN.")
 
+    # RBLNScheduler.schedule() keeps a step to one kind and caps decodes by the
+    # compiled batch; these options steer upstream paths it does not run.
+    if scheduler_config.max_num_inflight_kv_loads is not None:
+        raise ValueError("--max-num-inflight-kv-loads is not supported on RBLN.")
+    if scheduler_config.prefill_schedule_interval > 1:
+        raise ValueError("--prefill-schedule-interval > 1 is not supported on RBLN.")
+    if vllm_config.aux_output_config.enabled:
+        raise ValueError("Auxiliary output connectors are not supported on RBLN.")
+    speculative_config = vllm_config.speculative_config
+    if (
+        speculative_config is not None
+        and speculative_config.num_speculative_tokens_per_batch_size
+    ):
+        raise ValueError(
+            "Dynamic speculative decoding (num_speculative_tokens_per_batch_size) "
+            "is not supported on RBLN."
+        )
+
+    # Only the KV-sharing models (Gemma3n, Gemma4 E2B/E4B) take the fast
+    # prefill path, and RBLN serves none of them.
+    if vllm_config.cache_config.kv_sharing_fast_prefill:
+        raise ValueError("--kv-sharing-fast-prefill is not supported on RBLN.")
+
+    from vllm_rbln.models import SUPPORTED_MODELS
+
+    # As upstream resolves them: a pooling checkpoint's *ForSequenceClassification
+    # runs its *ForCausalLM wrapped by the pooling adapter.
+    architectures = [
+        model_config.registry._normalize_arch(arch, model_config)
+        for arch in model_config.hf_config.architectures or []
+    ]
+    if not set(architectures) & set(SUPPORTED_MODELS):
+        raise ValueError(
+            "The 'vllm' model impl on RBLN serves only the architectures it has "
+            f"an RBLN model class for; got {architectures}, supported: "
+            f"{sorted(SUPPORTED_MODELS)}."
+        )
+    if (spec := vllm_config.speculative_config) is not None:
+        if spec.method in ("eagle", "eagle3", "mtp", "dflash"):
+            draft_architectures = spec.draft_model_config.hf_config.architectures
+            if not set(draft_architectures or []) & set(SUPPORTED_MODELS):
+                raise ValueError(
+                    "The 'vllm' model impl on RBLN serves only the draft "
+                    "architectures it has an RBLN model class for; got "
+                    f"{draft_architectures}."
+                )
+        if spec.rejection_sample_method not in ("standard", "synthetic"):
+            raise ValueError(
+                "RBLN verifies drafts with the 'standard' or 'synthetic' "
+                f"rejection_sample_method only; got {spec.rejection_sample_method!r}."
+            )
+
     # Upstream would attach its online quantization methods (CUDA/Triton GEMMs)
     # to the layers the config names; RBLN implements none of them, so refuse
     # here instead of failing at compile time.
@@ -204,7 +283,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "not supported on RBLN. Use a pre-quantized checkpoint."
         )
 
-    from vllm_rbln.v1.core.utils import has_dsa_indexer
+    from vllm_rbln.v1.core.utils import has_dsa_indexer, has_short_conv_ring
 
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
     # Upstream ignores the knob on a model without an indexer.
@@ -214,6 +293,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
         resolve_rbln_indexer_kv_dtype(
             vllm_config.cache_config.cache_dtype, vllm_config.attention_config
         )
+
+    # A watermark replaces the noise a token is drawn with, and the RBLN
+    # sampling ops draw with their own.
+    if rbln_config.use_custom_sampler and vllm_config.watermark_config is not None:
+        raise ValueError(
+            "watermark_config needs the eager sampler on RBLN. Pass "
+            "--no-rbln-use-custom-sampler."
+        )
+    # The fused graphs are the RBLN sampler's.
+    if rbln_config.use_fused_sampling and not rbln_config.use_custom_sampler:
+        raise ValueError("--rbln-use-fused-sampling needs --rbln-use-custom-sampler.")
 
     uses_gdn = _runs_gated_delta_net(vllm_config)
     if uses_gdn:
@@ -248,12 +338,14 @@ def _validate(vllm_config: "VllmConfig") -> None:
         # cover the recurrent state, with any remainder as padding.
         cache_config = vllm_config.cache_config
         kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
-        if kv_dtype != model_config.dtype:
+        if get_dtype_size(kv_dtype) != 1 and not (
+            kv_dtype == model_config.dtype == torch.bfloat16
+        ):
             raise ValueError(
-                "A GatedDeltaNet state is declared in the activation dtype as a "
-                "full-attention KV block on RBLN, so the KV cache has to keep "
-                f"that dtype; got --kv-cache-dtype {cache_config.cache_dtype} "
-                f"for dtype {model_config.dtype}."
+                "A GatedDeltaNet state is kept in a full-attention KV block on "
+                "RBLN, in bfloat16 with bfloat16 activations or as an fp8 page's "
+                f"bytes; got --kv-cache-dtype {cache_config.cache_dtype} for dtype "
+                f"{model_config.dtype}."
             )
         token_bytes = (
             2
@@ -265,7 +357,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             num_v_heads
             * text_config.linear_key_head_dim
             * text_config.linear_value_head_dim
-            * get_dtype_size(model_config.dtype)
+            * 2
         )
         if cache_config.block_size * token_bytes < state_bytes:
             raise ValueError(
@@ -273,6 +365,59 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 f"so its {state_bytes} bytes must fit in a full-attention layer's "
                 f"page ({token_bytes} bytes a token): set --block-size to at least "
                 f"{state_bytes / token_bytes:g}; got {cache_config.block_size}."
+            )
+
+    uses_mamba2 = _runs_mamba2(vllm_config)
+    if uses_mamba2:
+        if rbln_config.use_custom_kernel:
+            raise ValueError(
+                "Mamba-2 models do not take --rbln-use-custom-kernel on the RBLN "
+                "vLLM path yet: its attention kernels read the KV cache in another "
+                "layout than the state, which shares that cache's blocks."
+            )
+        if (
+            parallel_config.tensor_parallel_size > 1
+            or parallel_config.pipeline_parallel_size > 1
+            or parallel_config.data_parallel_size > 1
+        ):
+            raise ValueError(
+                "Nemotron-H runs on a single rank on the RBLN vLLM path for now; "
+                f"got tensor_parallel_size={parallel_config.tensor_parallel_size}, "
+                f"pipeline_parallel_size={parallel_config.pipeline_parallel_size}, "
+                f"data_parallel_size={parallel_config.data_parallel_size}."
+            )
+        cache_config = vllm_config.cache_config
+        kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
+        if get_dtype_size(kv_dtype) != 1 and not (
+            kv_dtype == model_config.dtype == torch.bfloat16
+        ):
+            raise ValueError(
+                "A Mamba-2 state is kept in a full-attention KV block on RBLN, in "
+                "bfloat16 with bfloat16 activations or as an fp8 page's bytes; got "
+                f"--kv-cache-dtype {cache_config.cache_dtype} for dtype "
+                f"{model_config.dtype}."
+            )
+        hf_config = model_config.hf_text_config
+        token_bytes = (
+            2
+            * model_config.get_num_kv_heads(parallel_config)
+            * model_config.get_head_size()
+            * get_dtype_size(kv_dtype)
+        )
+        state_bytes = (
+            hf_config.mamba_num_heads
+            // parallel_config.tensor_parallel_size
+            * hf_config.ssm_state_size
+            * hf_config.mamba_head_dim
+            * 2
+        )
+        if cache_config.block_size * token_bytes < state_bytes:
+            raise ValueError(
+                "A Mamba-2 state takes a block of the attention pool on RBLN, so a "
+                f"rank's {state_bytes} bytes of it must fit in a full-attention "
+                f"layer's page ({token_bytes} bytes a token): set --block-size to "
+                f"at least {state_bytes / token_bytes:g}; got "
+                f"{cache_config.block_size}."
             )
 
     if vllm_config.is_mm_encoder_only and (
@@ -290,14 +435,36 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "GatedDeltaNet projections are interleaved by key head, a layout the "
             "RBLN layer does not read."
         )
-    if model_config.uses_mrope and not _uses_gated_delta_net(model_config):
-        # The RBLN M-RoPE forward has run on Qwen3.5 only.
+    if (
+        model_config.uses_mrope
+        and not _uses_gated_delta_net(model_config)
+        and getattr(text_config, "model_type", None)
+        not in (
+            "qwen2_vl_text",
+            "qwen2_5_vl_text",
+            "qwen3_vl_text",
+            "qwen3_vl_moe_text",
+        )
+    ):
+        # The RBLN M-RoPE forward has run on the Qwen-VL models and Qwen3.5 only.
         raise ValueError(
-            "M-RoPE models other than Qwen3.5 (e.g. the Qwen2-VL family) are not "
-            "supported on the RBLN vLLM path yet. Use the optimum path."
+            "M-RoPE models other than Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL-MoE "
+            "and Qwen3.5 are not supported on the RBLN vLLM path yet. Use the "
+            "optimum path."
         )
     if (
-        getattr(text_config, "sparse_attention_config", None)
+        getattr(model_config.hf_config, "model_type", None)
+        in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5")
+        and parallel_config.pipeline_parallel_size > 1
+    ):
+        # The Qwen-VL vision path has run under TP and DP; not under PP.
+        raise ValueError(
+            "The Qwen-VL models and EXAONE-4.5 do not take pipeline parallelism "
+            "on the RBLN vLLM path yet; got pipeline_parallel_size="
+            f"{parallel_config.pipeline_parallel_size}."
+        )
+    if (
+        "minimax_m3_sparse" in getattr(text_config, "layer_types", ())
         and model_config.dtype != torch.bfloat16
     ):
         # The MSA indexer kernel is instantiated in one dtype for the index
@@ -366,8 +533,8 @@ def _validate(vllm_config: "VllmConfig") -> None:
 
     # REBEL CR13 stores a step longer than a block across blocks, except in its
     # sparse attention kernels (DeepSeek-V3.2, GLM-5.3, MiniMax-M3).
-    sparse = has_dsa_indexer(model_config) or getattr(
-        text_config, "sparse_attention_config", None
+    sparse = has_dsa_indexer(model_config) or "minimax_m3_sparse" in getattr(
+        text_config, "layer_types", ()
     )
     crosses = max_num_batched_tokens > block_size
     if (
@@ -395,9 +562,10 @@ def _validate(vllm_config: "VllmConfig") -> None:
         raise ValueError(
             f"prefill_chunk_size={chunks} exceeds {max_num_scheduled_tokens=}."
         )
-    if uses_gdn and any(chunk % 128 for chunk in chunks):
+    if (uses_gdn or uses_mamba2) and any(chunk % 128 for chunk in chunks):
         raise ValueError(
-            "The RBLN GatedDeltaNet prefill kernel runs in 128-token chunks; got "
+            "The RBLN GatedDeltaNet and Mamba-2 prefill kernels run in 128-token "
+            "chunks; got "
             f"prefill_chunk_size={chunks}. Each has to be a multiple of 128 "
             "(--rbln-prefill-chunk-size, or --max-num-batched-tokens without it)."
         )
@@ -438,14 +606,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 f"prefill_chunk_size={chunks} below {max_num_batched_tokens=} "
                 f"is not supported with {', '.join(unsupported)} on RBLN yet."
             )
-    # Resolved here so the scheduler and runner read one value, and compute_hash,
-    # which runs after this, keys "unset" and "set to the budget" alike.
+    # Resolved here so the scheduler and runner read one value, and
+    # compile_factors, which runs after this, keys "unset" and "set to the
+    # budget" alike.
     rbln_config.prefill_chunk_size = chunks
 
     cache_config = vllm_config.cache_config
     if cache_config.enable_prefix_caching and _keeps_recurrent_state(vllm_config):
+        # MambaModelConfig defaults it to the block size before this hook, so
+        # another value is the user's.
         if (
-            cache_config.user_specified_mamba_block_size
+            cache_config.mamba_block_size is not None
             and cache_config.mamba_block_size != block_size
         ):
             raise ValueError(
@@ -462,6 +633,17 @@ def _validate(vllm_config: "VllmConfig") -> None:
                 "multiple of the prefill chunk on RBLN; got "
                 f"--prefix-match-unit {unit}, --block-size {block_size}, "
                 f"prefill_chunk_size={chunks}."
+            )
+    if cache_config.enable_prefix_caching and has_short_conv_ring(model_config):
+        threshold = scheduler_config.long_prefill_token_threshold
+        chunk = min(max(chunks), threshold) if threshold > 0 else max(chunks)
+        if block_size % chunk:
+            raise ValueError(
+                "Prefix caching on Inkling resumes the short-convolution ring that "
+                "the step ending a KV block stored there, so prefill steps have to "
+                f"end on every block boundary; got --block-size {block_size}, "
+                f"prefill_chunk_size={chunks}, "
+                f"long_prefill_token_threshold={threshold}."
             )
 
     if envs.VLLM_RBLN_COMPILE_ONLY and envs.VLLM_DISABLE_COMPILE_CACHE:
@@ -512,8 +694,8 @@ def _validate(vllm_config: "VllmConfig") -> None:
         and scheduler_config.max_num_scheduled_tokens
         != scheduler_config.max_num_batched_tokens
     ):
-        # DFlash reserves no slots (see patches/speculative_config.py),
-        # so the auto-computed budget is the whole of
+        # DFlash reserves no drafting slots (upstream's DFlash speculator
+        # config), so the auto-computed budget is the whole of
         # max_num_batched_tokens and any other value was set explicitly.
         raise ValueError(
             "DFlash needs max_num_scheduled_tokens left auto-computed "
@@ -550,50 +732,6 @@ def _validate(vllm_config: "VllmConfig") -> None:
             max_num_seqs // pp_size,
         )
 
-        _validate_aux_hidden_states_pp_config(vllm_config)
-
-
-def _validate_aux_hidden_states_pp_config(vllm_config: "VllmConfig") -> None:
-    """Reject a target whose aux hidden states this plugin cannot carry.
-
-    Called only when `pipeline_parallel_size > 1`. A target outside
-    `AUX_PP_TARGET_ARCHS` either drops the capture on a non-last stage, or --
-    where upstream has converted it -- packs one handoff key per tensor while
-    this side carries them combined into one. Either way the drafter is reached
-    short: a shape mismatch mid-compile, or a silently worse draft where the
-    counts happen to line up.
-
-    TODO: delete once one side adopts the other's handoff layout. Upstream
-    converting more targets does not reach it on its own -- the two conventions
-    disagree on the key count, not on which layers are captured.
-    """
-    from vllm_rbln.v1.spec_decode.eagle3_pp import (
-        AUX_PP_TARGET_ARCHS,
-        aux_hidden_states_enabled,
-    )
-
-    # A draft that wants no aux states captures nothing, so upstream's forward
-    # is harmless and the split is fine.
-    if not aux_hidden_states_enabled(vllm_config.speculative_config):
-        return
-
-    architectures = vllm_config.model_config.hf_config.architectures or []
-    if set(architectures) & AUX_PP_TARGET_ARCHS:
-        return
-
-    raise ValueError(
-        f"A {vllm_config.speculative_config.method} draft consumes the target's "
-        "auxiliary hidden states, and collecting them across pipeline stages "
-        "needs the target's forward to hand them on as the one combined tensor "
-        "this plugin reads, which this target's forward does not do yet. "
-        "pipeline_parallel_size="
-        f"{vllm_config.parallel_config.pipeline_parallel_size} is supported on "
-        f"RBLN only for target architectures {sorted(AUX_PP_TARGET_ARCHS)}, but "
-        f"got {list(architectures)}. Run this target with "
-        "pipeline_parallel_size=1, or with a draft method that does not "
-        "consume the target's auxiliary hidden states."
-    )
-
 
 def _override(vllm_config: "VllmConfig") -> None:
     rbln_config: RBLNConfig = vllm_config.additional_config
@@ -628,6 +766,13 @@ def _override(vllm_config: "VllmConfig") -> None:
 
     logger.info("Using model_config.dtype for RBLN: %s", model_config.dtype)
 
+    if (
+        _runs_gated_delta_net(vllm_config) or _runs_mamba2(vllm_config)
+    ) and model_config.dtype.itemsize != 2:
+        raise ValueError(
+            "The GatedDeltaNet and Mamba-2 kernels take 16-bit activations on RBLN; "
+            f"got dtype {model_config.dtype}."
+        )
     if (
         _keeps_recurrent_state(vllm_config)
         and vllm_config.speculative_config is not None
@@ -699,8 +844,7 @@ def _override(vllm_config: "VllmConfig") -> None:
         # MambaModelConfig set these for prefix caching before this hook; back to
         # the values it uses without it.
         cache_config.mamba_cache_mode = "none"
-        if not cache_config.user_specified_mamba_block_size:
-            cache_config.mamba_block_size = model_config.max_model_len
+        cache_config.mamba_block_size = model_config.max_model_len
 
     spec = vllm_config.speculative_config
     if (
@@ -735,7 +879,7 @@ def _wire(vllm_config: "VllmConfig") -> None:
         )
 
     if parallel_config.worker_cls == "auto":
-        parallel_config.worker_cls = "vllm_rbln.v1.worker.rbln_worker.RBLNWorker"
+        parallel_config.worker_cls = "vllm_rbln.v1.worker.worker.RBLNWorker"
 
     # The async refusals have to precede the scheduler_cls assignment below,
     # which reads the flag they clear.

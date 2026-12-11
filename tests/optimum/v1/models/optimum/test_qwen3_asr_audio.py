@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from vllm_rbln.model_executor.models.optimum import qwen3_asr
-from vllm_rbln.model_executor.models.optimum.base import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.model_input import ModelInputForRBLN
 from vllm_rbln.model_executor.models.optimum.model_base import RBLNOptimumModelBase
 from vllm_rbln.model_executor.models.optimum.qwen3_asr import (
     RBLNOptimumQwen3ASRForConditionalGeneration as Qwen3ASR,

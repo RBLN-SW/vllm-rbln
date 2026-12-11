@@ -33,12 +33,12 @@ from vllm.model_executor.models.qwen2_vl import (
     Qwen2VLVideoPixelInputs,
 )
 
-from .base import ModelInputForRBLN
 from .model_base import (
     RBLNOptimumDecoderMixin,
     RBLNOptimumModelBase,
     RBLNOptimumMultimodalMixin,
 )
+from .model_input import ModelInputForRBLN
 
 logger = init_logger(__name__)
 
@@ -94,12 +94,12 @@ class RBLNOptimumQwenVLForConditionalGeneration(
         vllm_config: VllmConfig,
     ) -> None:
         super().__init__(vllm_config=vllm_config)
-        if self._is_ec_producer_only():
+        if self.vllm_config.is_mm_encoder_only:
             return
         assert self.kv_block_adapter is not None
         self.setup_decoder_mixin(
             attn_impl=self.attn_impl,
-            vocab_size=self.model_config.get_vocab_size,
+            vocab_size=self.model_config.get_vocab_size(),
             use_multiple_decoder=getattr(
                 self.model.rbln_config, "use_multiple_decoder", False
             ),

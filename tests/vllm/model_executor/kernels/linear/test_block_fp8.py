@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Pure tensor math, no NPU: per-token-group activation quant, block-scaled weight
-# dequant, the shape/env guards, and the W8A8/W8A16 forward composition. The base
-# can_implement is stubbed so only the RBLN guards decide.
+# No NPU: the shape/env guards and the W8A8/W8A16 forward through the
+# rbln_custom_ops reference kernels. The base can_implement is stubbed so only
+# the RBLN guards decide.
 
 from types import SimpleNamespace
 from typing import Any
@@ -30,8 +30,6 @@ from vllm_rbln.model_executor.kernels.linear.block_fp8 import (
     RBLNW8A8BlockFp8LinearKernel,
     RBLNW8A16BlockFp8LinearKernel,
 )
-
-FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 
 def _config(*, block_n, block_k, out=8, in_features=8):
@@ -75,6 +73,10 @@ def _w8a8(block_n=2, block_k=2, out_dtype=torch.float32) -> Any:
     return kernel
 
 
+def _fp8_ones(out_features, in_features):
+    return torch.ones(out_features, in_features).to(torch.float8_e4m3fn)
+
+
 def _patch_params(params):
     # Fake the base kernel's layer-param lookup so the forward path needs no layer.
     return patch.object(
@@ -84,97 +86,50 @@ def _patch_params(params):
     )
 
 
-class TestPerTokenGroupQuantFp8:
-    def test_scale_is_group_amax_over_fp8_max(self):
-        # Each contiguous group of `group_size` is scaled by its own abs-max.
-        x = torch.tensor([[2.0, -4.0, 1.0, 3.0]])  # groups [2,-4] and [1,3]
-        _, scale = RBLNW8A8BlockFp8LinearKernel._per_token_group_quant_fp8(x, 2)
-        assert scale.flatten().tolist() == pytest.approx([4 / FP8_MAX, 3 / FP8_MAX])
-
-    def test_quantized_values_stay_in_fp8_range(self):
-        x = torch.tensor([[2.0, -4.0, 1.0, 3.0]])
-        q, _ = RBLNW8A8BlockFp8LinearKernel._per_token_group_quant_fp8(x, 2)
-        assert q.abs().max().item() <= FP8_MAX
-
-    def test_scale_has_one_entry_per_group(self):
-        x = torch.arange(12, dtype=torch.float32).reshape(2, 6)
-        _, scale = RBLNW8A8BlockFp8LinearKernel._per_token_group_quant_fp8(x, 3)
-        assert scale.shape == (2, 2)  # 6 // group_size 3 = 2 groups per row
-
-    def test_quant_then_rescale_recovers_input(self):
-        # q * scale (broadcast back over the group) reconstructs x for values that
-        # are representable -- the fake-quant round-trip.
-        x = torch.tensor([[2.0, -4.0, 1.0, 3.0]])
-        q, scale = RBLNW8A8BlockFp8LinearKernel._per_token_group_quant_fp8(x, 2)
-        recovered = q * scale.repeat_interleave(2, dim=-1)
-        assert recovered.flatten().tolist() == pytest.approx(x.flatten().tolist())
-
-    def test_all_zero_group_avoids_zero_scale(self):
-        # amax is clamped to eps, so an all-zero group gets a tiny positive scale
-        # (no divide-by-zero) and quantizes to zeros.
-        q, scale = RBLNW8A8BlockFp8LinearKernel._per_token_group_quant_fp8(
-            torch.zeros(1, 4), 2
-        )
-        assert q.flatten().tolist() == [0.0, 0.0, 0.0, 0.0]
-        assert (scale > 0).all()
-
-
-class TestDequantizeBlockFp8Weight:
-    def test_block_scale_spans_output_rows_and_input_cols(self):
-        # block_n=2 -> each scale row covers 2 output rows; block_k=2 -> each scale
-        # col covers 2 input cols. With a ones weight, the output is the scale grid.
-        kernel = _w8a16(2, 2)
-        scale = torch.tensor([[10.0, 100.0], [20.0, 200.0]])
-        out = kernel._dequantize_block_fp8_weight(
-            torch.ones(4, 4), scale, torch.float32
-        )
-        assert out.tolist() == [
-            [10.0, 10.0, 100.0, 100.0],
-            [10.0, 10.0, 100.0, 100.0],
-            [20.0, 20.0, 200.0, 200.0],
-            [20.0, 20.0, 200.0, 200.0],
-        ]
-
-    def test_output_keeps_weight_shape(self):
-        kernel = _w8a16(2, 2)
-        out = kernel._dequantize_block_fp8_weight(
-            torch.ones(4, 4), torch.ones(2, 2), torch.float32
-        )
-        assert out.shape == (4, 4)
-
-
 class TestApplyBlockScaledMm:
-    def test_w8a16_dequantizes_weight_and_runs_linear(self):
-        # W8A16 uses the activation directly (As is discarded); only the weight is
-        # block-dequantized before the matmul.
+    def test_w8a16_runs_group_quant_linear(self):
+        # W8A16 uses the activation directly (As is discarded) and hands the fp8
+        # weight and its block scales to one group_quant_linear.
         kernel = _w8a16(2, 2)
         activation = torch.ones(1, 4)
-        weight = torch.ones(4, 4)
+        weight = torch.ones(4, 4).to(torch.float8_e4m3fn)
         weight_scale = torch.full((2, 2), 2.0)  # dequant weight -> all 2.0
         out = kernel.apply_block_scaled_mm(activation, weight, As=None, Bs=weight_scale)
         # linear(ones[1,4], 2*ones[4,4]) -> each output = 4 * 1 * 2 = 8.
         assert out.flatten().tolist() == pytest.approx([8.0, 8.0, 8.0, 8.0])
 
+    def test_w8a16_ragged_block_runs_group_quant_linear(self):
+        # 3 output rows in blocks of 2: the last block is ragged, and its scale
+        # row still covers the third output row.
+        kernel = _w8a16(2, 2)
+        activation = torch.ones(1, 4)
+        weight = torch.ones(3, 4).to(torch.float8_e4m3fn)
+        weight_scale = torch.full((2, 2), 2.0)
+        out = kernel.apply_block_scaled_mm(activation, weight, As=None, Bs=weight_scale)
+        assert out.flatten().tolist() == pytest.approx([8.0, 8.0, 8.0])
+
 
 class TestApplyWeights:
-    def test_w8a8_quantizes_activation_dequantizes_weight_then_linear(self):
+    def test_w8a8_quantizes_activation_and_runs_group_quant_linear(self):
         kernel = _w8a8(2, 2)
         params = SimpleNamespace(
-            weight=torch.ones(4, 4),
+            weight=_fp8_ones(4, 4),
             weight_scale=torch.ones(2, 2),
             weight_scale_inv=None,
         )
-        x = torch.tensor([[2.0, -4.0, 1.0, 3.0]])
+        # Every value lands on an fp8 code of its group's scale, so the
+        # activation round-trips exactly.
+        x = torch.tensor([[2.0, -4.0, 1.0, 2.0]])
         with _patch_params(params):
             out = kernel.apply_weights(layer=object(), x=x, bias=None)
-        # activation round-trips to ~x, weight dequants to ones -> each output col
-        # is sum(x) = 2.0.
-        assert out.flatten().tolist() == pytest.approx([2.0, 2.0, 2.0, 2.0])
+        # Ones weight -> each output col is sum(x) = 1.0.
+        assert out.dtype == torch.float32
+        assert out.flatten().tolist() == pytest.approx([1.0, 1.0, 1.0, 1.0])
 
     def test_weight_scale_inv_takes_precedence_over_weight_scale(self):
         kernel = _w8a8(2, 2)
         params = SimpleNamespace(
-            weight=torch.ones(4, 4),
+            weight=_fp8_ones(4, 4),
             weight_scale=torch.ones(2, 2),
             weight_scale_inv=torch.full((2, 2), 3.0),
         )
@@ -187,7 +142,7 @@ class TestApplyWeights:
     def test_bias_is_added(self):
         kernel = _w8a8(2, 2)
         params = SimpleNamespace(
-            weight=torch.zeros(4, 4),
+            weight=torch.zeros(4, 4).to(torch.float8_e4m3fn),
             weight_scale=torch.ones(2, 2),
             weight_scale_inv=None,
         )
@@ -196,6 +151,20 @@ class TestApplyWeights:
             out = kernel.apply_weights(layer=object(), x=torch.ones(1, 4), bias=bias)
         # zero weight -> linear is 0, so the output is exactly the bias.
         assert out.flatten().tolist() == pytest.approx([1.0, 2.0, 3.0, 4.0])
+
+    def test_out_dtype_and_leading_dims(self):
+        kernel = _w8a8(2, 2, out_dtype=torch.bfloat16)
+        params = SimpleNamespace(
+            weight=_fp8_ones(3, 4),
+            weight_scale=torch.ones(2, 2),
+            weight_scale_inv=None,
+        )
+        x = torch.ones(2, 5, 4, dtype=torch.bfloat16)
+        with _patch_params(params):
+            out = kernel.apply_weights(layer=object(), x=x, bias=None)
+        assert out.dtype == torch.bfloat16
+        assert out.shape == (2, 5, 3)
+        assert out.float().flatten().tolist() == pytest.approx([4.0] * 30)
 
 
 class TestCheckShape:
@@ -266,11 +235,6 @@ class TestCanImplement:
             )
         assert ok is False
         assert reason is not None and "W8A8" in reason
-
-
-class TestIsSupported:
-    def test_always_supported(self):
-        assert RBLNW8A16BlockFp8LinearKernel.is_supported() == (True, None)
 
 
 class TestRegistration:

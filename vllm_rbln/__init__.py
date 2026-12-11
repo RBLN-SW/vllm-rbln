@@ -19,6 +19,8 @@
 # is bound, the plugin loader re-enters this partially initialized module,
 # `getattr(module, "register")` raises, and vLLM falls back to CpuPlatform.
 
+_ec_connector_registered = False
+
 
 def register():
     """Register the RBLN platform."""
@@ -37,16 +39,24 @@ def register_model():
 
 
 def register_ops():
-    import vllm_rbln.distributed.ec_transfer.ec_connector.factory  # noqa
+    from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
+
     from vllm_rbln import envs
     from vllm_rbln.platform import RblnPlatform
-
-    RblnPlatform._use_v1_model_runner()
 
     # Both `vllm serve` and `LLM(...)` load the plugins before they build a
     # config, and only the first of them parses arguments, so this is the one
     # point early enough to see every `create_engine_config` call.
     RblnPlatform._capture_model_impl()
+
+    global _ec_connector_registered
+    if not _ec_connector_registered:
+        ECConnectorFactory.register_connector(
+            "RblnECCPUConnector",
+            "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector",
+            "RblnECCPUConnector",
+        )
+        _ec_connector_registered = True
 
     # Only the path a parent already resolved can be acted on here: this runs
     # before the arguments are parsed, so in the process that parses them there

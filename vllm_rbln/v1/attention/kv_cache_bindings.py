@@ -263,7 +263,7 @@ def attach_kv_cache_bindings(
 
 def build_kv_cache_forward_context_kwargs(
     kv_cache_bases: list[torch.Tensor] | None,
-) -> dict[str, tuple[torch.Tensor, ...]]:
+) -> dict[str, Any]:
     if not kv_cache_bases:
         return {}
     return {"kv_cache_bases": tuple(kv_cache_bases)}

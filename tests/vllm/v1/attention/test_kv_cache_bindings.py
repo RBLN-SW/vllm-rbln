@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm_rbln.v1.attention.kv_cache_bindings as kv_cache_bindings
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     KVCacheViewInfo,
     _storage_key,
@@ -494,6 +495,40 @@ class TestAttachKvCacheBindings:
         )
         assert md.kv_caches is caches
         assert md.kv_cache_view_infos is None
+
+
+class TestResolveKvCache:
+    @staticmethod
+    def _resolve(monkeypatch, metadata, bases=None):
+        kwargs = {} if bases is None else {"kv_cache_bases": bases}
+        monkeypatch.setattr(
+            kv_cache_bindings,
+            "get_forward_context",
+            lambda: SimpleNamespace(additional_kwargs=kwargs),
+        )
+        return kv_cache_bindings.resolve_kv_cache(metadata, _layer(1))
+
+    def test_a_layer_reads_its_own_cache(self, monkeypatch):
+        caches = [torch.zeros(2), torch.ones(2)]
+        md = SimpleNamespace(
+            kv_cache_positions={_layer(0): 0, _layer(1): 1},
+            kv_caches=caches,
+            kv_cache_view_infos=None,
+        )
+        assert self._resolve(monkeypatch, md) is caches[1]
+
+    def test_a_layer_reads_its_own_view_of_the_bases(self, monkeypatch):
+        infos = [
+            KVCacheViewInfo(base_index=0, view_shape=(2, 4), select_index=i)
+            for i in (0, 1)
+        ]
+        md = SimpleNamespace(
+            kv_cache_positions={_layer(0): 0, _layer(1): 1},
+            kv_caches=None,
+            kv_cache_view_infos=infos,
+        )
+        view = self._resolve(monkeypatch, md, (torch.arange(8.0),))
+        assert view.tolist() == [4.0, 5.0, 6.0, 7.0]
 
 
 class TestBuildForwardContextKwargs:

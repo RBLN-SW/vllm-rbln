@@ -26,7 +26,13 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
 
+    from vllm_rbln.config import OptimumRBLNConfig
+
 logger = init_logger(__name__)
+
+# validate_request gets no config, so check_and_update keeps this process's --
+# the last one built, so this assumes one engine per process, as a server has.
+_vllm_config: "VllmConfig | None" = None
 
 
 def patch_upstream() -> None:
@@ -40,7 +46,38 @@ def patch_upstream() -> None:
 def validate_request(
     processed_inputs: "EngineInput", params: "SamplingParams | PoolingParams"
 ) -> None:
-    pass
+    # A refusal here reaches the client as a request error. Raised in the
+    # runner, the same refusal would stop the engine.
+    from vllm.exceptions import VLLMValidationError
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_rbln.v1.worker.sample.sampler import unsupported_sampling_params
+
+    if not isinstance(params, SamplingParams):
+        return
+    unsupported = unsupported_sampling_params(params)
+    if params.thinking_token_budget is not None:
+        unsupported.append("thinking_token_budget")
+    if params.trace_decode_token_ids:
+        unsupported.append("trace_decode_token_ids")
+    if unsupported:
+        raise VLLMValidationError(
+            f"The optimum model path does not support {', '.join(unsupported)}.",
+            parameter=unsupported[0],
+        )
+    assert _vllm_config is not None, "validate_request ran before check_and_update"
+    rbln_config: OptimumRBLNConfig = _vllm_config.additional_config
+    if (
+        rbln_config.use_custom_sampler
+        and params.seed is not None
+        and params.temperature != 0.0
+    ):
+        raise VLLMValidationError(
+            "The RBLN sampler does not support per-request seeds. Restart "
+            "with --no-rbln-use-custom-sampler for seeded sampling.",
+            parameter="seed",
+            value=params.seed,
+        )
 
 
 def check_and_update(vllm_config: "VllmConfig") -> None:
@@ -56,16 +93,52 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
         is_multi_modal,
     )
 
+    global _vllm_config
+
     assert vllm_config.speculative_config is None, (
-        "Speculative decoding is not supported on the optimum model path. "
+        "Speculative decoding is not supported on the optimum model impl. "
         "Set --model-impl vllm to use it."
     )
+    if vllm_config.cache_config.kv_sharing_fast_prefill:
+        raise ValueError(
+            "--kv-sharing-fast-prefill is not supported on the optimum model impl."
+        )
+    ec_config = vllm_config.ec_transfer_config
+    if ec_config is not None:
+        if ec_config.ec_connector != "RblnECCPUConnector":
+            raise ValueError(
+                "The optimum model impl supports only the RblnECCPUConnector "
+                f"EC connector, not {ec_config.ec_connector!r}."
+            )
+        if ec_config.ec_role == "ec_both":
+            raise ValueError(
+                "ec_role 'ec_both' is not supported on the optimum model impl. "
+                "Run an 'ec_producer' and an 'ec_consumer' instead."
+            )
+    # Only an EC producer loads the encoder alone.
+    if vllm_config.is_mm_encoder_only and not (
+        ec_config is not None and ec_config.is_encode_only
+    ):
+        raise ValueError(
+            "--mm-encoder-only is supported on the optimum model impl only for "
+            "an EC producer (--ec-transfer-config with ec_role 'ec_producer')."
+        )
 
     # Everything below, and the sync at the end, reads additional_config as an
     # OptimumRBLNConfig. The sync also writes its derived fields back.
     vllm_config.additional_config = build_optimum_rbln_config(
         vllm_config.additional_config
     )
+    # A watermark replaces the noise a token is drawn with, and the RBLN
+    # sampling ops draw with their own.
+    if (
+        vllm_config.additional_config.use_custom_sampler
+        and getattr(vllm_config, "watermark_config", None) is not None
+    ):
+        raise ValueError(
+            "watermark_config needs the eager sampler on RBLN. Pass "
+            "--no-rbln-use-custom-sampler."
+        )
 
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
@@ -156,6 +229,7 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
             "--model-impl optimum. "
             "For a separate LM head dtype, use --model-impl vllm."
         )
+    _vllm_config = vllm_config
 
 
 def _disable_prefix_caching(vllm_config: "VllmConfig", reason: str) -> None:
@@ -221,15 +295,14 @@ def disable_unsupported_prefix_caching(vllm_config: "VllmConfig") -> None:
         and model_config.pooler_config.seq_pooling_type != "LAST"
     ):
         _disable_prefix_caching(vllm_config, "decoder pooling without LAST pooling")
-    elif _uses_sliding_window(hf_config):
-        _disable_prefix_caching(vllm_config, "sliding window models")
     elif model_config.is_hybrid:
         _disable_prefix_caching(vllm_config, "hybrid models")
         # vLLM already set these for prefix caching before this hook ran.
         # Reset them to the values it uses when prefix caching is off.
         cache_config = vllm_config.cache_config
-        if not cache_config.user_specified_mamba_block_size:
-            cache_config.mamba_block_size = model_config.max_model_len
+        cache_config.mamba_block_size = model_config.max_model_len
         cache_config.mamba_cache_mode = "none"
+    elif _uses_sliding_window(hf_config):
+        _disable_prefix_caching(vllm_config, "sliding window models")
     elif (getattr(hf_config, "quantization_config", None) or {}).get("kv_cache_scheme"):
         _disable_prefix_caching(vllm_config, "quantized KV cache models")

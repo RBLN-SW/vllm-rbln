@@ -292,8 +292,6 @@ class TestPerShardWrite:
         w.dst_region_group_ids = {"eng": [0, 0]}
         w.region_group_ids = [0, 0]
         w._mixed_mem_types = False
-        w._uses_region_group_mapping = False
-        w.dst_uses_region_group_mapping = {"eng": False}
         w._engine_ttl = 0.0
         w._recving_transfers = defaultdict(list)
         w.dcp_size = 1
