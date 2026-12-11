@@ -433,19 +433,9 @@ class RBLNOptimumScheduler(Scheduler):
 
                 assert request.num_computed_tokens == 0
 
-                if self._reject_on_ec_cache_capacity_exceeded(request):
+                if self._should_skip_for_ec_cache(request):
                     skip_request(request_queue)
                     continue
-                connector = self.ec_connector
-                if (
-                    connector is not None
-                    and connector.is_producer
-                    and request.mm_features
-                ):
-                    assert isinstance(connector, RblnECCPUConnector)
-                    if not connector.can_allocate_request(request):
-                        skip_request(request_queue)
-                        continue
                 if self._ec_transfer_pending(request, request.num_computed_tokens):
                     skip_request(request_queue)
                     continue
@@ -752,20 +742,24 @@ class RBLNOptimumScheduler(Scheduler):
             )
         return outputs
 
-    def _reject_on_ec_cache_capacity_exceeded(self, request: Request) -> bool:
-        """Queue an EC capacity rejection with ec_cpu_bytes guidance."""
+    def _should_skip_for_ec_cache(self, request: Request) -> bool:
         connector = self.ec_connector
         if connector is None or not request.mm_features:
             return False
         assert isinstance(connector, RblnECCPUConnector)
+
+        # 1. Reject requests that cannot fit even in an empty EC cache.
         error = connector.get_cache_capacity_error(
             request, worker_cache_hashes=self._worker_mm_hashes
         )
-        if error is None:
-            return False
-        logger.error(error.message)
-        self._pending_ec_rejections[request.request_id] = error
-        return True
+        if error is not None:
+            logger.error(error.message)
+            self._pending_ec_rejections[request.request_id] = error
+            return True
+
+        # 2. Defer producers when space is temporarily short to avoid reserving
+        #    blocks for only some of the request's outputs.
+        return connector.is_producer and not connector.can_allocate_request(request)
 
     def _reject_on_missing_encoder_outputs(self, request: Request) -> bool:
         """Queue a rejection if a consumer cannot load or encode its inputs."""

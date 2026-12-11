@@ -24,6 +24,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
+from vllm.outputs import RequestError
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -38,7 +39,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -121,6 +122,7 @@ class RBLNScheduler(Scheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._pending_ec_rejections: dict[str, RequestError] = {}
 
         # schedule() does not implement these upstream paths.
         if self.prefix_replay_tokens:
@@ -474,9 +476,12 @@ class RBLNScheduler(Scheduler):
                 req_index += 1
                 continue
 
-            if self._ec_transfer_pending(
-                request, request.num_computed_tokens - request.num_output_placeholders
-            ):
+            ec_computed_tokens = (
+                request.num_computed_tokens - request.num_output_placeholders
+            )
+            if self._should_skip_for_ec_cache(
+                request, ec_computed_tokens
+            ) or self._ec_transfer_pending(request, ec_computed_tokens):
                 req_index += 1
                 continue
 
@@ -830,10 +835,10 @@ class RBLNScheduler(Scheduler):
                     )
                     assert num_computed_tokens <= request.num_tokens
 
-                    # Skip request with pending mm encoding prefetches
-                    if self._ec_transfer_pending(request, num_computed_tokens):
-                        # NOTE(RBLN): the next request overwrites the match, so
-                        # release it here.
+                    if self._should_skip_for_ec_cache(
+                        request, num_computed_tokens
+                    ) or self._ec_transfer_pending(request, num_computed_tokens):
+                        # The next request can overwrite this match.
                         if sub_block_match is not None:
                             assert isinstance(self.kv_cache_manager, RBLNKVCacheManager)
                             self.kv_cache_manager.release_sub_block_match(
@@ -862,7 +867,9 @@ class RBLNScheduler(Scheduler):
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
 
-                    if self._ec_transfer_pending(request, num_computed_tokens):
+                    if self._should_skip_for_ec_cache(
+                        request, num_computed_tokens
+                    ) or self._ec_transfer_pending(request, num_computed_tokens):
                         skip_request(request_queue)
                         continue
 
@@ -954,6 +961,17 @@ class RBLNScheduler(Scheduler):
                             shift_computed_tokens=self.num_prefill_lookahead,
                         )
                         if num_new_tokens == 0:
+                            if request_id in self._pending_ec_rejections:
+                                if sub_block_match is not None:
+                                    assert isinstance(
+                                        self.kv_cache_manager, RBLNKVCacheManager
+                                    )
+                                    self.kv_cache_manager.release_sub_block_match(
+                                        sub_block_match
+                                    )
+                                    sub_block_match = None
+                                skip_request(request_queue)
+                                continue
                             # The request cannot be scheduled.
                             break
 
@@ -1402,7 +1420,22 @@ class RBLNScheduler(Scheduler):
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
         assert isinstance(scheduler_output, RBLNSchedulerOutput)
+        rejections = self._pending_ec_rejections
+        self._pending_ec_rejections = {}
+        rejected = self.finish_requests(rejections, RequestStatus.FINISHED_ERROR)
         result = super().update_from_output(scheduler_output, model_runner_output)
+        for request in rejected:
+            batch = result.setdefault(request.client_index, EngineCoreOutputs())
+            batch.outputs.append(
+                EngineCoreOutput(
+                    request_id=request.request_id,
+                    new_token_ids=[],
+                    finish_reason=request.get_finished_reason(),
+                    events=request.take_events(),
+                    trace_headers=request.trace_headers,
+                    error=rejections[request.request_id],
+                )
+            )
         # The step's drafts come with its tokens (patches/engine_core.py), so
         # they reach each request once its tokens are in.
         if isinstance(model_runner_output, RBLNModelRunnerOutput) and (
@@ -1432,6 +1465,41 @@ class RBLNScheduler(Scheduler):
 
         return result
 
+    def _should_skip_for_ec_cache(
+        self, request: Request, num_computed_tokens: int
+    ) -> bool:
+        connector = self.ec_connector
+        if not isinstance(connector, RblnECCPUConnector) or not request.mm_features:
+            return False
+
+        remaining_hashes = {
+            feature.identifier
+            for feature in request.mm_features
+            if feature.mm_position.offset + feature.mm_position.length
+            > num_computed_tokens
+        }
+        if not remaining_hashes:
+            return False
+
+        cached: set[str] = set()
+        if not connector.is_producer:
+            cached = self._ec_runner_cache_hits(request, num_computed_tokens)
+            cached.update(
+                feature.identifier
+                for feature in request.mm_features
+                if feature.identifier not in remaining_hashes
+            )
+        # 1. Reject requests that cannot fit even in an empty EC cache.
+        error = connector.get_cache_capacity_error(request, worker_cache_hashes=cached)
+        if error is not None:
+            logger.error(error.message)
+            self._pending_ec_rejections[request.request_id] = error
+            return True
+
+        # 2. Defer producers when space is temporarily short to avoid reserving
+        #    blocks for only some of the request's outputs.
+        return connector.is_producer and not connector.can_allocate_request(request)
+
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
         connector = self.ec_connector
         if (
@@ -1440,8 +1508,15 @@ class RBLNScheduler(Scheduler):
             or not request.mm_features
         ):
             return super()._ec_transfer_pending(request, num_computed_tokens)
-        # NOTE(RBLN): local_cache_hashes identifies inputs already in the runner
-        # cache so the connector skips their transfers even if its cache lacks them.
+        return not connector.ensure_cache_available(
+            request,
+            num_computed_tokens,
+            local_cache_hashes=self._ec_runner_cache_hits(request, num_computed_tokens),
+        )
+
+    def _ec_runner_cache_hits(
+        self, request: Request, num_computed_tokens: int
+    ) -> set[str]:
         local_cache_hashes = set()
         if not self.is_encoder_decoder:
             for i, feature in enumerate(request.mm_features):
@@ -1453,9 +1528,19 @@ class RBLNScheduler(Scheduler):
                 )
                 if cached_num_embeds == request.get_num_encoder_embeds(i):
                     local_cache_hashes.add(feature.identifier)
-        return not connector.ensure_cache_available(
-            request, num_computed_tokens, local_cache_hashes=local_cache_hashes
+        return local_cache_hashes
+
+    def _allocate_encoder_inputs(
+        self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]
+    ) -> None:
+        connector = self.ec_connector
+        protection = (
+            connector.protect_cache_entries(f.identifier for f in request.mm_features)
+            if isinstance(connector, RblnECCPUConnector) and connector.is_producer
+            else nullcontext()
         )
+        with protection:
+            super()._allocate_encoder_inputs(request, input_ids, duplicate_input_ids)
 
     def _uses_mm_encoder_lookahead(self) -> bool:
         if not self.num_prefill_lookahead:
@@ -1514,18 +1599,23 @@ class RBLNScheduler(Scheduler):
             window_end = (
                 num_computed_tokens + adjusted_num_new_tokens + shift_computed_tokens
             )
-            for i, feature in enumerate(request.mm_features):
-                pos = feature.mm_position
-                if (
-                    pos.offset >= window_end
-                    or pos.offset + pos.length <= num_computed_tokens
-                ):
-                    continue
-                cached_num_embeds = (
-                    self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
-                )
-                if cached_num_embeds == request.get_num_encoder_embeds(i):
-                    connector.update_state_after_cache_hit(request, i)
+            with connector.protect_cache_entries(
+                f.identifier for f in request.mm_features
+            ):
+                for i, feature in enumerate(request.mm_features):
+                    pos = feature.mm_position
+                    if (
+                        pos.offset >= window_end
+                        or pos.offset + pos.length <= num_computed_tokens
+                    ):
+                        continue
+                    cached_num_embeds = (
+                        self.encoder_cache_manager.get_cached_num_encoder_embeds(
+                            request, i
+                        )
+                    )
+                    if cached_num_embeds == request.get_num_encoder_embeds(i):
+                        connector.update_state_after_cache_hit(request, i)
         if not (
             encoder_inputs_to_schedule
             and connector is not None
@@ -1541,13 +1631,16 @@ class RBLNScheduler(Scheduler):
             )
         # NOTE(RBLN): an EC consumer compiles no vision encoder, so an image the
         # connector cannot supply fails the request; upstream encodes it locally.
-        # update_from_output() fails every request in encoder_cache_mismatch_reqs.
-        logger.error(
-            "EC consumer: request %s has an image the EC connector cannot supply, "
-            "and this instance compiles no vision encoder; failing the request.",
-            request.request_id,
+        error = RequestError(
+            code="ec_encoder_output_unavailable",
+            message=(
+                "The EC connector could not supply the required encoder outputs, "
+                "and this consumer has no local encoder."
+            ),
+            retryable=True,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        logger.error("EC request %s: %s", request.request_id, error.message)
+        self._pending_ec_rejections[request.request_id] = error
         return [], 0, encoder_compute_budget, [], []
 
     def _fits_first_decode_step(

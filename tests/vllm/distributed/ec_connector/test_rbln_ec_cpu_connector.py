@@ -151,6 +151,21 @@ def _remote_request(features):
     return request
 
 
+@pytest.fixture(params=[False, True], ids=["sync", "async"])
+def ec_producer_scheduler(connect, request):
+    connector = connect(ec_role="ec_both", role=ECConnectorRole.SCHEDULER)
+    scheduler = create_rbln_scheduler(
+        max_num_seqs=4,
+        max_num_batched_tokens=8,
+        max_model_len=64,
+        async_scheduling=request.param,
+    )
+    scheduler.ec_connector = connector
+    scheduler.max_num_encoder_input_tokens = 16
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=16)
+    return scheduler
+
+
 def _step(connector, metadata, run):
     connector.bind_connector_metadata(metadata)
     run()
@@ -331,6 +346,85 @@ def test_consumer_reuses_runner_hit_without_contacting_producer(ec_consumer, run
         assert (
             request.request_id not in manager.cached[request.mm_features[0].identifier]
         )
+
+
+def test_ec_capacity_rejection_merges_with_normal_output(ec_producer_scheduler):
+    scheduler = ec_producer_scheduler
+    too_large = make_request("large", list(range(16)), 16, mm_features=[image_at(0, 9)])
+    text = make_request("text", list(range(8)), 16)
+    scheduler.add_request(too_large)
+    scheduler.add_request(text)
+
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {text.request_id: 8}
+    assert not step.ec_connector_metadata.saves
+    result = scheduler.update_from_output(step, make_model_runner_output(step, 7))
+
+    outputs = result[0].outputs
+    assert len(outputs) == 2
+    by_id = {output.request_id: output for output in outputs}
+    assert by_id[text.request_id].new_token_ids == [7]
+    assert by_id[too_large.request_id].error is not None
+    assert "Increase ec_cpu_bytes" in by_id[too_large.request_id].error.message
+
+
+def test_ec_producer_waits_for_space_before_reserving_saves(ec_producer_scheduler):
+    scheduler = ec_producer_scheduler
+    cache = scheduler.ec_connector.connector_scheduler._cache
+    cache.alloc("in-flight", 4, (4, HIDDEN))
+    request = make_request(
+        "images", list(range(8)), 16, mm_features=[image_at(0, 2), image_at(2, 3)]
+    )
+    scheduler.add_request(request)
+
+    blocked = scheduler.schedule()
+    assert not blocked.num_scheduled_tokens
+    assert not blocked.ec_connector_metadata.saves
+    cache.mark_ready("in-flight")
+
+    admitted = scheduler.schedule()
+    assert admitted.num_scheduled_tokens == {request.request_id: 8}
+    assert set(admitted.ec_connector_metadata.saves) == {
+        feature.identifier for feature in request.mm_features
+    }
+
+
+def test_ec_producer_protects_a_requested_hit_during_allocation(ec_producer_scheduler):
+    scheduler = ec_producer_scheduler
+    cache = scheduler.ec_connector.connector_scheduler._cache
+    new_image, hit = image_at(0, 3), image_at(3, 4)
+    cache.alloc(hit.identifier, 4, (4, HIDDEN))
+    cache.mark_ready(hit.identifier)
+    cache.alloc("unrelated", 3, (3, HIDDEN))
+    cache.mark_ready("unrelated")
+    request = make_request("images", list(range(8)), 16, mm_features=[new_image, hit])
+    scheduler.add_request(request)
+
+    step = scheduler.schedule()
+
+    assert step.scheduled_encoder_inputs == {request.request_id: [0]}
+    assert set(step.ec_connector_metadata.saves) == {new_image.identifier}
+    assert cache.get(hit.identifier).ready
+    assert cache.get("unrelated") is None
+
+
+def test_ec_consumer_reports_when_it_cannot_encode_locally(ec_consumer):
+    scheduler, _ = ec_consumer
+    request = make_request("missing", list(range(8)), 16, mm_features=[image_at(0, 2)])
+    text = make_request("text", list(range(8)), 16)
+    scheduler.add_request(request)
+    scheduler.add_request(text)
+
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {text.request_id: 8}
+    result = scheduler.update_from_output(step, make_model_runner_output(step, 7))
+
+    normal, output = result[0].outputs
+    assert normal.request_id == text.request_id
+    assert normal.new_token_ids == [7]
+    assert output.request_id == request.request_id
+    assert output.error is not None and output.error.retryable
+    assert "consumer has no local encoder" in output.error.message
 
 
 def test_consumer_polls_when_text_decode_fills_the_batch(ec_consumer):
