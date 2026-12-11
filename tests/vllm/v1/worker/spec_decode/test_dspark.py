@@ -78,6 +78,98 @@ def test_dspark_refuses_adaptive_verification_before_loading():
         speculator.load_draft_model(None, set())
 
 
+@pytest.mark.parametrize("target_kind", ["muse", "text", "wrapped"])
+@pytest.mark.parametrize("weights", ["shared", "own", "reduced-head"])
+def test_loader_preserves_target_structure_and_draft_weights(
+    monkeypatch, tmp_path, target_kind, weights
+):
+    from vllm.model_executor import model_loader
+    from vllm.model_executor.models import muse_glimmer
+    from vllm.v1.worker.gpu.spec_decode import utils as spec_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    from vllm_rbln.models.muse_glimmer.model import MuseGlimmerForCausalLM
+
+    output_vocab = 64 if weights == "reduced-head" else 128
+    config = _dspark_config(
+        tmp_path,
+        target_kind="muse" if target_kind == "muse" else "qwen3",
+        output_vocab=output_vocab,
+    )
+
+    inner = muse_glimmer.MuseGlimmerModel.__new__(muse_glimmer.MuseGlimmerModel)
+    torch.nn.Module.__init__(inner)
+    inner.embed_tokens = torch.nn.Embedding(128, 128)
+    inner.embed_norm = torch.nn.Identity()
+    if target_kind == "muse":
+        target = MuseGlimmerForCausalLM.__new__(MuseGlimmerForCausalLM)
+        torch.nn.Module.__init__(target)
+        target._language_model_names = ["model"]
+        target.configure_mm_token_handling(128, [128, 129])
+    else:
+        target = torch.nn.Module()
+    target.model = inner
+    target.lm_head = torch.nn.Linear(128, 128, bias=False)
+    language_model = inner if target_kind == "muse" else target
+    if target_kind == "wrapped":
+        wrapper = torch.nn.Module()
+        wrapper.language_model = target
+        wrapper.get_language_model = lambda: language_model
+        target = wrapper
+    target_parameters = dict(target.named_parameters())
+    image_embedding = torch.ones(1, 128)
+    input_ids = torch.tensor([3, 128, 5])
+    is_image = torch.tensor([False, True, False])
+    if target_kind == "muse":
+        before = target.embed_input_ids(
+            input_ids, [image_embedding], is_multimodal=is_image
+        )
+
+    draft = torch.nn.Module()
+    draft.model = torch.nn.Module()
+    draft.model.embed_tokens = torch.nn.Embedding(128, 128)
+    draft.lm_head = torch.nn.Linear(128, output_vocab, bias=False)
+    draft.has_own_embed_tokens = draft.has_own_lm_head = weights == "own"
+    own_embed, own_head = draft.model.embed_tokens, draft.lm_head
+    layer = torch.nn.Module()
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.attention_sink_bias = None
+    layer.self_attn.attn = SimpleNamespace(kv_cache_dtype="auto")
+    draft.model.layers = torch.nn.ModuleList([layer])
+    monkeypatch.setattr(model_loader, "get_model", lambda **kw: draft)
+    for module in (spec_utils, eagle_utils):
+        monkeypatch.setattr(
+            module, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+        )
+
+    speculator = object.__new__(DSparkSpeculator)
+    speculator.vllm_config = config
+    speculator.speculative_config = config.speculative_config
+    assert speculator.load_draft_model(target, set()) is draft
+    expected_embed = own_embed if weights == "own" else inner.embed_tokens
+    head_owner = target.language_model if target_kind == "wrapped" else target
+    expected_head = head_owner.lm_head if weights == "shared" else own_head
+    assert draft.model.embed_tokens is expected_embed
+    assert draft.lm_head is expected_head
+    current_parameters = dict(target.named_parameters())
+    assert current_parameters.keys() == target_parameters.keys()
+    assert all(
+        current_parameters[name] is value for name, value in target_parameters.items()
+    )
+    if target_kind != "text":
+        assert target.get_language_model() is language_model
+    assert not hasattr(inner, "model")
+    if target_kind == "muse":
+        after = target.embed_input_ids(
+            input_ids, [image_embedding], is_multimodal=is_image
+        )
+        torch.testing.assert_close(after, before)
+        torch.testing.assert_close(after[1:2], image_embedding)
+        torch.testing.assert_close(
+            after[~is_image], inner.embed_input_ids(input_ids[~is_image])
+        )
+
+
 def test_markov_conditions_on_target_ids_and_maps_output_once(monkeypatch):
     speculator = object.__new__(DSparkSpeculator)
     speculator.num_speculative_steps = 3
@@ -337,12 +429,14 @@ def test_projection_buckets_own_separate_input_buffers():
     )
 
 
-@pytest.mark.parametrize("anchor", [True, False])
-def test_real_dspark_config_reaches_the_mrv2_speculator(tmp_path, anchor):
+def _dspark_config(tmp_path, *, anchor=True, target_kind="qwen3", output_vocab=128):
     from transformers import Qwen3Config
+    from transformers.models.muse_glimmer.configuration_muse_glimmer import (
+        MuseGlimmerConfig,
+        MuseGlimmerTextConfig,
+        MuseGlimmerVisionConfig,
+    )
     from vllm.engine.arg_utils import EngineArgs
-
-    from vllm_rbln.v1.worker.states import RequestState
 
     target, draft = tmp_path / "target", tmp_path / "draft"
     common = dict(
@@ -355,12 +449,32 @@ def test_real_dspark_config_reaches_the_mrv2_speculator(tmp_path, anchor):
         head_dim=64,
         max_position_embeddings=256,
     )
-    Qwen3Config(architectures=["Qwen3ForCausalLM"], **common).save_pretrained(target)
+    steps = 15 if target_kind == "muse" else 3
+    if target_kind == "muse":
+        MuseGlimmerConfig(
+            architectures=["MuseGlimmerForCausalLM"],
+            text_config=MuseGlimmerTextConfig(
+                sliding_window=16,
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+                **common,
+            ),
+            vision_config=MuseGlimmerVisionConfig(
+                hidden_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                intermediate_size=128,
+            ),
+        ).save_pretrained(target)
+    else:
+        Qwen3Config(architectures=["Qwen3ForCausalLM"], **common).save_pretrained(
+            target
+        )
     Qwen3Config(
         architectures=["Qwen3DSparkModel"],
+        draft_vocab_size=output_vocab,
         sample_from_anchor=anchor,
         markov_rank=32,
-        block_size=3,
+        block_size=steps,
         dflash_config={
             "mask_token_id": 127,
             "target_layer_ids": [0, 1],
@@ -368,7 +482,7 @@ def test_real_dspark_config_reaches_the_mrv2_speculator(tmp_path, anchor):
         },
         **common,
     ).save_pretrained(draft)
-    cfg = EngineArgs(
+    return EngineArgs(
         model=str(target),
         skip_tokenizer_init=True,
         dtype="bfloat16",
@@ -380,16 +494,25 @@ def test_real_dspark_config_reaches_the_mrv2_speculator(tmp_path, anchor):
         speculative_config={
             "method": "dspark",
             "model": str(draft),
-            "num_speculative_tokens": 3,
+            "num_speculative_tokens": steps,
             "draft_sample_method": "greedy",
         },
     ).create_engine_config()
+
+
+@pytest.mark.parametrize("anchor", [True, False])
+@pytest.mark.parametrize("target_kind", ["qwen3", "muse"])
+def test_real_dspark_config_reaches_the_mrv2_speculator(tmp_path, anchor, target_kind):
+    from vllm_rbln.v1.worker.states import RequestState
+
+    cfg = _dspark_config(tmp_path, anchor=anchor, target_kind=target_kind)
+    steps = 15 if target_kind == "muse" else 3
     result = init_speculator(
         cfg, torch.device("cpu"), RequestState(2, 128, 128, torch.device("cpu"))
     )
     assert isinstance(result, DSparkSpeculator)
     assert cfg.speculative_config.method == "dspark"
-    assert cfg.speculative_config.speculator_config.num_lookahead_tokens == 3 + int(
+    assert cfg.speculative_config.speculator_config.num_lookahead_tokens == steps + int(
         not anchor
     )
     assert cfg.scheduler_config.max_num_scheduled_tokens == 128

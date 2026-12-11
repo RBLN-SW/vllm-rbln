@@ -16,6 +16,7 @@
 
 import torch
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
 
 from vllm_rbln.v1.worker.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -30,6 +31,13 @@ class DSparkSpeculator(DFlashSpeculator):
         if getattr(hf_config, "dspark_draft_topk", None) is not None:
             raise NotImplementedError("DSpark top-k drafting is not supported on RBLN.")
         self.sample_from_anchor = getattr(hf_config, "sample_from_anchor", True)
+        if hasattr(target_model, "get_language_model"):
+            language_model = target_model.get_language_model()
+            if not hasattr(language_model, "model"):
+                loader_target = torch.nn.Module()
+                loader_target.model = language_model
+                loader_target.lm_head = get_target_lm_head(target_model, language_model)
+                target_model = loader_target
         # DSpark retains the checkpoint's RoPE; the DFlash loader may share
         # the target's embedding/head, but has different RoPE setup.
         model = load_dspark_model(target_model, self.vllm_config)
