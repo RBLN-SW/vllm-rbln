@@ -417,6 +417,24 @@ class TestProjectQkvGate:
         if gate:
             assert torch.equal(g.reshape(6, -1), g_flat)
 
+    def test_norms_take_the_leading_dims(self):
+        # A norm input of [tokens, heads, head_dim] compiles to another layout
+        # at decode than at prefill, and decode then cannot reuse the weight.
+        layer, project = self._layer(False)
+        seen = []
+
+        def norm(x):
+            seen.append(x.shape)
+            return x
+
+        layer.q_norm = layer.k_norm = norm
+        qkv = torch.zeros(2, 3, layer.q_size + 2 * layer.kv_size)
+        project(layer, qkv, torch.zeros(2, 3, dtype=torch.long))
+        assert seen == [
+            (2, 3, self.HEADS, self.HEAD_DIM),
+            (2, 3, self.KV_HEADS, self.HEAD_DIM),
+        ]
+
     def test_gate_splits_per_head(self):
         # q_gate interleaves [q | gate] per head; the chunk must follow that layout.
         layer, project = self._layer(True)
