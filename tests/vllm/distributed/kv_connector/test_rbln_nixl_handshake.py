@@ -706,8 +706,10 @@ class TestPpHandshakeFanout:
         assert w._overlapping_ranks["eng"] == [0, 1]  # only owned stages read
         assert w._register_shard_xfer_state.call_count == 2
 
-    @pytest.mark.parametrize("has_swa", [False, True])
-    def test_each_stage_pairs_through_upstream_and_none_stays(self, has_swa):
+    @pytest.mark.parametrize(
+        "has_swa, mismatch", [(False, False), (True, False), (True, True)]
+    )
+    def test_each_stage_pairs_through_upstream_and_none_stays(self, has_swa, mismatch):
         # Upstream holds every rank of an engine to one pairing and each stage
         # pairs its own layer, so the second stage must not meet the first's.
         # Its descriptors are built after the pairing, so the test stops there.
@@ -725,6 +727,9 @@ class TestPpHandshakeFanout:
         w.block_len_per_layer = [64] * len(names)
         w._region_is_mla = [False] * len(names)
         w._set_region_layers(members)
+        w._swa_kernel_blocks_by_layer = (
+            {f"{name}.swa": 8 for name in names} if has_swa else {}
+        )
         w.kv_cache_config = MagicMock(transfer_group_index_by_layer=groups)
         w.pp_size = 1
         w._has_mamba = False
@@ -743,6 +748,11 @@ class TestPpHandshakeFanout:
                 region_names=[peer_names[rank]],
                 region_members=[region],
                 layer_group_ids={name: groups[name] for name in region},
+                kv_frame_tokens_by_layer={
+                    region[-1]: 4 if mismatch and rank == 1 else 8
+                }
+                if has_swa
+                else {},
             )
             for rank, region in enumerate(members)
         ]
@@ -771,6 +781,12 @@ class TestPpHandshakeFanout:
                 lambda self, sock, pp_rank, *_: (stages[pp_rank], 0.0, 0.0),
             ),
         ):
+            if mismatch:
+                with pytest.raises(RuntimeError, match="8-token KV frames here and 4"):
+                    _handshake(w, _FakeSock(pp_size=2))
+                assert paired == []
+                assert "eng" not in w._remote_shard_layer_names
+                return
             agents, _ = _handshake(w, _FakeSock(pp_size=2))
 
         assert agents == {(0, 0): "agent-0", (1, 0): "agent-1"}

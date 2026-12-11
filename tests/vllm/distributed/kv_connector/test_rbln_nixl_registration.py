@@ -757,11 +757,19 @@ class TestRegisterKvCachesImpl:
     # The deferred D2D body: lays the logical K/V regions over each entry's
     # chiplet areas, registers the areas and builds the transfer tables.
     @pytest.mark.parametrize(
-        ("partitions", "axis"),
-        [(1, ChipletSplitAxis.HEAD), (2, ChipletSplitAxis.TOKEN)],
+        ("partitions", "custom", "normal", "sinks", "dtype", "axis"),
+        [
+            (1, False, False, None, "auto", ChipletSplitAxis.HEAD),
+            (2, False, False, None, "auto", ChipletSplitAxis.TOKEN),
+            (1, True, True, None, "auto", ChipletSplitAxis.HEAD),
+            (1, True, False, None, "auto", ChipletSplitAxis.TOKEN),
+            (1, False, False, (4, 1), "auto", ChipletSplitAxis.HEAD),
+            (1, False, False, (4, 1), "fp8", ChipletSplitAxis.TOKEN),
+            (1, False, False, (1, 2, 2, 1, 1), "auto", ChipletSplitAxis.TOKEN),
+        ],
     )
     def test_full_kv_cut_follows_the_gqa_partition_count(
-        self, monkeypatch, partitions, axis
+        self, monkeypatch, partitions, custom, normal, sinks, dtype, axis
     ):
         worker = _prep_impl_worker(
             monkeypatch, num_blocks=2, block_size=8192, names=("l0",)
@@ -772,9 +780,12 @@ class TestRegisterKvCachesImpl:
         worker._layer_specs = {"l0": spec}
         worker.kv_cache_config.transfer_groups[0].kv_cache_spec = spec
         impl = MagicMock(spec=RBLNFlashAttentionImpl)
-        impl.use_custom_kernel = False
-        impl.max_model_len = 8192 * partitions
-        impl.sinks = None
+        impl.use_custom_kernel = custom
+        impl.is_normal = normal
+        impl.max_model_len = 8192
+        worker.vllm_config.model_config.max_model_len = 8192 * partitions
+        impl.sinks = None if sinks is None else torch.zeros(sinks)
+        impl.kv_cache_dtype = dtype
         worker.vllm_config.compilation_config.static_forward_context = {
             "l0": SimpleNamespace(impl=impl)
         }
@@ -788,9 +799,12 @@ class TestRegisterKvCachesImpl:
             worker._register_kv_caches_impl(caches)
 
         assert {entry.axis for entry in worker._logical_region_geometry} == {axis}
-        spec.max_num_blocks_per_req.assert_called_once_with(
-            worker.vllm_config, impl.max_model_len
-        )
+        if custom:
+            spec.max_num_blocks_per_req.assert_not_called()
+        else:
+            spec.max_num_blocks_per_req.assert_called_once_with(
+                worker.vllm_config, 8192 * partitions
+            )
 
     def test_standalone_window_registers_logical_pages(self, monkeypatch):
         worker = _prep_impl_worker(
@@ -1937,6 +1951,16 @@ class TestPpConstraints:
 
     def test_swa_whole_blocks_with_pp_are_allowed(self):
         self._worker(pp_size=2, has_swa=True)._check_pp_constraints()
+
+    @pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer", "kv_both"])
+    def test_swa_pp_rejects_a_dedicated_consumer_at_registration(self, kv_role):
+        w = self._worker(pp_size=2, has_swa=True)
+        w.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=kv_role)
+        if kv_role == "kv_consumer":
+            with pytest.raises(RuntimeError, match="consumer must use"):
+                w._check_pp_constraints()
+        else:
+            w._check_pp_constraints()
 
     def test_swa_window_range_with_pp_is_refused(self):
         with pytest.raises(RuntimeError, match="sliding-window attention"):

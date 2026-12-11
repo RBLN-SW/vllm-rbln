@@ -987,6 +987,22 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 "split for rbln_triton_ops, so both ends of a transfer must "
                 "run under the same use_custom_kernel setting."
             )
+        if tp_ratio == 1 and self._shape.has_swa:
+            peer_frames = nixl_agent_meta.kv_frame_tokens_by_layer
+            peer_frame_layers = (
+                set(peer_frames)
+                | {layer for names in nixl_agent_meta.region_members for layer in names}
+                | set(nixl_agent_meta.registered_layer_names)
+            )
+            for layer in self._swa_kernel_blocks_by_layer.keys() & peer_frame_layers:
+                local_frame = self._swa_kernel_blocks_by_layer[layer]
+                peer_frame = peer_frames.get(layer, nixl_agent_meta.swa_kernel_block)
+                if peer_frame != local_frame:
+                    raise RuntimeError(
+                        f"RBLN NIXL D2D: sliding-window layer {layer!r} uses "
+                        f"{local_frame}-token KV frames here and {peer_frame} on "
+                        "the peer. Both sides must use the same physical frames."
+                    )
         peer_swa_block = nixl_agent_meta.swa_kernel_block
         # Only a window range is cut by this number. Without one the lists are
         # whole blocks of the full-attention view, which is the same shape
@@ -1529,6 +1545,16 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         f"{self.topo.tp_size}) is not supported."
                     )
 
+            shards: list[
+                tuple[
+                    int,
+                    int,
+                    RblnNixlAgentMetadata,
+                    list[tuple[int, int]],
+                    GroupedShardPlan | None,
+                ]
+            ] = []
+            shard_names: dict[int, tuple[str, ...]] = {}
             for pp_rank in range(pp_size):
                 for remote_tp_rank in p_remote_tp_ranks:
                     global_rank = pp_rank * remote_tp_size + remote_tp_rank
@@ -1556,9 +1582,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                             metadata, remote_tp_rank, remote_tp_size
                         )
                     names = tuple(metadata.registered_layer_names)
-                    self._remote_shard_layer_names[expected_engine_id][global_rank] = (
-                        names
-                    )
+                    shard_names[global_rank] = names
                     # Two overlaps, and the peer's pipeline size decides
                     # neither: which of our layers it holds, and which of our
                     # chiplet areas. Both narrow a whole-engine handle.
@@ -1591,109 +1615,27 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         covered.update(local for _, local in overlap)
                         if not overlap:
                             continue
-                    partial = not (pp_swa or grouped_swa) and len(overlap) < len(names)
-                    fan_in = self._is_fan_in_peer(remote_tp_size)
-
-                    grouped_plan = (
-                        self._grouped_swa_shard_plan(
+                    grouped_plan = None
+                    if pp_swa or grouped_swa:
+                        if metadata.num_blocks != first_meta.num_blocks:
+                            raise RuntimeError(
+                                f"RBLN NIXL: producer {expected_engine_id} shard "
+                                f"{global_rank} has {metadata.num_blocks} blocks, "
+                                f"but shard {first_rank} has {first_meta.num_blocks}."
+                            )
+                        self._refuse_decode_context_parallel(metadata.dcp_size)
+                        self._check_mla_constraints(metadata, remote_tp_size)
+                        self._check_d2d_region_pairing(
+                            metadata, remote_tp_size, grouped_swa=grouped_swa
+                        )
+                    if grouped_swa:
+                        grouped_plan = self._grouped_swa_shard_plan(
                             metadata, remote_tp_rank, remote_tp_size
                         )
-                        if grouped_swa
-                        else None
+                    shards.append(
+                        (pp_rank, remote_tp_rank, metadata, overlap, grouped_plan)
                     )
-                    if head_matched:
-                        # Different TP degrees: pair by head range, over the
-                        # layers we share.
-                        remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = (
-                            self._add_remote_agent_head_matched(
-                                metadata,
-                                global_rank,
-                                remote_tp_size,
-                                metadata.dcp_size,
-                                registered_layer_names=names,
-                                grouped_plan=grouped_plan,
-                            )
-                        )
-                    else:
-                        # Equal TP delegates to upstream, which needs a wider
-                        # stage trimmed to our band (_trim_agent_meta_to_layers).
-                        # The pairing check divides the peer's regions by its
-                        # layers and the trim makes that quotient our own, so it
-                        # runs first, on what the peer published.
-                        self._check_d2d_region_pairing(metadata, remote_tp_size)
-                        # Upstream's _dst_pairs holds one pairing per engine,
-                        # but each pipeline stage pairs only its own layers.
-                        if pp_size > 1:
-                            self._dst_pairs.pop(metadata.engine_id, None)
-                        try:
-                            agent = self.add_remote_agent(
-                                self._trim_agent_meta_to_layers(metadata, overlap)
-                                if partial
-                                else metadata,
-                                global_rank,
-                                remote_tp_size,
-                                metadata.dcp_size,
-                            )
-                            if pp_swa:
-                                pp_swa_pairs[global_rank] = self._dst_pairs[
-                                    metadata.engine_id
-                                ]
-                        finally:
-                            if pp_size > 1:
-                                self._dst_pairs.pop(metadata.engine_id, None)
-                        remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = agent
 
-                    if pp_swa and not head_matched:
-                        overlapping.append(global_rank)
-                        continue
-
-                    # After the agent: registering it is what validates the
-                    # peer geometry the plan reads.
-                    peer_areas = (
-                        self._fan_in_peer_areas(remote_tp_rank, remote_tp_size)
-                        if grouped_plan is None
-                        else None
-                    )
-                    if grouped_plan is not None:
-                        plan = grouped_plan.regions, grouped_plan.pieces
-                    elif head_matched:
-                        plan = self._head_matched_plan(
-                            metadata,
-                            remote_tp_rank,
-                            remote_tp_size,
-                            registered_layer_names=names,
-                            peer_areas=peer_areas,
-                        )
-                    else:
-                        plan = None
-                    if grouped_plan is None and not self._needs_own_descriptors(
-                        pp_size=pp_size,
-                        partial=partial,
-                        fan_in=fan_in,
-                        # Upstream's handle names every region once, a block
-                        # once; an entry list that repeats one names it again,
-                        # and one that leaves a latent to another rank skips it.
-                        pieces=plan is not None
-                        and (
-                            any(len(pieces) > 1 for pieces in plan[1])
-                            or plan[0] != list(range(self.num_regions))
-                        ),
-                    ):
-                        continue
-                    self._register_shard_xfer_state(
-                        expected_engine_id,
-                        global_rank,
-                        metadata.block_size,
-                        names,
-                        peer_areas=peer_areas,
-                        plan=plan,
-                        remote_tp_size=remote_tp_size,
-                        peer_region_group_ids=metadata.region_group_ids,
-                        group_pairs=None
-                        if grouped_plan is None
-                        else grouped_plan.groups,
-                    )
-                    overlapping.append(global_rank)
             if pp_size > 1 and not notif_agents_only:
                 missing = (
                     sorted(self._regions_by_layer.keys() - pp_swa_layers)
@@ -1709,6 +1651,105 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         f"RBLN NIXL: no pipeline stage of {expected_engine_id} "
                         f"holds the KV layers {missing}."
                     )
+            if shard_names:
+                self._remote_shard_layer_names[expected_engine_id].update(shard_names)
+            for pp_rank, remote_tp_rank, metadata, overlap, grouped_plan in shards:
+                global_rank = pp_rank * remote_tp_size + remote_tp_rank
+                names = shard_names[global_rank]
+                partial = not (pp_swa or grouped_swa) and len(overlap) < len(names)
+                fan_in = self._is_fan_in_peer(remote_tp_size)
+                if head_matched:
+                    # Different TP degrees: pair by head range, over the
+                    # layers we share.
+                    remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = (
+                        self._add_remote_agent_head_matched(
+                            metadata,
+                            global_rank,
+                            remote_tp_size,
+                            metadata.dcp_size,
+                            registered_layer_names=names,
+                            grouped_plan=grouped_plan,
+                        )
+                    )
+                else:
+                    # Equal TP delegates to upstream, which needs a wider
+                    # stage trimmed to our band (_trim_agent_meta_to_layers).
+                    # The pairing check divides the peer's regions by its
+                    # layers and the trim makes that quotient our own, so it
+                    # runs first, on what the peer published.
+                    if not pp_swa:
+                        self._check_d2d_region_pairing(metadata, remote_tp_size)
+                    # Upstream's _dst_pairs holds one pairing per engine,
+                    # but each pipeline stage pairs only its own layers.
+                    if pp_size > 1:
+                        self._dst_pairs.pop(metadata.engine_id, None)
+                    try:
+                        agent = self.add_remote_agent(
+                            self._trim_agent_meta_to_layers(metadata, overlap)
+                            if partial
+                            else metadata,
+                            global_rank,
+                            remote_tp_size,
+                            metadata.dcp_size,
+                        )
+                        if pp_swa:
+                            pp_swa_pairs[global_rank] = self._dst_pairs[
+                                metadata.engine_id
+                            ]
+                    finally:
+                        if pp_size > 1:
+                            self._dst_pairs.pop(metadata.engine_id, None)
+                    remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = agent
+
+                if pp_swa and not head_matched:
+                    overlapping.append(global_rank)
+                    continue
+
+                # After the agent: registering it is what validates the
+                # peer geometry the plan reads.
+                peer_areas = (
+                    self._fan_in_peer_areas(remote_tp_rank, remote_tp_size)
+                    if grouped_plan is None
+                    else None
+                )
+                if grouped_plan is not None:
+                    plan = grouped_plan.regions, grouped_plan.pieces
+                elif head_matched:
+                    plan = self._head_matched_plan(
+                        metadata,
+                        remote_tp_rank,
+                        remote_tp_size,
+                        registered_layer_names=names,
+                        peer_areas=peer_areas,
+                    )
+                else:
+                    plan = None
+                if grouped_plan is None and not self._needs_own_descriptors(
+                    pp_size=pp_size,
+                    partial=partial,
+                    fan_in=fan_in,
+                    # Upstream's handle names every region once, a block
+                    # once; an entry list that repeats one names it again,
+                    # and one that leaves a latent to another rank skips it.
+                    pieces=plan is not None
+                    and (
+                        any(len(pieces) > 1 for pieces in plan[1])
+                        or plan[0] != list(range(self.num_regions))
+                    ),
+                ):
+                    continue
+                self._register_shard_xfer_state(
+                    expected_engine_id,
+                    global_rank,
+                    metadata.block_size,
+                    names,
+                    peer_areas=peer_areas,
+                    plan=plan,
+                    remote_tp_size=remote_tp_size,
+                    peer_region_group_ids=metadata.region_group_ids,
+                    group_pairs=None if grouped_plan is None else grouped_plan.groups,
+                )
+                overlapping.append(global_rank)
         # Published once, not accumulated: a handshake that raises partway
         # leaves no entry, so the retry that follows starts from empty instead
         # of appending its shards a second time and reading every block twice.

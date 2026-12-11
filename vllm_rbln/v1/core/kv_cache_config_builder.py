@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import (
@@ -67,6 +67,22 @@ def fixed_pool_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
     return sum(page * slots for _, page, slots in pages if slots is not None)
 
 
+def _uses_direct_nixl_pull(transfer: KVTransferConfig | None) -> bool:
+    if transfer is None:
+        return False
+    if transfer.kv_connector == "MultiConnector":
+        return any(
+            _uses_direct_nixl_pull(
+                KVTransferConfig(**{"engine_id": transfer.engine_id, **child})
+            )
+            for child in transfer.kv_connector_extra_config.get("connectors", [])
+        )
+    return (
+        transfer.kv_connector in ("RblnNixlConnector", "RblnNixlPullConnector")
+        and transfer.kv_buffer_device == "rbln"
+    )
+
+
 def _separate_layer_pages(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
 ) -> list[tuple[str, int, int | None]] | None:
@@ -88,11 +104,8 @@ def _separate_layer_pages(
         SlidingWindowSpec,
     }:
         return None
-    transfer = vllm_config.kv_transfer_config
     if (
-        transfer is None
-        or transfer.kv_connector != "RblnNixlPullConnector"
-        or transfer.kv_buffer_device != "rbln"
+        not _uses_direct_nixl_pull(vllm_config.kv_transfer_config)
         or not current_platform.is_cr13()
         or vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost
     ):

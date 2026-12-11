@@ -109,6 +109,16 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 "RBLN NIXL: sliding-window attention with pipeline parallelism "
                 "requires device-to-device whole-block pull."
             )
+        config = self.vllm_config.kv_transfer_config
+        if (
+            self._shape.has_swa
+            and config is not None
+            and config.kv_role == "kv_consumer"
+        ):
+            raise RuntimeError(
+                "RBLN NIXL: a sliding-window KV consumer must use "
+                "pipeline_parallel_size=1."
+            )
 
     def _layer_kv_heads(self, layer_name: str) -> int | None:
         """Model-wide KV heads of one layer, or None where no head band names it.
@@ -669,7 +679,10 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             return impl.is_normal
         group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
         group_spec = self.kv_cache_config.transfer_groups[group_id].kv_cache_spec
-        partitions = group_spec.max_num_blocks_per_req(config, impl.max_model_len)
+        # Match the runner's block-table width and the compiler's gqa dispatch.
+        partitions = group_spec.max_num_blocks_per_req(
+            config, config.model_config.max_model_len
+        )
         return partitions == 1 and (
             impl.sinks is None
             or (impl.sinks.ndim != 5 and not impl.kv_cache_dtype.startswith("fp8"))

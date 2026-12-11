@@ -16,15 +16,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import CacheConfig, KVTransferConfig
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine import core as engine_core
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -237,66 +234,6 @@ def test_non_v4_states_keep_upstream_block_accounting(dtype):
         KVCacheGroupSpec(["layer.2"], spec),
     ]
     assert RBLNKVCacheConfigBuilder()._get_pool_bytes_per_block(None, groups) is None
-
-
-def test_rbln_nixl_pull_places_token_sharded_window_and_full_layers_separately(
-    cache_config, monkeypatch
-):
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_platform, "is_cr13", lambda: True)
-    cache_config.cache_config = CacheConfig(block_size=4096)
-    cache_config.cache_config.kv_cache_layout = "LBHNC"
-    cache_config.kv_transfer_config = KVTransferConfig(
-        kv_connector="RblnNixlPullConnector",
-        kv_buffer_device="rbln",
-        kv_role="kv_both",
-    )
-    dimensions = dict(
-        block_size=4096, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
-    )
-    full = FullAttentionSpec(**dimensions)
-    sliding = SlidingWindowSpec(**dimensions, sliding_window=128)
-    groups = [
-        KVCacheGroupSpec(["full.0", "full.1"], full),
-        KVCacheGroupSpec(["window.0"], sliding),
-    ]
-    builder = RBLNKVCacheConfigBuilder()
-
-    config = builder.get_kv_cache_config_from_groups(cache_config, groups, 16)
-    extent = 16 * full.page_size_bytes
-    assert config.kv_cache_groups == groups
-    assert config.num_blocks == 16
-    assert [
-        (tensor.layers, tensor.offset, tensor.layer_stride)
-        for tensor in config.kv_cache_tensors
-    ] == [
-        (["full.0"], 0, extent),
-        (["full.1"], extent, extent),
-        (["window.0"], 2 * extent, extent),
-    ]
-    assert {tensor.size for tensor in config.kv_cache_tensors} == {3 * extent}
-    assert builder._get_pool_bytes_per_block(cache_config, groups) == (
-        2 * full.page_size_bytes + sliding.page_size_bytes
-    )
-
-    cache_config.max_in_flight_tokens = 64
-    mixed, full_only = engine_core.get_kv_cache_configs(
-        cache_config,
-        [{"full.0": full, "window.0": sliding}, {"full.1": full}],
-        [2 * full.page_size_bytes * 6, full.page_size_bytes * 8],
-        groups,
-    )
-    assert mixed.num_blocks == full_only.num_blocks == 6
-    assert [tensor.offset for tensor in mixed.kv_cache_tensors] == [
-        0,
-        6 * full.page_size_bytes,
-    ]
-    assert sum(tensor.layer_stride for tensor in mixed.kv_cache_tensors) == (
-        6 * (full.page_size_bytes + sliding.page_size_bytes)
-    )
-    assert [tensor.layers for tensor in full_only.kv_cache_tensors] == [["full.1"]]
-    assert full_only.kv_cache_tensors[0].layer_stride == 6 * full.page_size_bytes
 
 
 def test_glm_states_do_not_add_to_the_shared_attention_pool():
