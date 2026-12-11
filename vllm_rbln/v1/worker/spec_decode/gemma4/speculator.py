@@ -73,6 +73,11 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         if self.strict_kv_producer:
             # The assistant writes no KV, so a producer has nothing to draft.
             return np.zeros((num_reqs, self.num_speculative_steps), dtype=np.int32)
+        if not input_batch.decode_graph_eligible and not self.dp_lockstep:
+            # A prefill step's draft only seeds the first decode, at the price
+            # of a pass padded to a decode bucket. That decode verifies none:
+            # the scheduler schedules no drafts after the step either.
+            return np.empty((num_reqs, 0), dtype=np.int32)
         slots = input_batch.idx_mapping_np
         last = self.req_states.total_len.np[slots] - 1
         # The assistant writes no KV, so its whole graph is draft-only.

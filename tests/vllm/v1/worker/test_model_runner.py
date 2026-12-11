@@ -1438,14 +1438,20 @@ class _RunnerBehindTheScheduler(RunnerModel):
     model drew, and the scheduler is fed the real runner's output.
     """
 
-    def __init__(self, accept, arrivals, runner) -> None:
-        super().__init__(accept, arrivals, late=True)
+    def __init__(self, accept, arrivals, runner, drafts_prefill=True) -> None:
+        super().__init__(accept, arrivals, late=True, drafts_prefill=drafts_prefill)
         self.real = runner
         runner.speculator.propose = self._propose
         # What the stand-in drafter last proposed for each request.
         self.drafted: dict[str, list[int]] = {}
 
     def _propose(self, input_batch, attn_metadata, hidden_states, num_sampled):
+        if not (self.drafts_prefill or input_batch.decode_graph_eligible):
+            # As Gemma4Speculator on a prefill step: the request's next step
+            # has nothing of the stand-in's to verify.
+            for req_id in input_batch.req_ids:
+                self.drafted.pop(req_id, None)
+            return np.empty((input_batch.num_reqs, 0), dtype=np.int32)
         states = self.real.req_states
         drafts = np.zeros(
             (input_batch.num_reqs, self.real.num_speculative_steps), dtype=np.int32
@@ -1529,13 +1535,15 @@ class _CheckedOutput(AsyncModelRunnerOutput):
     ],
 )
 @pytest.mark.parametrize("accept", ACCEPTS)
+@pytest.mark.parametrize("gemma4_mtp", [False, True], ids=["drafts", "skips_prefill"])
 def test_behind_the_async_scheduler_every_step_runs_from_its_own_tokens_and_drafts(
-    make_model_runner, monkeypatch, arrivals, config, accept
+    make_model_runner, monkeypatch, arrivals, config, accept, gemma4_mtp
 ):
     # RBLNAsyncScheduler behind the engine's batch queue: each step is
     # scheduled before the previous one returns, with -1 for its drafts and a
-    # position that takes the drafts in flight as accepted.
-    sched = create_sim_scheduler(async_scheduling=True, **config)
+    # position that takes the drafts in flight as accepted. A drafter that
+    # skips a prefill step, as Gemma4 MTP's, is scheduled no drafts after one.
+    sched = create_sim_scheduler(async_scheduling=True, gemma4_mtp=gemma4_mtp, **config)
     vllm_config = make_runner_config(
         speculative_config={"method": "ngram", "num_speculative_tokens": SIM_NUM_SPEC},
         max_model_len=sched.max_model_len,
@@ -1560,7 +1568,7 @@ def test_behind_the_async_scheduler_every_step_runs_from_its_own_tokens_and_draf
     )
     simulation = EngineSim(sched, accept, {a.req_id: a for a in arrivals})
     simulation.runner = _RunnerBehindTheScheduler(
-        accept, simulation.runner.arrivals, runner
+        accept, simulation.runner.arrivals, runner, simulation.runner.drafts_prefill
     )
 
     simulation.run(arrivals)

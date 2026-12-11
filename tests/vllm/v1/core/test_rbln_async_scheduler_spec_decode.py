@@ -34,6 +34,7 @@ import pytest
 
 from tests.vllm.v1.core.utils import (
     ACCEPTS,
+    PREFILLS_BETWEEN_DECODE_STEPS,
     Accept,
     Arrival,
     EngineSim,
@@ -73,6 +74,14 @@ def _simulate_both(
         assert (sync.emitted[req_id], sync.finish_reason[req_id]) == expected
         assert (async_.emitted[req_id], async_.finish_reason[req_id]) == expected
     return sync, async_
+
+
+@pytest.mark.parametrize("accept", ACCEPTS)
+def test_the_first_decode_after_a_gemma4_mtp_prefill_step_verifies_no_drafts(accept):
+    # Gemma4Speculator drafts nothing on a prefill step, so a request's first
+    # decode is one token, beside requests that verify a full set.
+    arrivals, config = PREFILLS_BETWEEN_DECODE_STEPS
+    _simulate_both(arrivals, accept, gemma4_mtp=True, **config)
 
 
 @pytest.mark.parametrize("accept", ACCEPTS)
@@ -144,8 +153,9 @@ def test_a_hit_reaches_the_tail_of_a_request_that_stopped_with_a_step_in_flight(
 
 
 @pytest.mark.usefixtures("cr13")
+@pytest.mark.parametrize("gemma4_mtp", [False, True], ids=["drafts", "skips_prefill"])
 @pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
 @pytest.mark.parametrize("seed", range(40))
-def test_random_workloads(seed, structured):
+def test_random_workloads(seed, structured, gemma4_mtp):
     arrivals, config = random_workload(seed, structured=structured)
-    _simulate_both(arrivals, random_accept(seed), **config)
+    _simulate_both(arrivals, random_accept(seed), gemma4_mtp=gemma4_mtp, **config)

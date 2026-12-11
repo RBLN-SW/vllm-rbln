@@ -64,6 +64,7 @@ from vllm_rbln.v1.core.utils import (
     is_prefill,
     is_strict_kv_producer,
     should_defer_spec_step,
+    step_is_prefill,
     sub_block_size_in_use,
 )
 from vllm_rbln.v1.kv_cache import (
@@ -1651,6 +1652,17 @@ class RBLNScheduler(Scheduler):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
         )
+        spec = self.vllm_config.speculative_config
+        if (
+            spec is not None
+            and spec.use_gemma4_mtp()
+            and step_is_prefill(
+                scheduler_output, strict_kv_producer=self._strict_kv_producer
+            )
+        ):
+            # NOTE(RBLN): Gemma4Speculator drafts nothing on a prefill step, so
+            # the first decode after one verifies no drafts.
+            scheduler_output.num_spec_tokens_to_schedule = 0
 
         # Drain pending copy ops from the KV cache manager.
         # Copy endpoint refs are kept alive until update_from_output(),
