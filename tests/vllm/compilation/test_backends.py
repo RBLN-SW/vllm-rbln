@@ -59,16 +59,17 @@ class TestBackendConformance:
         del cache
         assert cache_ref() is None
 
-    def test_parameters_dynamo_passes_as_inputs_reach_rebel_as_constants(
+    def test_tensors_dynamo_reads_off_a_module_reach_rebel_as_constants(
         self, monkeypatch
     ):
         class Scale(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.weight = torch.nn.Parameter(torch.rand(4))
+                self.k_scale = torch.tensor(0.5)
 
             def forward(self, x):
-                return x * self.weight
+                return x * self.weight * self.k_scale
 
         class Stack(torch.nn.Module):
             def __init__(self):
@@ -100,9 +101,12 @@ class TestBackendConformance:
                 assert torch.equal(compiled(x), model(x))
         finally:
             backends.program_input_bindings.reset(token)
-        assert not any(isinstance(i, torch.nn.Parameter) for i in seen["inputs"])
-        constants = {id(p) for p in seen["graph"].parameters()}
-        assert {id(p) for p in model.parameters()} <= constants
+        assert all(i is x for i in seen["inputs"])
+        graph = seen["graph"]
+        constants = {id(t) for t in (*graph.parameters(), *graph.buffers())}
+        owned = {id(t) for t in model.parameters()}
+        owned |= {id(layer.k_scale) for layer in model.layers}
+        assert owned <= constants
         (keys,) = bindings.values()
         assert keys == (kv_cache_tensor_key(x),)
 

@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 from rebel.core.torch_compile import rbln_backend as rbln_torch_compile_backend
+from torch._dynamo.source import is_from_unspecialized_nn_module_source
 
 from vllm_rbln.logger import init_logger
 
@@ -116,22 +117,31 @@ def _find_rbln_callsite() -> str:
     return "unknown"
 
 
-def _fold_parameters(graph: fx.GraphModule, example_inputs: Sequence[Any]) -> list[Any]:
-    """Make the parameters Dynamo passes as inputs constants of the graph, and
-    return the inputs that remain.
+def _fold_module_tensors(
+    graph: fx.GraphModule, example_inputs: Sequence[Any]
+) -> list[Any]:
+    """Make the tensors Dynamo read off a module it did not specialize
+    constants of the graph, and return the inputs that remain.
 
-    Dynamo passes a module's parameters as inputs when it does not specialize
-    the module: one with a forward bound on the instance, or a ModuleList the
-    forward slices. rebel reads weights off the graph module, so they go there.
-    Dynamo calls the compiled graph with the placeholders it has once the
-    backend has run, so the erased ones are not passed."""
+    Dynamo passes such a module's parameters, buffers and tensor attributes
+    (an attention scale) as inputs; one with a forward bound on the instance,
+    or a ModuleList the forward slices, is traced that way. rebel reads
+    weights off the graph module, so they go there. Dynamo calls the compiled
+    graph with the placeholders it has once the backend has run, so the
+    erased ones are not passed."""
     remaining: list[Any] = []
     placeholders = [node for node in graph.graph.nodes if node.op == "placeholder"]
     for node, x in zip(placeholders, example_inputs, strict=True):
-        if not isinstance(x, torch.nn.Parameter):
+        if not (
+            isinstance(x, torch.Tensor)
+            and is_from_unspecialized_nn_module_source(node.meta["grapharg"].source)
+        ):
             remaining.append(x)
             continue
-        graph.register_parameter(node.name, x)
+        if isinstance(x, torch.nn.Parameter):
+            graph.register_parameter(node.name, x)
+        else:
+            graph.register_buffer(node.name, x)
         with graph.graph.inserting_before(node):
             node.replace_all_uses_with(graph.graph.get_attr(node.name))
         graph.graph.erase_node(node)
@@ -145,7 +155,7 @@ def _rbln_backend(
     graph: fx.GraphModule, example_inputs: Sequence[Any], **kwargs: Any
 ) -> Any:
     compile_id = next(_compile_counter)
-    example_inputs = _fold_parameters(graph, example_inputs)
+    example_inputs = _fold_module_tensors(graph, example_inputs)
     names = placeholder_names(graph)
     parts = []
     for i, x in enumerate(example_inputs):
