@@ -34,9 +34,9 @@ class LlamaAttention(llama.LlamaAttention):
             raise NotImplementedError(
                 f"RBLN Llama supports decoder attention only, got {attn_type}."
             )
-        if getattr(config, "layer_types", None):
+        if "sliding_attention" in (getattr(config, "layer_types", None) or ()):
             raise NotImplementedError(
-                "RBLN Llama does not support per-layer attention types yet."
+                "RBLN Llama does not support sliding-window attention layers yet."
             )
         super().__init__(config, *args, attn_type=attn_type, **kwargs)
         # RBLNAttention only replaces forward, so the built layer is kept.

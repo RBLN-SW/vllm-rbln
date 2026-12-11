@@ -31,6 +31,37 @@ _MINIMAX_BASE = CompileModelSpec(
 )
 
 MODELS: list[CompileModelSpec] = [
+    # SmolLM3 has a NoPE layer every fourth, Gemma scales its embeddings and
+    # offsets its norm weights, Phi runs attention and MLP in parallel over
+    # LayerNorm, StarCoder2 is GQA over LayerNorm with biases, OLMo 2 is
+    # post-norm with q/k norms over the whole projection. Phi-1.5 rather than
+    # Phi-2: the compiler pads a head size of 80 in the KV cache's physical
+    # view, which a dynamic input cannot carry.
+    CompileModelSpec(
+        "HuggingFaceTB/SmolLM3-3B",
+        {"max_num_seqs": 1, "block_size": 1024},
+        chips=REBEL,
+    ),
+    CompileModelSpec(
+        "google/gemma-7b-it",
+        {"max_num_seqs": 1, "block_size": 1024},
+        chips=REBEL,
+    ),
+    CompileModelSpec(
+        "microsoft/phi-1_5",
+        {"max_num_seqs": 1, "block_size": 1024, "max_model_len": 2048},
+        chips=REBEL,
+    ),
+    CompileModelSpec(
+        "bigcode/starcoder2-3b",
+        {"max_num_seqs": 1, "block_size": 1024},
+        chips=REBEL,
+    ),
+    CompileModelSpec(
+        "allenai/OLMo-2-0425-1B-Instruct",
+        {"max_num_seqs": 1, "block_size": 1024, "max_model_len": 4096},
+        chips=REBEL,
+    ),
     CompileModelSpec(
         "Qwen/Qwen3.5-9B",
         # text-only: Qwen3.5 does not start with video on. The runner's block
