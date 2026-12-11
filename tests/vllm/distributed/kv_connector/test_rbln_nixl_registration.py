@@ -83,6 +83,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     RblnTransferTopology,
 )
 from vllm_rbln.models.minimax_m3.attention import RBLNMiniMaxM3SparseBackend
+from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionImpl
 
 
 def _impl_layer_spec(page_size_bytes=4096, num_kv_heads=8):
@@ -755,6 +756,42 @@ class TestSetHostXferBufferOps:
 class TestRegisterKvCachesImpl:
     # The deferred D2D body: lays the logical K/V regions over each entry's
     # chiplet areas, registers the areas and builds the transfer tables.
+    @pytest.mark.parametrize(
+        ("partitions", "axis"),
+        [(1, ChipletSplitAxis.HEAD), (2, ChipletSplitAxis.TOKEN)],
+    )
+    def test_full_kv_cut_follows_the_gqa_partition_count(
+        self, monkeypatch, partitions, axis
+    ):
+        worker = _prep_impl_worker(
+            monkeypatch, num_blocks=2, block_size=8192, names=("l0",)
+        )
+        worker.world_size = 2
+        spec = _impl_layer_spec(num_kv_heads=2)
+        spec.max_num_blocks_per_req.return_value = partitions
+        worker._layer_specs = {"l0": spec}
+        worker.kv_cache_config.transfer_groups[0].kv_cache_spec = spec
+        impl = MagicMock(spec=RBLNFlashAttentionImpl)
+        impl.use_custom_kernel = False
+        impl.max_model_len = 8192 * partitions
+        impl.sinks = None
+        worker.vllm_config.compilation_config.static_forward_context = {
+            "l0": SimpleNamespace(impl=impl)
+        }
+        caches = _impl_kv_caches(
+            num_blocks=2, names=("l0",), heads=2, block_tokens=8192
+        )
+        topo = _impl_topo(_split_kv(worker.num_blocks), tp_size=2)
+        _probe_kv_shape(topo)
+
+        with _registering(worker, topo, buffers=_impl_buffers(areas=4, slices=2)):
+            worker._register_kv_caches_impl(caches)
+
+        assert {entry.axis for entry in worker._logical_region_geometry} == {axis}
+        spec.max_num_blocks_per_req.assert_called_once_with(
+            worker.vllm_config, impl.max_model_len
+        )
+
     def test_standalone_window_registers_logical_pages(self, monkeypatch):
         worker = _prep_impl_worker(
             monkeypatch, num_blocks=2, block_size=4096, names=("l0",)
