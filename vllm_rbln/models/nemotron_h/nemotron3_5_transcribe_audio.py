@@ -35,11 +35,9 @@ from vllm.model_executor.models.nemotron3_5_transcribe_audio import (
     downsample_preds,
 )
 
-# The radix top-k takes k a multiple of 64 along rows of a multiple of 64.
 _LANES = 64
-# A dummy pick that outranks every score, and a silence frame's score.
-_BIG = 1.0e6
-_SIL_SCORE = 1000.0
+# A silence frame's score, upstream's.
+_SIL_SCORE = float("inf")
 
 
 def round_lanes(n: int) -> int:
@@ -185,28 +183,27 @@ class _RBLNSortformerModules(nn.Module):
 
         # Each segment is a sum of the lengths: lengths [1, 64] @ spread.
         s_len, f_len, comp, c_len, pop = range(5)
-        Sp, Fp = round_lanes(S), round_lanes(F_)
         segments = [
             ("t", R, {s_len: m_fifo + m_core, f_len: m_core}),
             ("lim", R, {s_len: m_cache, f_len: m_fifo, c_len: m_core}),
             ("s_end", R, {s_len: 1.0, pop: 1.0}),
             ("use_sp", R, {comp: m_cache}),
-            ("s_len_s", Sp, {s_len: 1.0}),
-            ("f_len_s", Sp, {f_len: 1.0}),
-            ("s_end_s", Sp, {s_len: 1.0, pop: 1.0}),
-            ("comp_s", Sp, {comp: 1.0}),
-            ("pop_f", Fp, {pop: 1.0}),
-            ("f_len_f", Fp, {f_len: 1.0}),
-            ("fc_len_f", Fp, {f_len: 1.0, c_len: 1.0}),
+            ("s_len_s", S, {s_len: 1.0}),
+            ("f_len_s", S, {f_len: 1.0}),
+            ("s_end_s", S, {s_len: 1.0, pop: 1.0}),
+            ("comp_s", S, {comp: 1.0}),
+            ("pop_f", F_, {pop: 1.0}),
+            ("f_len_f", F_, {f_len: 1.0}),
+            ("fc_len_f", F_, {f_len: 1.0, c_len: 1.0}),
         ]
-        spread = torch.zeros(_LANES, sum(round_lanes(n) for _, n, _ in segments))
+        spread = torch.zeros(_LANES, sum(n for _, n, _ in segments))
         self.segments = []
         at = 0
         for name, n, terms in segments:
             for row, value in terms.items():
                 spread[row, at : at + n] = value
             self.segments.append((name, at, n))
-            at += round_lanes(n)
+            at += n
         self.register_buffer("spread", spread, persistent=False)
 
         # The silence frames, and the disabled picks' rows in the last speaker.
@@ -215,28 +212,16 @@ class _RBLNSortformerModules(nn.Module):
         threshold = self.threshold
         tail[K - 1, R - S :] = 2.0 * max(0.5, threshold) * threshold ** (K - 1) / 64.0
         self.register_buffer("tail", tail, persistent=False)
-        self.register_buffer("j", torch.arange(Sp, dtype=f32)[None], persistent=False)
-        self.register_buffer("jf", torch.arange(Fp, dtype=f32)[None], persistent=False)
+        self.register_buffer("j", torch.arange(S, dtype=f32)[None], persistent=False)
+        self.register_buffer("jf", torch.arange(F_, dtype=f32)[None], persistent=False)
         self.register_buffer(
             "cols_r", torch.arange(R, dtype=f32)[:, None], persistent=False
         )
         self.register_buffer(
-            "slot", torch.arange(Sp, dtype=f32)[:, None], persistent=False
+            "slot", torch.arange(S, dtype=f32)[:, None], persistent=False
         )
-        # Dummies pad each top-k up to a multiple of 64: picked first, ranked last.
-        self.num_picks = Sp
-        flat_pad = torch.full((1, _LANES), -1.0)
-        flat_pad[0, : Sp - S] = _BIG
-        self.register_buffer("flat_pad", flat_pad, persistent=False)
         # The silence frames outscore every frame, so each top k grows by them.
         self.strong_boost, self.weak_boost = strong + sil, weak + sil
-        for name, k in (
-            ("strong_pad", self.strong_boost),
-            ("weak_pad", self.weak_boost),
-        ):
-            pad = torch.full((K, _LANES), -1.0)
-            pad[:, : round_lanes(k) - k] = _BIG
-            self.register_buffer(name, pad, persistent=False)
 
     def speaker_probs(self, hidden: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         """Upstream's speaker_probs over one window, `valid` a [1, frames] row
@@ -319,7 +304,7 @@ class _RBLNSortformerModules(nn.Module):
         v: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """The rows of `update`'s table upstream's _compress_spkcache keeps, in
-        its order, as a [1, S rounded up to 64] row: `update` gathers them, so
+        its order, as a [1, S] row: `update` gathers them, so
         the overflowing and the growing cache share one gather."""
         S, K, L, R = self.S, self.K, self.L, self.R
         # A frame's place in upstream's concatenated cache, and its validity.
@@ -344,32 +329,25 @@ class _RBLNSortformerModules(nn.Module):
         scores = scores * (1.0 - (1.0 - above) * enough)
         scores = torch.where(late, scores * self.latest, scores)
         scores = scores * valid + self.tail
-        scores = self._boost_topk_scores(
-            scores, self.strong_pad, self.strong_boost, scale_factor=2
-        )
-        scores = self._boost_topk_scores(
-            scores, self.weak_pad, self.weak_boost, scale_factor=1
-        )
+        scores = self._boost_topk_scores(scores, self.strong_boost, scale_factor=2)
+        scores = self._boost_topk_scores(scores, self.weak_boost, scale_factor=1)
 
         # Upstream's top S of the flat scores, then sorted, by a rank one-hot.
-        flat = torch.cat([scores.reshape(1, K * R), self.flat_pad], 1)
-        picks = torch.topk(flat, self.num_picks, dim=1, sorted=False).indices
-        across = picks.expand(self.num_picks, self.num_picks)
+        picks = torch.topk(scores.reshape(1, K * R), S, dim=1, sorted=False).indices
+        across = picks.expand(S, S)
         rank = (across > across.T).float().sum(0, keepdim=True)
         order = (self.slot == rank).float()
         return torch.remainder(picks, R).to(torch.int16).float() @ order.T
 
     @staticmethod
     def _boost_topk_scores(
-        scores: torch.Tensor, pad: torch.Tensor, n_boost_per_spk: int, scale_factor: int
+        scores: torch.Tensor, n_boost_per_spk: int, scale_factor: int
     ) -> torch.Tensor:
         """Upstream's _boost_topk_scores on the exponent of its scores: each
-        speaker's top `n_boost_per_spk` frames times 2**scale_factor, `pad`'s
-        dummies lifting k to a multiple of 64. A frame tied with the k-th is
-        boosted too, where upstream boosts exactly k."""
-        k = round_lanes(n_boost_per_spk)
-        padded = torch.cat([scores, pad], 1)
-        kth = torch.topk(padded, k, dim=1, sorted=False).values.amin(1, keepdim=True)
+        speaker's top `n_boost_per_spk` frames times 2**scale_factor. A frame
+        tied with the k-th is boosted too, where upstream boosts exactly k."""
+        top = torch.topk(scores, n_boost_per_spk, dim=1, sorted=False).values
+        kth = top.amin(1, keepdim=True)
         return scores * (1.0 + (2.0**scale_factor - 1.0) * (scores >= kth).float())
 
 
