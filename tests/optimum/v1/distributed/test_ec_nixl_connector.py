@@ -40,20 +40,27 @@ from vllm_rbln.model_executor.models.optimum.gemma4_processing import (
 
 
 @pytest.mark.parametrize("producer", [True, False])
-def test_request_finished_reports_image_placeholder_metadata(producer):
+@pytest.mark.parametrize(
+    "modality, metadata",
+    [
+        ("image", {"image_num_tokens": [256]}),
+        ("video", {"video_num_soft_tokens": [70, 63], "video_timestamps": [0.0, 62.5]}),
+    ],
+)
+def test_request_finished_reports_placeholder_metadata(producer, modality, metadata):
     scheduler = object.__new__(RblnECNixlConnectorScheduler)
     scheduler._is_producer = producer
     scheduler._metadata_resolver = SimpleNamespace(
         fields_for=RBLNGemma4MultiModalDataParser.placeholder_metadata_fields
     )
     items = MultiModalKwargsItems.from_hf_inputs(
-        {"image_num_tokens": torch.tensor([[256]])},
-        {"image_num_tokens": MultiModalFieldConfig.batched("image")},
+        {key: [value] for key, value in metadata.items()},
+        {key: MultiModalFieldConfig.batched(modality) for key in metadata},
     )
     request = SimpleNamespace(
         mm_features=[
             SimpleNamespace(
-                identifier="image-a", modality="image", data=items["image"][0]
+                identifier="item-a", modality=modality, data=items[modality][0]
             )
         ]
     )
@@ -62,9 +69,7 @@ def test_request_finished_reports_image_placeholder_metadata(producer):
 
     assert not delay_free
     assert params == (
-        {"image-a": {"item_indices": [0], "metadata": {"image_num_tokens": [256]}}}
-        if producer
-        else None
+        {"item-a": {"item_indices": [0], "metadata": metadata}} if producer else None
     )
 
 

@@ -38,8 +38,8 @@ class RBLNOptimumGemma4ForConditionalGeneration(
 ):
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality == "image_embeds":
-            modality = "image"
+        if modality in ("image_embeds", "video_embeds"):
+            modality = modality.removesuffix("_embeds")
         return Gemma4ForConditionalGeneration.get_placeholder_str(modality, i)
 
     def _image_token_id(self) -> int:

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemma4 image placeholder metadata for the optimum model path."""
+"""Gemma4 image and video placeholder metadata for the optimum model path."""
 
 from typing import Any
 
@@ -27,9 +27,15 @@ from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 
 
 class RBLNGemma4MultiModalDataParser(MultiModalDataParser):
-    """Parse image token counts on EC consumers and raw media otherwise."""
+    """Parse image and video placeholder metadata on EC consumers."""
 
-    embedding_fields = {"image": {"image_num_tokens": "metadata"}}
+    embedding_fields = {
+        "image": {"image_num_tokens": "metadata"},
+        "video": {
+            "video_num_soft_tokens": "metadata",
+            "video_timestamps": "metadata",
+        },
+    }
 
     def _parse_image_data(self, data):
         if not isinstance(data, dict):
@@ -59,9 +65,45 @@ class RBLNGemma4MultiModalDataParser(MultiModalDataParser):
             },
         )
 
+    def _parse_video_data(self, data):
+        if not isinstance(data, dict):
+            return super()._parse_video_data(data)
+        if not self.allow_missing_mm_embeddings:
+            raise ValueError("Gemma4 video metadata requires an EC consumer.")
+        fields = self.placeholder_metadata_fields("video")
+        items = DictEmbeddingItems(
+            data,
+            modality="video",
+            required_fields=fields,
+            fields_factory=lambda _: {
+                key: MultiModalFieldConfig.batched("video", keep_on_cpu=True)
+                for key in fields
+            },
+        )
+        for item in items:
+            counts = torch.as_tensor(item["video_num_soft_tokens"])
+            timestamps = torch.as_tensor(item["video_timestamps"])
+            if (
+                counts.ndim != 1
+                or counts.numel() == 0
+                or counts.dtype not in (torch.int32, torch.int64)
+                or (counts <= 0).any()
+                or timestamps.shape != counts.shape
+                or timestamps.dtype == torch.bool
+                or timestamps.is_complex()
+                or not torch.isfinite(timestamps).all()
+                or (timestamps < 0).any()
+            ):
+                raise ValueError(
+                    "video_num_soft_tokens and video_timestamps must contain "
+                    "matching nonempty frame vectors of positive integer counts "
+                    "and finite nonnegative timestamps."
+                )
+        return items
+
 
 class RBLNGemma4ProcessingInfo(Gemma4ProcessingInfo):
-    """Expose image token counts to the EC metadata resolver."""
+    """Expose image and video placeholder fields to the EC metadata resolver."""
 
     def get_data_parser(self) -> MultiModalDataParser:
         kwargs: dict[str, Any] = {
@@ -76,7 +118,7 @@ class RBLNGemma4ProcessingInfo(Gemma4ProcessingInfo):
 
 
 class RBLNGemma4MultiModalProcessor(Gemma4MultiModalProcessor):
-    """Publish image token counts and consume them without processing pixels."""
+    """Publish image and video metadata and consume it without processing pixels."""
 
     def _apply_hf_processor_main(self, mm_items, hf_kwargs):
         processed = super()._apply_hf_processor_main(mm_items, hf_kwargs)
@@ -95,6 +137,9 @@ class RBLNGemma4MultiModalProcessor(Gemma4MultiModalProcessor):
             fields["image_num_tokens"] = MultiModalFieldConfig.batched(
                 "image", keep_on_cpu=True
             )
+        for key in RBLNGemma4MultiModalDataParser.placeholder_metadata_fields("video"):
+            if key in hf_inputs:
+                fields[key] = MultiModalFieldConfig.batched("video", keep_on_cpu=True)
         return fields
 
     def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
