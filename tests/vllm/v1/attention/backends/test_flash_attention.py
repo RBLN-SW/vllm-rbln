@@ -891,6 +891,20 @@ class TestStage:
             torch.tensor([1, 2]), "x"
         )
 
+    def test_group_shared_slot_copies_only_a_changed_value(self, cfg):
+        group_shared: dict = {}
+        first, second = make_builder(cfg), make_builder(cfg)
+        value = torch.tensor([1, 2, 3])
+        buf = first._stage(value, "x", group_shared)
+        # A copy would overwrite the marker.
+        buf.fill_(-1)
+        assert second._stage(value.clone(), "x", group_shared) is buf
+        assert buf.tolist() == [-1, -1, -1]
+
+        # The source changing in place is still a changed value.
+        value[0] = 9
+        assert second._stage(value, "x", group_shared).tolist() == [9, 2, 3]
+
     def test_buffer_reused_across_builds(self, cfg):
         # The "overwritten by next build()" contract: same slot/shape/dtype across
         # builds returns the same buffer, so the earlier result is clobbered.

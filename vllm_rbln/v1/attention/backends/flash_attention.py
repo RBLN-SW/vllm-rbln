@@ -274,7 +274,8 @@ class RBLNFlashAttentionMetadataBuilder(
         The returned tensor is overwritten by the next stage() call, so the
         caller must run the forward pass before staging again. `shared` takes
         the buffer instead of this builder, for a slot whose value does not
-        depend on the KV cache group: every group stages the same value into it.
+        depend on the KV cache group: every group stages the same value into
+        it, so only a value that differs from the buffer's is copied.
         """
         if t is None:
             return None
@@ -283,7 +284,12 @@ class RBLNFlashAttentionMetadataBuilder(
         if (buf := staged.get(key)) is None:
             buf = torch.empty(t.shape, dtype=t.dtype, device=self.device)
             staged[key] = buf
+        elif shared is not None and torch.equal(shared[(*key, "host")], t):
+            return buf
         buf.copy_(t)
+        if shared is not None:
+            # The host's copy of the buffer: comparing reads no device memory.
+            shared[(*key, "host")] = t.clone()
         return buf
 
     def stage(self, metadata: RBLNFlashAttentionMetadata) -> None:
