@@ -58,8 +58,8 @@ class Qwen3NextAttention(qwen3_next.Qwen3NextAttention):
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             gate = None
-        q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(*lead, -1)
-        k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(*lead, -1)
+        q = self.q_norm(q.view(*lead, self.num_heads, self.head_dim)).view(*lead, -1)
+        k = self.k_norm(k.view(*lead, self.num_kv_heads, self.head_dim)).view(*lead, -1)
         q, k = self.rotary_emb(positions, q, k)
         return q, k, v, gate
 
