@@ -61,6 +61,7 @@ def create_scheduler(
     policy: str = "fcfs",
     max_num_active_seqs: int | None = None,
     encoder_only: bool = False,
+    include_finished_set: bool = False,
 ) -> RBLNOptimumScheduler:
     """Create RBLNOptimumscheduler under test.
 
@@ -140,6 +141,7 @@ def create_scheduler(
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
+        include_finished_set=include_finished_set,
         log_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,

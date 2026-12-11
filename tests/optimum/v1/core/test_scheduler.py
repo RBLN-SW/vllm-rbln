@@ -24,7 +24,6 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache imp
     EmbeddingCache,
 )
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.request import RequestStatus
 
@@ -357,39 +356,72 @@ def test_ec_capacity_errors_explain_how_to_increase_ec_cpu_bytes(
     assert not connector.connector_scheduler._cache.has_held_entries()
 
 
-@pytest.mark.parametrize("client_index", [0, 7])
+@pytest.mark.parametrize(
+    "normal_client_index", [7, 0], ids=["same-client", "two-clients"]
+)
+@pytest.mark.parametrize("include_finished_set", [False, True])
 @pytest.mark.parametrize(
     "capacity_exceeded", [True, False], ids=["capacity", "missing"]
 )
-def test_ec_rejection_does_not_use_upstream_error_queues(
-    monkeypatch, client_index, capacity_exceeded
+def test_ec_rejection_merges_with_normal_scheduler_output(
+    normal_client_index, include_finished_set, capacity_exceeded
 ):
-    scheduler = create_scheduler()
+    scheduler = create_scheduler(include_finished_set=include_finished_set)
     connector = scheduler.ec_connector = _ec_connector("ec_consumer", capacity_blocks=8)
     connector.has_cache_item.return_value = False
     length = 9 if capacity_exceeded else 4
-    (request,) = create_requests(
-        num_requests=1,
-        mm_hashes_list=[["img"]],
-        mm_positions=[[PlaceholderRange(offset=0, length=length)]],
+    rejected, normal = create_requests(
+        num_requests=2,
+        mm_hashes_list=[["img"], []],
+        mm_positions=[[PlaceholderRange(offset=0, length=length)], []],
     )
-    request.client_index = client_index
-    request.ec_transfer_params = {
+    rejected.client_index = 7
+    normal.client_index = normal_client_index
+    rejected.ec_transfer_params = {
         "img": {"peer_host": "producer", "size_bytes": length * 4}
     }
-    scheduler.add_request(request)
+    for request in (rejected, normal):
+        scheduler.add_request(request)
     step = scheduler.schedule()
-    monkeypatch.setattr(Scheduler, "update_from_output", lambda *args: {})
+    assert _scheduled(step) == [normal.request_id]
+    assert not scheduler.encoder_cache_mismatch_reqs
+    assert not scheduler.grammar_compile_error_reqs
+    # A connector failure drained in the same step must not emit a second error.
+    connector.take_unavailable_requests.return_value = {rejected.request_id}
 
     outputs = scheduler.update_from_output(step, create_model_runner_output(step))
 
-    assert request.status == RequestStatus.FINISHED_ERROR
-    assert request.request_id not in scheduler.requests
-    assert not scheduler.encoder_cache_mismatch_reqs
-    assert not scheduler.grammar_compile_error_reqs
-    (output,) = outputs[client_index].outputs
-    assert output.request_id == request.request_id
-    assert output.finish_reason == request.get_finished_reason()
+    connector.take_unavailable_requests.assert_called_once_with()
+    assert rejected.status == RequestStatus.FINISHED_ERROR
+    assert rejected.request_id not in scheduler.requests
+    output_clients = sorted(
+        (client, output.request_id)
+        for client, batch in outputs.items()
+        for output in batch.outputs
+    )
+    assert output_clients == sorted(
+        [
+            (normal.client_index, normal.request_id),
+            (rejected.client_index, rejected.request_id),
+        ]
+    )
+    normal_output = next(
+        output
+        for output in outputs[normal.client_index].outputs
+        if output.request_id == normal.request_id
+    )
+    assert normal_output.new_token_ids == [0]
+    assert normal_output.finish_reason is None
+    rejected_batch = outputs[rejected.client_index]
+    expected_finished = {rejected.request_id} if include_finished_set else None
+    assert rejected_batch.finished_requests == expected_finished
+    output = next(
+        output
+        for output in rejected_batch.outputs
+        if output.request_id == rejected.request_id
+    )
+    assert output.new_token_ids == []
+    assert output.finish_reason == rejected.get_finished_reason()
     if capacity_exceeded:
         assert output.error is not None
         assert "Increase ec_cpu_bytes" in output.error.message
