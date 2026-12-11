@@ -114,8 +114,8 @@ class EncoderInputBuffers:
     ) -> list[torch.Tensor]:
         """Copy each tensor over the whole buffer or its valid prefix.
 
-        The shape must match the spec outside the bucket axis. If
-        allow_prefix_copy is False, the bucket axis must also match in full.
+        The shape must match the spec outside its axis. If allow_prefix_copy
+        is False, the axis must also match in full.
         """
         specs, buffers = self._get_or_create_bucket(bucket_size)
         # Validate every input before writing any reused buffers.
@@ -132,12 +132,12 @@ class EncoderInputBuffers:
                     "allowed to vary"
                 )
             length = tensor.shape[spec.axis]
-            if length == bucket_size:
+            if length == spec.shape[spec.axis]:
                 continue
             if not spec.allow_prefix_copy:
                 raise ValueError(
                     f"Encoder input {spec.name!r} requires a full "
-                    f"{bucket_size}-entry tensor "
+                    f"{spec.shape[spec.axis]}-entry tensor "
                     f"along axis {spec.axis}, got {length} entries"
                 )
             assert length == num_valid, (
@@ -146,7 +146,7 @@ class EncoderInputBuffers:
             )
         for buffer, spec, tensor in zip(buffers, specs, input_tensors, strict=True):
             length = tensor.shape[spec.axis]
-            full = length == bucket_size
+            full = length == spec.shape[spec.axis]
             dst = buffer if full else buffer.narrow(spec.axis, 0, length)
             if (
                 spec.use_registered_host_buffer
@@ -166,9 +166,10 @@ class RBLNEncoderGraphManager:
     """Upstream's `EncoderCudaGraphManager` for a compiled RBLN encoder, which
     upstream's EncoderRunner calls in its place: one graph per token budget,
     compiled and warmed up rather than captured, each item's runs (an image, a
-    video frame or segment) one at a time in the smallest budget that holds
-    the run. Nothing runs eagerly, so a run larger than every budget is
-    refused. Precomputed embeddings carry no pixels and go to the model."""
+    video frame or segment, an audio window) one at a time in the smallest
+    budget that holds the run, each run's carried outputs fed to the item's
+    next. Nothing runs eagerly, so a run larger than every budget is refused.
+    Precomputed embeddings carry no encoder inputs and go to the model."""
 
     def __init__(
         self,
@@ -180,10 +181,19 @@ class RBLNEncoderGraphManager:
         self.model = model
         self.module = model.get_rbln_encoder_module().eval()
         self.token_budgets = sorted(token_budgets)
-        self.specs = {
+        specs = {
             budget: model.get_rbln_encoder_input_specs(budget)
             for budget in self.token_budgets
         }
+        self.specs = {
+            budget: [spec for spec in budget_specs if not spec.carried]
+            for budget, budget_specs in specs.items()
+        }
+        self.carried_specs = {
+            budget: [spec for spec in budget_specs if spec.carried]
+            for budget, budget_specs in specs.items()
+        }
+        self._initial_states: dict[int, list[torch.Tensor]] = {}
         # The buffers are keyed by their entries along the inputs' axis.
         self.bucket_sizes = {
             budget: specs[0].shape[specs[0].axis]
@@ -202,6 +212,23 @@ class RBLNEncoderGraphManager:
     def compile(self, compile_fn: Callable[[nn.Module], nn.Module]) -> None:
         self.encoder = compile_fn(self.module)
 
+    def _initial_state(self, budget: int) -> list[torch.Tensor]:
+        """The carried inputs of an item's first run, filled with their pads."""
+        state = self._initial_states.get(budget)
+        if state is None:
+            buffers = self.input_buffers
+            state = [
+                torch.full(
+                    spec.shape,
+                    spec.pad,
+                    dtype=spec.dtype or buffers.dtype,
+                    device=buffers.device,
+                )
+                for spec in self.carried_specs[budget]
+            ]
+            self._initial_states[budget] = state
+        return state
+
     def warmup(self) -> None:
         assert self.encoder is not None
         with torch.inference_mode():
@@ -209,7 +236,8 @@ class RBLNEncoderGraphManager:
                 self.encoder(
                     *self.input_buffers.warmup_inputs(
                         self.bucket_sizes[budget], fill_overrides={}
-                    )
+                    ),
+                    *self._initial_state(budget),
                 )
 
     def is_captured(self) -> bool:
@@ -236,6 +264,7 @@ class RBLNEncoderGraphManager:
             assert not rest, item_spec
             embeds = []
             num_item_rows = 0
+            state: list[torch.Tensor] | None = None
             for inputs in self.model.prepare_rbln_encoder_replay_buffers(item):
                 num_rows = inputs[0].shape[axis]
                 num_item_rows += num_rows
@@ -254,13 +283,18 @@ class RBLNEncoderGraphManager:
                 for spec, tensor in zip(self.specs[budget], inputs, strict=True):
                     if not spec.allow_prefix_copy:
                         shape = list(tensor.shape)
-                        shape[spec.axis] = bucket_size
+                        shape[spec.axis] = spec.shape[spec.axis]
                         full = tensor.new_full(shape, spec.pad)
-                        full.narrow(spec.axis, 0, num_rows).copy_(tensor)
+                        full.narrow(spec.axis, 0, tensor.shape[spec.axis]).copy_(tensor)
                         tensor = full
                     padded.append(tensor)
                 staged = self.input_buffers.stage(bucket_size, padded, num_rows)
-                embeds.append(encoder(*staged)[:num_tokens].cpu())
+                if state is None:
+                    state = self._initial_state(budget)
+                embed = encoder(*staged, *state)
+                if state:
+                    embed, *state = embed
+                embeds.append(embed[:num_tokens].cpu())
             assert num_item_rows == item_spec.input_size, (item_spec, num_item_rows)
             outputs.append(torch.cat(embeds))
         return outputs
