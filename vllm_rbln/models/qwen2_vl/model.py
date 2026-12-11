@@ -86,11 +86,17 @@ class QwenVisionBlock(nn.Module):
         if kv_heads != heads:
             k = k.repeat_interleave(heads // kv_heads, dim=0)
             v = v.repeat_interleave(heads // kv_heads, dim=0)
-        scores = torch.matmul(q, k.transpose(1, 2)) * self.head_dim**-0.5 + key_bias
-        out = torch.matmul(torch.softmax(scores, dim=-1), v)
+        out = self.attend(q, k, v, key_bias)
         out, _ = block.attn.proj(out.transpose(0, 1).reshape(n, -1))
         x = x + out
         return x + block.mlp(block.norm2(x))
+
+    def attend(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor
+    ) -> torch.Tensor:
+        """[heads, N, head_dim] attention output over all N keys."""
+        scores = torch.matmul(q, k.transpose(1, 2)) * self.head_dim**-0.5 + bias
+        return torch.matmul(torch.softmax(scores, dim=-1), v)
 
     def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """This rank's [N, heads, head_dim] query, key and value from the fused
@@ -119,7 +125,10 @@ class Qwen2VisionBlock(QwenVisionBlock):
         )
 
 
-def qwen_vision_blocks(visual: nn.Module) -> nn.ModuleList:
+def qwen_vision_blocks(
+    visual: nn.Module,
+    block_cls: Callable[[int], type[QwenVisionBlock]] = lambda idx: QwenVisionBlock,
+) -> nn.ModuleList:
     attn = visual.blocks[0].attn
     num_heads = attn.num_attention_heads_per_partition
     head_dim = attn.hidden_size_per_attention_head
@@ -127,8 +136,8 @@ def qwen_vision_blocks(visual: nn.Module) -> nn.ModuleList:
     # past the query heads, halved.
     num_kv_heads = (attn.qkv.output_size_per_partition // head_dim - num_heads) // 2
     return nn.ModuleList(
-        QwenVisionBlock(block, num_heads, num_kv_heads, head_dim)
-        for block in visual.blocks
+        block_cls(idx)(block, num_heads, num_kv_heads, head_dim)
+        for idx, block in enumerate(visual.blocks)
     )
 
 
