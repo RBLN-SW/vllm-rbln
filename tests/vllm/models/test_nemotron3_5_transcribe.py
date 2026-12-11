@@ -140,7 +140,8 @@ def tower(tmp_path):
 
 def _manager(tower):
     """The RBLN model over `tower` under its encoder graph manager, running the
-    window module eagerly and recording each run's outputs."""
+    window module eagerly and recording each run's outputs: its embeddings and
+    the speaker state it hands the next run."""
     model = RBLNModel.__new__(RBLNModel)
     nn.Module.__init__(model)
     model.audio_tower = tower
@@ -149,8 +150,9 @@ def _manager(tower):
 
     def record(module):
         def run(*inputs):
-            runs.append(module(*inputs))
-            return runs[-1]
+            outputs = module(*inputs)
+            runs.append(outputs)
+            return outputs
 
         return run
 
@@ -200,14 +202,19 @@ def test_each_window_hands_the_next_upstream_s_speaker_state(tower):
         tower.encode(clip["audio_signal"], clip["audio_signal_length"])
         manager.execute(clip)
 
-    # A last window's state is never read.
     assert len(runs) == len(states) == 3
-    for state, (_, spkcache, fifo, spkcache_preds) in zip(states[:-1], runs[:-1]):
-        assert state.spkcache_compressed
-        torch.testing.assert_close(spkcache, state.spkcache, rtol=1e-12, atol=1e-12)
-        torch.testing.assert_close(fifo, state.fifo, rtol=1e-12, atol=1e-12)
+    for state, (_, spkcache, fifo, spkcache_preds) in zip(states, runs):
+        # The run hands on upstream's state, its valid frames first.
+        cache, queue = state.spkcache.shape[1], state.fifo.shape[1]
         torch.testing.assert_close(
-            spkcache_preds, state.spkcache_preds, rtol=1e-12, atol=1e-12
+            spkcache[:cache], state.spkcache[0], rtol=1e-12, atol=1e-12
+        )
+        torch.testing.assert_close(fifo[:queue], state.fifo[0], rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(
+            spkcache_preds[:cache, : speaker.n_spk],
+            state.spkcache_preds[0],
+            rtol=1e-12,
+            atol=1e-12,
         )
 
 
@@ -258,19 +265,3 @@ def test_the_encoder_compiles_one_window():
     assert _token_budgets(audio=0) == []
     with pytest.raises(ValueError, match="compiles one window of 500"):
         _token_budgets([256, 500])
-
-
-@pytest.mark.parametrize(
-    "online",
-    [
-        # The first window's pops do not overflow the cache.
-        dict(window_frames=228),
-        # The first window pops more than window_frames - fifo_len.
-        dict(spkcache_update_period=461),
-        # The second window's left context runs past the clip's start.
-        dict(window_frames=300, left_context_frames=301),
-    ],
-)
-def test_a_speaker_cache_the_window_graph_cannot_hold_is_refused(online):
-    with pytest.raises(ValueError, match="window_frames > spkcache_len"):
-        _token_budgets(**online)

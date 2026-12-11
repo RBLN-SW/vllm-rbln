@@ -300,26 +300,12 @@ class Nemotron3_5TranscribeForConditionalGeneration(
 
     @classmethod
     def get_rbln_encoder_token_budgets(cls, vllm_config: VllmConfig) -> list[int]:
-        """One budget, a window's core frames: a clip runs window by window.
-        The graph keeps the speaker cache and FIFO at their full lengths after
-        the first window, which upstream's update does only when each window
-        pops a whole window into a cache it then compresses."""
+        """One budget, a window's core frames: a clip runs window by window."""
         model_config = vllm_config.model_config
         if model_config.get_multimodal_config().get_limit_per_prompt("audio") == 0:
             return []
         online = model_config.hf_config.audio_config["online"]
-        window, fifo = online["window_frames"], online["fifo_len"]
-        if (
-            window <= online["spkcache_len"] + fifo
-            or online["spkcache_update_period"] > window - fifo
-            or online["left_context_frames"] > window
-        ):
-            raise ValueError(
-                "The RBLN Nemotron-3.5-Transcribe audio encoder needs "
-                "window_frames > spkcache_len + fifo_len, spkcache_update_period "
-                "<= window_frames - fifo_len and left_context_frames <= "
-                f"window_frames; got {online}."
-            )
+        window = online["window_frames"]
         budgets = vllm_config.additional_config.encoder_token_budgets
         if budgets and budgets != [window]:
             raise ValueError(
@@ -375,23 +361,22 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             EncoderInput("speaker_context", (left + right, features), 0, 0.0),
             EncoderInput("asr_cos", (asr_frames, asr.rope.rot_dim), 0, 1.0),
             EncoderInput("asr_sin", (asr_frames, asr.rope.rot_dim), 0, 0.0),
-            EncoderInput("asr_valid", (1, 1, asr_frames), 2, 1.0, dtype=torch.bool),
+            EncoderInput("asr_valid", (1, 1, asr_frames), 2, 1.0),
             EncoderInput(
                 "speaker_cos", (speaker_frames, speaker.encoder.rope.rot_dim), 0, 1.0
             ),
             EncoderInput(
                 "speaker_sin", (speaker_frames, speaker.encoder.rope.rot_dim), 0, 0.0
             ),
-            EncoderInput(
-                "speaker_valid", (speaker_frames, 1), 0, 1.0, dtype=torch.bool
-            ),
-            EncoderInput("first_window", (1, 1, 1), 0, 1.0, dtype=torch.bool),
-            EncoderInput("spkcache", (1, spkcache_len, width), 1, 0.0, carried=True),
-            EncoderInput("fifo", (1, fifo_len, width), 1, 0.0, carried=True),
+            EncoderInput("speaker_valid", (1, speaker_frames), 1, 1.0),
+            EncoderInput("cache_lengths", (5,), 0, 0.0, dtype=torch.float32),
+            # One clip's state: a request's audio items encode one at a time.
+            EncoderInput("spkcache", (spkcache_len, width), 0, 0.0, carried=True),
+            EncoderInput("fifo", (fifo_len, width), 0, 0.0, carried=True),
             EncoderInput(
                 "spkcache_preds",
-                (1, spkcache_len, speaker.n_spk),
-                1,
+                (spkcache_len, speaker.n_spk),
+                0,
                 0.0,
                 carried=True,
             ),
@@ -437,6 +422,9 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             positions = (valid.cumsum(0) - 1).clamp(min=0)
             return [rows[positions] for rows in table]
 
+        # The speaker state's lengths, which the window layout alone decides.
+        period = encoder.diarization_model.sortformer_modules.spkcache_update_period
+        cache, fifo, compressed = 0, 0, False
         runs = []
         for index in range(max(1, math.ceil(total / encoder.window_feat_len))):
             start = index * encoder.window_feat_len
@@ -449,7 +437,19 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             asr_valid = torch.zeros(left + window + right, dtype=torch.bool)
             asr_valid[left - num_left : left + core_end - first + num_right] = True
             speaker_valid = torch.cat(
-                [torch.full((spkcache_len + fifo_len,), index > 0), asr_valid]
+                [
+                    torch.arange(spkcache_len) < cache,
+                    torch.arange(fifo_len) < fifo,
+                    asr_valid,
+                ]
+            )
+            core = core_end - first
+            # Upstream's SortformerModules.update, on the lengths alone.
+            pop = 0
+            if fifo + core > fifo_len:
+                pop = min(max(period, fifo + core - fifo_len), fifo + core)
+            lengths = torch.tensor(
+                [cache, fifo, compressed, core, pop], dtype=torch.float32
             )
             run = []
             for x in frames:
@@ -461,12 +461,16 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                 [
                     *run,
                     *rotary(asr_table, asr_valid),
-                    asr_valid.view(1, 1, -1),
+                    asr_valid.to(encoder.dtype).view(1, 1, -1),
                     *rotary(speaker_table, speaker_valid),
-                    speaker_valid.view(-1, 1),
-                    torch.tensor([[[index == 0]]]),
+                    speaker_valid.to(encoder.dtype).view(1, -1),
+                    lengths,
                 ]
             )
+            fifo += core - pop
+            cache += pop
+            if cache > spkcache_len:
+                cache, compressed = spkcache_len, True
         return runs
 
 
