@@ -172,8 +172,7 @@ class _RBLNSortformerModules(nn.Module):
             )
         )
 
-        def row(values: torch.Tensor) -> torch.Tensor:
-            return values.to(torch.float32)[None]
+        f32 = torch.float32
 
         # Each table row's place within its region, and the region it is in.
         place_in_region = torch.zeros(table_rows)
@@ -186,7 +185,7 @@ class _RBLNSortformerModules(nn.Module):
         for i, (start, size) in enumerate(bounds):
             place_in_region[start : start + size] = torch.arange(size)
             regions[i, start : start + size] = 1
-        self.register_buffer("place_in_region", row(place_in_region), persistent=False)
+        self.register_buffer("place_in_region", place_in_region[None], persistent=False)
         in_cache, in_fifo, in_core = regions
 
         # Each length the update reads, spread over the rows it meets by one
@@ -230,16 +229,20 @@ class _RBLNSortformerModules(nn.Module):
         tail[n_spk - 1, table_rows - spkcache_len :] = 1.0
         self.register_buffer("tail", tail, persistent=False)
         self.register_buffer(
-            "cache_slots", row(torch.arange(spkcache_len)), persistent=False
+            "cache_slots", torch.arange(spkcache_len, dtype=f32)[None], persistent=False
         )
         self.register_buffer(
-            "fifo_slots", row(torch.arange(fifo_len)), persistent=False
+            "fifo_slots", torch.arange(fifo_len, dtype=f32)[None], persistent=False
         )
         self.register_buffer(
-            "table_index", row(torch.arange(table_rows)).T, persistent=False
+            "table_index",
+            torch.arange(table_rows, dtype=f32)[:, None],
+            persistent=False,
         )
         self.register_buffer(
-            "rank_slots", row(torch.arange(spkcache_len)).T, persistent=False
+            "rank_slots",
+            torch.arange(spkcache_len, dtype=f32)[:, None],
+            persistent=False,
         )
 
     def speaker_probs(self, hidden: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
