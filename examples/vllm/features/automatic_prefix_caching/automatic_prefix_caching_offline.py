@@ -12,17 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reuse complete KV blocks with sub-block caching disabled on RBLN.
+"""Reuse complete KV blocks, with no hit below the block, on RBLN.
 
-See docs/sub_block_prefix_caching.md for the distinction and configuration.
+See docs/prefix_match_unit.md for the distinction and configuration.
 """
 
 import argparse
 
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.tokenizers import TokenizerLike
-
-from vllm_rbln.config import RBLNConfig
 
 LONG_PROMPT = (
     "You are a helpful assistant in recognizes the content of tables in markdown "
@@ -122,7 +120,7 @@ def main() -> None:
         block_size=block_size,
         max_num_batched_tokens=512,
         enable_prefix_caching=True,
-        additional_config=RBLNConfig(enable_sub_block_cache=False),
+        prefix_match_unit=block_size,
     )
     sampling_params = SamplingParams(temperature=0.0, max_tokens=64)
     tokenizer = llm.get_tokenizer()

@@ -15,7 +15,6 @@
 """`DynamicKvSizer`: the sizer's placement-based KV sizing, tested on
 SimpleNamespace stand-ins that carry only the state each path reads."""
 
-import sys
 import weakref
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -23,12 +22,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
-    MLAAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
 )
 
 import vllm_rbln.v1.worker.dynamic_kv_sizer as dks
@@ -936,150 +935,77 @@ class TestDynamicKvFailuresRaise:
 
 
 class TestKvCopyStreamReserve:
-    """The reserve follows the scheduler's own sub-block prefix caching predicate."""
-
-    @pytest.mark.parametrize(
-        "main_spec", [FullAttentionSpec, MLAAttentionSpec], ids=["m3", "axk3"]
-    )
-    @pytest.mark.parametrize(
-        "dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"]
-    )
-    @pytest.mark.parametrize("sub_block_size", [None, 512], ids=["default", "explicit"])
-    @pytest.mark.parametrize("chunks", [[256, 512], [256, 512, 768]])
-    def test_grouped_attention_matches_the_scheduler(
-        self, main_spec, dtype, sub_block_size, chunks, cr13
-    ):
-        from vllm_rbln.v1.core.utils import sub_block_size_in_use
-
-        packed_mla = main_spec is MLAAttentionSpec and dtype is torch.float8_e4m3fn
-        main_head_size = 128 if main_spec is FullAttentionSpec else 576
-        if packed_mla:
-            main_head_size = 768
-        specs = {
-            "attn": main_spec(
-                block_size=1024,
-                num_kv_heads=4 if main_spec is FullAttentionSpec else 1,
-                head_size=main_head_size,
-                dtype=torch.uint8 if packed_mla else dtype,
-            ),
-            "indexer": MLAAttentionSpec(
-                block_size=1024,
-                num_kv_heads=1,
-                head_size=128,
-                dtype=dtype,
-            ),
-        }
-        if packed_mla:
-            specs["scale"] = MLAAttentionSpec(
-                block_size=1024,
-                num_kv_heads=1,
-                head_size=1,
-                dtype=torch.bfloat16,
-            )
-        config = KVCacheConfig(
-            num_blocks=16,
-            kv_cache_tensors=[],
-            kv_cache_groups=get_kv_cache_groups(
-                SimpleNamespace(
-                    scheduler_config=SimpleNamespace(
-                        disable_hybrid_kv_cache_manager=False
-                    )
-                ),
-                specs,
-            ),
-        )
-        scheduler_config = generate_scheduler_kv_cache_config([config])
-        for kv_config in (config, scheduler_config):
-            result = sub_block_size_in_use(
-                enable_prefix_caching=True,
-                sub_block_cache=True,
-                block_size=1024,
-                prefill_chunk_sizes=chunks,
-                kv_cache_config=kv_config,
-                model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-                sub_block_size=sub_block_size,
-            )
-            assert result == 512
-        sizer = self._sizer(sub_block_size=sub_block_size, prefill_chunk_sizes=chunks)
-        sizer.model_runner.kv_cache_config = config
-        assert (
-            DynamicKvSizer.copy_stream_reserve_bytes(sizer)
-            == dks.DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES
-        )
+    """The reserve follows the unit the engine core resolves for one group, and
+    the flag for a recurrent state's hybrid."""
 
     @staticmethod
-    def _sizer(
-        *,
-        prefix_caching=True,
-        sub_block_cache=True,
-        sub_block_size=0,
-        prefill_chunk_sizes=(512,),
-    ):
+    def _sizer(*, prefix_caching=True, prefix_match_unit=None, specs=None):
+        register_all_kvcache_specs(None)
+        cache_config = SimpleNamespace(
+            enable_prefix_caching=prefix_caching,
+            block_size=1024,
+            cache_dtype="auto",
+            prefix_match_unit=prefix_match_unit,
+        )
+        shape = dict(block_size=1024, num_kv_heads=1, head_size=8, dtype=torch.float16)
+        specs = specs or [FullAttentionSpec(**shape)]
         return SimpleNamespace(
-            cache_config=SimpleNamespace(
-                enable_prefix_caching=prefix_caching,
-                block_size=1024,
-            ),
+            cache_config=cache_config,
             vllm_config=SimpleNamespace(
-                model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-                additional_config=SimpleNamespace(
-                    enable_sub_block_cache=sub_block_cache,
-                    sub_block_size=sub_block_size,
-                    prefill_chunk_size=list(prefill_chunk_sizes),
+                cache_config=cache_config,
+                parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+                kv_transfer_config=None,
+                speculative_config=None,
+                attention_config=SimpleNamespace(),
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(), hf_config=SimpleNamespace()
                 ),
+                additional_config=SimpleNamespace(prefill_chunk_size=[512]),
             ),
-            model_runner=SimpleNamespace(kv_cache_config=SimpleNamespace()),
+            model_runner=SimpleNamespace(
+                kv_cache_config=KVCacheConfig(
+                    num_blocks=16,
+                    kv_cache_tensors=[],
+                    kv_cache_groups=[
+                        KVCacheGroupSpec([f"layer_{i}"], spec)
+                        for i, spec in enumerate(specs)
+                    ],
+                )
+            ),
         )
 
-    @staticmethod
-    def _manager(monkeypatch, eligible):
-        fake = SimpleNamespace(
-            RBLNKVCacheManager=SimpleNamespace(
-                can_use_sub_block_caching=lambda cfg, sub_block_size: eligible
-            )
-        )
-        monkeypatch.setitem(
-            sys.modules, "vllm_rbln.v1.core.rbln_kv_cache_manager", fake
-        )
-
-    def test_reserved_when_the_scheduler_would_sub_block_cache(self, monkeypatch):
-        self._manager(monkeypatch, eligible=True)
+    def test_reserved_when_one_group_hits_at_the_prefill_chunk(self):
         assert (
             DynamicKvSizer.copy_stream_reserve_bytes(self._sizer())
             == dks.DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES
         )
 
-    def test_the_configured_size_reaches_the_eligibility_check(self, monkeypatch, cr13):
-        # Not the prefill chunk: RBLNConfig.sub_block_size decouples the two.
-        seen: list[int] = []
-
-        def can_use(cfg, sub_block_size):
-            seen.append(sub_block_size)
-            return True
-
-        monkeypatch.setitem(
-            sys.modules,
-            "vllm_rbln.v1.core.rbln_kv_cache_manager",
-            SimpleNamespace(
-                RBLNKVCacheManager=SimpleNamespace(can_use_sub_block_caching=can_use)
-            ),
+    def test_reserved_for_a_unit_given_to_several_groups(self):
+        # A recurrent state's hybrid copies its block on upstream's own rule.
+        shape = dict(block_size=1024, num_kv_heads=1, head_size=8, dtype=torch.float16)
+        sizer = self._sizer(
+            prefix_match_unit=512,
+            specs=[
+                FullAttentionSpec(**shape),
+                SlidingWindowSpec(**shape, sliding_window=512),
+            ],
         )
-        DynamicKvSizer.copy_stream_reserve_bytes(self._sizer(sub_block_size=64))
-        assert seen == [64]
+        assert (
+            DynamicKvSizer.copy_stream_reserve_bytes(sizer)
+            == dks.DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES
+        )
 
-    def test_nothing_without_prefix_caching(self, monkeypatch):
-        self._manager(monkeypatch, eligible=True)
+    def test_nothing_without_prefix_caching(self):
         sizer = self._sizer(prefix_caching=False)
         assert DynamicKvSizer.copy_stream_reserve_bytes(sizer) == 0
 
-    def test_nothing_when_sub_block_cache_is_off(self, monkeypatch):
-        self._manager(monkeypatch, eligible=True)
-        sizer = self._sizer(sub_block_cache=False)
-        assert DynamicKvSizer.copy_stream_reserve_bytes(sizer) == 0
-
-    def test_nothing_when_the_config_is_ineligible(self, monkeypatch):
-        self._manager(monkeypatch, eligible=False)
-        assert DynamicKvSizer.copy_stream_reserve_bytes(self._sizer()) == 0
+    def test_nothing_when_the_hit_stays_at_the_block(self):
+        assert (
+            DynamicKvSizer.copy_stream_reserve_bytes(
+                self._sizer(prefix_match_unit=1024)
+            )
+            == 0
+        )
 
 
 class TestApplyResizesThenMaterializes:

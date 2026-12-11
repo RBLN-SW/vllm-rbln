@@ -351,8 +351,8 @@ class TestSwaWindowRatio:
     ):
         # Indivisible, and wider than the block: no granule tiles either.
         # Upstream's block table catches the same pairing only where the kernel
-        # addresses the cache in windows; with sub-block caching on it
-        # addresses whole blocks and the engine starts, leaving this the one
+        # addresses the cache in windows; where it addresses whole blocks
+        # the engine starts, leaving this the one
         # refusal -- so it has to say why.
         with pytest.raises(RuntimeError, match="has to divide"):
             build_worker(

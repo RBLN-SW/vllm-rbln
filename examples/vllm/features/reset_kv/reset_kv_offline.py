@@ -18,14 +18,12 @@ At step 10, reset_running_requests=True preempts running requests and clears
 prefix cache entries. Requests then resume by recomputing their KV cache;
 the reset invalidates cache reuse rather than zeroing KV tensor memory.
 A completed-request comparison checks cold, warm, and reset cache hits.
-See docs/sub_block_prefix_caching.md for sub-block caching device requirements.
+See docs/prefix_match_unit.md for the device requirements of the unit.
 """
 
 import argparse
 
 from vllm import EngineArgs, LLMEngine, SamplingParams, TokensPrompt
-
-from vllm_rbln.config import RBLNConfig
 
 
 def main() -> None:
@@ -34,7 +32,7 @@ def main() -> None:
     args = parser.parse_args()
 
     block_size = 1024
-    sub_block_size = 128
+    prefix_match_unit = 128
     engine = LLMEngine.from_engine_args(
         EngineArgs(
             model=args.model,
@@ -43,9 +41,7 @@ def main() -> None:
             block_size=block_size,
             max_num_batched_tokens=512,
             enable_prefix_caching=True,
-            additional_config=RBLNConfig(
-                enable_sub_block_cache=True, sub_block_size=sub_block_size
-            ),
+            prefix_match_unit=prefix_match_unit,
         )
     )
     prompts = [
@@ -83,8 +79,8 @@ def main() -> None:
 
     tokenizer = engine.get_tokenizer()
     probe_token_ids = tokenizer.encode(prompts[0])
-    assert sub_block_size < len(probe_token_ids) < block_size, (
-        "The cache probe must span sub-blocks while fitting within one KV block."
+    assert prefix_match_unit < len(probe_token_ids) < block_size, (
+        "The cache probe must span units while fitting within one KV block."
     )
     probe = TokensPrompt(prompt_token_ids=probe_token_ids)
     probe_params = SamplingParams(temperature=0.0, max_tokens=1)
@@ -105,8 +101,9 @@ def main() -> None:
 
     assert cached_tokens[0] == 0, "The cold probe must not reuse cached tokens."
     assert (
-        cached_tokens[1] >= sub_block_size and cached_tokens[1] % sub_block_size == 0
-    ), "The warm probe must reuse complete sub-blocks."
+        cached_tokens[1] >= prefix_match_unit
+        and cached_tokens[1] % prefix_match_unit == 0
+    ), "The warm probe must reuse complete units."
     assert cached_tokens[2] == 0, "The probe after reset must not reuse cached tokens."
     print("Prefix cache invalidation: PASS; cold=0, warm>0, after_reset=0.")
 

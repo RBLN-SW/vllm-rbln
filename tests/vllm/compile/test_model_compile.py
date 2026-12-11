@@ -128,7 +128,8 @@ def test_minimax_m3_small_config_compiles_and_generates(
         num_gpu_blocks_override=5,
         kv_cache_dtype=kv_cache_dtype,
         enable_prefix_caching=True,
-        additional_config={"prefill_chunk_size": [64, 128], "sub_block_size": 64},
+        prefix_match_unit=64,
+        additional_config={"prefill_chunk_size": [64, 128]},
     ) as model:
         prompts = [{"prompt_token_ids": [1] * 100}, {"prompt_token_ids": [2] * 270}]
         params = SamplingParams(temperature=0, max_tokens=MAX_TOKENS, ignore_eos=True)

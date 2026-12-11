@@ -31,14 +31,15 @@ from vllm_rbln.patches.registry import register_patch
     build=True,
 )
 def _build_deepseek_v4_cache_coordinator():
-    from vllm.v1.core import kv_cache_manager
-
+    from vllm_rbln.patches import prefix_match_unit
     from vllm_rbln.v1.kv_cache import (
         RBLNDeepseekV4CacheCoordinator,
         RBLNDeepseekV4WindowSpec,
     )
 
-    original = kv_cache_manager.get_kv_cache_coordinator
+    # prefix_match_unit's replacement of the same target, unregistered: the
+    # registry takes one patch a target.
+    original = prefix_match_unit.get_kv_cache_coordinator
 
     @functools.wraps(original)
     def get_kv_cache_coordinator(kv_cache_config, *args, **kwargs):
@@ -92,7 +93,9 @@ def _build_deepseek_v4_request_hasher():
     reason=(
         "DSV4 window pages can be smaller than prefix_match_unit. Hash at the "
         "physical page GCD and reconcile hits at whole-window/compression "
-        "boundaries; compressed pages alone need partial copies."
+        "boundaries; compressed pages alone need partial copies. Any other "
+        "model takes the unit of prefix_match_unit_in_use here, since "
+        "upstream refuses one group a unit below its block."
     ),
     build=True,
 )
@@ -100,14 +103,23 @@ def _build_deepseek_v4_prefix_block_sizes():
     from copy import copy
     from math import lcm
 
-    from vllm.v1.engine import core
+    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes as upstream
     from vllm.v1.kv_cache_interface import iter_layer_specs
 
+    from vllm_rbln.v1.core.rbln_kv_cache_coordinator import prefix_match_unit_in_use
     from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
-    original = core.resolve_kv_cache_block_sizes
+    # The unit of a prefix hit below the block (patches/prefix_match_unit.py),
+    # here because the registry takes one patch a target.
+    def original(kv_cache_config, vllm_config):
+        unit = prefix_match_unit_in_use(kv_cache_config, vllm_config)
+        if unit is None:
+            return upstream(kv_cache_config, vllm_config)
+        # As upstream: the scheduler's block is one every group's block divides.
+        groups = kv_cache_config.kv_cache_groups
+        return lcm(*(g.kv_cache_spec.block_size for g in groups)), unit
 
-    @functools.wraps(original)
+    @functools.wraps(upstream)
     def resolve_kv_cache_block_sizes(kv_cache_config, vllm_config):
         specs = [
             spec

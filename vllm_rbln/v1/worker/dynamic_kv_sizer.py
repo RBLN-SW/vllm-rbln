@@ -39,7 +39,7 @@ from vllm_rbln.compilation.backends import program_input_bindings, set_compile_s
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.attention.kv_cache_bindings import kv_cache_tensor_key
 from vllm_rbln.v1.core.kv_cache_config_builder import fixed_pool_bytes
-from vllm_rbln.v1.core.utils import sub_block_size_in_use
+from vllm_rbln.v1.core.rbln_kv_cache_coordinator import prefix_match_unit_in_use
 from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
 from vllm_rbln.v1.worker.attn_utils import init_kv_cache
 from vllm_rbln.v1.worker.kv_placement import (
@@ -115,7 +115,7 @@ class KvSizing:
 COMPILE_KV_CACHE_NUM_BLOCKS = 4
 # Allocator-snapshot fallback only: runtime allocations the allocator never sees.
 DYNAMIC_KV_ALLOCATOR_RESERVE_BYTES = 48 * 1024 * 1024
-# Per chiplet, for the copy command streams sub-block prefix caching uploads.
+# Per chiplet, for the copy command streams a prefix hit below the block uploads.
 DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES = 64 * 1024 * 1024
 
 
@@ -399,19 +399,19 @@ class DynamicKvSizer:
         return snapshot, "allocator"
 
     def copy_stream_reserve_bytes(self) -> int:
-        """Per-chiplet bytes to keep out of the KV budget when the scheduler
-        will run sub-block prefix caching."""
-        rbln_config = self.vllm_config.additional_config
-        in_use = sub_block_size_in_use(
-            enable_prefix_caching=self.cache_config.enable_prefix_caching,
-            sub_block_cache=rbln_config.enable_sub_block_cache,
-            block_size=self.cache_config.block_size,
-            prefill_chunk_sizes=rbln_config.prefill_chunk_size,
-            kv_cache_config=self.model_runner.kv_cache_config,
-            model_config=self.vllm_config.model_config,
-            sub_block_size=rbln_config.sub_block_size,
+        """Per-chiplet bytes to keep out of the KV budget when a prefix hit
+        below the block will copy its block."""
+        cache_config = self.cache_config
+        unit = cache_config.prefix_match_unit
+        # One group by the unit in use, a recurrent state's hybrid by the flag.
+        copies = prefix_match_unit_in_use(
+            self.model_runner.kv_cache_config, self.vllm_config
+        ) is not None or (
+            cache_config.enable_prefix_caching
+            and unit is not None
+            and unit < cache_config.block_size
         )
-        return DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES if in_use is not None else 0
+        return DYNAMIC_KV_COPY_STREAM_RESERVE_BYTES if copies else 0
 
     def compute_num_blocks(self) -> int | float | None:
         """How many KV blocks fit this device, from the placement and a memory
@@ -524,8 +524,8 @@ class DynamicKvSizer:
         reserve_bytes = self.copy_stream_reserve_bytes()
         if reserve_bytes:
             logger.info(
-                "[Dynamic KV] sub-block prefix caching is on; reserving %d bytes per "
-                "chiplet for its copy command streams.",
+                "[Dynamic KV] prefix hits below the block are on; reserving %d "
+                "bytes per chiplet for their copy command streams.",
                 reserve_bytes,
             )
 

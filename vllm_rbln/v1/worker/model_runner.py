@@ -894,7 +894,7 @@ class RBLNModelRunner:
         # request, `new_block_ids_to_zero`, is left as it is.
         assert isinstance(scheduler_output, RBLNSchedulerOutput)
         # A prefix-cache hit's copies, before the forward reads the blocks: the
-        # hit rows of a sub-block hit, the whole block of upstream's partial hit.
+        # hit rows of a DeepSeek-V4 page, the whole block of a hit below the block.
         copies = [
             (op.group_id, op.src_block_id, op.dst_block_id, op.num_tokens)
             for op in scheduler_output.kv_cache_copy_ops
@@ -908,6 +908,9 @@ class RBLNModelRunner:
         assert self.kv_caches is not None
         dsts: list[torch.Tensor] = []
         srcs: list[torch.Tensor] = []
+        # Groups share buffers. The same (buffer, src, dst) twice makes the
+        # device copy pair by pair instead of in one batch.
+        copied: set[tuple[int, int, int]] = set()
         for group_id, src, dst, num_tokens in copies:
             group = self.kv_cache_config.kv_cache_groups[group_id]
             per_block = (
@@ -922,6 +925,10 @@ class RBLNModelRunner:
                 if per_block > 1 or num_tokens is None:
                     # A manager block is per_block kernel blocks, and only a
                     # whole one is the same bytes in every kernel's layout.
+                    buffer_copy = (cache.data_ptr(), src, dst)
+                    if buffer_copy in copied:
+                        continue
+                    copied.add(buffer_copy)
                     dsts.append(cache.narrow(axis, dst * per_block, per_block))
                     srcs.append(cache.narrow(axis, src * per_block, per_block))
                 else:
@@ -933,7 +940,7 @@ class RBLNModelRunner:
                     srcs.append(cache.select(axis, src).narrow(token_axis, 0, rows))
             if num_tokens is None:
                 continue
-            # A sub-block hit's block-aux rows, which the whole-block copies
+            # A row copy's block-aux rows, which the whole-block copies
             # below take anyway: a row a block, its tokens the first axis.
             for name, aux in self.aux_kv_cache_specs.items():
                 if aux.prefix_cacheable and aux.owner in group.layer_names:

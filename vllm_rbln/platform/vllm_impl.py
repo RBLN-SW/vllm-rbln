@@ -612,6 +612,11 @@ def _validate(vllm_config: "VllmConfig") -> None:
     rbln_config.prefill_chunk_size = chunks
 
     cache_config = vllm_config.cache_config
+    if rbln_config.sub_block_size is not None:
+        raise ValueError(
+            f"sub_block_size={rbln_config.sub_block_size} is the unit of a prefix "
+            'hit with model_impl="optimum"; this path takes --prefix-match-unit.'
+        )
     if cache_config.enable_prefix_caching and _keeps_recurrent_state(vllm_config):
         # MambaModelConfig defaults it to the block size before this hook, so
         # another value is the user's.
@@ -702,8 +707,8 @@ def _validate(vllm_config: "VllmConfig") -> None:
             f"(expected {scheduler_config.max_num_batched_tokens}, got "
             f"{scheduler_config.max_num_scheduled_tokens}): the prefill "
             "chunk has to stay at max_num_batched_tokens, which is also "
-            "the compiled prefill length and the sub-block cache's "
-            "granularity."
+            "the compiled prefill length and the unit of a prefix cache "
+            "hit."
         )
 
     # Under PP the compiled per-stage decode batch is max_num_seqs // pp_size

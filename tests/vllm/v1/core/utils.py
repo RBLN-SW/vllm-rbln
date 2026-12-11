@@ -13,8 +13,7 @@
 # limitations under the License.
 
 """Helpers for RBLN v1/core tests: scheduler harnesses (full RBLNScheduler +
-VllmConfig) and manager harnesses (bare RBLNKVCacheManager from a hand-built
-KVCacheConfig). On-device KV copy is a model-runner concern, left to e2e."""
+VllmConfig). On-device KV copy is a model-runner concern, left to e2e."""
 
 from __future__ import annotations
 
@@ -56,6 +55,10 @@ from vllm.multimodal.inputs import (
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.engine.core import (
+    resolve_cache_hit_alignment_tokens,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -68,8 +71,8 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.vllm.vllm_config import local_model_path
-from vllm_rbln.v1.core.rbln_kv_cache_manager import RBLNKVCacheManager, SubBlockIndex
 from vllm_rbln.v1.core.rbln_scheduler import RBLNAsyncScheduler, RBLNScheduler
+from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec
 
 EOS_TOKEN_ID = 50256
 
@@ -204,7 +207,6 @@ def create_rbln_scheduler(
     num_speculative_tokens: int | None = None,
     speculative_method: str = "ngram",
     pipeline_parallel_size: int = 1,
-    sub_block_size: int | None = None,
     policy: str = "fcfs",
     use_kv_connector: MockKVConfig | None = None,
     async_scheduling: bool = False,
@@ -239,6 +241,7 @@ def create_rbln_scheduler(
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
         mamba_cache_mode=mamba_cache_mode,
+        prefix_match_unit=hash_block_size,
     )
     speculative_config: SpeculativeConfig | None = None
     if num_speculative_tokens is not None:
@@ -276,11 +279,7 @@ def create_rbln_scheduler(
         kv_events_config=KVEventsConfig(
             enable_kv_cache_events=enable_kv_cache_events, publisher="null"
         ),
-        additional_config={
-            # RBLNConfig takes a size above zero or nothing at all.
-            **({"sub_block_size": sub_block_size} if sub_block_size else {}),
-            **(additional_config or {}),
-        },
+        additional_config=additional_config or {},
     )
     if kv_cache_config is None:
         kv_cache_config = KVCacheConfig(
@@ -296,11 +295,24 @@ def create_rbln_scheduler(
         if speculative_method == "mtp":
             speculative_config.disable_eagle_block_drop = True
     scheduler_cls = RBLNAsyncScheduler if async_scheduling else RBLNScheduler
+    if any(
+        isinstance(group.kv_cache_spec, RBLNDeepseekV4WindowSpec)
+        for group in kv_cache_config.kv_cache_groups
+    ):
+        # DeepSeek-V4 hashes at its pages' GCD, below any unit one may ask for.
+        cache_config.prefix_match_unit = None
+    # As the engine core resolves them: unset, attention groups take a prefill
+    # chunk, and the config carries the alignment to the coordinator.
+    _, unit = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    kv_cache_config.hash_block_size = unit
+    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, block_size, unit
+    )
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=block_size,
-        hash_block_size=hash_block_size,
+        hash_block_size=unit,
         log_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
@@ -415,57 +427,6 @@ def make_kv_cache_config(
     )
 
 
-def make_manager(
-    block_size: int,
-    sub_block_size: int,
-    num_blocks: int,
-    *,
-    max_model_len: int = 8192,
-    enable_kv_cache_events: bool = False,
-    log_stats: bool = False,
-) -> RBLNKVCacheManager:
-    """A single-group (full attention) RBLNKVCacheManager."""
-    return RBLNKVCacheManager(
-        kv_cache_config=make_kv_cache_config(
-            [full_attention_spec(block_size)], num_blocks
-        ),
-        max_model_len=max_model_len,
-        scheduler_block_size=block_size,
-        hash_block_size=block_size,
-        sub_block_size=sub_block_size,
-        hash_fn=sha256,
-        enable_kv_cache_events=enable_kv_cache_events,
-        log_stats=log_stats,
-    )
-
-
-def make_hybrid_manager(
-    block_size: int,
-    sub_block_size: int,
-    num_blocks: int,
-    sliding_window: int,
-    *,
-    max_model_len: int = 8192,
-    enable_kv_cache_events: bool = False,
-) -> RBLNKVCacheManager:
-    """A two-group manager: full attention + sliding window (same block_size)."""
-    return RBLNKVCacheManager(
-        kv_cache_config=make_kv_cache_config(
-            [
-                full_attention_spec(block_size),
-                sliding_window_spec(block_size, sliding_window),
-            ],
-            num_blocks,
-        ),
-        max_model_len=max_model_len,
-        scheduler_block_size=block_size,
-        hash_block_size=block_size,
-        sub_block_size=sub_block_size,
-        hash_fn=sha256,
-        enable_kv_cache_events=enable_kv_cache_events,
-    )
-
-
 def make_request(
     request_id: str,
     prompt_token_ids: list[int],
@@ -499,43 +460,6 @@ def make_request(
         prompt_embeds=prompt_embeds,
         block_hasher=hasher,
     )
-
-
-def sub_block_index(manager: RBLNKVCacheManager, group: int = 0) -> SubBlockIndex:
-    """The sub-block index of one group (defaults to the first)."""
-    return manager._group_infos[group].sub_block_index
-
-
-def prefill_request(
-    manager: RBLNKVCacheManager, request: Request
-) -> tuple[Any, int, Any]:
-    """Drive the full get_computed_blocks -> allocate_slots flow, then simulate
-    execute_model completion. Returns ``(computed_blocks, total_computed_tokens,
-    allocated_blocks)``."""
-    (
-        computed_blocks,
-        num_computed_tokens,
-        request.shared_prefix_boundary,
-    ) = manager.get_computed_blocks(request)
-    match = manager.get_computed_blocks_sub_block(request, num_computed_tokens)
-    sub_extra = match.num_tokens if match else 0
-    total_computed = num_computed_tokens + sub_extra
-    # The sub-block tokens go on the tokens-to-compute side, as they do in
-    # RBLNScheduler.schedule.
-    blocks = manager.allocate_slots(
-        request,
-        request.num_tokens - num_computed_tokens,
-        num_computed_tokens,
-        computed_blocks,
-    )
-    if blocks is not None and match is not None:
-        manager.apply_sub_block_match(match)
-    elif match is not None:
-        manager.release_sub_block_match(match)
-    # Simulate execute_model completion: num_computed_tokens catches up.
-    request.num_computed_tokens = request.num_tokens
-    manager.do_pending_indexing()
-    return computed_blocks, total_computed, blocks
 
 
 def _drain(sched, *, token=0, max_steps=300, per_step=None):
