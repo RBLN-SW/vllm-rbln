@@ -101,7 +101,7 @@ class RBLNInklingAttentionMetadataBuilder(RBLNFlashAttentionMetadataBuilder):
         )
         seq_lens = m.seq_lens[:num_reqs]
         context_lens = seq_lens - valid_lens
-        block_table = m.block_table_tensor[:num_reqs].long()
+        block_table = m.block_table_tensor[:num_reqs]
         block_size = self.kv_cache_spec.block_size
         kernel_blocks = self.cache_config.block_size // block_size
 
