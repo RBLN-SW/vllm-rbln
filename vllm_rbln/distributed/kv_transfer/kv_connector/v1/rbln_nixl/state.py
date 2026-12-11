@@ -74,6 +74,13 @@ class AreaPlace(NamedTuple):
     slice_id: int
 
 
+class GroupedShardPlan(NamedTuple):
+    logical_pairs: tuple[tuple[int, int], ...]
+    regions: list[int]
+    pieces: list[list["Piece"]]
+    groups: tuple[tuple[int, int], ...]
+
+
 class RegionGeometry(NamedTuple):
     """One logical region over its entry's chiplet areas, as the layout
     derived for the entry lays it."""
@@ -408,10 +415,8 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     #: a window a block. Read off the device at registration, not derived.
     #: Empty where this rank holds no such group.
     _swa_kernel_blocks: set[int]
-    #: Per sliding-window transfer group, `(storage address, view shape)` of the
-    #: layer the group hands over, kept before the canonical filter drops it.
-    #: Registration names the device frame with it.
-    _swa_group_views: list[tuple[int, tuple[int, ...]]]
+    _swa_group_views: dict[str, tuple[int, tuple[int, ...]]]
+    _swa_kernel_blocks_by_layer: dict[str, int]
 
     #: The chiplet areas every KV entry is laid over, so transfer region
     #: `logical * _kv_areas + area` is one area of one logical region.

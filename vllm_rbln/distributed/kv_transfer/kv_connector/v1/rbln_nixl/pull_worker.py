@@ -70,11 +70,8 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         # mid-transfer.
         self._engine_last_active[engine_id] = time.perf_counter()
         pp_size = self._remote_pp_size.get(engine_id, 1)
-        pp_swa_pairs = (
-            self._pp_swa_stage_pairs[engine_id]
-            if pp_size > 1 and self._shape.supports_pp_swa
-            else None
-        )
+        pp_swa = pp_size > 1 and self._shape.supports_pp_swa
+        pp_swa_pairs = self._pp_swa_stage_pairs.get(engine_id) if pp_swa else None
         # `or None`: a producer that kept no blocks reports zero, and zero is
         # not a last block anyone can size -- the whole block goes.
         valid_tokens = meta.remote.num_tokens or None
@@ -128,9 +125,7 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         # tail, so the last element is still the request's last block.
         n_prompt_blocks = sum(len(g) for g in remote_block_ids)
 
-        if not prefix_hit and (
-            pp_swa_pairs is not None or len(remote_block_ids) != len(local_block_ids)
-        ):
+        if not prefix_hit and (pp_swa or len(remote_block_ids) != len(local_block_ids)):
             assert len(local_block_ids) == len(self.kv_cache_config.transfer_groups)
             try:
                 remote_block_ids = trim_producer_to_consumer(
@@ -200,8 +195,15 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         handles: list[int] = []
         for global_rank in self._overlapping_ranks[engine_id]:
             stage = pp_swa_pairs[global_rank] if pp_swa_pairs is not None else None
+            stage_groups = (
+                stage.group
+                if stage is not None
+                else self._shard_region_group_ids[(engine_id, global_rank)]
+                if pp_swa
+                else ()
+            )
             if prefix_hit or (
-                stage is not None and not any(local_block_ids[g] for g in stage.group)
+                pp_swa and not any(local_block_ids[g] for g in stage_groups)
             ):
                 # Stages are tracked by the flat rank, agents by the pair it
                 # decomposes into (see add_remote_agent).

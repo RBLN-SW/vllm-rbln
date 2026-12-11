@@ -4166,7 +4166,7 @@ def _region_bases(layouts, num_blocks):
     return [span * (i + 1) for i in range(len(layouts))]
 
 
-def _decode_units(rows, *, bases, layouts, num_blocks):
+def _decode_units(rows, *, bases, layouts, num_blocks, frames_by_block=None):
     """(region, the units it covers) for each descriptor row."""
     out = []
     for addr, length, _dev in per_block_rows(rows):
@@ -4181,6 +4181,21 @@ def _decode_units(rows, *, bases, layouts, num_blocks):
         head_bytes = lay.num_tokens * lay.token_bytes
         half_bytes = len(lay.heads) * head_bytes
         block, off = divmod(addr - bases[region], lay.block_len)
+        if frames_by_block is not None and block in frames_by_block:
+            width = frames_by_block[block]
+            ordered = [
+                _Unit(lay.logical, block, kv, head, token)
+                for start in range(lay.tokens[0], lay.tokens[1], width)
+                for kv in range(lay.kv_per_block)
+                for head in lay.heads
+                for token in range(start, start + width)
+            ]
+            assert off % lay.token_bytes == length % lay.token_bytes == 0
+            start, count = off // lay.token_bytes, length // lay.token_bytes
+            units = ordered[start : start + count]
+            assert len(units) == count
+            out.append((region, tuple(units)))
+            continue
         half, off = divmod(off, half_bytes)
         head_ix, off = divmod(off, head_bytes)
 
@@ -4578,6 +4593,131 @@ class TestHeadMatchedDescriptorSweep:
                 self._check(case)
             except AssertionError as e:
                 raise AssertionError(f"{case}: {e}") from e
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("kv_per_block", [1, 2])
+def test_pipeline_head_matched_reads_follow_alias_groups(tp_rank, kv_per_block):
+    block_tokens, window_tokens = 512, 128
+    local = [
+        layout._replace(tokens=(0, block_tokens))
+        for layout in _HeadSide(tp_rank, 2, 4, 4).layouts(kv_per_block)
+    ]
+    peer = [
+        layout._replace(tokens=(0, block_tokens))
+        for layout in _HeadSide(0, 1, 4, 4, (_HEADS,)).layouts(kv_per_block)
+    ]
+    w = TestHeadBandMatching._worker(
+        tp_rank=tp_rank,
+        tp_size=2,
+        areas=4,
+        slices=4,
+        n_logical=2,
+        block_len=local[0].block_len,
+    )
+    _shard_worker(w, layouts=local, num_blocks=3, chunked=False)
+    w.block_size = block_tokens
+    w._kv_per_block = kv_per_block
+    w._swa_kernel_blocks_by_layer = {"window0": window_tokens, "window1": window_tokens}
+    window_mode(w, None, has_swa=True, groups=2)
+    w.local_seen_layer_names = ["full0", "full1"]
+    w._set_region_layers([["full0", "window1"]] * 4 + [["full1", "window0"]] * 4)
+    w.kv_cache_config.transfer_group_index_by_layer = {
+        "full0": 0,
+        "full1": 0,
+        "window0": 1,
+        "window1": 1,
+    }
+    w.kv_cache_layout = "LBHNC"
+    w.vllm_config = mock_vllm_config()
+    w.vllm_config.parallel_config.pipeline_parallel_size = 1
+    w.use_mla = False
+    w.transfer_topo.handshake_target_ranks.return_value = [0]
+    w.transfer_topo.tp_ratio.return_value = 2
+    w._remote_shard_layer_names = defaultdict(dict)
+    w._remote_pp_size = {}
+    w._overlapping_ranks = {}
+    w._remote_agents = {}
+    w.dst_num_blocks = {}
+    w.dst_region_num_blocks = {}
+    w.dst_region_group_ids = {}
+    w.dst_region_mem_types = {}
+    w._dst_pairs = {}
+    w.kv_caches_base_addr["peer"] = {}
+    w.dst_xfer_side_handles = {"peer": {}}
+    w._register_remote_engine_prelude = MagicMock()
+    w.nixl_wrapper.add_remote_agent.side_effect = ["p0", "p1"]
+    w.nixl_wrapper.get_xfer_descs.side_effect = lambda rows, _: rows
+    w.nixl_wrapper.prep_xfer_dlist.side_effect = [10, 20, 11, 21]
+    metas = [
+        _agent_meta(
+            engine_id="peer",
+            pp_rank=stage,
+            pp_size=2,
+            kv_areas=4,
+            kv_slices=4,
+            kv_per_block=kv_per_block,
+            block_size=block_tokens,
+            kv_caches_base_addr=_region_bases(peer, 3),
+            block_lens=[entry.block_len for entry in peer],
+            region_names=[f"window{stage}"] * 4,
+            region_members=[[f"window{stage}", f"full{stage}"]] * 4,
+            layer_group_ids={f"window{stage}": 0, f"full{stage}": 1},
+            kv_frame_tokens_by_layer={
+                f"window{stage}": window_tokens,
+                f"full{stage}": block_tokens,
+            },
+            num_blocks=3,
+        )
+        for stage in range(2)
+    ]
+    w._query_agent_meta = lambda sock, stage, *args: (metas[stage], 0.0, 0.0)
+
+    assert _handshake(w, _FakeSock(pp_size=2), engine_id="peer")[0] == {
+        (0, 0): "p0",
+        (1, 0): "p1",
+    }
+    rows = [call.args[1] for call in w.nixl_wrapper.prep_xfer_dlist.call_args_list]
+    for stage, meta in enumerate(metas):
+        ours = _decode_units(
+            rows[2 * stage + 1],
+            bases=w.kv_caches_base_addr["eng"][tp_rank],
+            layouts=local,
+            num_blocks=3,
+            frames_by_block={2: window_tokens},
+        )
+        theirs = _decode_units(
+            rows[2 * stage],
+            bases=meta.kv_caches_base_addr,
+            layouts=peer,
+            num_blocks=3,
+            frames_by_block={0: window_tokens},
+        )
+        local_ids = w._get_block_descs_ids_for_shard("peer", stage, 3, [[0, 1], [2]])
+        peer_ids = w._get_block_descs_ids_for_shard(
+            "peer", stage, 3, [[0], [2, 1]], remote=True
+        )
+        assert len(local_ids) == len(peer_ids)
+        observed = Counter(
+            (local_unit, peer_unit)
+            for i, j in zip(local_ids, peer_ids)
+            for local_unit, peer_unit in zip(ours[i][1], theirs[j][1], strict=True)
+        )
+        expected = Counter(
+            (
+                _Unit(region, ours_block, kv, head, token),
+                _Unit(0, peer_block, kv, head, token),
+            )
+            for region, ours_block, peer_block in (
+                (stage, 0, 2),
+                (stage, 1, 1),
+                (1 - stage, 2, 0),
+            )
+            for kv in range(kv_per_block)
+            for head in range(tp_rank * 4, (tp_rank + 1) * 4)
+            for token in range(block_tokens)
+        )
+        assert observed == expected
 
 
 class TestAHeadCutMeetsAContextCutAcrossTp:
@@ -8449,7 +8589,15 @@ class TestKdaPairsByHeadGroupEndToEnd:
         w.transfer_topo.total_num_kv_heads = 64
         plans = {}
 
-        def register(meta, rank, remote_tp_size, dcp_size, registered_layer_names):
+        def register(
+            meta,
+            rank,
+            remote_tp_size,
+            dcp_size,
+            registered_layer_names,
+            grouped_plan=None,
+        ):
+            assert grouped_plan is None
             plans[rank] = list(
                 zip(
                     *w._head_matched_plan(

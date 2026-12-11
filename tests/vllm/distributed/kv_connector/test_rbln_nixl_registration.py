@@ -1748,7 +1748,9 @@ class TestTheFramesOverOneStorage:
         worker.transfer_topo = SimpleNamespace(
             kv_head_dim=HEAD_AXIS, kv_token_dim=TOKEN_AXIS
         )
-        worker._swa_group_views = [(entry.data_ptr(), view) for view in windows]
+        worker._swa_group_views = {
+            f"window.{i}": (entry.data_ptr(), view) for i, view in enumerate(windows)
+        }
         with patch.dict(
             sys.modules,
             {"nixl_rbln": _fake_nixl_rbln(_impl_buffers(areas=4, slices=4))},
@@ -1929,6 +1931,7 @@ class TestPublishHandshakeMetadata:
         push_boundary_state=False,
         block_state_layers=(),
         speculative_config=None,
+        swa_frames_by_layer=None,
     ):
         w = object.__new__(cls or RblnNixlPullConnectorWorker)
         w._kv_per_block = 1
@@ -1945,6 +1948,7 @@ class TestPublishHandshakeMetadata:
         w._block_state_layers = set(block_state_layers)
         window_mode(w, None, has_swa=False, push_boundary_state=push_boundary_state)
         w._swa_kernel_blocks = set(swa_kernel_blocks)
+        w._swa_kernel_blocks_by_layer = dict(swa_frames_by_layer or {})
         w.use_mla = False
         # Chiplet geometry travels with the metadata so a consumer with a
         # different TP degree can match head bands. One logical region over one
@@ -2069,6 +2073,18 @@ class TestPublishHandshakeMetadata:
             pp_rank=0, pp_size=1, layer_names=["l0"], cross_layers=True
         )
         assert plain.compat_hash != crossed.compat_hash
+
+    def test_publishes_the_physical_frame_width_of_each_kv_layer(self):
+        w = self._publish(
+            pp_rank=0,
+            pp_size=1,
+            layer_names=["l0", "l1"],
+            swa_frames_by_layer={"l1": 4},
+        )
+        meta = msgspec.msgpack.decode(
+            w.xfer_handshake_metadata.agent_metadata_bytes, type=RblnNixlAgentMetadata
+        )
+        assert meta.kv_frame_tokens_by_layer == {"l0": 16, "l1": 4}
 
     def test_advertises_the_split_axis_of_every_region(self):
         # A consumer cannot derive them: the areas and slices it also receives

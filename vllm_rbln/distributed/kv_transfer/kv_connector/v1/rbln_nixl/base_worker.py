@@ -264,7 +264,8 @@ class RblnNixlWorkerBase(
         # observation is the runner's; the grid adds this rank's own cut.
         self._window_grid_cut: tuple[int, int] | None = None
         self._swa_kernel_blocks: set[int] = set()
-        self._swa_group_views: list[tuple[int, tuple[int, ...]]] = []
+        self._swa_group_views: dict[str, tuple[int, tuple[int, ...]]] = {}
+        self._swa_kernel_blocks_by_layer: dict[str, int] = {}
         # Parked for the length of one upstream call (`_tail_viewed_as`); what
         # it carries is `RequestTail`.
         self._request_tail: RequestTail | None = None
