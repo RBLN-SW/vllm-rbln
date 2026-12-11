@@ -104,10 +104,10 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 "RBLN NIXL: cross-layer-blocks mode is not supported with "
                 "pipeline_parallel_size > 1."
             )
-        if self._shape.has_swa:
+        if self._shape.has_swa and not self._shape.supports_pp_swa:
             raise RuntimeError(
-                "RBLN NIXL: sliding-window attention is not supported with "
-                "pipeline_parallel_size > 1."
+                "RBLN NIXL: sliding-window attention with pipeline parallelism "
+                "requires device-to-device whole-block pull."
             )
 
     def _layer_kv_heads(self, layer_name: str) -> int | None:

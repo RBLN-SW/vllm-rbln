@@ -338,6 +338,7 @@ class TestShardReadPath:
     def _read_worker(pp_size, peer_tp_size=1, local_pp=1):
         w = object.__new__(RblnNixlPullConnectorWorker)
         w._remote_pp_size = {"eng": pp_size}
+        w._pp_swa_stage_pairs = {}
         # Full-model decode against a TP1 peer: every stage overlaps. Decode-PP
         # subsets this (see test_reads_only_overlapping_stages), and a wider
         # peer splits a stage across ranks instead.
@@ -861,6 +862,37 @@ class TestShardReadPath:
             TestShardReadPath._read(w, "r0", self._meta([[1, 2]], [[3, 4]]))
         base_read.assert_not_called()
         assert w.nixl_wrapper.make_prepped_xfer.call_count == 1
+
+    def test_each_pipeline_stage_reads_full_and_swa_blocks_of_shared_regions(self):
+        w = self._read_worker(pp_size=2)
+        window_mode(w, None, has_swa=True, groups=2)
+        w.kv_cache_config.transfer_groups = [0, 1]
+        w.num_regions = 2
+        w.src_xfer_handles_by_block_size = {16: 80}
+        w._shard_region_group_ids = {("eng", stage): (0,) for stage in range(2)}
+        w._shard_peer_region_group_ids = dict(w._shard_region_group_ids)
+        w._shard_descs_per_block = {("eng", stage): (1,) for stage in range(2)}
+        w._pp_swa_stage_pairs = {
+            "eng": {
+                stage: _RegionPairs(
+                    remote=[0, 0],
+                    local=[stage, stage],
+                    group=[0, 1],
+                    remote_regions=[0],
+                    partner=[stage],
+                )
+                for stage in range(2)
+            }
+        }
+
+        self._read(w, "r0", self._meta([[2, 3], [4]], [[1, 5, 6], [7]]))
+
+        assert [
+            (local, list(local_ids), remote, list(remote_ids))
+            for _, local, local_ids, remote, remote_ids in (
+                call.args for call in w.nixl_wrapper.make_prepped_xfer.call_args_list
+            )
+        ] == [(80, [2, 3, 4], 200, [5, 6, 7]), (80, [10, 11, 12], 201, [5, 6, 7])]
 
     def test_reads_only_overlapping_stages(self):
         # Decode-PP (m=4, n=2): this rank owns 2 of the 4 producer stages, so

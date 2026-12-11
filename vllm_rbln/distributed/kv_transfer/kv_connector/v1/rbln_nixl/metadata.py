@@ -302,6 +302,16 @@ class TransferShape:
         return self.window_ratio is not None
 
     @property
+    def supports_pp_swa(self) -> bool:
+        return (
+            self.has_swa
+            and not self.use_host_buffer
+            and not self.writes_into_peer
+            and not self.has_window_range
+            and not self.chunk_mode
+        )
+
+    @property
     def owns_engine_lists(self) -> bool:
         """Whether this engine builds the whole-engine descriptor lists itself.
 

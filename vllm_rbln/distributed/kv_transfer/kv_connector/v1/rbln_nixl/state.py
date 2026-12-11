@@ -20,6 +20,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 
 import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlBaseConnectorWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _RegionPairs
 
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.metadata import (
     ChipletSplitAxis,
@@ -445,6 +446,7 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     _remote_shard_layer_names: defaultdict[str, dict[int, tuple[str, ...]]]
     _remote_pp_size: dict[str, int]
     _overlapping_ranks: defaultdict[str, list[int]]
+    _pp_swa_stage_pairs: dict[str, dict[int, _RegionPairs]]
     src_xfer_handles_by_remote: dict[tuple[str, int, int], int]
     _borrowed_src_handles: set[tuple[str, int, int]]
     _shard_region_group_ids: dict[tuple[str, int], tuple[int, ...]]

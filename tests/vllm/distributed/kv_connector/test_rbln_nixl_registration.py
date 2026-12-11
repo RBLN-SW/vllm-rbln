@@ -1869,14 +1869,12 @@ class TestPpConstraints:
         with pytest.raises(RuntimeError, match="Mamba/SSM"):
             w.register_kv_caches({"l0": MagicMock()})
 
-    @pytest.mark.parametrize("sw_ratio", [2, None])
-    def test_swa_pp_raises(self, sw_ratio):
-        # `sw_ratio=None` is the model with window mode off: a sliding window
-        # bars pipelining on its own, which is what `has_swa` exists for.
+    def test_swa_whole_blocks_with_pp_are_allowed(self):
+        self._worker(pp_size=2, has_swa=True)._check_pp_constraints()
+
+    def test_swa_window_range_with_pp_is_refused(self):
         with pytest.raises(RuntimeError, match="sliding-window attention"):
-            self._worker(
-                pp_size=2, sw_ratio=sw_ratio, has_swa=True
-            )._check_pp_constraints()
+            self._worker(pp_size=2, sw_ratio=2, has_swa=True)._check_pp_constraints()
 
     def test_mla_pp_is_allowed(self):
         # MLA is replicated on the head axis only; the layer axis is derived

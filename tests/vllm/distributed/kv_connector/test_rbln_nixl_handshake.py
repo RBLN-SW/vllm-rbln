@@ -320,7 +320,10 @@ def _make_worker(
     w.enforce_compat_hash = True
     w.use_mla = False
     window_mode(
-        w, sw_ratio, has_swa=(sw_ratio is not None) if has_swa is None else has_swa
+        w,
+        sw_ratio,
+        has_swa=(sw_ratio is not None) if has_swa is None else has_swa,
+        use_host_buffer=host_buffer,
     )
     set_shape(w, chunk_mode=False)
     w._remote_shard_layer_names = defaultdict(dict)
@@ -703,38 +706,45 @@ class TestPpHandshakeFanout:
         assert w._overlapping_ranks["eng"] == [0, 1]  # only owned stages read
         assert w._register_shard_xfer_state.call_count == 2
 
-    def test_each_stage_pairs_through_upstream_and_none_stays(self):
+    @pytest.mark.parametrize("has_swa", [False, True])
+    def test_each_stage_pairs_through_upstream_and_none_stays(self, has_swa):
         # Upstream holds every rank of an engine to one pairing and each stage
         # pairs its own layer, so the second stage must not meet the first's.
         # Its descriptors are built after the pairing, so the test stops there.
-        w = _make_worker()
+        w = _make_worker(host_buffer=not has_swa, has_swa=has_swa)
         del w.add_remote_agent
         names = ["layer.0", "layer.1"]
+        members = [[name, f"{name}.swa"] if has_swa else [name] for name in names]
+        groups = {
+            name: group for region in members for group, name in enumerate(region)
+        }
         w.local_seen_layer_names = names
         w.num_regions = len(names)
+        w.block_size = 16
+        w.kv_cache_layout = "LBHNC"
         w.block_len_per_layer = [64] * len(names)
         w._region_is_mla = [False] * len(names)
-        w._set_region_layers([[name] for name in names])
-        w.kv_cache_config = MagicMock(
-            transfer_group_index_by_layer=dict.fromkeys(names, 0)
-        )
+        w._set_region_layers(members)
+        w.kv_cache_config = MagicMock(transfer_group_index_by_layer=groups)
         w.pp_size = 1
         w._has_mamba = False
         w._packed_member_layouts = {}
         w._head_sharded_draft_regions = set()
         w._supports_pp_hma = False
         w._remote_agents = {}
+        w._pp_swa_stage_pairs = {}
+        peer_names = [region[-1] for region in members]
         stages = [
             _agent_meta(
                 engine_id="eng",
                 pp_size=2,
                 kv_caches_base_addr=[0x1000 * (rank + 1)],
                 block_lens=[64],
-                region_names=[name],
-                region_members=[[name]],
-                layer_group_ids={name: 0},
+                region_names=[peer_names[rank]],
+                region_members=[region],
+                layer_group_ids={name: groups[name] for name in region},
             )
-            for rank, name in enumerate(names)
+            for rank, region in enumerate(members)
         ]
         paired = []
 
@@ -764,8 +774,13 @@ class TestPpHandshakeFanout:
             agents, _ = _handshake(w, _FakeSock(pp_size=2))
 
         assert agents == {(0, 0): "agent-0", (1, 0): "agent-1"}
-        assert paired == [(["layer.0"], [0]), (["layer.1"], [1])]
+        assert paired == [([name], [rank]) for rank, name in enumerate(peer_names)]
         assert "eng" not in w._dst_pairs
+        if has_swa:
+            assert [p.group for p in w._pp_swa_stage_pairs["eng"].values()] == [
+                [0, 1],
+                [0, 1],
+            ]
 
     def test_stages_that_leave_a_layer_of_ours_out_are_refused(self):
         # Each stage pairs the layers it holds, so only the stages together can
@@ -957,12 +972,9 @@ class TestPpHandshakeFanout:
         assert w._overlapping_ranks["eng"] == [0]
         assert w._register_shard_xfer_state.call_count == 1
 
-    @pytest.mark.parametrize("sw_ratio", [2, None])
-    def test_swa_plus_pp_raises(self, sw_ratio):
-        # The consumer's own guard, hit when it discovers a PP producer while
-        # it has a sliding window; _check_pp_constraints is the separate
-        # producer-side check. sw_ratio=None is the same model, window mode off.
-        w = _make_worker(sw_ratio=sw_ratio, has_swa=True)
+    @pytest.mark.parametrize(("host_buffer", "sw_ratio"), [(False, 2), (True, None)])
+    def test_swa_plus_pp_requires_direct_whole_blocks(self, host_buffer, sw_ratio):
+        w = _make_worker(sw_ratio=sw_ratio, has_swa=True, host_buffer=host_buffer)
         sock = _FakeSock(pp_size=2)
         with pytest.raises(RuntimeError, match="sliding-window"):
             _handshake(w, sock)
@@ -985,9 +997,7 @@ class TestPpHandshakeFanout:
             _handshake(w, sock, remote_tp_size=1)
 
     def test_swa_plus_local_pp_raises(self):
-        # The peer runs no pipeline, ours does: the guard has to key on either
-        # side, not just the peer's.
-        w = _make_worker(sw_ratio=2)
+        w = _make_worker(has_swa=True, host_buffer=False)
         w.vllm_config.parallel_config.pipeline_parallel_size = 2
         with pytest.raises(RuntimeError, match="sliding-window"):
             _handshake(w, _FakeSock(pp_size=1))
@@ -6573,6 +6583,7 @@ class TestCleanupRemoteEngine:
         w._remote_shard_layer_names = defaultdict(dict, {"eng": {0: ("l0",)}})
         w._overlapping_ranks = defaultdict(list, {"eng": [0]})
         w._remote_pp_size = {"eng": 1}
+        w._pp_swa_stage_pairs = {}
         # The 0.30.0 sweep drops a stale engine's in-flight reads too.
         w._recving_transfers = defaultdict(list)
 
@@ -6614,6 +6625,7 @@ class TestCleanupRemoteEngine:
         w._remote_shard_layer_names = defaultdict(dict, {"eng": {0: ("l0",)}})
         w._overlapping_ranks = defaultdict(list, {"eng": [0, 1], "other": [0]})
         w._remote_pp_size = {"eng": 2, "other": 1}
+        w._pp_swa_stage_pairs = {"eng": {}, "other": {}}
 
         with patch.object(NixlPullConnectorWorker, "_cleanup_remote_engine") as base:
             w._cleanup_remote_engine("eng")
@@ -6622,6 +6634,7 @@ class TestCleanupRemoteEngine:
         # This engine's stages are gone -- a re-handshake must not double-read.
         assert "eng" not in w._overlapping_ranks
         assert "eng" not in w._remote_pp_size
+        assert set(w._pp_swa_stage_pairs) == {"other"}
         assert "eng" not in w._remote_shard_layer_names
         assert [k for k in w.src_xfer_handles_by_remote if k[0] == "eng"] == []
         assert [k for k in w._shard_region_group_ids if k[0] == "eng"] == []
@@ -6652,6 +6665,7 @@ class TestCleanupRemoteEngine:
         w._remote_shard_layer_names = defaultdict(dict)
         w._overlapping_ranks = defaultdict(list)
         w._remote_pp_size = {}
+        w._pp_swa_stage_pairs = {}
 
         with patch.object(NixlPullConnectorWorker, "_cleanup_remote_engine"):
             w._cleanup_remote_engine("eng")
