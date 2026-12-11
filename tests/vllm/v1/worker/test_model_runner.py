@@ -2035,9 +2035,9 @@ def test_the_staged_mm_embeds_take_the_model_state_s_width(make_model_runner):
     assert width != runner.model_config.get_hidden_size()
 
 
-@pytest.mark.parametrize("on_host", [True, False])
-def test_an_encoder_without_an_npu_loads_and_runs_on_the_host(
-    make_model_runner, monkeypatch, on_host
+@pytest.mark.parametrize("device_type", ["cpu", "meta"])
+def test_an_encoder_on_the_host_is_left_uncompiled(
+    make_model_runner, monkeypatch, device_type
 ):
     import vllm_rbln.v1.worker.model_runner as module
     from vllm_rbln.v1.worker.model_states.default import DefaultModelState
@@ -2058,7 +2058,6 @@ def test_an_encoder_without_an_npu_loads_and_runs_on_the_host(
         "get_pp_group",
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
-    monkeypatch.setattr(module, "mm_encoder_on_host", lambda config: on_host)
     built = []
     state = object.__new__(DefaultModelState)
     state.model = model
@@ -2069,16 +2068,11 @@ def test_an_encoder_without_an_npu_loads_and_runs_on_the_host(
     monkeypatch.setattr(module, "init_model_state", lambda *args: state)
     runner = make_model_runner()
     runner.encoder_cache = object()
-    load_device = runner.vllm_config.load_config.device
+    runner.device = torch.device(device_type)
 
     runner.load_model()
 
-    if on_host:
-        assert runner.vllm_config.load_config.device == "cpu"
-        assert built == [encoder]
-    else:
-        assert runner.vllm_config.load_config.device == load_device
-        assert built == [("npu", encoder)]
+    assert built == ([encoder] if device_type == "cpu" else [("npu", encoder)])
 
 
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):

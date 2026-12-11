@@ -126,6 +126,13 @@ def test_flags_reach_the_config(parser):
     assert config.decode_batch_bucket_manual_buckets == [1, 4, 16]
 
 
+def test_encoder_device_is_rbln_or_cpu(parser):
+    assert resolve(parser, []).encoder_device == "rbln"
+    assert resolve(parser, ["--rbln-encoder-device", "cpu"]).encoder_device == "cpu"
+    with pytest.raises(ValueError):
+        build_rbln_config({"encoder_device": "cuda"})
+
+
 def test_encoder_token_budgets_accept_flags(parser):
     config = resolve(parser, ["--rbln-encoder-token-budgets", "256", "576", "3072"])
     assert config.encoder_token_budgets == [256, 576, 3072]

@@ -39,7 +39,6 @@ from vllm_rbln.v1.worker.encoder_graph import RBLNEncoderGraphManager
 from vllm_rbln.v1.worker.input_batch import InputBatch
 from vllm_rbln.v1.worker.mm.rope import RopeState
 from vllm_rbln.v1.worker.states import RequestState
-from vllm_rbln.v1.worker.utils import mm_encoder_on_host
 
 if TYPE_CHECKING:
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
@@ -83,14 +82,8 @@ class ModelState(ABC):
             ):
                 budgets = model.get_rbln_encoder_token_budgets(vllm_config)
                 if budgets:
-                    # NOTE(RBLN): with no NPU the encoder's inputs are staged
-                    # on the host, where load_model put its weights.
                     self.encoder_graph_manager = RBLNEncoderGraphManager(
-                        model,
-                        budgets,
-                        torch.device("cpu")
-                        if mm_encoder_on_host(vllm_config)
-                        else device,
+                        model, budgets, device
                     )
             # The encoder runs on the host and returns host tensors, which
             # the compiled graph merges with the text embeddings.

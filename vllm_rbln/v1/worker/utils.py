@@ -319,12 +319,6 @@ def read_rbln_card_dram_used_bytes() -> int:
     return max(used, default=0)
 
 
-def mm_encoder_on_host(vllm_config: VllmConfig) -> bool:
-    """Whether the multimodal encoder runs eagerly on the host CPU: an
-    encoder-only instance with no NPU visible to the process."""
-    return vllm_config.is_mm_encoder_only and torch.rbln.physical_device_count() == 0
-
-
 def compile_and_warmup_skip_reason() -> str | None:
     """Why the compile and warm-up will be skipped, or None if they will run."""
     if not envs.VLLM_RBLN_ENABLE_WARM_UP:
