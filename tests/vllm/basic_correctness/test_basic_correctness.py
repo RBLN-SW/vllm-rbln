@@ -24,6 +24,9 @@ MODELS = [
     CompileModelSpec("meta-llama/Llama-3.2-1B-Instruct"),
     CompileModelSpec("Qwen/Qwen3-0.6B"),
     CompileModelSpec("google/gemma-3-1b-it"),
+    CompileModelSpec("HuggingFaceTB/SmolLM3-3B"),
+    CompileModelSpec("google/gemma-7b-it"),
+    CompileModelSpec("microsoft/phi-1_5", {"max_model_len": 2048}),
     # Quantization schemes
     CompileModelSpec("Qwen/Qwen3-0.6B-FP8"),
     CompileModelSpec("RedHatAI/Qwen2.5-0.5B-quantized.w8a16"),
