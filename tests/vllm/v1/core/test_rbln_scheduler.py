@@ -17,6 +17,7 @@
 
 import dataclasses
 import inspect
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -3122,6 +3123,7 @@ class TestMultimodalDraftEncoderLookahead:
         connector = Mock(
             spec=rbln_scheduler.RblnECCPUConnector, is_producer=True, is_consumer=False
         )
+        connector.protect_cache_entries.return_value = nullcontext()
         sched.ec_connector = connector
 
         result = sched._try_schedule_encoder_inputs(
