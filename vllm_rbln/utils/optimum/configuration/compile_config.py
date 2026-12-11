@@ -25,6 +25,11 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 
+from transformers.utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
+    SAFE_WEIGHTS_NAME,
+    WEIGHTS_INDEX_NAME,
+)
 from vllm import envs as vllm_envs
 
 from vllm_rbln import envs
@@ -112,8 +117,20 @@ def _local_weights_fingerprint(model_path: Path) -> str | None:
     for path in model_path.iterdir():
         if path.name.endswith((".safetensors.index.json", ".bin.index.json")):
             index_bytes = path.read_bytes()
+            shard_names = json.loads(index_bytes)["weight_map"].values()
+            # A Hub snapshot can contain pytorch_model.bin.index.json
+            # without the .bin shards it references.
+            if path.name == WEIGHTS_INDEX_NAME:
+                has_safetensors_checkpoint = any(
+                    (model_path / name).is_file()
+                    for name in (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME)
+                )
+                if has_safetensors_checkpoint and any(
+                    not (model_path / name).exists() for name in shard_names
+                ):
+                    continue
             indexes[path.name] = hashlib.sha256(index_bytes).hexdigest()
-            weight_paths.update(json.loads(index_bytes)["weight_map"].values())
+            weight_paths.update(shard_names)
         elif path.suffix == ".safetensors" or (
             path.suffix == ".bin"
             and path.name.startswith(("pytorch_model", "adapter_model"))

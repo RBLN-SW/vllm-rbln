@@ -148,7 +148,7 @@ def test_compressor_preserves_state_across_prefill_chunks(monkeypatch, chunked):
         1, keepdim=True
     )
     expected = compressor.norm(pooled.to(x.dtype))
-    state = torch.empty(2, 64, 256, dtype=compressor.state_cache.dtype)
+    state = torch.empty(2, 64, 4, 64, dtype=compressor.state_cache.dtype)
     slot = torch.ones(1, 1, dtype=torch.int32)
     query_len = torch.tensor([[3 if chunked else 4]], dtype=torch.int32)
     monkeypatch.setattr(
@@ -231,7 +231,7 @@ def test_compressor_padding_does_not_index_past_the_rope_table(monkeypatch, quer
         dsv4.RBLNDeepseekV4WindowCache,
         "inputs",
         lambda self: (
-            torch.zeros(2, 64, 256),
+            torch.zeros(2, 64, 4, 64),
             torch.ones(1, 2, dtype=torch.int32),
             torch.tensor([[query_len]], dtype=torch.int32),
             None,
@@ -448,6 +448,59 @@ def test_window_pool_reserves_periodic_prefixes(segment, block_size, retention):
         for token in range(max(0, boundary - (2 * segment - 1)), boundary)
     }
     assert spec.num_state_slots >= baseline + len(pages) * 16
+
+
+@pytest.mark.parametrize(
+    "pp,async_scheduling", [(1, False), (2, False), (4, False), (8, False), (1, True)]
+)
+@pytest.mark.parametrize("segment,block_size", [(8, 64), (128, 128)])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_window_pool_admits_in_flight_prefill(
+    pp, async_scheduling, segment, block_size, prefix_caching
+):
+    from vllm.v1.core.block_pool import BlockPool
+
+    from tests.vllm.vllm_config import make_vllm_config
+    from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
+    from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowManager
+
+    window = RBLNDeepseekV4WindowCache.__new__(RBLNDeepseekV4WindowCache)
+    torch.nn.Module.__init__(window)
+    window.segment, window.block_size = segment, block_size
+    window.width, window.dtype = 768, torch.uint8
+    config = make_vllm_config(
+        max_model_len=16384,
+        max_num_batched_tokens=512,
+        max_num_seqs=max(pp, 2),
+        pipeline_parallel_size=pp,
+        async_scheduling=async_scheduling,
+        enable_prefix_caching=prefix_caching,
+    )
+    spec = window.get_kv_cache_spec(config)
+    manager = RBLNDeepseekV4WindowManager(
+        spec,
+        block_pool=BlockPool(
+            num_gpu_blocks=32, enable_caching=prefix_caching, hash_block_size=64
+        ),
+        enable_caching=prefix_caching,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+        max_admission_blocks_per_request=spec.max_admission_blocks_per_request(
+            config.max_in_flight_tokens, config.model_config.max_model_len
+        ),
+    )
+    assert (
+        manager.get_num_blocks_to_allocate(
+            request_id="prefill",
+            num_tokens=8192,
+            new_computed_blocks=[],
+            total_computed_tokens=0,
+            num_local_computed_tokens=0,
+            num_tokens_main_model=8192,
+            apply_admission_cap=True,
+        )
+        == 0
+    )
 
 
 @pytest.mark.parametrize("is_prefill", [False, True])

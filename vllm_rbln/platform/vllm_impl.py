@@ -435,11 +435,33 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "GatedDeltaNet projections are interleaved by key head, a layout the "
             "RBLN layer does not read."
         )
-    if model_config.uses_mrope and not _uses_gated_delta_net(model_config):
-        # The RBLN M-RoPE forward has run on Qwen3.5 only.
+    if (
+        model_config.uses_mrope
+        and not _uses_gated_delta_net(model_config)
+        and getattr(text_config, "model_type", None)
+        not in (
+            "qwen2_vl_text",
+            "qwen2_5_vl_text",
+            "qwen3_vl_text",
+            "qwen3_vl_moe_text",
+        )
+    ):
+        # The RBLN M-RoPE forward has run on the Qwen-VL models and Qwen3.5 only.
         raise ValueError(
-            "M-RoPE models other than Qwen3.5 (e.g. the Qwen2-VL family) are not "
-            "supported on the RBLN vLLM path yet. Use the optimum path."
+            "M-RoPE models other than Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL-MoE "
+            "and Qwen3.5 are not supported on the RBLN vLLM path yet. Use the "
+            "optimum path."
+        )
+    if (
+        getattr(model_config.hf_config, "model_type", None)
+        in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5")
+        and parallel_config.pipeline_parallel_size > 1
+    ):
+        # The Qwen-VL vision path has run under TP and DP; not under PP.
+        raise ValueError(
+            "The Qwen-VL models and EXAONE-4.5 do not take pipeline parallelism "
+            "on the RBLN vLLM path yet; got pipeline_parallel_size="
+            f"{parallel_config.pipeline_parallel_size}."
         )
     if (
         "minimax_m3_sparse" in getattr(text_config, "layer_types", ())

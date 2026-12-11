@@ -405,7 +405,7 @@ class TestRejectedConfigs:
 
     @pytest.mark.parametrize("npu", ["RBLN-CR03", "RBLN-CR13"])
     def test_only_cr13_takes_a_step_longer_than_a_block(self, monkeypatch, npu):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: npu)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: npu)
         if npu == "RBLN-CR13":
             _build(block_size=127, max_num_batched_tokens=128)
             return
@@ -413,7 +413,7 @@ class TestRejectedConfigs:
             _build(block_size=127, max_num_batched_tokens=128)
 
     def test_a_step_within_a_block_does_not_ask_the_device(self, monkeypatch):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a, **kw: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: None)
         _build(block_size=128, max_num_batched_tokens=128)
 
     @pytest.mark.parametrize(
@@ -427,9 +427,7 @@ class TestRejectedConfigs:
     def test_sparse_attention_keeps_a_step_within_a_block_on_cr13(
         self, monkeypatch, reconfigure, where, field, value
     ):
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CR13"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CR13")
 
         def mutate(config):
             model_config = config.model_config
@@ -469,7 +467,7 @@ class TestRejectedConfigs:
         def role(ec_role, mm_encoder_only):
             def mutate(config):
                 config.ec_transfer_config = ECTransferConfig(
-                    ec_connector="RblnECNixlConnector", ec_role=ec_role
+                    ec_connector="RblnECCPUConnector", ec_role=ec_role
                 )
                 config.model_config.multimodal_config = SimpleNamespace(
                     mm_encoder_only=mm_encoder_only
@@ -1195,6 +1193,41 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="requires max_num_seqs >= 2"):
             reconfigure(_ranks(pipeline_parallel_size=2, max_num_seqs=1))
 
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl_text", "qwen2_5_vl_text", "qwen3_vl_text", "qwen3_vl_moe_text"],
+    )
+    def test_mrope_is_allowed_for_the_qwen_vl_models(
+        self, reconfigure, monkeypatch, model_type
+    ):
+        from vllm.config import ModelConfig
+
+        monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
+
+        def qwen_vl(config):
+            config.model_config.hf_text_config.model_type = model_type
+
+        reconfigure(qwen_vl)
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "exaone4_5"],
+    )
+    def test_the_qwen_vl_models_take_tp_and_dp_but_not_pp(
+        self, reconfigure, model_type
+    ):
+        def qwen_vl(ranks):
+            def mutate(config):
+                config.model_config.hf_config.model_type = model_type
+                _ranks(**ranks)(config)
+
+            return mutate
+
+        reconfigure(qwen_vl({"tensor_parallel_size": 2}))
+        reconfigure(qwen_vl({"data_parallel_size": 2}))
+        with pytest.raises(ValueError, match="pipeline parallelism"):
+            reconfigure(qwen_vl({"pipeline_parallel_size": 2, "max_num_seqs": 2}))
+
     def test_chunked_prefill_off(self, reconfigure):
         with pytest.raises(ValueError, match="chunked prefill"):
             reconfigure(
@@ -1730,17 +1763,17 @@ class TestDeviceName:
 
     def test_the_driver_answer_wins(self, monkeypatch):
         monkeypatch.setenv("RBLN_FORCE_NPU_NAME", "RBLN-FROM-ENV")
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: "RBLN-CR03")
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: "RBLN-CR03")
         assert RblnPlatform.get_device_name() == "RBLN-CR03"
 
     @pytest.mark.parametrize("env", ["RBLN_FORCE_NPU_NAME", "RBLN_TARGET_SOC"])
     def test_env_fallbacks_when_no_npu_is_mounted(self, monkeypatch, env):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: None)
         monkeypatch.setenv(env, "RBLN-CA25")
         assert RblnPlatform.get_device_name() == "RBLN-CA25"
 
     def test_no_npu_and_no_override_raises(self, monkeypatch):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: None)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: None)
         with pytest.raises(RuntimeError, match="RBLN_FORCE_NPU_NAME"):
             RblnPlatform.get_device_name()
 
@@ -1754,7 +1787,7 @@ class TestDeviceName:
         ],
     )
     def test_is_cr13_matches_the_exact_soc_name(self, monkeypatch, name, expected):
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: name)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: name)
         assert RblnPlatform.is_cr13() is expected
 
     @pytest.mark.parametrize(
@@ -1769,7 +1802,7 @@ class TestDeviceName:
     )
     def test_is_ca_matches_the_soc_name_prefix(self, monkeypatch, name, expected):
         """A family, not one part: a new RBLN-CA* needs no code change here."""
-        monkeypatch.setattr(platform.rebel, "get_npu_name", lambda *a: name)
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a: name)
         assert RblnPlatform.is_ca() is expected
 
 
@@ -2224,6 +2257,14 @@ class TestModelImpl:
         the model sits on the EngineArgs the wrapper is called on. This one is
         an architecture optimum-rbln runs, and the suite runs on the vllm path.
         """
+        from vllm.v1.sample.ops import topk_topp_sampler
+
+        from vllm_rbln.platform import optimum_impl
+
+        monkeypatch.setattr(optimum_impl, "_vllm_config", None)
+        monkeypatch.setattr(
+            topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
+        )
         monkeypatch.setattr(platform.envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
         monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")
@@ -2365,9 +2406,7 @@ class TestModelImpl:
         """The wrapper resolves the path, so a disabled one fails here."""
         from vllm.engine.arg_utils import EngineArgs
 
-        monkeypatch.setattr(
-            platform.rebel, "get_npu_name", lambda *a, **kw: "RBLN-CA25"
-        )
+        monkeypatch.setattr("rebel.get_npu_name", lambda *a, **kw: "RBLN-CA25")
         monkeypatch.setattr(
             EngineArgs, "create_engine_config", lambda self, *a, **k: None
         )
@@ -2411,3 +2450,30 @@ class TestModelImpl:
         )
         assert out.returncode == 0, out.stderr[-2000:]
         assert out.stdout.strip().endswith("None"), out.stdout
+
+
+def test_the_config_hooks_import_without_rebel():
+    """A process without rebel-compiler, such as a simulator that runs vLLM on its CPU
+    platform with no platform plugin and no torch backend autoload, imports the platform
+    and its vllm model path hooks. Blocking ``rebel`` in ``sys.modules`` makes every
+    ``import rebel`` fail, as an install without it does."""
+    probe = (
+        "import sys;"
+        "sys.modules['rebel'] = None;"
+        "from vllm_rbln.platform import vllm_impl;"
+        "print(callable(vllm_impl._wire))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "VLLM_PLUGINS": "",
+            "VLLM_TARGET_DEVICE": "cpu",
+        },
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().endswith("True"), out.stdout

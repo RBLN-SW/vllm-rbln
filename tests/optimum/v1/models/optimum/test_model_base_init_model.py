@@ -100,6 +100,7 @@ def _build_model(
         scheduler_config=obj.scheduler_config,
         cache_config=types.SimpleNamespace(gpu_memory_utilization=0.9),
         ec_transfer_config=None,
+        is_mm_encoder_only=False,
     )
     return obj
 
@@ -237,7 +238,8 @@ def test_compilation_uses_the_inputs_that_were_hashed(monkeypatch, tmp_path):
 def test_hub_compilation_pins_weight_loading_to_the_hashed_commit(
     monkeypatch, tmp_path
 ):
-    config = LlamaConfig(_commit_hash="b" * 40)
+    config = LlamaConfig()
+    config._commit_hash = "b" * 40
     commit = "a" * 40
     passed = _init_model_with(
         monkeypatch,
@@ -346,6 +348,7 @@ def test_qwen3_vl_disaggregation_compiles_on_cache_miss_only_for_consumer(
     model.save_pretrained.assert_called_once_with(str(tmp_path))
     ec_config.is_ec_producer = True
     ec_config.is_ec_consumer = False
+    obj.vllm_config.is_mm_encoder_only = True
     with pytest.raises(ValueError, match="requires a pre-compiled model"):
         obj.init_model()
     load_model.assert_called_once_with(
@@ -395,6 +398,7 @@ def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=True, is_ec_consumer=False
     )
+    obj.vllm_config.is_mm_encoder_only = True
 
     wrapper_cls.__init__(obj, obj.vllm_config)
 
@@ -414,6 +418,7 @@ def test_qwen3_vl_disaggregation_loads_only_the_runtime_for_each_role(
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=False, is_ec_consumer=True
     )
+    obj.vllm_config.is_mm_encoder_only = False
     obj.init_model()
 
     load_model.assert_called_once_with(
@@ -439,6 +444,7 @@ def test_disaggregation_rejects_qwen3_vl_moe(tmp_path, producer_only):
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=producer_only, is_ec_consumer=not producer_only
     )
+    obj.vllm_config.is_mm_encoder_only = producer_only
 
     with pytest.raises(ValueError, match="Encoder disaggregation is not supported"):
         obj.init_model()
@@ -465,6 +471,7 @@ def test_gemma4_disaggregation_splits_projector_and_text_runtimes(
     obj.vllm_config.ec_transfer_config = types.SimpleNamespace(
         is_ec_producer=producer_only, is_ec_consumer=not producer_only
     )
+    obj.vllm_config.is_mm_encoder_only = producer_only
     overrides = {"vision_tower": {"device": 1}, "language_model": {"device": 2}}
     obj.vllm_config.additional_config.optimum_overrides = overrides
 

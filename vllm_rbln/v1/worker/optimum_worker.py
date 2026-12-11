@@ -17,7 +17,6 @@ from contextlib import nullcontext
 from types import NoneType
 from typing import Any
 
-import numba
 import torch
 import torch.distributed
 import torch.nn as nn
@@ -34,7 +33,7 @@ from vllm.distributed.ec_transfer import (
 from vllm.lora.request import LoRARequest
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.core.kv_cache_utils import get_uniform_page_size
+from vllm.v1.core.kv_cache_planning import get_uniform_page_size
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
@@ -46,6 +45,9 @@ from vllm_rbln.utils.optimum.configuration.runtime_config import (
     resolve_runtime_num_blocks,
     update_num_blocks,
 )
+from vllm_rbln.v1.worker.optimum_mm_encoder_model_runner import (
+    RBLNOptimumMMEncoderModelRunner,
+)
 from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
 from vllm_rbln.v1.worker.utils import (
     RblnProfilerWrapper,
@@ -53,6 +55,7 @@ from vllm_rbln.v1.worker.utils import (
     get_default_num_threads,
     get_num_local_ranks,
     set_omp_num_threads,
+    sync_numba_threads,
 )
 
 logger = init_logger(__name__)
@@ -137,8 +140,7 @@ class RBLNOptimumWorker(WorkerBase):
 
         # Sync numba and torch thread settings to avoid recompilation
         # caused by global state mismatch between the two runtimes
-        numba.set_num_threads(torch.get_num_threads())
-        torch.set_num_threads(numba.get_num_threads())
+        sync_numba_threads()
 
     def init_device(self) -> None:
         self._init_host_threads()
@@ -154,7 +156,12 @@ class RBLNOptimumWorker(WorkerBase):
         # so that encoder-only instances can skip KV cache allocation).
         ensure_ec_transfer_initialized(self.vllm_config)
 
-        self.model_runner = RBLNOptimumModelRunner(self.vllm_config, self.device)
+        runner_cls = (
+            RBLNOptimumMMEncoderModelRunner
+            if self.vllm_config.is_mm_encoder_only
+            else RBLNOptimumModelRunner
+        )
+        self.model_runner = runner_cls(self.vllm_config, self.device)
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -162,16 +169,6 @@ class RBLNOptimumWorker(WorkerBase):
         kv_cache_spec = self.model_runner.get_kv_cache_spec()
         num_layers = len(kv_cache_spec)
         page_size = get_uniform_page_size(kv_cache_spec.values())
-
-        if self.model_runner.is_ec_producer_only:
-            # EC producer has no real LLM; the scheduler still spins up
-            # a KV-cache manager, so report enough memory to satisfy
-            # vLLM's max_model_len sizing check. Nothing is actually
-            # allocated because initialize_cache() is a no-op.
-            max_model_len = self.model_runner.vllm_config.model_config.max_model_len
-            block_size = self.model_runner.vllm_config.cache_config.block_size
-            num_blocks = max_model_len // block_size + 1
-            return num_blocks * page_size * num_layers
 
         adapter = self.model_runner.model.kv_block_adapter
         num_gpu_blocks = adapter.get_available_num_blocks()
@@ -232,6 +229,8 @@ class RBLNOptimumWorker(WorkerBase):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
+            if self.model_runner.is_pooling_model and output is None:
+                output = self.model_runner.pool()
             if isinstance(output, (ModelRunnerOutput, NoneType)):
                 return output
         return None
@@ -258,9 +257,8 @@ class RBLNOptimumWorker(WorkerBase):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
 
-        # EC producer has no decoder — skip warmup entirely.
-        if self.model_runner.is_ec_producer_only:
-            logger.info("EC producer: skipping warmup (no decoder).")
+        if self.vllm_config.is_mm_encoder_only:
+            logger.info("Encoder-only instance: skipping warm up (no sampler).")
             return compilation_times
 
         if not envs.VLLM_RBLN_ENABLE_WARM_UP:
@@ -302,21 +300,14 @@ class RBLNOptimumWorker(WorkerBase):
         raise NotImplementedError
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
-        raise RuntimeError("It is not required in vLLM RBLN.")
+        self.model_runner.validate_lora_request(lora_request)
+        return True
 
     def remove_lora(self, lora_id: int) -> bool:
         raise RuntimeError("It is not required in vLLM RBLN.")
 
     def list_loras(self) -> set[int]:
-        rbln_cfg = getattr(self.model_runner.model.model, "rbln_config", None)
-        lora_cfg = getattr(rbln_cfg, "lora_config", None)
-        if lora_cfg is None:
-            raise ValueError("The model is not compiled with LoRA.")
-
-        lora_adapters = getattr(lora_cfg, "adapters", [])
-
-        adapter_ids = set(a.lora_int_id for a in lora_adapters)
-        return adapter_ids
+        return self.model_runner.list_loras()
 
     def pin_lora(self, lora_id: int) -> bool:
         raise RuntimeError("It is not required in vLLM RBLN.")

@@ -147,21 +147,18 @@ def _set_attn(speculator, model_state, pp_size=1):
     speculator.set_attn([], None, None, None, None, None, model_state)
 
 
-@pytest.mark.parametrize("opted_in", [False, True])
-def test_a_draft_taking_the_target_s_embeddings_must_opt_in(opted_in):
+@pytest.mark.parametrize("target_supports_mm", [False, True])
+def test_a_draft_uses_target_embeddings_when_both_models_support_them(
+    target_supports_mm,
+):
     class Draft(torch.nn.Module):
         supports_multimodal_embeddings = True
-        supports_rbln_multimodal_embeddings = opted_in
 
     speculator = make_speculator(1)
     speculator.model = Draft()
-    model_state = SimpleNamespace(supports_mm_inputs=True)
-    if not opted_in:
-        with pytest.raises(NotImplementedError, match="supports_rbln_multimodal"):
-            _set_attn(speculator, model_state)
-        return
+    model_state = SimpleNamespace(supports_mm_inputs=target_supports_mm)
     _set_attn(speculator, model_state)
-    assert speculator.takes_mm_embeds
+    assert speculator.takes_mm_embeds is target_supports_mm
 
 
 def test_a_text_only_draft_drafts_from_the_text_of_a_multimodal_target():
@@ -174,7 +171,6 @@ def test_a_text_only_draft_drafts_from_the_text_of_a_multimodal_target():
 def test_multimodal_drafting_is_refused_under_pipeline_parallelism():
     class Draft(torch.nn.Module):
         supports_multimodal_embeddings = True
-        supports_rbln_multimodal_embeddings = True
 
     speculator = make_speculator(1)
     speculator.model = Draft()

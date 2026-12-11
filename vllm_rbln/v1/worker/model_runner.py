@@ -96,8 +96,6 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
-from vllm_rbln.v1.attention.backends.mla.indexer import RBLNDeepseekV32IndexerBackend
-from vllm_rbln.v1.attention.indexer_kv_dtype import is_fp8_rbln_indexer
 from vllm_rbln.v1.attention.kv_cache_bindings import (
     build_kv_cache_forward_context_kwargs,
 )
@@ -108,6 +106,7 @@ from vllm_rbln.v1.core.utils import (
     is_strict_kv_producer,
 )
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.outputs import RBLNModelRunnerOutput
 from vllm_rbln.v1.worker import mega_cache
 from vllm_rbln.v1.worker.async_utils import AsyncOutput
 from vllm_rbln.v1.worker.attn_utils import (
@@ -498,24 +497,6 @@ class RBLNModelRunner:
         )
         # init_attn_backend adds each to its target's group, on the target's cache.
         self.shared_kv_cache_layers = get_shared_kv_cache_layers(self.vllm_config)
-        # The FP8 DSA scale store silently drops a write past a KV block.
-        if is_fp8_rbln_indexer(
-            self.cache_config.cache_dtype, self.vllm_config.attention_config
-        ):
-            for groups in self.attn_groups:
-                for attn_group in groups:
-                    block_size = attn_group.kv_cache_spec.block_size
-                    if attn_group.backend is RBLNDeepseekV32IndexerBackend and any(
-                        block_size % chunk for chunk in self.prefill_chunk_sizes
-                    ):
-                        raise ValueError(
-                            "The FP8 DSA indexer scale cache requires block_size "
-                            f"({block_size}) to be a multiple of every prefill "
-                            "bucket; got prefill_chunk_size="
-                            f"{self.prefill_chunk_sizes}. A scale update cannot "
-                            "cross a KV block, even when prefix or sub-block "
-                            "caching is disabled."
-                        )
         # As upstream shares one workspace buffer across the builders, every
         # builder stages the inputs that do not depend on its group into one dict.
         group_shared: dict[tuple, torch.Tensor] = {}
@@ -1259,7 +1240,12 @@ class RBLNModelRunner:
             assert self.rejection_sampler is not None
             sampler_output = self.rejection_sampler(logits, input_batch)
         else:
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = self.sampler(
+                logits,
+                idx_mapping_np=input_batch.idx_mapping_np,
+                pos_np=input_batch.logit_positions_np,
+                num_sampled_np=input_batch.num_sampled_np,
+            )
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     def postprocess_sampled(
@@ -1455,7 +1441,7 @@ class RBLNModelRunner:
         mm_embeds, mm_mask = self.input_stager.stage_mm_embeds(
             mm_rows,
             mm_mask,
-            self.model_config.get_hidden_size(),
+            self.model_state.mm_embeds_size(),
             InputLayout(
                 num_reqs=input_batch.num_reqs,
                 num_reqs_padded=input_batch.num_reqs_after_padding,
@@ -1596,7 +1582,7 @@ class RBLNModelRunner:
             hidden_states, input_batch, grammar_output
         )
         parallel_config = self.vllm_config.parallel_config
-        model_runner_output = ModelRunnerOutput(
+        model_runner_output = RBLNModelRunnerOutput(
             req_ids=input_batch.req_ids,
             sampled_token_ids=[],
             ec_connector_output=ec_connector_output,
@@ -1634,6 +1620,8 @@ class RBLNModelRunner:
                     self.draft_token_ids = DraftTokenIds(
                         input_batch.req_ids, drafts.tolist()
                     )
+                    # With the step's tokens, for the scheduler to apply.
+                    model_runner_output.draft_token_ids = self.draft_token_ids
             self.kv_connector.finalize_step()
         return async_output
 

@@ -959,6 +959,97 @@ class TestSetOmpNumThreads:
         assert torch.get_num_threads() == 16
 
 
+class TestSyncNumbaThreads:
+    # "success": NUMBA_NUM_THREADS differs from the requested count, so a skipped
+    # sync shows up. "out_of_range": numba launches its layer, then rejects the
+    # request, as on a worker whose numba thread limit is below its default.
+    @pytest.mark.parametrize(
+        "case, numba_num_threads, requested",
+        [("success", "4", 2), ("out_of_range", "2", 4)],
+    )
+    def test_keeps_thread_count_and_openmp_nesting_state(
+        self, case, numba_num_threads, requested
+    ):
+        # numba's threading layer is launched only once per process,
+        # so launch it in a child process
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent("""
+                    import ctypes
+                    import sys
+
+                    import numba
+                    import torch
+
+                    from vllm_rbln.v1.worker.utils import sync_numba_threads
+
+                    case, requested = sys.argv[1], int(sys.argv[2])
+                    omp = ctypes.CDLL(None)
+
+                    def state():
+                        return (
+                            torch.get_num_threads(),
+                            omp.omp_get_nested(),
+                            omp.omp_get_max_active_levels(),
+                        )
+
+                    # Start with nesting off, whatever OMP_NESTED says
+                    omp.omp_set_nested(0)
+                    torch.set_num_threads(requested)
+                    before = state()
+                    assert before[:2] == (requested, 0), before
+                    try:
+                        sync_numba_threads()
+                    except ValueError as e:
+                        assert case == "out_of_range", e
+                        assert "between 1 and 2" in str(e), e
+                    else:
+                        assert case == "success", "expected a ValueError"
+                    after = state()
+                    assert after == before, (before, after)
+                    if case == "success":
+                        assert numba.get_num_threads() == requested
+                """),
+                case,
+                str(requested),
+            ],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(sys.path),
+                "NUMBA_THREADING_LAYER": "omp",
+                "NUMBA_NUM_THREADS": numba_num_threads,
+            },
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode == 0, result.stderr[-2000:]
+
+    def test_syncs_and_warns_when_openmp_symbols_are_hidden(self, monkeypatch):
+        # numba is stubbed: with the restore skipped, a real launch would leave
+        # nesting on in this process
+        synced: list[int] = []
+        warnings: list[tuple] = []
+        monkeypatch.setattr(worker_utils.ctypes, "CDLL", lambda name: SimpleNamespace())
+        monkeypatch.setattr(
+            worker_utils,
+            "numba",
+            SimpleNamespace(
+                set_num_threads=synced.append, get_num_threads=lambda: synced[-1]
+            ),
+        )
+        monkeypatch.setattr(
+            worker_utils.logger, "warning", lambda *a: warnings.append(a)
+        )
+
+        worker_utils.sync_numba_threads()
+
+        assert synced == [torch.get_num_threads()]
+        assert len(warnings) == 1
+
+
 # ---------------------------------------------------------------------------
 # chiplet replication factor
 # ---------------------------------------------------------------------------

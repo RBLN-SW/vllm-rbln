@@ -17,7 +17,7 @@ from unittest.mock import patch
 import pytest
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def skip_sync_vllm_and_optimum():
     # Use the compile inputs without reading rbln_config.json from disk.
     with patch(
@@ -27,6 +27,6 @@ def skip_sync_vllm_and_optimum():
         yield
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def set_npu_env_var(monkeypatch):
     monkeypatch.setenv("RBLN_FORCE_NPU_NAME", "RBLN-CA25")
