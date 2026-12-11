@@ -39,8 +39,8 @@ from vllm.multimodal.processing import InputProcessingContext
 from vllm.multimodal.processing.context import TimingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
 
-from vllm_rbln.model_executor.models.optimum.gemma4_processing import (
-    RBLNGemma4ECForConditionalGeneration,
+from vllm_rbln.model_executor.models.optimum.gemma4 import (
+    RBLNOptimumGemma4ForConditionalGeneration,
 )
 
 
@@ -107,7 +107,7 @@ def test_ec_image_metadata_preserves_prompt_without_image_processing(
     image_processor_context, monkeypatch, budget, nested
 ):
     ctx = image_processor_context
-    factory = RBLNGemma4ECForConditionalGeneration._processor_factory
+    factory = RBLNOptimumGemma4ForConditionalGeneration._processor_factory
     info = factory.info(ctx)
     producer = factory.processor(info, factory.dummy_inputs(info))
     images = [Image.new("RGB", (640, 384)), Image.new("RGB", (144, 720))]
@@ -146,7 +146,7 @@ def test_ec_image_metadata_preserves_prompt_without_image_processing(
     call_hf = Mock(side_effect=AssertionError("Consumer must not process images"))
     monkeypatch.setattr(InputProcessingContext, "call_hf_processor", call_hf)
     tracker = MultiModalItemTracker(ctx.model_config)
-    tracker.model_cls = RBLNGemma4ECForConditionalGeneration
+    tracker.model_cls = RBLNOptimumGemma4ForConditionalGeneration
     tracker.mm_processor = consumer
     parser = tracker.create_parser()
     for feature, image_uuid in zip(features, uuids["image"]):
@@ -171,7 +171,7 @@ def test_ec_image_metadata_preserves_prompt_without_image_processing(
 
 
 def test_image_metadata_requires_an_ec_consumer(image_processor_context):
-    info = RBLNGemma4ECForConditionalGeneration._processor_factory.info(
+    info = RBLNOptimumGemma4ForConditionalGeneration._processor_factory.info(
         image_processor_context
     )
     with pytest.raises(ValueError, match="requires an EC consumer"):
@@ -184,7 +184,7 @@ def test_image_metadata_requires_an_ec_consumer(image_processor_context):
 def test_invalid_image_metadata_is_rejected(image_processor_context, counts):
     mm_config = image_processor_context.model_config.multimodal_config
     mm_config.allow_missing_mm_embeddings = True
-    info = RBLNGemma4ECForConditionalGeneration._processor_factory.info(
+    info = RBLNOptimumGemma4ForConditionalGeneration._processor_factory.info(
         image_processor_context
     )
     data = {} if counts is None else {"image_num_tokens": torch.tensor(counts)}

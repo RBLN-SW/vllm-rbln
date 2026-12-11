@@ -56,6 +56,9 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration)
     from vllm.multimodal.inputs import MultiModalKwargsItems
     from vllm.v1.sample.ops import topk_topp_sampler
 
+    from vllm_rbln.model_executor.models.optimum.gemma4 import (
+        RBLNOptimumGemma4ForConditionalGeneration,
+    )
     from vllm_rbln.platform import RblnPlatform
 
     monkeypatch.setitem(
@@ -81,6 +84,8 @@ def test_gemma4_ec_metadata_builds_image_placeholders(monkeypatch, registration)
     model_cls, _ = ModelRegistry.resolve_model_cls(
         "Gemma4ForConditionalGeneration", SimpleNamespace(model_impl="optimum")
     )
+    assert model_cls is RBLNOptimumGemma4ForConditionalGeneration
+    assert model_cls.get_placeholder_str("image", 1) == "<image_soft_token>"
     assert model_cls.get_placeholder_str("image_embeds", 1) == "<image_soft_token>"
     hf_processor = SimpleNamespace(image_token_id=2, image_token="<|image|>")
     ctx = SimpleNamespace(
