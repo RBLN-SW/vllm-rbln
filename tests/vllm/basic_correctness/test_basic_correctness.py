@@ -24,6 +24,7 @@ MODELS = [
     CompileModelSpec("meta-llama/Llama-3.2-1B-Instruct"),
     CompileModelSpec("Qwen/Qwen3-0.6B"),
     CompileModelSpec("google/gemma-3-1b-it"),
+    CompileModelSpec("ibm-granite/granite-3.3-2b-instruct"),
     # Quantization schemes
     CompileModelSpec("Qwen/Qwen3-0.6B-FP8"),
     CompileModelSpec("RedHatAI/Qwen2.5-0.5B-quantized.w8a16"),

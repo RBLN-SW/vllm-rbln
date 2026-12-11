@@ -48,6 +48,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "Glm5NextForConditionalGeneration": "vllm_rbln.models.glm5_next.model:Glm5NextForConditionalGeneration",
     "Glm5NextMTPModel": "vllm_rbln.models.glm5_next.model:Glm5NextMTP",
     "GptOssForCausalLM": "vllm_rbln.models.gpt_oss.model:GptOssForCausalLM",
+    "GraniteForCausalLM": "vllm_rbln.models.granite.model:GraniteForCausalLM",
     "InklingForCausalLM": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
     "InklingForConditionalGeneration": "vllm_rbln.models.inkling.model:RBLNInklingForCausalLM",
     "Inkling2ForConditionalGeneration": "vllm_rbln.models.inkling2.model:RBLNInkling2ForConditionalGeneration",
