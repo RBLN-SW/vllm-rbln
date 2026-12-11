@@ -273,6 +273,8 @@ class RBLNSampler(Sampler):
         key = (kind, *logits.shape, plan.cidx.shape[1])
         fn = self._fused_graphs.get(key)
         if fn is None:
+            # Only penalize returns logits; a static output would stay pinned
+            # for every (rows, k) graph, while the others return a token a row.
             fn = self._fused_graphs[key] = _compile(
                 _fused_graph_fn(*key), static_output=kind != "penalize"
             )
