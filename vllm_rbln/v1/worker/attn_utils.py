@@ -298,13 +298,20 @@ def map_to_kernel_block_table(
     """Upstream's `AttentionGroup.map_to_kernel_block_table` on the host: kernel
     block j of block b is b * stride + j. A null entry stays null, so the
     entries past a request's blocks stay the null block the RBLN prefill's
-    multi-block store needs there."""
+    multi-block store needs there.
+
+    Runs every step on a table `max_model_len` wide, so only the non-null
+    entries are mapped: a sliding-window row holds a window's worth of blocks
+    however long the request is."""
     if attn_group.kernel_block_size is None:
         return block_table
     per_block = attn_group.kv_cache_spec.block_size // attn_group.kernel_block_size
     stride = attn_group.kernel_block_stride or per_block
-    kernel = block_table[..., None] * stride + np.arange(per_block, dtype=np.int32)
-    kernel[block_table == NULL_BLOCK_ID] = NULL_BLOCK_ID
+    kernel = np.full((*block_table.shape, per_block), NULL_BLOCK_ID, dtype=np.int32)
+    held = block_table != NULL_BLOCK_ID
+    kernel[held] = block_table[held, None] * stride + np.arange(
+        per_block, dtype=np.int32
+    )
     return kernel.reshape(*block_table.shape[:-1], -1)
 
 
