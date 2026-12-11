@@ -127,6 +127,10 @@ class _RBLNTransformerEncoder(nn.Module):
         return encoder.final_norm(x)
 
 
+# TODO(rebel_compiler#16562): update, _compress_spkcache, _boost_topk_scores
+# and the table, spread and index buffers they read become one
+# rbln_custom_ops.sortformer_cache_update call once the compiler keeps an op
+# that only updates its inputs in place.
 class _RBLNSortformerModules(nn.Module):
     """Upstream's SortformerModules for one clip at fixed shapes: every frame's
     place, score and pick is computed for all frames, and the new state is
@@ -396,11 +400,12 @@ class _RBLNSortformerModules(nn.Module):
         scores: torch.Tensor, n_boost_per_spk: int, scale_factor: int
     ) -> torch.Tensor:
         """Upstream's _boost_topk_scores on the exponent of its scores: each
-        speaker's top `n_boost_per_spk` frames times 2**scale_factor. A frame
-        tied with the k-th is boosted too, where upstream boosts exactly k."""
-        top = torch.topk(scores, n_boost_per_spk, dim=1, sorted=False).values
-        kth = top.amin(1, keepdim=True)
-        return scores * (1.0 + (2.0**scale_factor - 1.0) * (scores >= kth).float())
+        speaker's top `n_boost_per_spk` frames times 2**scale_factor."""
+        picks = torch.topk(scores, n_boost_per_spk, dim=1, sorted=False).indices
+        frames = torch.arange(scores.shape[1], dtype=torch.int32, device=scores.device)
+        hits = frames.view(1, 1, -1) == picks.to(torch.int32).unsqueeze(-1)
+        boosted = hits.to(scores.dtype).amax(dim=1)
+        return scores * (1.0 + (2.0**scale_factor - 1.0) * boosted)
 
 
 class _RBLNSortformerSpeakerEncoder(nn.Module):
