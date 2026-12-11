@@ -308,6 +308,27 @@ def test_ec_cache_queries_do_not_allocate_or_reject_requests(ec_role):
     assert (error is None) == (ec_role == "ec_consumer")
 
 
+def test_ec_producer_admission_combines_free_and_evictable_blocks():
+    connector = _ec_connector("ec_producer", capacity_blocks=5)
+    cache = connector.connector_scheduler._cache
+    cache.alloc("old", 3, (3, 1))
+    cache.alloc("writing", 1, (1, 1))
+    (request,) = _image_requests("img")
+
+    assert not connector.can_allocate_request(request)
+
+    cache.mark_ready("old")
+    assert connector.can_allocate_request(request)
+
+    cache.pin("old")
+    assert not connector.can_allocate_request(request)
+
+    cache.unpin("old")
+    assert connector.can_allocate_request(request)
+    assert cache.get("old") is not None
+    assert cache.get("img") is None
+
+
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
 @pytest.mark.parametrize("lengths", [[9], [5, 4]], ids=["one-item", "whole-request"])
 def test_ec_capacity_errors_explain_how_to_increase_ec_cpu_bytes(
