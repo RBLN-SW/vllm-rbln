@@ -938,6 +938,25 @@ class TestShardReadPath:
         assert transfer.kwargs["notif_msg"] == b"r0:2"
         w.nixl_wrapper.send_notif.assert_called_once_with("agent1", notif_msg=b"r0:2")
 
+    def test_single_stage_swa_fan_in_trims_by_producer_group(self):
+        w = self._read_worker(pp_size=2, peer_tp_size=2)
+        w._remote_pp_size["eng"] = 1
+        w.transfer_topo.tp_ratio.return_value = -2
+        window_mode(w, None, has_swa=True, groups=2)
+        w.kv_cache_config.transfer_groups = [0, 1]
+        w._shard_region_group_ids = {("eng", rank): (0, 1) for rank in range(2)}
+        w._shard_peer_region_group_ids = {("eng", rank): (1, 0) for rank in range(2)}
+
+        self._read(w, "r0", self._meta([[2, 3], []], [[7], [1, 5, 6]]))
+
+        calls = w.nixl_wrapper.make_prepped_xfer.call_args_list
+        assert [
+            (local, list(local_ids), peer, list(peer_ids), call.kwargs["notif_msg"])
+            for call in calls
+            for _, local, local_ids, peer, peer_ids in [call.args]
+        ] == [(100, [2, 3], 200, [5, 6], b"r0:1"), (101, [2, 3], 201, [5, 6], b"r0:1")]
+        w.nixl_wrapper.send_notif.assert_not_called()
+
     def test_prefix_hit_notifies_only_overlapping_stages(self):
         # Full prefix hit under decode-PP: notify only this rank's stages.
         w = self._read_worker(pp_size=4)

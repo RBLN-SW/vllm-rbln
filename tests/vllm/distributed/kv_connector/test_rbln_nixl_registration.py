@@ -755,6 +755,33 @@ class TestSetHostXferBufferOps:
 class TestRegisterKvCachesImpl:
     # The deferred D2D body: lays the logical K/V regions over each entry's
     # chiplet areas, registers the areas and builds the transfer tables.
+    def test_standalone_window_registers_logical_pages(self, monkeypatch):
+        worker = _prep_impl_worker(
+            monkeypatch, num_blocks=2, block_size=4096, names=("l0",)
+        )
+        worker.world_size = 4
+        page_bytes = 2 * 2 * 4096 * 64 * 2
+        spec = sliding_window_spec(block_size=4096, sliding_window=128)
+        spec.page_size_bytes = page_bytes
+        spec.num_kv_heads = 2
+        worker._layer_specs = {"l0": spec}
+        caches = _impl_kv_caches(names=("l0",))
+        cache = caches["l0"]
+        cache.shape = (64, 2, 2, 1, 128, 64)
+        cache.numel.return_value = page_bytes
+        cache.element_size.return_value = 2
+        worker._swa_group_views = {"l0": (cache.data_ptr(), cache.shape)}
+        topo = _impl_topo(lambda cache, spec: [cache], tp_size=4)
+        _probe_kv_shape(topo)
+
+        with _registering(worker, topo, buffers=_impl_buffers(areas=4, slices=4)):
+            worker._register_kv_caches_impl(caches)
+
+        assert worker.region_num_blocks == [2] * 4
+        assert worker.block_len_per_layer == [page_bytes // 4] * 4
+        assert worker._swa_kernel_blocks_by_layer == {"l0": 128}
+        assert worker._logical_region_geometry[0].axis is ChipletSplitAxis.TOKEN
+
     def test_the_compat_hash_gets_the_transfer_mode(self, monkeypatch):
         # vllm 0.30 turned the third parameter into `transfer_mode`. It has a
         # default, so anything passed there is accepted: a bool lands in it
