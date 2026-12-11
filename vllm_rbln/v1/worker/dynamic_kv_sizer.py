@@ -255,8 +255,16 @@ class DynamicKvSizer:
             builder, self.vllm_config, groups
         ) + fixed_pool_bytes(groups)
         if groups:
-            one_request += kv_cache_planning._pool_bytes_per_block_from_builder(
+            per_block = kv_cache_planning._pool_bytes_per_block_from_builder(
                 builder, self.vllm_config, groups
+            )
+            one_request += per_block
+            # shrink_for_compile needs more blocks than its compile hint; with large blocks
+            # (bs 8192 at a 16K max length) one max-length request is fewer blocks than that.
+            one_request = max(
+                one_request,
+                fixed_pool_bytes(groups)
+                + (COMPILE_KV_CACHE_NUM_BLOCKS + 1) * per_block,
             )
         if estimate < one_request:
             logger.warning(
