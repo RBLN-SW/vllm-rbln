@@ -363,6 +363,25 @@ def test_warm_up_compiles_the_fused_graphs_of_every_chunk_bucket():
     }
 
 
+def test_warm_up_feeds_each_graph_its_own_inputs(monkeypatch):
+    # Under held PV, a graph warmed on a buffer another graph already ran on
+    # is compiled for a layout serving never feeds, and recompiles at the first
+    # real step.
+    vocab = 8192
+    req_states = RequestState(NUM_REQS, 16, vocab, torch.device("rbln"))
+    sampler = RBLNSampler(NUM_REQS, vocab, "rbln", req_states, fused_sampling=True)
+    graph = MagicMock()
+    for name in ("_greedy", "_top_k_top_p", "_min_p"):
+        monkeypatch.setattr(sampler, name, graph)
+    monkeypatch.setattr(sampler, "_fused_graph", lambda kind, logits, plan: graph)
+
+    sampler.warm_up(torch.zeros(NUM_REQS, vocab, dtype=torch.bfloat16).to("rbln"))
+
+    assert graph.call_count == 6 + 3 * len(sampler._fused.k_buckets(vocab))
+    inputs = [t for c in graph.call_args_list for t in c.args if t is not None]
+    assert len({t.data_ptr() for t in inputs}) == len(inputs)
+
+
 def test_trace_replay_overwrites_the_token_the_graph_sampled(logits):
     params = SamplingParams(temperature=0.0, trace_decode_token_ids=[5, 9])
     sampler = _graphs_only(_sampler(*[params] * NUM_REQS, enable_trace_replay=True))
