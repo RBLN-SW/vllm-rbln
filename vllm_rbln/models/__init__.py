@@ -68,6 +68,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "NemotronHMTPModel": "vllm_rbln.models.nemotron_h.model:NemotronHMTP",
     "Nemotron3_5TranscribeForConditionalGeneration": "vllm_rbln.models.nemotron_h.model:Nemotron3_5TranscribeForConditionalGeneration",
     "Nemotron3_5TranscribeMTPModel": "vllm_rbln.models.nemotron_h.model:Nemotron3_5TranscribeMTP",
+    "Olmo2ForCausalLM": "vllm_rbln.models.olmo2.model:Olmo2ForCausalLM",
     "OPTForCausalLM": "vllm_rbln.models.opt.model:OPTForCausalLM",
     "PhiForCausalLM": "vllm_rbln.models.phi.model:PhiForCausalLM",
     "Qwen2ForCausalLM": "vllm_rbln.models.qwen2.model:Qwen2ForCausalLM",
@@ -82,5 +83,6 @@ SUPPORTED_MODELS: dict[str, str] = {
     "Qwen3_5MoeForConditionalGeneration": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5MTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MTP",
     "Qwen3_5MoeMTP": "vllm_rbln.models.qwen3_5.model:Qwen3_5MoeMTP",
+    "Starcoder2ForCausalLM": "vllm_rbln.models.starcoder2.model:Starcoder2ForCausalLM",
     "SmolLM3ForCausalLM": "vllm_rbln.models.smollm3.model:SmolLM3ForCausalLM",
 }

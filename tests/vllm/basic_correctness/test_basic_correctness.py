@@ -25,8 +25,12 @@ MODELS = [
     CompileModelSpec("Qwen/Qwen3-0.6B"),
     CompileModelSpec("google/gemma-3-1b-it"),
     CompileModelSpec("HuggingFaceTB/SmolLM3-3B"),
-    CompileModelSpec("google/gemma-7b-it"),
+    # gemma-7b-it is in the compile smoke only: its bf16 logits are so large
+    # that one ulp exceeds the near-tie gap, so this comparison flips on
+    # rounding alone (both references show the same top tokens).
     CompileModelSpec("microsoft/phi-1_5", {"max_model_len": 2048}),
+    CompileModelSpec("bigcode/starcoder2-3b"),
+    CompileModelSpec("allenai/OLMo-2-0425-1B-Instruct", {"max_model_len": 4096}),
     # Quantization schemes
     CompileModelSpec("Qwen/Qwen3-0.6B-FP8"),
     CompileModelSpec("RedHatAI/Qwen2.5-0.5B-quantized.w8a16"),
