@@ -1004,9 +1004,8 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         "the peer. Both sides must use the same physical frames."
                     )
         peer_swa_block = nixl_agent_meta.swa_kernel_block
-        # Only a window range is cut by this number. Without one the lists are
-        # whole blocks of the full-attention view, which is the same shape
-        # under either geometry, so the pair is describable and stays allowed.
+        # A window-range transfer also needs a common token grid for its
+        # sub-block offsets. This check complements the per-layer frame check.
         if (
             self._window_grid_cut is not None
             and peer_swa_block
