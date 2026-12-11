@@ -269,6 +269,7 @@ def determine_draft_batch_execution_and_padding(
     is_prefill: bool,
     draft_has_moe: bool,
     first_pass: bool = True,
+    allow_request_subset: bool = False,
     pinned_num_tokens_padded: int | None = None,
 ) -> tuple[BatchDescriptor, torch.Tensor | None]:
     """Decide the draft's padded batch from the status the step published.
@@ -307,7 +308,14 @@ def determine_draft_batch_execution_and_padding(
             None,
         )
 
-    assert status.num_reqs[dp_rank] == num_reqs, (
+    # A caller that filters dense draft requests can opt into a smaller batch.
+    # First passes and MoE drafts must still match the published request count.
+    assert status.num_reqs[dp_rank] == num_reqs or (
+        allow_request_subset
+        and not first_pass
+        and not draft_has_moe
+        and num_reqs < status.num_reqs[dp_rank]
+    ), (
         "the draft is not on the step this status came from: "
         f"reported {status.num_reqs[dp_rank]} requests, running {num_reqs}"
     )
@@ -329,6 +337,9 @@ def determine_draft_batch_execution_and_padding(
         tokens_per_rank = tuple(reqs * query_len for reqs in status.num_reqs)
         any_prefill = False
         tokens_across_dp = torch.tensor(tokens_per_rank, dtype=torch.int32)
+        if num_reqs != status.num_reqs[dp_rank]:
+            # Peer counts are upper bounds; no dense draft dispatch reads them.
+            tokens_across_dp[dp_rank] = num_tokens
 
     if not draft_has_moe:
         # Nothing in this draft reads the token dimension, so it states what this

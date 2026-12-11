@@ -61,6 +61,14 @@ def test_a_step_pads_to_the_busiest_rank_only_for_a_moe_draft(has_moe, padded):
     assert kwargs["num_tokens_across_dp"].tolist() == [1, 3]
 
 
+def test_an_unfiltered_dense_draft_still_requires_the_published_request_count():
+    speculator = with_dp_status(make_speculator(3), (2, 1))
+    speculator.draft_has_moe = False
+
+    with pytest.raises(AssertionError, match="reported 2 requests, running 1"):
+        speculator._step_padding(1)
+
+
 @pytest.mark.parametrize(
     ("dp_size", "has_moe", "lockstep"),
     [(2, False, False), (2, True, True), (1, True, False)],

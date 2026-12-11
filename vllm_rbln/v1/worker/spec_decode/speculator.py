@@ -204,7 +204,11 @@ class DraftModelSpeculator(BaseSpeculator):
             )
 
     def _step_padding(
-        self, num_reqs: int, query_len: int = 1
+        self,
+        num_reqs: int,
+        query_len: int = 1,
+        *,
+        allow_request_subset: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """A step's padded batch and DP arguments at `query_len` tokens a
         request, by the draft rule of dp_utils.py; without DP, this rank's own
@@ -224,6 +228,7 @@ class DraftModelSpeculator(BaseSpeculator):
             is_prefill=False,
             draft_has_moe=self.draft_has_moe,
             first_pass=False,
+            allow_request_subset=allow_request_subset,
         )
         return batch_desc.num_reqs_padded, dict(
             num_tokens_across_dp=num_tokens_across_dp,

@@ -25,6 +25,7 @@ import torch
 from torch import nn
 
 import vllm_rbln.v1.worker.spec_decode.dflash.speculator as dflash_module
+from vllm_rbln.v1.worker.dp_utils import DPStatus, ShapeConfig
 from vllm_rbln.v1.worker.input_stager import InputStager
 from vllm_rbln.v1.worker.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_rbln.v1.worker.states import RequestState
@@ -40,6 +41,8 @@ def _speculator(k: int = 2, max_model_len: int = 16) -> DFlashSpeculator:
     speculator.causal = False
     speculator.max_model_len = max_model_len
     speculator.max_num_tokens = 32
+    speculator.dp_size = 1
+    speculator.bucketing_manager = SimpleNamespace(find_decode_batch_bucket=lambda n: n)
     speculator.req_states = RequestState(4, max_model_len, 8, torch.device("cpu"))
     return speculator
 
@@ -136,6 +139,9 @@ def _propose(speculator, positions, num_sampled, window_offsets=None, last=None)
         )
 
     def query(slots, block_starts, sampled, dummy):
+        calls["padding"] = speculator._step_padding(
+            len(slots), speculator.num_query_per_req, allow_request_subset=not dummy
+        )
         calls["query"] = (block_starts.tolist(), sampled.tolist())
         k = speculator.num_speculative_steps
         return np.repeat(100 + block_starts, k).astype(np.int32)
@@ -208,6 +214,53 @@ class TestPropose:
         assert "write" in calls and "query" not in calls
         assert drafts == [[0, 0]]
 
+    @pytest.mark.parametrize(
+        "starts, expected",
+        [
+            ([4, 7, 8], [[105, 105], [108, 108], [109, 109]]),
+            ([4, 13, 8], [[105, 105], [8, 8], [109, 109]]),
+            ([13, 13, 13], [[7, 7], [8, 8], [9, 9]]),
+        ],
+        ids=["all-fit", "subset", "none-fit"],
+    )
+    @pytest.mark.parametrize("peer_idle", [False, True])
+    def test_dp_drafts_only_requests_that_fit(self, starts, expected, peer_idle):
+        speculator = _speculator(k=2, max_model_len=16)
+        speculator.dp_size, speculator.dp_rank = 2, 0
+        speculator.draft_has_moe = False
+        status = DPStatus(
+            num_tokens=(9, 1),
+            num_reqs=(3, 1),
+            is_prefill=(False, peer_idle),
+            is_idle=(False, peer_idle),
+            num_tokens_across_dp=torch.tensor([9, 1], dtype=torch.int32),
+        )
+        speculator.dp_status = lambda: status
+        speculator.shape_config = ShapeConfig(
+            decode_batch_buckets=(1, 2, 4),
+            find_bucket=lambda n: 2 if n <= 2 else 4,
+            max_num_tokens=32,
+            specialized_moe_decode=True,
+        )
+        drafts, calls = _propose(
+            speculator,
+            [[p, p + 1, p + 2] for p in starts],
+            [1, 1, 1],
+            window_offsets=[0, 0, 0],
+            last=[p + 1 for p in starts],
+        )
+        assert drafts == expected
+        if starts == [13, 13, 13]:
+            assert "query" not in calls
+        else:
+            bucket, kwargs = calls["padding"]
+            count = 2 if starts[1] == 13 else 3
+            assert bucket == (2 if count == 2 else 4)
+            assert kwargs["num_padded_tokens"] == bucket * 3
+            assert kwargs["num_tokens_across_dp"].tolist() == [count * 3, 3]
+        assert status.num_reqs == (3, 1)
+        assert status.num_tokens_across_dp.tolist() == [9, 1]
+
 
 def _draft_config(**kwargs):
     config = dict(num_hidden_layers=2, layer_types=["full_attention"] * 2)
@@ -257,7 +310,7 @@ def test_sliding_and_full_groups_receive_their_own_masks(monkeypatch):
     speculator.attn_groups = [[groups[0]], [groups[1]]]
     speculator.block_tables = SimpleNamespace(get_dummy_block_tables=lambda n: ())
     speculator.kv_caches = lambda: SimpleNamespace(bases=None)
-    speculator._step_padding = lambda n, q: (n, {})
+    speculator._step_padding = lambda n, q, **kwargs: (n, {})
     speculator.input_stager = SimpleNamespace(
         stage=lambda **kw: SimpleNamespace(input_ids=None, positions=None)
     )
@@ -302,7 +355,7 @@ def test_a_query_pass_runs_at_the_bucket_and_keeps_the_real_rows(monkeypatch):
     speculator.model = SimpleNamespace(sliding_layers={})
     speculator.block_tables = SimpleNamespace(gather_block_tables=lambda *args: ())
     speculator.kv_caches = lambda: SimpleNamespace(bases=None)
-    speculator._step_padding = lambda num_reqs, query_len: (4, {})
+    speculator._step_padding = lambda num_reqs, query_len, **kwargs: (4, {})
     speculator.input_stager = InputStager(torch.device("cpu"))
     seen: dict[str, list] = {}
 

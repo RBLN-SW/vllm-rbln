@@ -344,7 +344,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         with the sampled token and continues with mask tokens."""
         num_reqs = len(slots)
         query_len = self.num_query_per_req
-        num_reqs_padded, dp_kwargs = self._step_padding(num_reqs, query_len)
+        # Propose can omit requests whose full draft block exceeds max_model_len.
+        num_reqs_padded, dp_kwargs = self._step_padding(
+            num_reqs, query_len, allow_request_subset=not dummy
+        )
         assert num_reqs_padded * query_len <= self.max_num_tokens, (
             f"the {num_reqs_padded}-request decode bucket needs "
             f"{num_reqs_padded * query_len} draft query tokens, more than "

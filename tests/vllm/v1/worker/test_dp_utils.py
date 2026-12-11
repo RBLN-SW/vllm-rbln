@@ -818,6 +818,43 @@ class TestDetermineDraftBatch:
         )
         assert across.tolist() == [32, 8]
 
+    def test_a_dense_parallel_draft_can_select_fewer_requests(self):
+        status = _status(num_tokens=[12, 3], num_reqs=[4, 1])
+        desc, across = self._determine(
+            status,
+            num_reqs=2,
+            num_tokens=6,
+            first_pass=False,
+            draft_has_moe=False,
+            allow_request_subset=True,
+        )
+        assert (desc.num_reqs_padded, desc.query_len, desc.num_tokens_padded) == (
+            2,
+            3,
+            6,
+        )
+        assert across.tolist() == [6, 3]
+        assert status.num_reqs == (4, 1)
+        assert status.num_tokens_across_dp.tolist() == [12, 3]
+
+    @pytest.mark.parametrize(
+        "first_pass, draft_has_moe, num_reqs",
+        [(True, False, 1), (False, True, 1), (False, False, 3)],
+        ids=["first-pass", "moe-draft", "additional-requests"],
+    )
+    def test_draft_subsets_require_a_dense_later_pass(
+        self, first_pass, draft_has_moe, num_reqs
+    ):
+        with pytest.raises(AssertionError, match="not on the step"):
+            self._determine(
+                _status(num_tokens=[6, 3], num_reqs=[2, 1]),
+                num_reqs=num_reqs,
+                num_tokens=3 * num_reqs,
+                first_pass=first_pass,
+                draft_has_moe=draft_has_moe,
+                allow_request_subset=True,
+            )
+
     def test_an_idle_rank_may_run_a_length_it_did_not_report(self):
         # An idle rank reported the minimal entry so it would not drive the
         # decision, then runs the warmed decode length. Its own token count is the

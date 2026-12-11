@@ -117,7 +117,7 @@ def test_query_rows_follow_anchor_or_fill_in_layout(monkeypatch, anchor):
     speculator.attn_groups = []
     speculator.block_tables = SimpleNamespace(gather_block_tables=lambda *a: ())
     speculator.kv_caches = lambda: SimpleNamespace(bases=None)
-    speculator._step_padding = lambda n, q: (2, {})
+    speculator._step_padding = lambda n, q, **kwargs: (2, {})
     speculator.input_stager = InputStager(torch.device("cpu"))
     seen: dict = {}
 
