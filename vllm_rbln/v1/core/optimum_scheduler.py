@@ -110,7 +110,7 @@ class RBLNOptimumScheduler(Scheduler):
         self.log_stats = log_stats
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
-        self._pending_ec_rejections: dict[str, RequestError | None] = {}
+        self._pending_ec_rejections: dict[str, RequestError] = {}
         self.reset_preempted_req_ids: set[str] = set()
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -449,8 +449,7 @@ class RBLNOptimumScheduler(Scheduler):
                 if self._ec_transfer_pending(request, request.num_computed_tokens):
                     skip_request(request_queue)
                     continue
-                if self._lacks_encoder_outputs(request):
-                    self._pending_ec_rejections[request_id] = None
+                if self._reject_on_missing_encoder_outputs(request):
                     skip_request(request_queue)
                     continue
 
@@ -768,6 +767,36 @@ class RBLNOptimumScheduler(Scheduler):
         self._pending_ec_rejections[request.request_id] = error
         return True
 
+    def _reject_on_missing_encoder_outputs(self, request: Request) -> bool:
+        """Queue a rejection if a consumer cannot load or encode its inputs."""
+        connector = self.ec_connector
+        if connector is None or not connector.is_consumer or connector.is_producer:
+            return False
+        missing = [
+            feature.identifier
+            for feature in request.mm_features
+            if feature.identifier not in self._worker_mm_hashes
+            and not connector.has_cache_item(feature.identifier)
+        ]
+        if not missing:
+            return False
+        error = RequestError(
+            code="ec_encoder_output_unavailable",
+            message=(
+                "The EC connector could not supply the required encoder outputs, "
+                "and this consumer has no local encoder."
+            ),
+            retryable=True,
+        )
+        logger.error(
+            "EC request %s, missing outputs %s: %s",
+            request.request_id,
+            missing,
+            error.message,
+        )
+        self._pending_ec_rejections[request.request_id] = error
+        return True
+
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
         """Check whether required outputs are still waiting for EC transfer."""
         connector = self.ec_connector
@@ -778,27 +807,6 @@ class RBLNOptimumScheduler(Scheduler):
         return not connector.ensure_cache_available(
             request, num_computed_tokens, local_cache_hashes=self._worker_mm_hashes
         )
-
-    def _lacks_encoder_outputs(self, request: Request) -> bool:
-        """Check for missing encoder outputs on a consumer without a local encoder."""
-        connector = self.ec_connector
-        if connector is None or not connector.is_consumer or connector.is_producer:
-            return False
-        missing = [
-            feature.identifier
-            for feature in request.mm_features
-            if feature.identifier not in self._worker_mm_hashes
-            and not connector.has_cache_item(feature.identifier)
-        ]
-        if missing:
-            logger.error(
-                "EC consumer: request %s needs encoder outputs %s that the EC "
-                "connector cannot supply, and this instance loads no vision "
-                "encoder; failing the request.",
-                request.request_id,
-                missing,
-            )
-        return bool(missing)
 
     def _update_ec_state_after_admit(self, request: Request) -> None:
         """Update EC state for admitted inputs while protecting required cache hits."""

@@ -422,11 +422,13 @@ def test_ec_rejection_merges_with_normal_scheduler_output(
     )
     assert output.new_token_ids == []
     assert output.finish_reason == rejected.get_finished_reason()
+    assert output.error is not None
     if capacity_exceeded:
-        assert output.error is not None
         assert "Increase ec_cpu_bytes" in output.error.message
     else:
-        assert output.error is None
+        assert output.error.retryable
+        assert "EC connector could not supply" in output.error.message
+        assert "consumer has no local encoder" in output.error.message
 
 
 def test_an_ec_producer_waits_for_space_without_partially_allocating_a_request(
