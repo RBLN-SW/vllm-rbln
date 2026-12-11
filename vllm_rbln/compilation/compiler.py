@@ -36,9 +36,6 @@ def _ensure_torch_dynamo_configured() -> None:
     if _DYNAMO_CONFIGURED:
         return
 
-    # To prevent nn.modules parameters to be modmel input, set false.
-    # If this flag is set, nn.modules parameters are treated as model input.
-    torch._dynamo.config.inline_inbuilt_nn_modules = False
     torch._dynamo.config.cache_size_limit = 64
     if envs.VLLM_RBLN_USE_NESTED_COMPILE_REGION is not False:
         # Preserve decoder boundaries even when Dynamo cannot reuse their bodies.

@@ -18,13 +18,10 @@ module with vLLM's linears, embeddings and attention in place of its own.
 Upstream hangs a vLLM `Attention` on each HF attention module; here those are
 RBLN's. Upstream's forward takes one flat request and drops the batch axis on
 the way out; the runner batches [num_reqs, query_len], so the forward here
-keeps it. The RBLN backend takes weights as graph constants, which Dynamo
-gives only for a module it specializes; `specialize` makes HF's tree one it
-does, and `tests/vllm/models/test_transformers.py` counts the weights.
+keeps it.
 """
 
 import torch
-from torch import nn
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.models import transformers
@@ -33,40 +30,12 @@ from vllm.sequence import IntermediateTensors
 from vllm_rbln.model_executor.layers.attention import RBLNAttention
 
 
-def specialize(root: nn.Module) -> None:
-    """Make Dynamo trace every module under `root` specialized, its weights as
-    graph constants rather than inputs.
-
-    Dynamo unspecializes a module whose instance carries its own `forward`,
-    which upstream's fusers bind on each instance, and a ModuleList that the
-    forward slices, as HF's `self.layers[: num_hidden_layers]` does, since the
-    slice is a new module each call. The forward moves onto a class shared by
-    the instances it was bound to, so a rolled region still sees one class;
-    the list is shadowed by a plain one, which slices to a plain one."""
-    classes: dict[tuple[type, object], type] = {}
-    for module in root.modules():
-        forward = module.__dict__.pop("forward", None)
-        if forward is not None:
-            key = (type(module), forward.__func__)
-            if key not in classes:
-                classes[key] = type(
-                    type(module).__name__,
-                    (type(module),),
-                    {"forward": forward.__func__},
-                )
-            module.__class__ = classes[key]
-        for name, child in module.named_children():
-            if type(child) is nn.ModuleList:
-                object.__setattr__(module, name, list(child))
-
-
 class TransformersForCausalLM(transformers.TransformersForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         for module in self.model.modules():
             if type(module) is Attention:
                 module.__class__ = RBLNAttention
-        specialize(self.model)
         # The runner marks the decoder layers of the module naming its range.
         self.model.start_layer, self.model.end_layer = self._pp_indices()
 

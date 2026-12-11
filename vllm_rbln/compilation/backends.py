@@ -116,11 +116,36 @@ def _find_rbln_callsite() -> str:
     return "unknown"
 
 
+def _fold_parameters(graph: fx.GraphModule, example_inputs: Sequence[Any]) -> list[Any]:
+    """Make the parameters Dynamo passes as inputs constants of the graph, and
+    return the inputs that remain.
+
+    Dynamo passes a module's parameters as inputs when it does not specialize
+    the module: one with a forward bound on the instance, or a ModuleList the
+    forward slices. rebel reads weights off the graph module, so they go there.
+    Dynamo calls the compiled graph with the placeholders it has once the
+    backend has run, so the erased ones are not passed."""
+    remaining: list[Any] = []
+    placeholders = [node for node in graph.graph.nodes if node.op == "placeholder"]
+    for node, x in zip(placeholders, example_inputs, strict=True):
+        if not isinstance(x, torch.nn.Parameter):
+            remaining.append(x)
+            continue
+        graph.register_parameter(node.name, x)
+        with graph.graph.inserting_before(node):
+            node.replace_all_uses_with(graph.graph.get_attr(node.name))
+        graph.graph.erase_node(node)
+    if len(remaining) < len(placeholders):
+        graph.recompile()
+    return remaining
+
+
 # TODO(RBLN): Implement RBLN-specific backend like VllmBackend
 def _rbln_backend(
     graph: fx.GraphModule, example_inputs: Sequence[Any], **kwargs: Any
 ) -> Any:
     compile_id = next(_compile_counter)
+    example_inputs = _fold_parameters(graph, example_inputs)
     names = placeholder_names(graph)
     parts = []
     for i, x in enumerate(example_inputs):

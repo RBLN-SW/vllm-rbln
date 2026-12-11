@@ -11,89 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The RBLN subclass of upstream's Transformers modeling backend traces HF's
-modules as the native models do, with their weights as graph constants, and
-keeps the runner's batch axis through the forward."""
+"""The RBLN subclass of upstream's Transformers modeling backend keeps the
+runner's batch axis through the forward."""
 
-import types
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import pytest
 import torch
-from transformers import SmolLM3Config
-from transformers.models.smollm3.modeling_smollm3 import SmolLM3Model
 
-from vllm_rbln.compilation.compiler import compile
-from vllm_rbln.models.transformers.model import (
-    TransformersForCausalLM,
-    specialize,
-)
-
-
-@pytest.fixture
-def hf_model():
-    """A two-layer SmolLM3 decoder, one layer with RoPE and one without."""
-    config = SmolLM3Config(
-        hidden_size=64,
-        intermediate_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        vocab_size=100,
-        pad_token_id=0,
-        max_position_embeddings=64,
-        no_rope_layers=[1, 0],
-    )
-    config._attn_implementation = "eager"
-    return SmolLM3Model(config).eval()
-
-
-def _weight_inputs(model) -> int:
-    """How many of the model's weights the traced graph takes as inputs rather
-    than as constants."""
-    graphs = []
-
-    def capture(graph, inputs, **kwargs):
-        graphs.append(graph)
-        return graph.forward
-
-    # A trace that unspecializes a module marks its class dynamic for good.
-    torch._dynamo.reset()
-    compiled = compile(model, backend=capture, fullgraph=True, use_cache=False)
-    input_ids = torch.randint(0, 100, (2, 8))
-    positions = torch.arange(8).expand(2, 8)
-    with torch.inference_mode():
-        compiled(
-            input_ids=input_ids,
-            position_ids=positions,
-            use_cache=False,
-            return_dict=False,
-        )
-    (graph,) = graphs
-    return sum(
-        1
-        for node in graph.graph.nodes
-        if node.op == "placeholder" and "weight" in node.name
-    )
-
-
-def test_the_sliced_layer_list_traces_with_its_weights_as_constants(hf_model):
-    assert _weight_inputs(hf_model) > 0
-    specialize(hf_model)
-    assert _weight_inputs(hf_model) == 0
-    assert "layers.1.mlp.up_proj.weight" in hf_model.state_dict()
-
-
-def test_a_forward_bound_on_an_instance_is_moved_onto_its_class(hf_model):
-    norms = [layer.input_layernorm for layer in hf_model.layers]
-    for norm in norms:
-        norm.forward = types.MethodType(type(norm).forward, norm)
-    specialize(hf_model)
-    assert _weight_inputs(hf_model) == 0
-    # One class for both, as a rolled region needs.
-    assert type(norms[0]) is type(norms[1])
-    assert "forward" not in norms[0].__dict__
+from vllm_rbln.models.transformers.model import TransformersForCausalLM
 
 
 def test_the_forward_keeps_the_runners_batch_axis():

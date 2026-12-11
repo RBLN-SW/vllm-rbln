@@ -59,6 +59,53 @@ class TestBackendConformance:
         del cache
         assert cache_ref() is None
 
+    def test_parameters_dynamo_passes_as_inputs_reach_rebel_as_constants(
+        self, monkeypatch
+    ):
+        class Scale(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.rand(4))
+
+            def forward(self, x):
+                return x * self.weight
+
+        class Stack(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList(Scale() for _ in range(2))
+
+            def forward(self, x):
+                # Slicing a ModuleList is one way Dynamo comes to pass the
+                # layers' parameters as inputs.
+                for layer in self.layers[: len(self.layers)]:
+                    x = layer(x)
+                return x
+
+        model = Stack()
+        seen = {}
+
+        def compile_graph(graph, inputs, **kwargs):
+            seen["graph"], seen["inputs"] = graph, inputs
+            return graph.forward
+
+        monkeypatch.setattr(backends, "rbln_torch_compile_backend", compile_graph)
+        bindings: dict[int, tuple[tuple, ...]] = {}
+        token = backends.program_input_bindings.set(bindings)
+        try:
+            torch._dynamo.reset()
+            compiled = torch.compile(model, backend=rbln_backend, fullgraph=True)
+            x = torch.randn(3, 4)
+            with torch.inference_mode():
+                assert torch.equal(compiled(x), model(x))
+        finally:
+            backends.program_input_bindings.reset(token)
+        assert not any(isinstance(i, torch.nn.Parameter) for i in seen["inputs"])
+        constants = {id(p) for p in seen["graph"].parameters()}
+        assert {id(p) for p in model.parameters()} <= constants
+        (keys,) = bindings.values()
+        assert keys == (kv_cache_tensor_key(x),)
+
     @pytest.mark.parametrize("capture", [False, True])
     def test_backend_without_program_preserves_callable(self, monkeypatch, capture):
         graph = torch.fx.GraphModule({}, torch.fx.Graph())
