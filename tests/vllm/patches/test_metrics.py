@@ -81,15 +81,37 @@ def device_waits(monkeypatch, clock):
     return waits
 
 
-def run_pass(ctx, clock, *, phase, before=0.0, model=0.0, sample=None, after=0.0):
+@pytest.fixture
+def compiles(monkeypatch):
+    """The backend's compile count, advanced by the test."""
+    count = [0]
+    monkeypatch.setattr(wm, "num_compiles", lambda: count[0])
+    return count
+
+
+def run_pass(
+    ctx,
+    clock,
+    *,
+    phase,
+    bucket=None,
+    before=0.0,
+    model=0.0,
+    sample=None,
+    after=0.0,
+    compiles=None,
+):
     """Drive one pass the way the patched runner methods do.
 
     ``sample=None`` is a pass whose sampler never ran: a step that samples nothing,
-    or a stage before the last.
+    or a stage before the last. ``compiles`` is the ``compiles`` fixture for a pass
+    whose forward compiles a graph.
     """
     ctx.start_pass()
     clock.advance(before)
-    ctx.mark_phase(phase)
+    ctx.mark_phase(phase, bucket)
+    if compiles is not None:
+        compiles[0] += 1
     clock.advance(model)
     ctx.add_graph_time(model)
     if sample is not None:
@@ -99,10 +121,12 @@ def run_pass(ctx, clock, *, phase, before=0.0, model=0.0, sample=None, after=0.0
     ctx.end_pass()
 
 
-def _desc(num_tokens_padded):
-    """A decode batch descriptor with the specified padded token count."""
+def _desc(num_tokens_padded, num_reqs_padded=4):
+    """A decode batch descriptor; its padded batch is the decode bucket."""
     return BatchDescriptor(
-        num_reqs_padded=4, query_len=1, num_tokens_padded=num_tokens_padded
+        num_reqs_padded=num_reqs_padded,
+        query_len=1,
+        num_tokens_padded=num_tokens_padded,
     )
 
 
@@ -263,6 +287,49 @@ class TestPassAccounting:
         run_pass(ctx, clock, phase=wm.Phase.DECODE, model=1 * MS)
         assert ctx._graph[wm.Phase.DECODE].latencies == pytest.approx([1 * MS])
 
+    def test_a_compiling_pass_is_kept_out_of_the_steady_state(
+        self, ctx, clock, compiles
+    ):
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=8, model=1 * MS)
+        run_pass(
+            ctx,
+            clock,
+            phase=wm.Phase.DECODE,
+            bucket=8,
+            model=900 * MS,
+            compiles=compiles,
+        )
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=8, model=1 * MS)
+
+        assert ctx._e2e[wm.Phase.DECODE].latencies == pytest.approx([1 * MS] * 2)
+        assert ctx._graph[wm.Phase.DECODE].call_count == 2
+        assert ctx._bucket_e2e[8].call_count == 2
+        cold = ctx._cold_start[wm.Phase.DECODE]
+        assert cold.latencies == pytest.approx([900 * MS])
+
+    def test_a_compile_between_passes_does_not_mark_one(self, ctx, clock, compiles):
+        compiles[0] += 1
+        run_pass(ctx, clock, phase=wm.Phase.PREFILL, model=1 * MS)
+        assert ctx._e2e[wm.Phase.PREFILL].call_count == 1
+        assert ctx._cold_start == {}
+
+    def test_decode_is_split_by_bucket(self, ctx, clock):
+        run_pass(
+            ctx, clock, phase=wm.Phase.DECODE, bucket=4, model=1 * MS, after=1 * MS
+        )
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=8, model=2 * MS)
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=8, model=2 * MS)
+
+        assert ctx._bucket_e2e[4].latencies == pytest.approx([2 * MS])
+        assert ctx._bucket_graph[4].latencies == pytest.approx([1 * MS])
+        assert ctx._bucket_graph[8].latencies == pytest.approx([2 * MS] * 2)
+        assert ctx._e2e[wm.Phase.DECODE].call_count == 3
+
+    def test_bucket_does_not_carry_over(self, ctx, clock):
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=4, model=1 * MS)
+        run_pass(ctx, clock, phase=wm.Phase.PREFILL, model=1 * MS)
+        assert ctx._bucket_e2e[4].call_count == 1
+
 
 class TestReporting:
     def _labels(self, ctx, monkeypatch):
@@ -312,6 +379,38 @@ class TestReporting:
         assert self._labels(ctx, monkeypatch) == [
             "MODEL + SAMPLE (DECODE)",
             "E2E (DECODE)",
+        ]
+
+    def test_decode_buckets_follow_their_decode_section(self, ctx, clock, monkeypatch):
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=16, model=2 * MS)
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=4, model=1 * MS)
+        run_pass(ctx, clock, phase=wm.Phase.PADDED_DECODE, model=3 * MS)
+
+        assert self._labels(ctx, monkeypatch) == [
+            "MODEL + SAMPLE (DECODE)",
+            "MODEL + SAMPLE (DECODE, bucket 4)",
+            "MODEL + SAMPLE (DECODE, bucket 16)",
+            "MODEL + SAMPLE (PADDED DECODE)",
+            "E2E (DECODE)",
+            "E2E (DECODE, bucket 4)",
+            "E2E (DECODE, bucket 16)",
+            "E2E (PADDED DECODE)",
+        ]
+
+    def test_a_single_bucket_is_not_split(self, ctx, clock, monkeypatch):
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, bucket=4, model=1 * MS)
+        assert self._labels(ctx, monkeypatch) == [
+            "MODEL + SAMPLE (DECODE)",
+            "E2E (DECODE)",
+        ]
+
+    def test_cold_start_section_follows_e2e(self, ctx, clock, compiles, monkeypatch):
+        run_pass(ctx, clock, phase=wm.Phase.PREFILL, model=10 * MS)
+        run_pass(ctx, clock, phase=wm.Phase.DECODE, model=1 * MS, compiles=compiles)
+        assert self._labels(ctx, monkeypatch) == [
+            "MODEL + SAMPLE (PREFILL)",
+            "E2E (PREFILL)",
+            "COLD START (DECODE)",
         ]
 
     def test_print_stats_with_no_data(self, ctx, monkeypatch):
@@ -469,6 +568,8 @@ class TestPhase:
         pm.determine_batch_execution_and_padding(runner, 4, 1, False)
 
         assert ctx._phase is expected
+        # Only a decode on the decode graph has a batch bucket.
+        assert ctx._bucket == (4 if expected is wm.Phase.DECODE else None)
 
     def test_phase_is_not_marked_outside_a_pass(self, monkeypatch):
         # The dummy run reaches the same method with no pass open.
