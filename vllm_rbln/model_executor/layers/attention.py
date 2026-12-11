@@ -18,6 +18,9 @@ import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.encoder_only_attention import (
+    EncoderOnlyAttention,
+)
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.utils import replace_parameter
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVQuantMode
@@ -63,6 +66,35 @@ class RBLNAttention(Attention):
             output,
         )
         return output.view(*batch_shape, -1)
+
+
+class RBLNEncoderOnlyAttention(EncoderOnlyAttention):
+    """Upstream's encoder attention, computed in the graph: with no KV cache
+    there is nothing for a kernel to write. A request reads all of its own
+    keys, and the step's metadata masks the padding after them.
+    """
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> torch.Tensor:
+        """[num_reqs, query_len, heads * head_size] each -> the same shape."""
+        attn_metadata = get_forward_context().attn_metadata[self.layer_name]
+        num_reqs, query_len, _ = query.shape
+
+        def split_heads(x: torch.Tensor, num_heads: int) -> torch.Tensor:
+            return x.view(num_reqs, query_len, num_heads, self.head_size).transpose(
+                1, 2
+            )
+
+        q = split_heads(query, self.num_heads)
+        k = split_heads(key, self.num_kv_heads)
+        v = split_heads(value, self.num_kv_heads)
+        scores = torch.matmul(q, k.transpose(2, 3)) * self.impl.scale
+        probs = torch.softmax(scores + attn_metadata.key_bias, dim=-1)
+        return torch.matmul(probs, v).transpose(1, 2).reshape(num_reqs, query_len, -1)
 
 
 class RBLNMLAAttention(MLAAttention):

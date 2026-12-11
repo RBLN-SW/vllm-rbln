@@ -515,11 +515,28 @@ def _validate(vllm_config: "VllmConfig") -> None:
         )
 
     # Upstream turns chunked prefill off for an engine without a KV cache, such
-    # as an encoder-only instance, then validates the config again in EngineCore.
-    if not (scheduler_config.enable_chunked_prefill or vllm_config.is_mm_encoder_only):
+    # as an encoder-only instance, then validates the config again in EngineCore;
+    # and from the start for an encoder-only model.
+    encoder_only = model_config.attn_type == "encoder_only"
+    if not (
+        scheduler_config.enable_chunked_prefill
+        or vllm_config.is_mm_encoder_only
+        or encoder_only
+    ):
         raise ValueError(
             "Disabling chunked prefill is not supported on RBLN. "
             "Please enable chunked prefill by yourself."
+        )
+
+    # Upstream builds a rotary encoder (Jina) from other modules than BERT's.
+    position_embedding = getattr(
+        model_config.hf_config, "position_embedding_type", "absolute"
+    )
+    if encoder_only and position_embedding != "absolute":
+        raise ValueError(
+            "An encoder with position_embedding_type="
+            f"{position_embedding!r} is not supported on RBLN yet; only "
+            "absolute position embeddings are."
         )
 
     if not vllm_config.cache_config.user_specified_block_size:
@@ -558,6 +575,15 @@ def _validate(vllm_config: "VllmConfig") -> None:
     if max(chunks) > max_num_batched_tokens:
         raise ValueError(
             f"prefill_chunk_size={chunks} exceeds {max_num_batched_tokens=}."
+        )
+    # Bidirectional attention reads the whole prompt, so no chunk may split it.
+    if encoder_only and model_config.max_model_len > max(chunks):
+        raise ValueError(
+            "An encoder-only model runs a prompt in one prefill step on RBLN, so "
+            "the longest prefill chunk has to hold max_model_len; got "
+            f"max_model_len={model_config.max_model_len}, "
+            f"prefill_chunk_size={chunks}. Raise --max-num-batched-tokens (and "
+            "--rbln-prefill-chunk-size, if set) or lower --max-model-len."
         )
 
     max_num_scheduled_tokens = scheduler_config.max_num_scheduled_tokens

@@ -77,7 +77,9 @@ def _make_vllm_config(
             assigned_physical_gpu_ids=assigned_physical_gpu_ids,
             disable_custom_all_reduce=False,
         ),
-        model_config=SimpleNamespace(max_model_len=4096, quantization=None),
+        model_config=SimpleNamespace(
+            max_model_len=4096, quantization=None, attn_type="decoder"
+        ),
         cache_config=SimpleNamespace(
             gpu_memory_utilization=0.9,
             num_gpu_blocks=None,

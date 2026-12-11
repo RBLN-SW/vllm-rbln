@@ -1575,6 +1575,7 @@ class TestDynamicKvUnsupportedReason:
         max_model_len=32,
         kv_transfer_config=None,
         is_mm_encoder_only=False,
+        attn_type="decoder",
     ):
         return SimpleNamespace(
             additional_config=RBLNConfig(
@@ -1587,7 +1588,9 @@ class TestDynamicKvUnsupportedReason:
                 else SimpleNamespace(method=speculative_method)
             ),
             cache_config=SimpleNamespace(block_size=block_size),
-            model_config=SimpleNamespace(max_model_len=max_model_len),
+            model_config=SimpleNamespace(
+                max_model_len=max_model_len, attn_type=attn_type
+            ),
             kv_transfer_config=kv_transfer_config,
             is_mm_encoder_only=is_mm_encoder_only,
         )
@@ -1610,6 +1613,10 @@ class TestDynamicKvUnsupportedReason:
     def test_an_encoder_only_instance_is_unsupported(self):
         reason = dynamic_kv_unsupported_reason(self._cfg(is_mm_encoder_only=True))
         assert "holds no KV cache" in reason
+
+    def test_an_encoder_only_model_is_unsupported(self):
+        reason = dynamic_kv_unsupported_reason(self._cfg(attn_type="encoder_only"))
+        assert "encoder-only model holds no KV cache" in reason
 
     @pytest.mark.parametrize(
         ("config_overrides", "expected"),

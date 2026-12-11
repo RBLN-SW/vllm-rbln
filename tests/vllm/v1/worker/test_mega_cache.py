@@ -66,6 +66,7 @@ def _stub_config(digest: str = "cfghash"):
             override_generation_config={},
             try_get_generation_config=dict,
             max_logprobs=20,
+            attn_type="decoder",
         ),
         kv_transfer_config=None,
         ec_transfer_config=None,
