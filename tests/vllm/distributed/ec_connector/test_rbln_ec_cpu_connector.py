@@ -16,6 +16,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import msgspec
 import pytest
 import torch
 import vllm.distributed.ec_transfer.ec_connector.cpu.worker as cpu_worker
@@ -25,6 +26,11 @@ from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    XferAck,
+    XferReq,
+    XferStatus,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
@@ -343,6 +349,67 @@ def test_consumer_polls_when_text_decode_fills_the_batch(ec_consumer):
     assert list(scheduler.waiting) == [remote]
     transport.connect.assert_not_called()
     transport.poll.assert_called_once_with()
+
+
+def test_consumer_reads_only_after_a_fresh_grant_on_retry(ec_consumer):
+    scheduler, transport = ec_consumer
+    transport.connect.side_effect = None
+    connector = scheduler.ec_connector
+    delegate = connector.connector_scheduler
+    delegate._data.check_xfer_state.return_value = "PROC"
+    request = _remote_request([image_at(0, 2)])
+    mm_hash = request.mm_features[0].identifier
+    addr = (mm_hash, 1234)
+    decoder = msgspec.msgpack.Decoder(XferReq)
+    send = transport.connect.return_value.send
+
+    def grant(session_id, block_indices):
+        return msgspec.msgpack.encode(
+            XferAck(
+                mm_hash,
+                XferStatus.OK,
+                session_id=session_id,
+                src_block_indices=block_indices,
+            )
+        )
+
+    assert not connector.ensure_cache_available(request, 0)
+    first = decoder.decode(send.call_args.args[0])
+    session = delegate._sessions[addr]
+    session._xfers[mm_hash].deadline = 0
+    stale_ack = grant(first.session_id, [0, 1])
+    connector.build_connector_meta(None)
+    transport.poll.return_value = {addr: [stale_ack]}
+
+    assert not connector.ensure_cache_available(request, 0)
+    delegate._data.post_read.assert_not_called()
+    assert send.call_count == 2
+    second = decoder.decode(send.call_args.args[0])
+    assert second.session_id != first.session_id
+
+    def slow_peer_registration(*_):
+        session._xfers[mm_hash].deadline = 0
+        return "producer"
+
+    delegate._data.add_remote_peer.side_effect = slow_peer_registration
+    connector.build_connector_meta(None)
+    second_ack = grant(second.session_id, [2, 3])
+    transport.poll.return_value = {addr: [stale_ack, second_ack]}
+
+    assert not connector.ensure_cache_available(request, 0)
+    delegate._data.post_read.assert_not_called()
+    assert send.call_count == 3
+    third = decoder.decode(send.call_args.args[0])
+    assert third.session_id not in (first.session_id, second.session_id)
+    connector.build_connector_meta(None)
+    transport.poll.return_value = {addr: [second_ack, grant(third.session_id, [4, 5])]}
+
+    assert not connector.ensure_cache_available(request, 0)
+    delegate._data.post_read.assert_called_once()
+    assert delegate._data.post_read.call_args.args[2] == [4, 5]
+    assert delegate._data.post_read.call_args.kwargs["notif_msg"] == (
+        f"{third.session_id}:{mm_hash}".encode()
+    )
 
 
 def test_consumer_still_fetches_uncached_inputs_in_a_mixed_request(ec_consumer):

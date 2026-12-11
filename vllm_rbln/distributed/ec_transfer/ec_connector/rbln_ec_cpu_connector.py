@@ -21,7 +21,11 @@ the call returns and reported on the same step.
 
 from collections.abc import Collection, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from math import ceil
+from time import monotonic
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import torch
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
@@ -29,11 +33,23 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    XferAck,
+    XferReq,
+    XferStatus,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    _CONSUMER_READ_TIMEOUT_S,
+    PRODUCER_PIN_LEASE_S,
+    ConsumerSession,
+    ConsumerXfer,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import ECCPUWorker
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     get_encoder_output_width,
 )
+from vllm.logger import init_logger
 from vllm.outputs import RequestError
 
 if TYPE_CHECKING:
@@ -41,6 +57,75 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
+
+
+logger = init_logger(__name__)
+
+
+@dataclass
+class RblnConsumerXfer(ConsumerXfer):
+    grant_expired: bool = field(init=False, default=False)
+
+    def handle_ack(self, ack: XferAck, agent_name: str) -> bool:
+        # Registering the remote peer can consume the remaining grant time.
+        self.grant_expired = monotonic() >= self.deadline
+        return not self.grant_expired and super().handle_ack(ack, agent_name)
+
+
+class RblnConsumerSession(ConsumerSession):
+    """Retry grants whose producer blocks may no longer be pinned."""
+
+    def start_xfer(
+        self, mm_hash: str, block_indices: list[int], deadline: float
+    ) -> None:
+        # The producer pins after the send, so the local send clock gives a
+        # conservative lease bound. Leave time for the READ before that bound.
+        grant_deadline = monotonic() + PRODUCER_PIN_LEASE_S - _CONSUMER_READ_TIMEOUT_S
+        attempt_id = uuid4().hex
+        xfer = RblnConsumerXfer(
+            mm_hash=mm_hash,
+            block_indices=block_indices,
+            addr=self._addr,
+            deadline=min(deadline, grant_deadline),
+            data=self._data,
+            consumer_session_id=attempt_id,
+        )
+        self._zmq.send(
+            self._encoder.encode(
+                XferReq(
+                    mm_hash=mm_hash,
+                    compatibility_hash=self._compat_hash,
+                    session_id=attempt_id,
+                )
+            )
+        )
+        self._xfers[mm_hash] = xfer
+        logger.debug(
+            "EC Connector: XferReq sent mm_hash=%s to %s:%d",
+            mm_hash,
+            self._addr[0],
+            self._addr[1],
+        )
+
+    def _dispatch_ack(self, ack: XferAck) -> None:
+        xfer = self._xfers.get(ack.mm_hash)
+        if (
+            ack.status == XferStatus.OK
+            and xfer is not None
+            and xfer.transfer_handle is None
+            and (
+                ack.session_id != xfer.consumer_session_id
+                or monotonic() >= xfer.deadline
+            )
+        ):
+            # Leave an expired attempt for upstream's timeout and retry path.
+            return
+        super()._dispatch_ack(ack)
+        if isinstance(xfer, RblnConsumerXfer) and xfer.grant_expired:
+            # Upstream marks a refused READ as terminal. An expired grant can
+            # be requested again because no READ was posted.
+            self._tombstoned.remove(ack.mm_hash)
+            self._retryable.add(ack.mm_hash)
 
 
 class RblnECCPUScheduler(ECCPUScheduler):
@@ -76,6 +161,51 @@ class RblnECCPUScheduler(ECCPUScheduler):
         ):
             self._poll_step()
         return super().build_connector_meta(scheduler_output)
+
+    def _start_xfer(
+        self,
+        mm_hash: str,
+        info: "dict[str, Any]",
+        size_bytes: int,
+        shape: tuple[int, int],
+    ) -> bool:
+        n_blocks = max(1, ceil(size_bytes / self._region.block_size_bytes))
+        entry = self._cache.alloc(mm_hash, n_blocks, shape)
+        if entry is None:
+            logger.debug(
+                "EC consumer: cache full for mm_hash=%s (%d blocks); deferring",
+                mm_hash,
+                n_blocks,
+            )
+            return False
+
+        addr = (info["peer_host"], int(info["peer_port"]))
+        started = False
+        try:
+            if addr not in self._sessions:
+                assert self._compat_hash is not None
+                self._sessions[addr] = RblnConsumerSession(
+                    addr=addr,
+                    zmq_conn=self._transport.connect(addr),
+                    transport=self._transport,
+                    data=self._data,
+                    compat_hash=self._compat_hash,
+                )
+            self._sessions[addr].start_xfer(
+                mm_hash, list(entry.block_ids), monotonic() + self._ack_timeout_s
+            )
+            started = True
+        finally:
+            if not started:
+                self._cache.discard(mm_hash)
+        logger.debug(
+            "EC consumer: starting NIXL xfer mm_hash=%s from %s:%d blocks=%d",
+            mm_hash,
+            addr[0],
+            addr[1],
+            n_blocks,
+        )
+        return True
 
     def _admit_item(
         self,
