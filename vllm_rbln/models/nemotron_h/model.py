@@ -338,7 +338,9 @@ class Nemotron3_5TranscribeForConditionalGeneration(
         }
 
     def get_rbln_encoder_module(self) -> nn.Module:
-        return RBLNAudioWindowEncoder(self.audio_tower)
+        # Built after loading: its constant buffers follow the tower's device.
+        device = next(self.audio_tower.parameters()).device
+        return RBLNAudioWindowEncoder(self.audio_tower).to(device)
 
     def get_rbln_encoder_input_specs(self, token_budget: int) -> list[EncoderInput]:
         tower = self.audio_tower
