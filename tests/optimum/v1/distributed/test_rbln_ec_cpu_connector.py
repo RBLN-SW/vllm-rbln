@@ -26,7 +26,6 @@ from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
     RblnECCPUConnector,
@@ -106,37 +105,21 @@ def test_an_output_wider_than_a_block_loads_back_as_is(connect, width):
     assert torch.equal(encoder_cache["img"], embeds)
 
 
-def test_the_optimum_model_path_registers_the_connector(monkeypatch):
-    from vllm.v1.sample.ops import topk_topp_sampler
-
-    from vllm_rbln.platform import optimum_impl
-
-    monkeypatch.setattr(ECConnectorFactory, "_registry", {})
-    monkeypatch.setattr(optimum_impl, "_ec_connector_registered", False)
-    # Restores what patch_upstream swaps besides.
-    monkeypatch.setattr(
-        topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
-    )
-    # Once from register_ops, then from a second engine's patch_upstream.
-    optimum_impl.register_ec_connector()
-    optimum_impl.patch_upstream()
-
-    cls = ECConnectorFactory._registry["RblnECCPUConnector"]()
-    assert cls is RblnECCPUConnector
-
-
-def test_register_ops_registers_the_connector_on_an_inherited_optimum_path():
+@pytest.mark.parametrize("inherited_path", [None, "optimum"])
+def test_register_ops_registers_the_connector_once(inherited_path):
     from vllm_rbln import envs
 
     probe = (
         "import vllm_rbln;"
+        "vllm_rbln.register_ops();"
         "vllm_rbln.register_ops();"
         "from vllm.distributed.ec_transfer.ec_connector.factory import "
         "ECConnectorFactory;"
         "print(ECConnectorFactory._registry['RblnECCPUConnector']().__name__)"
     )
     env = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_RBLN")}
-    env[envs.RESOLVED_MODEL_IMPL_ENV] = "optimum"
+    if inherited_path is not None:
+        env[envs.RESOLVED_MODEL_IMPL_ENV] = inherited_path
     out = subprocess.run(
         [sys.executable, "-c", probe], capture_output=True, text=True, env=env
     )

@@ -34,36 +34,10 @@ logger = init_logger(__name__)
 # the last one built, so this assumes one engine per process, as a server has.
 _vllm_config: "VllmConfig | None" = None
 
-_ec_connector_registered = False
-
-
-def register_ec_connector() -> None:
-    """Register RblnECCPUConnector, which the vllm model path registers too.
-
-    That path registers it from its patch registry, which this path does not
-    apply, so each registers it only in its own processes. Like the registry,
-    ``register_ops`` covers a process that inherits the path and
-    ``patch_upstream`` the one that resolves it.
-    """
-    from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
-
-    global _ec_connector_registered
-    # Upstream refuses a second registration of a name, and a process that
-    # builds a second engine reaches patch_upstream again.
-    if _ec_connector_registered:
-        return
-    ECConnectorFactory.register_connector(
-        "RblnECCPUConnector",
-        "vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector",
-        "RblnECCPUConnector",
-    )
-    _ec_connector_registered = True
-
 
 def patch_upstream() -> None:
     from vllm.v1.sample.ops import topk_topp_sampler
 
-    register_ec_connector()
     # Upstream selects Triton filtering without a platform dispatch hook.
     # The optimum path does not apply the vllm path's patch registry.
     topk_topp_sampler.apply_top_k_top_p = topk_topp_sampler.apply_top_k_top_p_pytorch

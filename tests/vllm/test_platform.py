@@ -2192,14 +2192,10 @@ class TestModelImpl:
         the model sits on the EngineArgs the wrapper is called on. This one is
         an architecture optimum-rbln runs, and the suite runs on the vllm path.
         """
-        from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
         from vllm.v1.sample.ops import topk_topp_sampler
 
         from vllm_rbln.platform import optimum_impl
 
-        # The suite has already registered the vllm path's connector.
-        monkeypatch.setattr(ECConnectorFactory, "_registry", {})
-        monkeypatch.setattr(optimum_impl, "_ec_connector_registered", False)
         monkeypatch.setattr(optimum_impl, "_vllm_config", None)
         monkeypatch.setattr(
             topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
