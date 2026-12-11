@@ -475,7 +475,7 @@ def test_cache_inputs_use_names_in_the_rank_local_cache_order():
 
 @pytest.mark.parametrize("segment,block_size", [(128, 128), (8, 64)])
 @pytest.mark.parametrize("retention", [128, 512, 2048])
-def test_window_pool_reserves_periodic_prefixes(segment, block_size, retention):
+def test_window_pool_does_not_grow_with_retention(segment, block_size, retention):
     from tests.vllm.vllm_config import make_vllm_config
     from vllm_rbln.models.deepseek_v4.model import RBLNDeepseekV4WindowCache
 
@@ -489,15 +489,8 @@ def test_window_pool_reserves_periodic_prefixes(segment, block_size, retention):
     config.cache_config.prefix_cache_retention_interval = 0
     baseline = window.get_kv_cache_spec(config).num_state_slots
     config.cache_config.prefix_cache_retention_interval = retention
-    spec = window.get_kv_cache_spec(config)
-    pages = {
-        token // block_size
-        for boundary in range(
-            retention, config.model_config.max_model_len + 1, retention
-        )
-        for token in range(max(0, boundary - (2 * segment - 1)), boundary)
-    }
-    assert spec.num_state_slots >= baseline + len(pages) * 16
+    # Snapshots share the pool's LRU-evicted cached pages.
+    assert window.get_kv_cache_spec(config).num_state_slots == baseline
 
 
 @pytest.mark.parametrize("is_prefill", [False, True])
