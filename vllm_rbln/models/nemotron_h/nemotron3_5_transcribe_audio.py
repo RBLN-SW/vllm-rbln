@@ -133,7 +133,9 @@ class _RBLNSortformerModules(nn.Module):
     gathered by one-hot matmuls.
 
     Scores are the exponent of upstream's, so the speaker product is a
-    product, not a log. Indices stay below 1024, which dlf16 holds exactly.
+    product, not a log. A table row index stays below 1024, which dlf16
+    holds exactly; the flat picks over all speakers reach n_spk * table_rows
+    and are ranked and reduced to rows as integers.
     """
 
     def __init__(self, modules: SortformerModules, window: int):
