@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_ENABLE_WARM_UP: bool = True
     VLLM_RBLN_METRICS: bool = False
     VLLM_RBLN_METRICS_DIR: str = ""
+    VLLM_RBLN_METRICS_PREFILL_REPLAYS: int = 0
     VLLM_RBLN_NUMA: bool = True
     VLLM_RBLN_USE_NESTED_COMPILE_REGION: bool | None = None
 
@@ -209,6 +210,13 @@ environment_variables = {
     ),
     # Directory for per-worker JSON performance reports (empty disables).
     "VLLM_RBLN_METRICS_DIR": lambda: os.environ.get("VLLM_RBLN_METRICS_DIR", ""),
+    # Extra runs of each measured prefill's forward graph on the same inputs and
+    # KV cache, reported as DEVICE REPLAY. Read on every pass, so a worker can
+    # turn it on for part of a run. Refused with data parallelism and for models
+    # with recurrent state, which a replay would advance.
+    "VLLM_RBLN_METRICS_PREFILL_REPLAYS": lambda: int(
+        os.environ.get("VLLM_RBLN_METRICS_PREFILL_REPLAYS", 0)
+    ),
     # Enable NUMA-based CPU affinity binding for OpenMP threads
     "VLLM_RBLN_NUMA": (
         lambda: os.environ.get("VLLM_RBLN_NUMA", "True").lower() in ("true", "1")
@@ -378,6 +386,7 @@ RBLN_NON_COMPILE_ENV = frozenset(
         "VLLM_RBLN_ENABLE_WARM_UP",
         "VLLM_RBLN_METRICS",
         "VLLM_RBLN_METRICS_DIR",
+        "VLLM_RBLN_METRICS_PREFILL_REPLAYS",
         "VLLM_RBLN_NUMA",
         "VLLM_RBLN_COMPILE_ONLY",
         "VLLM_RBLN_DISABLE_OFFLOAD",

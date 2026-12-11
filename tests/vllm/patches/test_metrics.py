@@ -307,6 +307,18 @@ class TestReporting:
             "E2E (DECODE)",
         ]
 
+    def test_replay_section_follows_e2e(self, ctx, clock, monkeypatch):
+        ctx.start_pass()
+        ctx.mark_phase(wm.Phase.PREFILL)
+        ctx.add_graph_time(8 * MS)
+        ctx.add_replay(6 * MS, 20 * MS)
+        ctx.end_pass()
+        assert self._labels(ctx, monkeypatch) == [
+            "MODEL + SAMPLE (PREFILL)",
+            "E2E (PREFILL)",
+            "DEVICE REPLAY (PREFILL)",
+        ]
+
     def test_unseen_phase_is_omitted(self, ctx, clock, monkeypatch):
         run_pass(ctx, clock, phase=wm.Phase.DECODE, model=8 * MS, sample=1 * MS)
         assert self._labels(ctx, monkeypatch) == [
@@ -775,6 +787,98 @@ class TestModelForward:
         assert runner.model_forward() == "hidden"
         ctx.end_pass()
         assert ctx._host_op[wm.Phase.DECODE].latencies == pytest.approx(expected)
+
+
+class TestPrefillReplay:
+    @pytest.fixture
+    def runner(self, monkeypatch, clock, device_waits):
+        """A runner whose forward takes 2 ms, then 3, 1 and 4 ms on replay."""
+        durations = iter([2 * MS, 3 * MS, 1 * MS, 4 * MS])
+        calls: list[tuple] = []
+
+        def fake_load_model(self):
+            def model_forward(*args, **kwargs):
+                calls.append((args, kwargs))
+                clock.advance(next(durations))
+                return f"hidden{len(calls)}"
+
+            self.model_forward = model_forward
+
+        monkeypatch.setattr(pm, "_load_model", fake_load_model)
+        monkeypatch.setattr(pm.rebel, "get_accumulated_host_op_time_us", lambda: None)
+        monkeypatch.setattr(
+            pm, "get_dp_group", lambda: types.SimpleNamespace(world_size=1)
+        )
+        runner = _Runner(model_state=object())
+        pm.load_model(runner)
+        runner.calls = calls
+        return runner
+
+    @staticmethod
+    def _open(runner, phase):
+        ctx = wm.get_performance_context(runner)
+        ctx.start_pass()
+        ctx.mark_phase(phase)
+        return ctx
+
+    def test_a_prefill_records_its_fastest_replay_outside_the_pass(
+        self, runner, monkeypatch, device_waits
+    ):
+        monkeypatch.setenv("VLLM_RBLN_METRICS_PREFILL_REPLAYS", "3")
+        ctx = self._open(runner, wm.Phase.PREFILL)
+        assert runner.model_forward("idx", input_ids="ids") == "hidden1"
+        ctx.end_pass()
+
+        assert runner.calls == [(("idx",), {"input_ids": "ids"})] * 4
+        assert device_waits == ["sync"] * 4
+        # Each replay runs through its 5 ms device wait: 3+5, 1+5, 4+5.
+        assert ctx._replay[wm.Phase.PREFILL].latencies == pytest.approx([6 * MS])
+        # The forward and its own wait; the replays are in neither section.
+        assert ctx._graph[wm.Phase.PREFILL].latencies == pytest.approx([7 * MS])
+        assert ctx._e2e[wm.Phase.PREFILL].latencies == pytest.approx([7 * MS])
+
+    @pytest.mark.parametrize(
+        "phase, replays",
+        [
+            pytest.param(wm.Phase.DECODE, "3", id="decode"),
+            pytest.param(wm.Phase.PADDED_DECODE, "3", id="padded-decode"),
+            pytest.param(wm.Phase.PREFILL, "0", id="not-asked"),
+        ],
+    )
+    def test_only_an_asked_for_prefill_is_replayed(
+        self, runner, monkeypatch, device_waits, phase, replays
+    ):
+        monkeypatch.setenv("VLLM_RBLN_METRICS_PREFILL_REPLAYS", replays)
+        ctx = self._open(runner, phase)
+        runner.model_forward()
+        ctx.end_pass()
+        assert len(runner.calls) == 1
+        assert device_waits == []
+        assert not ctx._replay
+
+    def test_refused_with_data_parallelism(self, runner, monkeypatch):
+        monkeypatch.setenv("VLLM_RBLN_METRICS_PREFILL_REPLAYS", "3")
+        monkeypatch.setattr(
+            pm, "get_dp_group", lambda: types.SimpleNamespace(world_size=2)
+        )
+        self._open(runner, wm.Phase.PREFILL)
+        with pytest.raises(RuntimeError, match="data parallelism"):
+            runner.model_forward()
+        assert len(runner.calls) == 1
+
+    def test_refused_for_a_model_with_recurrent_state(self, runner, monkeypatch):
+        from vllm_rbln.v1.worker.model_states.mamba_hybrid import (
+            RBLNMambaHybridModelState,
+        )
+
+        monkeypatch.setenv("VLLM_RBLN_METRICS_PREFILL_REPLAYS", "3")
+        runner.model_state = RBLNMambaHybridModelState.__new__(
+            RBLNMambaHybridModelState
+        )
+        self._open(runner, wm.Phase.PREFILL)
+        with pytest.raises(RuntimeError, match="recurrent state"):
+            runner.model_forward()
+        assert len(runner.calls) == 1
 
 
 class TestEncoder:

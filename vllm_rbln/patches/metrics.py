@@ -33,8 +33,10 @@ import time
 
 import rebel
 import torch
+from vllm.distributed import get_dp_group
 from vllm.sequence import IntermediateTensors
 
+from vllm_rbln import envs
 from vllm_rbln.patches import register_patch
 from vllm_rbln.v1.metrics.performance import (
     _CTX_ATTR,
@@ -149,9 +151,43 @@ def load_model(self, *args, **kwargs):
         host_op_after = rebel.get_accumulated_host_op_time_us()
         if host_op_after is not None:
             ctx.add_host_op_time((host_op_after - (host_op_before or 0)) / 1e6)
+        replays = envs.VLLM_RBLN_METRICS_PREFILL_REPLAYS
+        if replays > 0 and ctx.phase is Phase.PREFILL:
+            _replay_prefill(self, ctx, replays, model_forward, call_args, call_kwargs)
         return output
 
     self.model_forward = timed_model_forward
+
+
+def _replay_prefill(runner, ctx, replays, model_forward, args, kwargs) -> None:
+    # Rewriting a prefill's KV slots from the same inputs leaves the cache as it
+    # was. A recurrent state would advance instead, and a data-parallel peer
+    # would not join the replays' collectives.
+    from vllm_rbln.v1.worker.model_states.mamba_hybrid import (
+        RBLNMambaHybridModelState,
+    )
+
+    if isinstance(runner.model_state, RBLNMambaHybridModelState):
+        raise RuntimeError(
+            "VLLM_RBLN_METRICS_PREFILL_REPLAYS does not support models with "
+            "recurrent state: each replay would advance it."
+        )
+    if get_dp_group().world_size > 1:
+        raise RuntimeError(
+            "VLLM_RBLN_METRICS_PREFILL_REPLAYS does not support data parallelism: "
+            "the other ranks would not join the replays' collectives."
+        )
+    # The pass's own wait for its forward, made here instead of in the sampler.
+    start = time.perf_counter()
+    torch.rbln.synchronize()
+    ctx.add_graph_time(time.perf_counter() - start)
+    runs = []
+    for _ in range(replays):
+        start = time.perf_counter()
+        model_forward(*args, **kwargs)
+        torch.rbln.synchronize()
+        runs.append(time.perf_counter() - start)
+    ctx.add_replay(min(runs), sum(runs))
 
 
 @functools.wraps(_compile_encoder)

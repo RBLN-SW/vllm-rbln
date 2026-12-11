@@ -96,16 +96,23 @@ class PerformanceContext:
         self._graph: dict[Phase, _Metrics] = defaultdict(_Metrics)
         self._e2e: dict[Phase, _Metrics] = defaultdict(_Metrics)
         self._host_op: dict[Phase, _Metrics] = defaultdict(_Metrics)
+        self._replay: dict[Phase, _Metrics] = defaultdict(_Metrics)
         self._start: float | None = None
         self._phase: Phase | None = None
         self._graph_latency: float | None = None
         self._host_op_latency: float | None = None
+        self._replay_latency: float | None = None
+        self._replay_spent = 0.0
         # Multimodal encoder graph calls
         self._encoder: dict[str, _Metrics] = defaultdict(_Metrics)
 
     @property
     def in_pass(self) -> bool:
         return self._start is not None
+
+    @property
+    def phase(self) -> Phase | None:
+        return self._phase
 
     def record_encoder(self, label: str, latency: float) -> None:
         self._encoder[label].record(latency)
@@ -115,6 +122,8 @@ class PerformanceContext:
         self._phase = None
         self._graph_latency = None
         self._host_op_latency = None
+        self._replay_latency = None
+        self._replay_spent = 0.0
 
     def end_pass(self) -> None:
         end = time.perf_counter()
@@ -122,14 +131,18 @@ class PerformanceContext:
         phase, self._phase = self._phase, None
         graph, self._graph_latency = self._graph_latency, None
         host_op, self._host_op_latency = self._host_op_latency, None
+        replay, self._replay_latency = self._replay_latency, None
+        replay_spent, self._replay_spent = self._replay_spent, 0.0
         if start is None or phase is None or graph is None:
             # No pass was open, or it never reached the forward: an empty batch, KV
             # send/recv with no forward work, or a pass that raised.
             return
-        self._e2e[phase].record(end - start)
+        self._e2e[phase].record(end - start - replay_spent)
         self._graph[phase].record(graph)
         if host_op is not None:
             self._host_op[phase].record(host_op)
+        if replay is not None:
+            self._replay[phase].record(replay)
 
     def mark_phase(self, phase: Phase) -> None:
         if self._start is not None:
@@ -143,12 +156,20 @@ class PerformanceContext:
         if self._start is not None:
             self._host_op_latency = (self._host_op_latency or 0.0) + latency
 
+    def add_replay(self, fastest: float, spent: float) -> None:
+        """Record the fastest of a forward's replays; `spent`, all of them, stays
+        out of the pass's E2E."""
+        if self._start is not None:
+            self._replay_latency = (self._replay_latency or 0.0) + fastest
+            self._replay_spent += spent
+
     def print_stats(self) -> None:
         sections: dict[str, _Metrics] = {}
         for label, table in (
             ("MODEL + SAMPLE", self._graph),
             ("HOST OP", self._host_op),
             ("E2E", self._e2e),
+            ("DEVICE REPLAY", self._replay),
         ):
             for phase in Phase:
                 if phase in table:
