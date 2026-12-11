@@ -69,10 +69,9 @@ def compress_spkcache(
     The device `where` needs a last axis that is a multiple of 64 and the
     compiler lowers neither int64 arithmetic nor bool logic, so the scores are
     speaker-major with their frames padded to that multiple, indices are
-    int32, masks are 0/1 in the scores' dtype, and the boosts, the sort and the
-    gather are masks and 0/1 matmuls rather than upstream's indexed ops.
-    `preds_t` is upstream's `preds` transposed, `[batch, speakers, frames]`, as
-    are the predictions returned.
+    int32, masks are 0/1 in the scores' dtype, and the boosts are masks rather
+    than upstream's indexed writes. `preds_t` is upstream's `preds` transposed,
+    `[batch, speakers, frames]`, as are the predictions returned.
     """
     batch_size, n_spk, num_frames = preds_t.shape
     cache_len, sil_frames = modules.spkcache_len, modules.sil_frames_per_spk
@@ -112,35 +111,23 @@ def compress_spkcache(
     topk_values, topk_indices = torch.topk(
         scores.reshape(batch_size, -1), cache_len, dim=1, sorted=False
     )
-    keys = topk_indices.to(torch.int32)
-    # Upstream moves -inf picks to max_index, sorts, and gathers the picked
-    # frames. Past max_index those picks still sort last; and as the device has
-    # neither a sort nor a gather by runtime indices, the sort is each key's
-    # rank and both are 0/1 matmuls, as the MoE routes by dense masks.
+    topk_indices = topk_indices.to(torch.int32)
+    # Upstream moves -inf picks to max_index before sorting; any key past the
+    # valid ones sorts them last, and their frame is never read.
     unpicked = (topk_values == float("-inf")).to(torch.int32)
-    keys = keys + unpicked * modules.max_index
-    # Explicit expands: the compiler fails the repeat it makes of an implicit
-    # broadcast along the last axis here.
-    key_rows = keys.unsqueeze(2).expand(-1, -1, cache_len)
-    rank = (keys.unsqueeze(1) < key_rows).to(dtype).sum(dim=2)
-    slots = torch.arange(cache_len, device=preds_t.device).to(dtype)
-    slot_rows = slots.view(1, -1, 1).expand(batch_size, -1, cache_len)
-    order = (rank.unsqueeze(1) == slot_rows).to(dtype)
-    frame = torch.remainder(keys, row)
-    frame_rows = frame.unsqueeze(2).expand(-1, -1, num_frames)
-    one_hot = (frame_rows == frames[:num_frames]).to(dtype)
-    # A disabled pick selects no frame: silence for the cache, zero predictions.
-    # A silence or padding pick has no one-hot frame, and an unpicked one is
-    # dropped; both in arithmetic, as the device fails a short bool cast here.
-    keep = (1 - unpicked).to(dtype) * one_hot.sum(dim=2)
-    select = torch.matmul(order * keep.unsqueeze(1), one_hot)
-    keep = torch.matmul(order, keep.unsqueeze(2))
+    topk_indices, _ = torch.sort(topk_indices + unpicked * modules.max_index, dim=1)
+    picked = (topk_indices < modules.max_index).to(dtype)
+    topk_indices = torch.remainder(topk_indices, row)
+    keep = picked * (topk_indices < num_frames).to(dtype)
+    # A silence or padding pick reads past the frames; it is masked out.
+    topk_indices = topk_indices.clamp(max=num_frames - 1)
 
-    emb_gathered = torch.matmul(select.to(emb_seq.dtype), emb_seq)
+    (index,) = topk_indices
+    emb_gathered = emb_seq.index_select(1, index)
     sil_emb = modules.learnable_sil_emb.to(dtype=emb_seq.dtype)
-    keep_emb = keep.to(emb_seq.dtype)
+    keep_emb = keep.unsqueeze(-1).to(emb_seq.dtype)
     emb_gathered = emb_gathered * keep_emb + sil_emb * (1.0 - keep_emb)
-    preds_gathered = torch.matmul(preds_t, select.transpose(1, 2))
+    preds_gathered = preds_t.index_select(2, index) * keep.unsqueeze(1)
     return emb_gathered, preds_gathered
 
 
@@ -251,7 +238,9 @@ class RBLNAudioWindowEncoder(nn.Module):
             dim=2,
         )
         spkcache = torch.cat([spkcache, fifo[:, :window]], dim=1)
-        spkcache_preds = torch.cat([spkcache_preds, fifo_preds[..., :window]], dim=2)
+        spkcache_preds = torch.cat(
+            [spkcache_preds.transpose(1, 2), fifo_preds[..., :window]], dim=2
+        )
         # Upstream's first cache holds the window's pops alone, and the boost of
         # the latest frames starts spkcache_len into it: the empty cache and
         # FIFO go behind the pops, scored -inf for their zero predictions.
@@ -265,7 +254,7 @@ class RBLNAudioWindowEncoder(nn.Module):
         spkcache_preds = rotated * first_window + spkcache_preds * (1.0 - first_window)
         modules = self.encoder.diarization_model.sortformer_modules
         spkcache, spkcache_preds = compress_spkcache(modules, spkcache, spkcache_preds)
-        return spkcache, fifo[:, window:], spkcache_preds
+        return spkcache, fifo[:, window:], spkcache_preds.transpose(1, 2)
 
     def forward(
         self,
@@ -296,8 +285,7 @@ class RBLNAudioWindowEncoder(nn.Module):
             speaker_cos, speaker_sin, speaker_valid: the same over the
                 speaker sequence
             first_window: [1, 1, 1] 1.0 if the window is the clip's first
-            spkcache, fifo, spkcache_preds: the previous window's state,
-                `spkcache_preds` speaker-major ([1, speakers, spkcache_len])
+            spkcache, fifo, spkcache_preds: the previous window's state
 
         Returns:
             The core frames' embeddings and the speaker state for the next window.

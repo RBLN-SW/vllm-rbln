@@ -388,7 +388,7 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             EncoderInput("fifo", (1, fifo_len, width), 1, 0.0, carried=True),
             EncoderInput(
                 "spkcache_preds",
-                (1, speaker.n_spk, spkcache_len),
+                (1, spkcache_len, speaker.n_spk),
                 1,
                 0.0,
                 carried=True,
