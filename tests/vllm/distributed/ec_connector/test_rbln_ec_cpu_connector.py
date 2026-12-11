@@ -515,6 +515,17 @@ def test_an_output_in_another_dtype_is_refused(connect):
         producer.save_caches({"img": embeds}, "img")
 
 
+def test_a_save_with_extra_allocated_blocks_is_refused(connect):
+    producer = connect(ec_role="ec_producer")
+    embeds = torch.ones(2, HIDDEN // 2, dtype=torch.bfloat16)
+    producer.bind_connector_metadata(ECCPUConnectorMetadata(saves={"img": [0, 1]}))
+
+    with pytest.raises(AssertionError, match="expected 1, allocated 2"):
+        producer.save_caches({"img": embeds}, "img")
+
+    assert producer.build_connector_worker_meta() is None
+
+
 def test_the_vllm_path_registers_the_connector():
     cls = ECConnectorFactory._registry["RblnECCPUConnector"]()
     assert cls is RblnECCPUConnector

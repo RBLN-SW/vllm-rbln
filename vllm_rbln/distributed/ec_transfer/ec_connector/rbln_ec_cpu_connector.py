@@ -354,16 +354,17 @@ class RblnECCPUWorker(ECCPUWorker):
         )
         block_size = self._region.block_size_bytes
         total_bytes = src.numel() * src.element_size()
-        allocated_bytes = len(block_ids) * block_size
-        assert total_bytes <= allocated_bytes, (
-            f"EC: encoder output for mm_hash={mm_hash} requires {total_bytes} bytes, "
-            f"but only {allocated_bytes} bytes are allocated "
-            f"({len(block_ids)} blocks of {block_size} bytes, shape={list(src.shape)})."
+        num_full_blocks, tail_bytes = divmod(total_bytes, block_size)
+        required_blocks = num_full_blocks + bool(tail_bytes)
+        allocated_blocks = len(block_ids)
+        assert required_blocks == allocated_blocks, (
+            f"EC: encoder output block count mismatch for mm_hash={mm_hash}: "
+            f"expected {required_blocks}, allocated {allocated_blocks} "
+            f"(shape={list(src.shape)}, block size={block_size} bytes)."
         )
 
         # Store one byte stream; an encoder output row may span blocks.
         src_bytes = src.reshape(-1).view(torch.int8)
-        num_full_blocks, tail_bytes = divmod(total_bytes, block_size)
         full_bytes = num_full_blocks * block_size
 
         if num_full_blocks:
