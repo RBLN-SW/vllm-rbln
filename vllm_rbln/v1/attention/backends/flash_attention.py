@@ -31,6 +31,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    FullAttentionSpec,
     KVCacheSpec,
     SlidingWindowSpec,
     is_quantized_kv_cache,
@@ -148,7 +149,7 @@ class RBLNFlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return [32, 64, 80, 96, 128, 160, 192, 224, 256, 512]
+        return [32, 64, 80, 96, 112, 128, 160, 192, 224, 256, 512]
 
 
 @dataclass
@@ -228,9 +229,11 @@ class RBLNFlashAttentionMetadataBuilder(
         # coexist in one process.
         self.is_causal = not vllm_config.attention_config.use_non_causal
 
-        self.swa_appends = isinstance(
-            kv_cache_spec, SlidingWindowSpec
-        ) and not isinstance(kv_cache_spec, RBLNSlidingWindowSpec)
+        self.swa_appends = (
+            isinstance(kv_cache_spec, (SlidingWindowSpec, FullAttentionSpec))
+            and kv_cache_spec.sliding_window is not None
+            and not isinstance(kv_cache_spec, RBLNSlidingWindowSpec)
+        )
         if self.swa_appends and self.use_custom_kernel:
             raise NotImplementedError(
                 "Sliding window attention on REBEL CR13 is not supported with "

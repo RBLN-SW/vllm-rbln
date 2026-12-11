@@ -125,6 +125,11 @@ class ModelState(ABC):
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
 
+    def init_attn_backend(self, kv_cache_config: KVCacheConfig):
+        from vllm.v1.worker.gpu.attn_utils import init_attn_backend
+
+        return init_attn_backend(kv_cache_config, self.vllm_config, self.device)
+
     def preprocess_state(self, input_batch: InputBatch) -> None:
         """Hook run on real batches before the forward."""
         return None

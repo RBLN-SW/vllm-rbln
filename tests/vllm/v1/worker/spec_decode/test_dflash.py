@@ -37,6 +37,7 @@ def _speculator(k: int = 2, max_model_len: int = 16) -> DFlashSpeculator:
     speculator.num_speculative_steps = k
     speculator.strict_kv_producer = False
     speculator.num_query_per_req = 1 + k
+    speculator.causal = False
     speculator.max_model_len = max_model_len
     speculator.max_num_tokens = 32
     speculator.req_states = RequestState(4, max_model_len, 8, torch.device("cpu"))
@@ -57,14 +58,6 @@ class TestBlockMask:
 
         assert mask.shape[0] == 4
         assert not mask[1:].any()
-
-    def test_a_sliding_window_bounds_each_query_but_keeps_the_block(self):
-        # The block holds positions 6-8; a window of 3 keys behind each query.
-        mask = _speculator(k=2)._block_mask(np.array([6]), 1, window=3)
-
-        assert mask.shape == (1, 1, 1, 3, 16)
-        seen = [row.nonzero().view(-1).tolist() for row in mask[0, 0, 0]]
-        assert seen == [[4, 5, 6, 7, 8], [5, 6, 7, 8], [6, 7, 8]]
 
 
 def _write(speculator, reqs, positions, block_table, block_size=4):
@@ -90,8 +83,10 @@ def _write(speculator, reqs, positions, block_table, block_size=4):
         caches=[cache], positions={LAYER: 0}, block_axes={LAYER: 0}
     )
     speculator.proj_buckets = (3, 32)
-    speculator.proj_states = torch.zeros(32, 4)
-    speculator.proj_positions = torch.zeros(1, 32, dtype=torch.int64)
+    speculator.proj_states = {n: torch.zeros(n, 4) for n in speculator.proj_buckets}
+    speculator.proj_positions = {
+        n: torch.zeros(1, n, dtype=torch.int64) for n in speculator.proj_buckets
+    }
     speculator.project_context_kv = lambda states, pos: (keys, -keys)
     speculator.model = SimpleNamespace(
         model=SimpleNamespace(
@@ -220,56 +215,37 @@ def _draft_config(**kwargs):
     return SimpleNamespace(**config)
 
 
-def test_a_drafter_the_block_mask_cannot_serve_is_refused():
+def test_mixed_causal_and_non_causal_draft_layers_are_refused():
     speculator = _speculator()
     speculator.speculative_config = SimpleNamespace(
         draft_model_config=SimpleNamespace(
-            hf_config=_draft_config(dflash_config={"causal": True})
+            hf_config=_draft_config(layer_types=["sliding_attention", "full_attention"])
         )
     )
 
-    with pytest.raises(NotImplementedError, match="non-causal"):
-        speculator.load_draft_model(nn.Module(), set())
+    with pytest.raises(NotImplementedError, match="Mixed causal"):
+        speculator._validate_draft_model(nn.Module())
 
 
-def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
-    monkeypatch,
-):
-    sliding, full = "model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"
-    staged_slots = []
-
-    class Builder:
-        def _stage(self, t, slot):
-            staged_slots.append(slot)
-            return t
-
-    group = SimpleNamespace(
-        layer_names=[sliding, full], get_metadata_builder=lambda: Builder()
+def test_sliding_and_full_groups_receive_their_own_masks(monkeypatch):
+    sliding, full = "draft.sliding", "draft.full"
+    metadata = {
+        name: SimpleNamespace(attn_masks=None, swa_attn_masks=None)
+        for name in (sliding, full)
+    }
+    window_builder = SimpleNamespace(
+        swa_appends=True, block_size=4, kv_cache_spec=SimpleNamespace(sliding_window=2)
     )
-    shared = SimpleNamespace(attn_masks=None)
-    seen = {}
-
-    def query_pass(input_ids, positions, token_indices):
-        return torch.zeros(2, dtype=torch.int64)
-
+    full_builder = SimpleNamespace(swa_appends=False)
+    groups = [
+        SimpleNamespace(layer_names=[name], get_metadata_builder=lambda b=b: b)
+        for name, b in ((sliding, window_builder), (full, full_builder))
+    ]
+    monkeypatch.setattr(dflash_module, "build_attn_metadata", lambda *a: metadata)
+    monkeypatch.setattr(dflash_module, "stage_attn_metadata", lambda *a: None)
     monkeypatch.setattr(
-        dflash_module,
-        "build_attn_metadata",
-        lambda *args: {sliding: shared, full: shared},
+        dflash_module, "set_forward_context", lambda *a, **k: contextlib.nullcontext()
     )
-    monkeypatch.setattr(dflash_module, "stage_attn_metadata", lambda *args: None)
-
-    class Context:
-        def __init__(self, attn_metadata, *args, **kwargs):
-            seen.update(attn_metadata)
-
-        def __enter__(self):
-            return None
-
-        def __exit__(self, *exc):
-            return False
-
-    monkeypatch.setattr(dflash_module, "set_forward_context", Context)
     monkeypatch.setattr(
         dflash_module, "build_kv_cache_forward_context_kwargs", lambda bases: {}
     )
@@ -278,27 +254,28 @@ def test_a_sliding_layer_reads_its_window_mask_and_the_full_one_the_block(
     speculator.device = "cpu"
     speculator.d2t = None
     speculator.mask_token_id = 0
-    speculator.attn_groups = [[group]]
-    speculator.model = SimpleNamespace(sliding_layers={sliding: 2})
-    speculator.block_tables = SimpleNamespace(
-        get_dummy_block_tables=lambda num_reqs: ()
-    )
+    speculator.attn_groups = [[groups[0]], [groups[1]]]
+    speculator.block_tables = SimpleNamespace(get_dummy_block_tables=lambda n: ())
     speculator.kv_caches = lambda: SimpleNamespace(bases=None)
-    speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
+    speculator._step_padding = lambda n, q: (n, {})
     speculator.input_stager = SimpleNamespace(
         stage=lambda **kw: SimpleNamespace(input_ids=None, positions=None)
     )
-    speculator.query_pass = query_pass
+    speculator.query_pass = lambda *a: torch.zeros(1, dtype=torch.int64)
 
     speculator._run_query_pass(np.array([0]), np.array([4]), np.array([9]), True)
 
-    assert staged_slots == ["window_attn_masks_2"]
-    # The full layer keeps the shared metadata and its whole-context mask.
-    assert seen[full] is shared
-    assert shared.attn_masks[0, 0, 0, 0].nonzero().view(-1).tolist() == list(range(6))
-    assert seen[sliding] is not shared
-    assert seen[sliding].attn_masks[0, 0, 0, 0].nonzero().view(-1).tolist() == [
+    assert metadata[full].attn_masks[0, 0, 0, 0].nonzero().view(-1).tolist() == list(
+        range(6)
+    )
+    assert metadata[sliding].attn_masks is None
+    assert metadata[sliding].swa_attn_masks.shape == (1, 1, 2, 8)
+    assert metadata[sliding].swa_attn_masks[0, 0, 0].nonzero().view(-1).tolist() == [
         3,
+        4,
+        5,
+    ]
+    assert metadata[sliding].swa_attn_masks[0, 0, 1].nonzero().view(-1).tolist() == [
         4,
         5,
     ]
@@ -382,6 +359,7 @@ def _loader(monkeypatch, *, sink=None, neox=(True, True)):
     layer = nn.Module()
     layer.self_attn = nn.Module()
     layer.self_attn.attention_sink_bias = sink
+    layer.self_attn.attn = SimpleNamespace(kv_cache_dtype="auto")
     layer.self_attn.rotary_emb = FakeRope(neox[1])
     draft = nn.Module()
     draft.model = nn.Module()
@@ -416,12 +394,21 @@ def test_a_drafter_matching_its_target_loads(monkeypatch):
     assert load() is draft
 
 
+def test_quantized_draft_context_writes_are_refused(monkeypatch):
+    load, draft = _loader(monkeypatch)
+    draft.model.layers[0].self_attn.attn.kv_cache_dtype = "fp8"
+    with pytest.raises(NotImplementedError, match="unquantized draft cache"):
+        load()
+
+
 def test_a_producer_warms_the_projection_but_no_query_pass():
     speculator = _speculator(k=2)
     speculator.strict_kv_producer = True
     speculator.proj_buckets = (3, 32)
-    speculator.proj_states = torch.zeros(32, 4)
-    speculator.proj_positions = torch.zeros(1, 32, dtype=torch.int64)
+    speculator.proj_states = {n: torch.zeros(n, 4) for n in speculator.proj_buckets}
+    speculator.proj_positions = {
+        n: torch.zeros(1, n, dtype=torch.int64) for n in speculator.proj_buckets
+    }
     projected = []
     speculator.project_context_kv = lambda states, pos: projected.append(len(states))
     speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
@@ -440,8 +427,10 @@ def test_the_graph_count_is_what_warm_up_compiles():
     # has 48 query tokens, past the 32-token budget, so warm-up skips its pass.
     speculator = _speculator(k=2)
     speculator.proj_buckets = (3, 32)
-    speculator.proj_states = torch.zeros(32, 4)
-    speculator.proj_positions = torch.zeros(1, 32, dtype=torch.int64)
+    speculator.proj_states = {n: torch.zeros(n, 4) for n in speculator.proj_buckets}
+    speculator.proj_positions = {
+        n: torch.zeros(1, n, dtype=torch.int64) for n in speculator.proj_buckets
+    }
     projected = set()
     speculator.project_context_kv = lambda states, pos: projected.add(len(states))
     speculator._step_padding = lambda num_reqs, query_len: (num_reqs, {})
@@ -486,14 +475,11 @@ def _build_draft(monkeypatch, causal: bool):
     return DFlashQwen3ForCausalLM(vllm_config=None)
 
 
-def test_a_sliding_draft_layer_is_declared_full_with_its_window_kept(monkeypatch):
-    model = _build_draft(monkeypatch, causal=False)
+@pytest.mark.parametrize("causal", [False, True])
+def test_a_sliding_draft_layer_preserves_its_window(monkeypatch, causal):
+    from vllm_rbln.model_executor.layers.attention import RBLNAttention
 
-    assert model.sliding_layers == {"l0": 8}
+    model = _build_draft(monkeypatch, causal=causal)
     attn = model.model.layers[0].self_attn.attn
-    assert attn.sliding_window is None and attn.impl.sliding_window is None
-
-
-def test_a_causal_sliding_draft_layer_is_refused(monkeypatch):
-    with pytest.raises(NotImplementedError, match="causal sliding"):
-        _build_draft(monkeypatch, causal=True)
+    assert isinstance(attn, RBLNAttention)
+    assert attn.sliding_window == attn.impl.sliding_window == 8

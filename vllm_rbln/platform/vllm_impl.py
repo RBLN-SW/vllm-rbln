@@ -251,7 +251,7 @@ def _validate(vllm_config: "VllmConfig") -> None:
             f"{sorted(SUPPORTED_MODELS)}."
         )
     if (spec := vllm_config.speculative_config) is not None:
-        if spec.method in ("eagle", "eagle3", "mtp", "dflash"):
+        if spec.method in ("eagle", "eagle3", "mtp", "dflash", "dspark"):
             draft_architectures = spec.draft_model_config.hf_config.architectures
             if not set(draft_architectures or []) & set(SUPPORTED_MODELS):
                 raise ValueError(
@@ -690,15 +690,15 @@ def _validate(vllm_config: "VllmConfig") -> None:
 
     if (
         vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.method == "dflash"
+        and vllm_config.speculative_config.method in ("dflash", "dspark")
         and scheduler_config.max_num_scheduled_tokens
         != scheduler_config.max_num_batched_tokens
     ):
-        # DFlash reserves no drafting slots (upstream's DFlash speculator
-        # config), so the auto-computed budget is the whole of
+        # DFlash and DSpark reserve no drafting slots in upstream, so the
+        # auto-computed budget is the whole of
         # max_num_batched_tokens and any other value was set explicitly.
         raise ValueError(
-            "DFlash needs max_num_scheduled_tokens left auto-computed "
+            "DFlash/DSpark needs max_num_scheduled_tokens left auto-computed "
             f"(expected {scheduler_config.max_num_batched_tokens}, got "
             f"{scheduler_config.max_num_scheduled_tokens}): the prefill "
             "chunk has to stay at max_num_batched_tokens, which is also "

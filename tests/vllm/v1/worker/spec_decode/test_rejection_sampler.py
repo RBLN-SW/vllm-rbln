@@ -237,3 +237,56 @@ def test_a_random_row_emits_tokens_by_the_target_distribution():
         for tokens in _verify([params] * num_reqs, [[2]] * num_reqs, logits)[0]
     ]
     assert_samples_match(torch.tensor(samples), target.softmax(dim=-1))
+
+
+@pytest.mark.parametrize("draft", [0, 1])
+def test_compiled_greedy_verification_keeps_small_logit_differences(monkeypatch, draft):
+    from vllm_rbln.v1.worker.spec_decode.rbln_rejection_sampler import (
+        rbln_rejection_sample,
+    )
+
+    logits = torch.tensor([[0.0, 0.001]], dtype=torch.bfloat16)
+    assert logits.softmax(-1)[0, 0] == logits.softmax(-1)[0, 1]
+    monkeypatch.setattr(torch.ops.rbln, "argmax", lambda x: x.argmax(-1))
+
+    def reject(drafts, probs, counts, top_k, top_p):
+        chosen = probs.argmax(-1).view(1, 1).int()
+        accepted = (drafts.view(1, 1) == chosen).int().sum(-1)
+        return chosen, accepted
+
+    monkeypatch.setattr(torch.ops.rbln, "rejection_sample", reject)
+    result = rbln_rejection_sample(
+        torch.tensor([draft]),
+        logits,
+        torch.tensor([1]),
+        torch.tensor([1]),
+        None,
+        torch.ones(1),
+        torch.tensor([[draft]]),
+        torch.tensor([[0]]),
+        torch.tensor([1]),
+        all_greedy=True,
+    )
+    assert result.tolist() == ([[1, 0]] if draft == 1 else [[1, -1]])
+
+
+def test_greedy_warmup_covers_a_presampled_bonus():
+    from vllm_rbln.v1.worker.spec_decode.rbln_rejection_sampler import (
+        RBLNRejectionSampler,
+    )
+
+    verifier = object.__new__(RBLNRejectionSampler)
+    verifier.sampler = SimpleNamespace(
+        device=torch.device("cpu"), _fused=None, warm_up=lambda logits: None
+    )
+    verifier.max_num_reqs = 2
+    verifier.num_speculative_steps = 3
+    verifier.synthetic_conditional_rates = None
+    calls = []
+
+    def graph(*args, all_greedy=False):
+        calls.append((args[7] is not None, all_greedy))
+
+    verifier._graph = graph
+    verifier.warm_up(8, torch.bfloat16)
+    assert set(calls) == {(False, False), (False, True), (True, False), (True, True)}
