@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The RBLN Qwen2.5-VL vision path (one padded frame at a time, window
-attention as a mask) tracks upstream's vision tower on the same weights."""
+"""The RBLN Qwen2.5-VL vision path (one padded frame at a time in window
+order, window attention over tiles) tracks upstream's vision tower on the same
+weights."""
 
 import pytest
 import torch
@@ -77,7 +78,7 @@ def test_the_encoder_graph_manager_matches_upstream_for_images_and_video_frames(
     assert runs == [256, 64, 256, 256, 256]
 
 
-def test_window_and_full_blocks_trace_as_one_region(visual):
+def test_window_blocks_share_a_body_and_hold_no_patch_by_patch_tensor(visual):
     from vllm_rbln.compilation.compiler import compile
 
     encoder = qwen2_5_vl._RBLNQwen2_5_VisionEncoder(visual).eval()
@@ -89,21 +90,23 @@ def test_window_and_full_blocks_trace_as_one_region(visual):
 
     compiled = compile(encoder, backend=capture, fullgraph=True, use_cache=False)
     rotary_dim = visual.blocks[0].attn.hidden_size_per_attention_head // 2
-    patches = 32
+    patches = 320
+    rows, ids, token_order = qwen2_5_vl.window_layout(visual, 12, 20)
+    valid = rows.numel()
     angles = torch.randn(patches, rotary_dim)
     key_bias = torch.zeros(1, 1, patches)
-    key_bias[..., -8:] = -30000.0
+    key_bias[..., valid:] = -30000.0
     inputs = (
         torch.randn(patches, 3 * TEMPORAL * PATCH * PATCH),
         angles.cos(),
         angles.sin(),
         key_bias,
-        torch.arange(patches, dtype=torch.int32) // 16,
+        torch.nn.functional.pad(ids, (0, patches - valid), value=-1),
+        torch.nn.functional.pad(token_order, (0, patches - token_order.numel())),
     )
     with torch.inference_mode():
         torch.testing.assert_close(compiled(*inputs), encoder(*inputs), rtol=0, atol=0)
 
-    # The compiler rolls the blocks only if window and full ones share a body.
     (graph,) = graphs
     calls = [
         node
@@ -111,4 +114,17 @@ def test_window_and_full_blocks_trace_as_one_region(visual):
         if node.target is torch.ops.higher_order.invoke_subgraph
     ]
     assert len(calls) == len(visual.blocks)
-    assert len({node.args[0].target for node in calls}) == 1
+    # Window blocks share one body and full ones another, so the compiler
+    # rolls each run of window blocks with the full block after it.
+    bodies = [node.args[0].target for node in calls]
+    full = set(visual.fullatt_block_indexes)
+    assert len({b for i, b in enumerate(bodies) if i in full}) == 1
+    assert len({b for i, b in enumerate(bodies) if i not in full}) == 1
+    assert len(set(bodies)) == 2
+    # The window mask grows with the patches, not with their square.
+    shapes = [
+        tuple(node.meta["example_value"].shape)
+        for node in graph.graph.nodes
+        if isinstance(node.meta.get("example_value"), torch.Tensor)
+    ]
+    assert not [shape for shape in shapes if shape.count(patches) > 1]
