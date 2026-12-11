@@ -225,10 +225,11 @@ def test_the_compression_picks_upstream_s_frames(tower):
     # Speakers without positive scores, and one silent throughout.
     preds[..., :3] *= 0.6
     preds[..., 7] = 0.1
-    emb_got, preds_got = compress_spkcache(modules, emb, preds.transpose(1, 2))
-    emb_want, preds_want = modules._compress_spkcache(emb.clone(), preds.clone())
-    torch.testing.assert_close(emb_got, emb_want, rtol=0, atol=0)
-    torch.testing.assert_close(preds_got.transpose(1, 2), preds_want, rtol=0, atol=0)
+    for got, want in zip(
+        compress_spkcache(modules, emb, preds),
+        modules._compress_spkcache(emb.clone(), preds.clone()),
+    ):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 def test_the_window_module_traces_as_one_graph(tower):

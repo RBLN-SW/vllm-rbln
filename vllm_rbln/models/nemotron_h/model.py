@@ -375,15 +375,17 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             EncoderInput("speaker_context", (left + right, features), 0, 0.0),
             EncoderInput("asr_cos", (asr_frames, asr.rope.rot_dim), 0, 1.0),
             EncoderInput("asr_sin", (asr_frames, asr.rope.rot_dim), 0, 0.0),
-            EncoderInput("asr_valid", (1, 1, asr_frames), 2, 1.0),
+            EncoderInput("asr_valid", (1, 1, asr_frames), 2, 1.0, dtype=torch.bool),
             EncoderInput(
                 "speaker_cos", (speaker_frames, speaker.encoder.rope.rot_dim), 0, 1.0
             ),
             EncoderInput(
                 "speaker_sin", (speaker_frames, speaker.encoder.rope.rot_dim), 0, 0.0
             ),
-            EncoderInput("speaker_valid", (1, 1, speaker_frames), 2, 1.0),
-            EncoderInput("first_window", (1, 1, 1), 0, 1.0),
+            EncoderInput(
+                "speaker_valid", (speaker_frames, 1), 0, 1.0, dtype=torch.bool
+            ),
+            EncoderInput("first_window", (1, 1, 1), 0, 1.0, dtype=torch.bool),
             EncoderInput("spkcache", (1, spkcache_len, width), 1, 0.0, carried=True),
             EncoderInput("fifo", (1, fifo_len, width), 1, 0.0, carried=True),
             EncoderInput(
@@ -459,10 +461,10 @@ class Nemotron3_5TranscribeForConditionalGeneration(
                 [
                     *run,
                     *rotary(asr_table, asr_valid),
-                    asr_valid.view(1, 1, -1).to(encoder.dtype),
+                    asr_valid.view(1, 1, -1),
                     *rotary(speaker_table, speaker_valid),
-                    speaker_valid.view(1, 1, -1).to(encoder.dtype),
-                    torch.full((1, 1, 1), float(index == 0), dtype=encoder.dtype),
+                    speaker_valid.view(-1, 1),
+                    torch.tensor([[[index == 0]]]),
                 ]
             )
         return runs
