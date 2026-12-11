@@ -148,7 +148,7 @@ def test_compressor_preserves_state_across_prefill_chunks(monkeypatch, chunked):
         1, keepdim=True
     )
     expected = compressor.norm(pooled.to(x.dtype))
-    state = torch.empty(2, 64, 4, 64, dtype=compressor.state_cache.dtype)
+    state = torch.empty(2, 64, 256, dtype=compressor.state_cache.dtype)
     slot = torch.ones(1, 1, dtype=torch.int32)
     query_len = torch.tensor([[3 if chunked else 4]], dtype=torch.int32)
     monkeypatch.setattr(
@@ -231,7 +231,7 @@ def test_compressor_padding_does_not_index_past_the_rope_table(monkeypatch, quer
         dsv4.RBLNDeepseekV4WindowCache,
         "inputs",
         lambda self: (
-            torch.zeros(2, 64, 4, 64),
+            torch.zeros(2, 64, 256),
             torch.ones(1, 2, dtype=torch.int32),
             torch.tensor([[query_len]], dtype=torch.int32),
             None,
