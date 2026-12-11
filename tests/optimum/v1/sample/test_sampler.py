@@ -46,6 +46,7 @@ def make_sampler_runner(monkeypatch):
         logits_processors=None,
     ):
         config = SimpleNamespace(
+            is_mm_encoder_only=False,
             model_config=SimpleNamespace(
                 runner_type="generate",
                 is_encoder_decoder=False,

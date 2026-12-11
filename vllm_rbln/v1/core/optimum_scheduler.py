@@ -22,7 +22,6 @@ from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
-    ECConnectorWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.kv_events import EventPublisherFactory
@@ -32,7 +31,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -42,7 +41,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics
 from vllm.v1.metrics.stats import KV_FETCH_STAGES, PrefixCacheStats
@@ -52,22 +51,13 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.config import OptimumRBLNConfig
-from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
-    resolve_nixl_read_grants,
+from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_cpu_connector import (
+    RblnECCPUConnector,
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
 logger = init_logger(__name__)
-
-
-@dataclass
-class OptimumECReadFailures(ECConnectorWorkerMetadata):
-    request_ids: set[str]
-
-    def aggregate(self, other: ECConnectorWorkerMetadata) -> "OptimumECReadFailures":
-        assert isinstance(other, OptimumECReadFailures)
-        return OptimumECReadFailures(self.request_ids | other.request_ids)
 
 
 @dataclass
@@ -120,6 +110,7 @@ class RBLNOptimumScheduler(Scheduler):
         self.log_stats = log_stats
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
+        self._pending_ec_rejections: dict[str, RequestError] = {}
         self.reset_preempted_req_ids: set[str] = set()
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -180,7 +171,6 @@ class RBLNOptimumScheduler(Scheduler):
         )
         self.ec_connector = None
         ec_config = self.vllm_config.ec_transfer_config
-        self._ec_read_grants = resolve_nixl_read_grants(ec_config)
         if ec_config is not None:
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
@@ -191,6 +181,9 @@ class RBLNOptimumScheduler(Scheduler):
         # mm_hash -> unfinished requests using it. The worker's copy is freed
         # with the last one: an EC consumer cannot re-encode it for the rest.
         self._mm_hash_refs: Counter[str] = Counter()
+        # mm_hash -> held in the worker's encoder cache: from the admission that
+        # encodes or loads it until free_encoder_mm_hashes frees it.
+        self._worker_mm_hashes: set[str] = set()
 
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
@@ -251,26 +244,40 @@ class RBLNOptimumScheduler(Scheduler):
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         if hash_block_size is None:
             hash_block_size = block_size
-        self.kv_cache_manager = RBLNKVCacheManager(
-            kv_cache_config=kv_cache_config,
-            max_model_len=self.max_model_len,
-            scheduler_block_size=self.block_size,
-            max_in_flight_tokens=self.max_num_scheduled_tokens,
-            enable_caching=self.cache_config.enable_prefix_caching,
-            use_eagle=False,
-            log_stats=self.log_stats,
-            enable_kv_cache_events=False,
-            dcp_world_size=1,
-            pcp_world_size=1,
-            hash_block_size=hash_block_size,
-            metrics_collector=self.kv_metrics_collector,
-            attn_block_size=attn_block_size,
-            max_num_seqs=self.max_num_running_reqs,
-            is_encoder_decoder=self.is_encoder_decoder,
-            prefill_chunk_size=prefill_chunk_size,
-            image_prefill_chunk_size=image_prefill_chunk_size,
-            needs_chunked_prefill_pad=needs_chunked_prefill_pad,
-        )
+        if self.is_mm_encoder_only:
+            # An encoder-only instance holds no KV cache: upstream's manager runs
+            # it with no group. It never decodes, so it never preempts.
+            self.kv_cache_manager = KVCacheManager(
+                kv_cache_config=kv_cache_config,
+                max_model_len=self.max_model_len,
+                scheduler_block_size=self.block_size,
+                hash_block_size=hash_block_size,
+                max_in_flight_tokens=self.max_num_scheduled_tokens,
+                enable_caching=self.cache_config.enable_prefix_caching,
+                log_stats=self.log_stats,
+                metrics_collector=self.kv_metrics_collector,
+            )
+        else:
+            self.kv_cache_manager = RBLNKVCacheManager(
+                kv_cache_config=kv_cache_config,
+                max_model_len=self.max_model_len,
+                scheduler_block_size=self.block_size,
+                max_in_flight_tokens=self.max_num_scheduled_tokens,
+                enable_caching=self.cache_config.enable_prefix_caching,
+                use_eagle=False,
+                log_stats=self.log_stats,
+                enable_kv_cache_events=False,
+                dcp_world_size=1,
+                pcp_world_size=1,
+                hash_block_size=hash_block_size,
+                metrics_collector=self.kv_metrics_collector,
+                attn_block_size=attn_block_size,
+                max_num_seqs=self.max_num_running_reqs,
+                is_encoder_decoder=self.is_encoder_decoder,
+                prefill_chunk_size=prefill_chunk_size,
+                image_prefill_chunk_size=image_prefill_chunk_size,
+                needs_chunked_prefill_pad=needs_chunked_prefill_pad,
+            )
         self.perf_metrics: ModelMetrics | None = None
         if self.log_stats and vllm_config.observability_config.enable_mfu_metrics:
             self.perf_metrics = ModelMetrics(vllm_config)
@@ -426,6 +433,26 @@ class RBLNOptimumScheduler(Scheduler):
 
                 assert request.num_computed_tokens == 0
 
+                if self._reject_on_ec_cache_capacity_exceeded(request):
+                    skip_request(request_queue)
+                    continue
+                connector = self.ec_connector
+                if (
+                    connector is not None
+                    and connector.is_producer
+                    and request.mm_features
+                ):
+                    assert isinstance(connector, RblnECCPUConnector)
+                    if not connector.can_allocate_request(request):
+                        skip_request(request_queue)
+                        continue
+                if self._ec_transfer_pending(request, request.num_computed_tokens):
+                    skip_request(request_queue)
+                    continue
+                if self._reject_on_missing_encoder_outputs(request):
+                    skip_request(request_queue)
+                    continue
+
                 # Number of tokens to be scheduled.
                 # We use `request.num_tokens` instead of
                 # `request.num_prompt_tokens` to consider the resumed
@@ -520,12 +547,9 @@ class RBLNOptimumScheduler(Scheduler):
                 # of new_blocks during the decode phase.
                 request.num_computed_tokens = 0
 
-                # EC Connector: track multimodal features that need remote
-                # loading or local encoding for this request.
-                if self.ec_connector is not None and request.has_encoder_inputs:
-                    for i, feature in enumerate(request.mm_features):
-                        if self.ec_connector.has_cache_item(feature.identifier):
-                            self.ec_connector.update_state_after_alloc(request, i)
+                # The prefill encodes or loads every media item of the prompt.
+                if self.ec_connector is not None:
+                    self._update_ec_state_after_admit(request)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -645,6 +669,14 @@ class RBLNOptimumScheduler(Scheduler):
         self.prev_step_scheduled_req_ids.clear()
         self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
+        # A request added since the free was queued may use the image again.
+        free_encoder_mm_hashes = [
+            h
+            for h in dict.fromkeys(self._pending_free_mm_hashes)
+            if h not in self._mm_hash_refs
+        ]
+        self._worker_mm_hashes.difference_update(free_encoder_mm_hashes)
+
         # Calculate the dummy block index.
         if self.is_encoder_decoder:
             # Whisper requires a dummy block as scratch space to pad the
@@ -671,12 +703,7 @@ class RBLNOptimumScheduler(Scheduler):
             # It contains the request IDs that are finished in between
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
-            # A request added since the free was queued may use the image again.
-            free_encoder_mm_hashes=[
-                h
-                for h in dict.fromkeys(self._pending_free_mm_hashes)
-                if h not in self._mm_hash_refs
-            ],
+            free_encoder_mm_hashes=free_encoder_mm_hashes,
             new_block_ids_to_zero=None,  # It is used for Mamba models
             block_table_dict=block_table_dict,
             cached_block_table=cached_block_table,
@@ -688,16 +715,7 @@ class RBLNOptimumScheduler(Scheduler):
         )
 
         # Build the connector meta for ECConnector.
-        # Also pre-fetch mm_hashes from the waiting queue so the consumer
-        # can pull encoder caches in the background before they are needed.
         if self.ec_connector is not None:
-            if not self._ec_read_grants:
-                for request in self.waiting:
-                    if request.has_encoder_inputs:
-                        for i, feature in enumerate(request.mm_features):
-                            if self.ec_connector.has_cache_item(feature.identifier):
-                                self.ec_connector.update_state_after_alloc(request, i)
-
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
             )
@@ -713,14 +731,95 @@ class RBLNOptimumScheduler(Scheduler):
     def update_from_output(
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
     ) -> dict[int, EngineCoreOutputs]:
-        ec_output = model_runner_output.ec_connector_output
-        if ec_output is not None and isinstance(
-            ec_output.ec_connector_worker_meta, OptimumECReadFailures
-        ):
-            self.encoder_cache_mismatch_reqs.update(
-                ec_output.ec_connector_worker_meta.request_ids
+        """Process runner outputs and emit errors for queued EC rejections."""
+        rejections = self._pending_ec_rejections
+        self._pending_ec_rejections = {}
+        rejected_requests = self.finish_requests(
+            rejections, RequestStatus.FINISHED_ERROR
+        )
+        outputs = super().update_from_output(scheduler_output, model_runner_output)
+        for request in rejected_requests:
+            batch = outputs.setdefault(request.client_index, EngineCoreOutputs())
+            batch.outputs.append(
+                EngineCoreOutput(
+                    request_id=request.request_id,
+                    new_token_ids=[],
+                    finish_reason=request.get_finished_reason(),
+                    events=request.take_events(),
+                    trace_headers=request.trace_headers,
+                    error=rejections[request.request_id],
+                )
             )
-        return super().update_from_output(scheduler_output, model_runner_output)
+        return outputs
+
+    def _reject_on_ec_cache_capacity_exceeded(self, request: Request) -> bool:
+        """Queue an EC capacity rejection with ec_cpu_bytes guidance."""
+        connector = self.ec_connector
+        if connector is None or not request.mm_features:
+            return False
+        assert isinstance(connector, RblnECCPUConnector)
+        error = connector.get_cache_capacity_error(
+            request, worker_cache_hashes=self._worker_mm_hashes
+        )
+        if error is None:
+            return False
+        logger.error(error.message)
+        self._pending_ec_rejections[request.request_id] = error
+        return True
+
+    def _reject_on_missing_encoder_outputs(self, request: Request) -> bool:
+        """Queue a rejection if a consumer cannot load or encode its inputs."""
+        connector = self.ec_connector
+        if connector is None or not connector.is_consumer or connector.is_producer:
+            return False
+        missing = [
+            feature.identifier
+            for feature in request.mm_features
+            if feature.identifier not in self._worker_mm_hashes
+            and not connector.has_cache_item(feature.identifier)
+        ]
+        if not missing:
+            return False
+        error = RequestError(
+            code="ec_encoder_output_unavailable",
+            message=(
+                "The EC connector could not supply the required encoder outputs, "
+                "and this consumer has no local encoder."
+            ),
+            retryable=True,
+        )
+        logger.error(
+            "EC request %s, missing outputs %s: %s",
+            request.request_id,
+            missing,
+            error.message,
+        )
+        self._pending_ec_rejections[request.request_id] = error
+        return True
+
+    def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
+        """Check whether required outputs are still waiting for EC transfer."""
+        connector = self.ec_connector
+        if connector is None or not request.mm_features:
+            return False
+        assert isinstance(connector, RblnECCPUConnector)
+        # An output the worker holds needs no transfer.
+        return not connector.ensure_cache_available(
+            request, num_computed_tokens, local_cache_hashes=self._worker_mm_hashes
+        )
+
+    def _update_ec_state_after_admit(self, request: Request) -> None:
+        """Update EC state for admitted inputs while protecting required cache hits."""
+        connector = self.ec_connector
+        assert isinstance(connector, RblnECCPUConnector)
+        with connector.protect_cache_entries(f.identifier for f in request.mm_features):
+            for i, feature in enumerate(request.mm_features):
+                if feature.identifier in self._worker_mm_hashes:
+                    # A producer still saves it; a consumer loads nothing.
+                    connector.update_state_after_cache_hit(request, i)
+                else:
+                    connector.update_state_after_alloc(request, i)
+                self._worker_mm_hashes.add(feature.identifier)
 
     def add_request(self, request: Request) -> None:
         is_new = request.request_id not in self.requests
@@ -731,12 +830,7 @@ class RBLNOptimumScheduler(Scheduler):
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        # Capture mm hashes and notify the EC connector before super()
-        # tears the request down — base._free_blocks deletes self.requests[id]
-        # so we can't recover mm_features afterwards.
         if request.mm_features:
-            if self.ec_connector is not None:
-                self.ec_connector.request_finished(request)
             for mm_hash in {f.identifier for f in request.mm_features}:
                 self._mm_hash_refs[mm_hash] -= 1
                 if self._mm_hash_refs[mm_hash] == 0:
@@ -793,7 +887,13 @@ class RBLNOptimumScheduler(Scheduler):
             # (always the case for a normal finish), so free now.
             request.last_sched_seq <= self.processed_step_seq
         ):
-            self.kv_cache_manager.free(request, preemption=preemption)
+            if self.is_mm_encoder_only:
+                # Upstream's manager takes no preemption flag; an encoder-only
+                # instance never decodes, so it never preempts.
+                assert not preemption
+                self.kv_cache_manager.free(request)
+            else:
+                self.kv_cache_manager.free(request, preemption=preemption)
             return
         # Dead branch on the optimum path: defer_block_free is always False
         # (no async scheduling / PP), so the guard above always frees and

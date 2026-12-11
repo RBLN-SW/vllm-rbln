@@ -29,9 +29,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    ECConnectorOutput,
+    ModelRunnerOutput,
+)
 from vllm.v1.watermarking.factory import create_watermarker
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
+from vllm.v1.worker.cpu.ec_connector import ECConnector, get_ec_connector
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import BatchReqState, InputBuffers
 from vllm.v1.worker.cpu.lora_utils import NO_LORA_ID, LoraState
@@ -91,6 +96,7 @@ logger = init_logger(__name__)
 class ExecuteModelState(NamedTuple):
     input_batch: InputBatch
     hidden_states: torch.Tensor
+    ec_connector_output: ECConnectorOutput | None
 
 
 class RBLNOptimumModelRunner:
@@ -111,6 +117,7 @@ class RBLNOptimumModelRunner:
         self.pooling_runner: PoolingRunner | None = None
         self.structured_outputs_worker: CPUStructuredOutputsWorker | None = None
         self.encoder_cache: EncoderCache | None = None
+        self.ec_connector: ECConnector
         self.execute_model_state: ExecuteModelState | None = None
         self._padded_logits_buffer: torch.Tensor | None = None
         self._metrics_ctx: PerformanceContext | None = None
@@ -211,6 +218,7 @@ class RBLNOptimumModelRunner:
             or isinstance(model, RBLNOptimumMultimodalMixin)
             else None
         )
+        self.ec_connector = get_ec_connector(self.vllm_config, self.encoder_cache)
         self.model_state = OptimumModelState(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
@@ -346,14 +354,6 @@ class RBLNOptimumModelRunner:
             raise NotImplementedError(
                 "Optimum LoRA adapters are fixed at compile time."
             )
-
-    @property
-    def is_ec_producer_only(self) -> bool:
-        from vllm_rbln.model_executor.models.optimum.ec_disaggregation import (
-            is_ec_producer_only,
-        )
-
-        return is_ec_producer_only(self.vllm_config)
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         parallel_config = self.vllm_config.parallel_config
@@ -892,6 +892,14 @@ class RBLNOptimumModelRunner:
             input_batch.seq_lens_cpu_upper_bound.numpy()
         )
 
+    def _merge_ec_connector_no_forward(
+        self, scheduler_output: "RBLNSchedulerOutput", output: ModelRunnerOutput
+    ) -> ModelRunnerOutput:
+        return ModelRunnerOutput.with_ec_conn_output(
+            output,
+            self.ec_connector.no_forward(scheduler_output).ec_connector_output,
+        )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -922,7 +930,9 @@ class RBLNOptimumModelRunner:
         if scheduler_output.total_num_scheduled_tokens == 0:
             if metrics is not None:
                 metrics.end_pass()
-            return EMPTY_MODEL_RUNNER_OUTPUT
+            return self._merge_ec_connector_no_forward(
+                scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT
+            )
 
         batch_req_state, _ = self.gather_batch_req_state(
             scheduler_output, dummy_run=False
@@ -989,10 +999,14 @@ class RBLNOptimumModelRunner:
         if self.lora_config is not None:
             lora_ids = self.lora_state.lora_ids[input_batch.idx_mapping_np]
             self._set_active_loras(lora_ids, model_input)
+        ec_connector_output = None
         if self.encoder_cache is not None:
-            model_input = self.model_state.prepare_inputs(
-                model_input_batch, model_input
-            )
+            with self.ec_connector.maybe_get_output(
+                scheduler_output
+            ) as ec_connector_output:
+                model_input = self.model_state.prepare_inputs(
+                    model_input_batch, model_input
+                )
         if metrics is not None:
             model_start_time = time.perf_counter()
         hidden_states = self.model(model_input)
@@ -1021,6 +1035,7 @@ class RBLNOptimumModelRunner:
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             hidden_states=hidden_states,
+            ec_connector_output=ec_connector_output,
         )
         return None
 
@@ -1033,6 +1048,7 @@ class RBLNOptimumModelRunner:
 
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
+        ec_connector_output = self.execute_model_state.ec_connector_output
         self.execute_model_state = None
 
         sampler_output, num_sampled, num_rejected = self.sample(
@@ -1052,6 +1068,7 @@ class RBLNOptimumModelRunner:
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
             sampled_token_ids=sampled_token_ids,
+            ec_connector_output=ec_connector_output,
         )
         if sampler_output.logprobs_tensors is not None:
             model_runner_output.logprobs = sampler_output.logprobs_tensors.tolists()
@@ -1089,6 +1106,7 @@ class RBLNOptimumModelRunner:
 
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
+        ec_connector_output = self.execute_model_state.ec_connector_output
         self.execute_model_state = None
 
         assert self.pooling_runner is not None
@@ -1113,6 +1131,7 @@ class RBLNOptimumModelRunner:
                 None if output is None or not is_finished else output
                 for output, is_finished in zip(outputs, finished_mask, strict=True)
             ],
+            ec_connector_output=ec_connector_output,
         )
         self.postprocess_num_computed_tokens(input_batch)
         if self._metrics_ctx is not None:

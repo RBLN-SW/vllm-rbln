@@ -47,6 +47,7 @@ def _phase(num_scheduled_tokens, spec=None, *, producer=False, new=(), cached=()
     return step_is_prefill(
         _sched_out(num_scheduled_tokens, spec, new, cached),
         strict_kv_producer=producer,
+        pooling=False,
     )
 
 
