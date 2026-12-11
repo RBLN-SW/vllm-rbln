@@ -39,6 +39,8 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
+RSD_SHARDS = 4
+
 
 def register_kv_cache(
     context: dict[str, Any],

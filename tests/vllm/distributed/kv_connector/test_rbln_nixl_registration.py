@@ -83,6 +83,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
     RblnTransferTopology,
 )
 from vllm_rbln.models.minimax_m3.attention import RBLNMiniMaxM3SparseBackend
+from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionImpl
 
 
 def _impl_layer_spec(page_size_bytes=4096, num_kv_heads=8):
@@ -755,6 +756,83 @@ class TestSetHostXferBufferOps:
 class TestRegisterKvCachesImpl:
     # The deferred D2D body: lays the logical K/V regions over each entry's
     # chiplet areas, registers the areas and builds the transfer tables.
+    @pytest.mark.parametrize(
+        ("partitions", "custom", "normal", "sinks", "dtype", "axis"),
+        [
+            (1, False, False, None, "auto", ChipletSplitAxis.HEAD),
+            (2, False, False, None, "auto", ChipletSplitAxis.TOKEN),
+            (1, True, True, None, "auto", ChipletSplitAxis.HEAD),
+            (1, True, False, None, "auto", ChipletSplitAxis.TOKEN),
+            (1, False, False, (4, 1), "auto", ChipletSplitAxis.HEAD),
+            (1, False, False, (4, 1), "fp8", ChipletSplitAxis.TOKEN),
+            (1, False, False, (1, 2, 2, 1, 1), "auto", ChipletSplitAxis.TOKEN),
+        ],
+    )
+    def test_full_kv_cut_follows_the_gqa_partition_count(
+        self, monkeypatch, partitions, custom, normal, sinks, dtype, axis
+    ):
+        worker = _prep_impl_worker(
+            monkeypatch, num_blocks=2, block_size=8192, names=("l0",)
+        )
+        worker.world_size = 2
+        spec = _impl_layer_spec(num_kv_heads=2)
+        spec.max_num_blocks_per_req.return_value = partitions
+        worker._layer_specs = {"l0": spec}
+        worker.kv_cache_config.transfer_groups[0].kv_cache_spec = spec
+        impl = MagicMock(spec=RBLNFlashAttentionImpl)
+        impl.use_custom_kernel = custom
+        impl.is_normal = normal
+        impl.max_model_len = 8192
+        worker.vllm_config.model_config.max_model_len = 8192 * partitions
+        impl.sinks = None if sinks is None else torch.zeros(sinks)
+        impl.kv_cache_dtype = dtype
+        worker.vllm_config.compilation_config.static_forward_context = {
+            "l0": SimpleNamespace(impl=impl)
+        }
+        caches = _impl_kv_caches(
+            num_blocks=2, names=("l0",), heads=2, block_tokens=8192
+        )
+        topo = _impl_topo(_split_kv(worker.num_blocks), tp_size=2)
+        _probe_kv_shape(topo)
+
+        with _registering(worker, topo, buffers=_impl_buffers(areas=4, slices=2)):
+            worker._register_kv_caches_impl(caches)
+
+        assert {entry.axis for entry in worker._logical_region_geometry} == {axis}
+        if custom:
+            spec.max_num_blocks_per_req.assert_not_called()
+        else:
+            spec.max_num_blocks_per_req.assert_called_once_with(
+                worker.vllm_config, 8192 * partitions
+            )
+
+    def test_standalone_window_registers_logical_pages(self, monkeypatch):
+        worker = _prep_impl_worker(
+            monkeypatch, num_blocks=2, block_size=4096, names=("l0",)
+        )
+        worker.world_size = 4
+        page_bytes = 2 * 2 * 4096 * 64 * 2
+        spec = sliding_window_spec(block_size=4096, sliding_window=128)
+        spec.page_size_bytes = page_bytes
+        spec.num_kv_heads = 2
+        worker._layer_specs = {"l0": spec}
+        caches = _impl_kv_caches(names=("l0",))
+        cache = caches["l0"]
+        cache.shape = (64, 2, 2, 1, 128, 64)
+        cache.numel.return_value = page_bytes
+        cache.element_size.return_value = 2
+        worker._swa_group_views = {"l0": (cache.data_ptr(), cache.shape)}
+        topo = _impl_topo(lambda cache, spec: [cache], tp_size=4)
+        _probe_kv_shape(topo)
+
+        with _registering(worker, topo, buffers=_impl_buffers(areas=4, slices=4)):
+            worker._register_kv_caches_impl(caches)
+
+        assert worker.region_num_blocks == [2] * 4
+        assert worker.block_len_per_layer == [page_bytes // 4] * 4
+        assert worker._swa_kernel_blocks_by_layer == {"l0": 128}
+        assert worker._logical_region_geometry[0].axis is ChipletSplitAxis.TOKEN
+
     def test_the_compat_hash_gets_the_transfer_mode(self, monkeypatch):
         # vllm 0.30 turned the third parameter into `transfer_mode`. It has a
         # default, so anything passed there is accepted: a bool lands in it
@@ -1748,7 +1826,9 @@ class TestTheFramesOverOneStorage:
         worker.transfer_topo = SimpleNamespace(
             kv_head_dim=HEAD_AXIS, kv_token_dim=TOKEN_AXIS
         )
-        worker._swa_group_views = [(entry.data_ptr(), view) for view in windows]
+        worker._swa_group_views = {
+            f"window.{i}": (entry.data_ptr(), view) for i, view in enumerate(windows)
+        }
         with patch.dict(
             sys.modules,
             {"nixl_rbln": _fake_nixl_rbln(_impl_buffers(areas=4, slices=4))},
@@ -1869,14 +1949,12 @@ class TestPpConstraints:
         with pytest.raises(RuntimeError, match="Mamba/SSM"):
             w.register_kv_caches({"l0": MagicMock()})
 
-    @pytest.mark.parametrize("sw_ratio", [2, None])
-    def test_swa_pp_raises(self, sw_ratio):
-        # `sw_ratio=None` is the model with window mode off: a sliding window
-        # bars pipelining on its own, which is what `has_swa` exists for.
+    def test_swa_whole_blocks_with_pp_are_allowed(self):
+        self._worker(pp_size=2, has_swa=True)._check_pp_constraints()
+
+    def test_swa_window_range_with_pp_is_refused(self):
         with pytest.raises(RuntimeError, match="sliding-window attention"):
-            self._worker(
-                pp_size=2, sw_ratio=sw_ratio, has_swa=True
-            )._check_pp_constraints()
+            self._worker(pp_size=2, sw_ratio=2, has_swa=True)._check_pp_constraints()
 
     def test_mla_pp_is_allowed(self):
         # MLA is replicated on the head axis only; the layer axis is derived
@@ -1931,6 +2009,7 @@ class TestPublishHandshakeMetadata:
         push_boundary_state=False,
         block_state_layers=(),
         speculative_config=None,
+        swa_frames_by_layer=None,
     ):
         w = object.__new__(cls or RblnNixlPullConnectorWorker)
         w._kv_per_block = 1
@@ -1947,6 +2026,7 @@ class TestPublishHandshakeMetadata:
         w._block_state_layers = set(block_state_layers)
         window_mode(w, None, has_swa=False, push_boundary_state=push_boundary_state)
         w._swa_kernel_blocks = set(swa_kernel_blocks)
+        w._swa_kernel_blocks_by_layer = dict(swa_frames_by_layer or {})
         w.use_mla = False
         # Chiplet geometry travels with the metadata so a consumer with a
         # different TP degree can match head bands. One logical region over one
@@ -2071,6 +2151,18 @@ class TestPublishHandshakeMetadata:
             pp_rank=0, pp_size=1, layer_names=["l0"], cross_layers=True
         )
         assert plain.compat_hash != crossed.compat_hash
+
+    def test_publishes_the_physical_frame_width_of_each_kv_layer(self):
+        w = self._publish(
+            pp_rank=0,
+            pp_size=1,
+            layer_names=["l0", "l1"],
+            swa_frames_by_layer={"l1": 4},
+        )
+        meta = msgspec.msgpack.decode(
+            w.xfer_handshake_metadata.agent_metadata_bytes, type=RblnNixlAgentMetadata
+        )
+        assert meta.kv_frame_tokens_by_layer == {"l0": 16, "l1": 4}
 
     def test_advertises_the_split_axis_of_every_region(self):
         # A consumer cannot derive them: the areas and slices it also receives

@@ -14,7 +14,7 @@
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 
 import msgspec
@@ -55,7 +55,8 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.glm5_next.attention import kda_rank_groups
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionImpl
+from vllm_rbln.v1.kv_cache import RSD_SHARDS, RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.utils import canonical_kv_layers, kv_cache_extents
 
 logger = init_logger(__name__)
@@ -65,7 +66,6 @@ logger = init_logger(__name__)
 # mirrors the rule the pinned rebel-compiler applies to its packed-KV attention
 # ops; that rule is not an interface the compiler exports, so re-check it when
 # the pin moves.
-RSD_SHARDS = 4
 _LANES = 64
 
 
@@ -104,10 +104,10 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 "RBLN NIXL: cross-layer-blocks mode is not supported with "
                 "pipeline_parallel_size > 1."
             )
-        if self._shape.has_swa:
+        if self._shape.has_swa and not self._shape.supports_grouped_swa_pull:
             raise RuntimeError(
-                "RBLN NIXL: sliding-window attention is not supported with "
-                "pipeline_parallel_size > 1."
+                "RBLN NIXL: sliding-window attention with pipeline parallelism "
+                "requires device-to-device whole-block pull."
             )
 
     def _layer_kv_heads(self, layer_name: str) -> int | None:
@@ -204,6 +204,10 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 if len(self._swa_kernel_blocks) == 1
                 else 0
             ),
+            kv_frame_tokens_by_layer={
+                name: self._swa_kernel_blocks_by_layer.get(name, base_meta.block_size)
+                for name in base_meta.layer_group_ids
+            },
         )
         # Upstream hashes the first attention backend among this rank's layers,
         # which can differ between pipeline stages of a model that mixes backends,
@@ -292,9 +296,14 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         logical_kv_heads: list[int | None] = []
         # How many logical regions each layer contributes, for the head bands.
         layer_regions: list[tuple[str, int]] = []
+        eager_full_entries: set[int] = set()
         kv_per_block_seen: int | None = None
         for layer_name, cache_or_caches in xfer_buffers.items():
             layer_spec = self._unwrapped_layer_spec(layer_name)
+            if isinstance(layer_spec, FullAttentionSpec) and self._uses_eager_full_kv(
+                layer_name
+            ):
+                eager_full_entries.add(cache_or_caches.data_ptr())
             cache_list = self.topo.get_transfer_cache_regions(
                 cache_or_caches, layer_spec
             )
@@ -336,6 +345,17 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 if isinstance(layer_spec, MambaSpec)
                 else self.num_blocks
             )
+            frames_per_block = 1
+            if isinstance(layer_spec, SlidingWindowSpec):
+                frame_tokens = cache_or_caches.shape[self.topo.kv_token_dim]
+                frames_per_block, remainder = divmod(
+                    layer_spec.block_size, frame_tokens
+                )
+                if not frames_per_block or remainder:
+                    raise RuntimeError(
+                        f"RBLN NIXL: {layer_name} uses {frame_tokens}-token "
+                        f"frames, which do not tile its {layer_spec.block_size} tokens."
+                    )
 
             # Collect this entry's logical K/V regions.
             entry_base_addr = cache_or_caches.data_ptr()
@@ -348,11 +368,9 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 else:
                     full_block_len = physical_page_size
 
-                # A pure-SWA single group with `sliding_window < block_size`
-                # trips this: the canonical-layer fallback picks the SWA layer,
-                # whose block count is not the group's. Non-disagg is unaffected.
-                assert cache.shape[0] == num_blocks, (
-                    "All kv cache tensors must have the same number of blocks"
+                assert cache.shape[0] == num_blocks * frames_per_block, (
+                    f"{layer_name}: {cache.shape[0]} KV frames do not cover "
+                    f"{num_blocks} blocks of {frames_per_block} frame(s)"
                 )
                 # Replaces upstream's equal-size check: a spec disagreeing with
                 # what was allocated fails here instead of shifting every
@@ -407,7 +425,9 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             rbln_ctx_ptr=rbln_ctx_ptr,
             **self._backend_extra,
         )
-        geometries, area_descs = self._region_geometries(regions)
+        geometries, area_descs = self._region_geometries(
+            regions, eager_full_entries=eager_full_entries
+        )
         self._registered_descs.append(
             self.nixl_wrapper.register_memory(
                 [(addr, size, device_id, "") for addr, size in area_descs],
@@ -501,9 +521,11 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         # The spec carries `block_size` and `sliding_window`; which of the two
         # the kernel addresses the cache in is a property of the compiled
         # graph, and the view the runner handed over is the frame it reads.
-        self._swa_kernel_blocks = {
-            view[self.topo.kv_token_dim] for _, view in self._swa_group_views
+        self._swa_kernel_blocks_by_layer = {
+            name: view[self.topo.kv_token_dim]
+            for name, (_, view) in self._swa_group_views.items()
         }
+        self._swa_kernel_blocks = set(self._swa_kernel_blocks_by_layer.values())
         if self._shape.has_swa:
             logger.info(
                 "RBLN NIXL: the sliding-window kernel addresses this cache in "
@@ -637,8 +659,30 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         # Republish with the chiplet geometry the region ledger cannot express.
         self._publish_handshake_metadata(agent_metadata)
 
+    def _uses_eager_full_kv(self, layer_name: str) -> bool:
+        config = self.vllm_config
+        layer = config.compilation_config.static_forward_context.get(layer_name)
+        impl = getattr(layer, "impl", None)
+        if not isinstance(impl, RBLNFlashAttentionImpl):
+            return False
+        if impl.use_custom_kernel:
+            return impl.is_normal
+        group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
+        group_spec = self.kv_cache_config.transfer_groups[group_id].kv_cache_spec
+        # Match the runner's block-table width and the compiler's gqa dispatch.
+        partitions = group_spec.max_num_blocks_per_req(
+            config, config.model_config.max_model_len
+        )
+        return partitions == 1 and (
+            impl.sinks is None
+            or (impl.sinks.ndim != 5 and not impl.kv_cache_dtype.startswith("fp8"))
+        )
+
     def _region_geometries(
-        self, regions: list[tuple[torch.Tensor, Any, int, int]]
+        self,
+        regions: list[tuple[torch.Tensor, Any, int, int]],
+        *,
+        eager_full_entries: Collection[int] = (),
     ) -> tuple[list[RegionGeometry], list[tuple[int, int]]]:
         """Lay every logical region over the chiplet areas its storage sits in.
 
@@ -722,7 +766,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 # cut, so they have to agree on the dim and on its length.
                 frames = [(shape, isinstance(spec, SlidingWindowSpec))] + [
                     (view, True)
-                    for addr, view in self._swa_group_views
+                    for addr, view in self._swa_group_views.values()
                     if addr == base_addr and view != shape
                 ]
                 axes = set()
@@ -742,6 +786,9 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                             and (cols % _LANES == 0 or _LANES % cols == 0)
                         )
                         can_tp = heads >= shards or not cp_cuts
+                    elif base_addr in eager_full_entries:
+                        # Single-partition eager GQA uses the head-TP kernel.
+                        can_tp = True
                     else:
                         # The QK matmul carries its output channels in 64-wide
                         # blocks, so a shard of the partition has to hold one.
@@ -789,7 +836,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             )
             areas += [(buffer.device_addr, area_size) for buffer in buffers]
 
-        assert not {addr for addr, _ in self._swa_group_views} - cuts.keys(), (
+        assert not {addr for addr, _ in self._swa_group_views.values()} - cuts.keys(), (
             "a sliding-window group reads a storage no registered KV entry "
             "holds, although `canonical_kv_layers` keeps one layer per buffer"
         )
@@ -941,12 +988,12 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         # Which view the sliding-window kernel reads a block in, taken before
         # `canonical_kv_layers` drops the layer that names it. The registered
         # entry is another view of the same storage.
-        self._swa_group_views = [
-            (kv_caches[name].data_ptr(), tuple(kv_caches[name].shape))
+        self._swa_group_views = {
+            name: (kv_caches[name].data_ptr(), tuple(kv_caches[name].shape))
             for group in self.kv_cache_config.transfer_groups
             if isinstance(group.kv_cache_spec, SlidingWindowSpec)
             for name in group.layer_names
-        ]
+        }
         # Preserve the caller's layer order: iterating the canonical set varies
         # with PYTHONHASHSEED and can mismatch the P/D region-to-layer mapping.
         kv_caches = {name: kv for name, kv in kv_caches.items() if name in canonical}

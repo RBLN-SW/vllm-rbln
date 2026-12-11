@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import Future
 from dataclasses import replace
@@ -52,6 +53,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.metadata import
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.state import (
     AreaRect,
     BlockWindow,
+    GroupedShardPlan,
     Piece,
     RblnNixlWorkerState,
     _grid_descs,
@@ -105,6 +107,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         remote_tp_size: int,
         remote_dcp_size: int = 1,
         registered_layer_names: tuple[str, ...] | list[str] | None = None,
+        grouped_plan: GroupedShardPlan | None = None,
     ) -> str:
         """Register a peer with a different TP degree by what each area holds.
 
@@ -124,14 +127,18 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         # Ahead of the prelude, which the handshake checks run after: upstream
         # swallows a handshake exception, so a later raise leaves the peer
         # registered. The layout checks first, which the axes below index by.
-        self._check_d2d_region_pairing(nixl_agent_meta, remote_tp_size)
-        self._check_split_axis_constraints(nixl_agent_meta, remote_tp_size)
-        areas_l, slices_l, _ = self._local_band(remote_tp_size)
-        areas_r, slices_r = self._peer_band(
-            nixl_agent_meta, remote_tp_size, registered_layer_names
+        self._check_d2d_region_pairing(
+            nixl_agent_meta, remote_tp_size, grouped_swa=grouped_plan is not None
         )
+        if grouped_plan is None:
+            self._check_split_axis_constraints(nixl_agent_meta, remote_tp_size)
+            logical_pairs = self._logical_region_pairs(registered_layer_names)
+            _, slices_l, _ = self._local_band(remote_tp_size)
+            _, slices_r = self._peer_band(
+                nixl_agent_meta, remote_tp_size, registered_layer_names
+            )
         head = ChipletSplitAxis.HEAD
-        for logical_l, logical_r in self._logical_region_pairs(registered_layer_names):
+        for logical_l, logical_r in logical_pairs if grouped_plan is None else ():
             if (
                 self._logical_region_latent[logical_l]
                 or self._block_spec(logical_l) is not None
@@ -187,13 +194,18 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         # Ahead of the prelude too: the plan these come from refuses a block
         # payload's axis or a cut that does not divide, and upstream swallows a
         # raise once the peer is registered. They read nothing it records.
-        blocks_data = self._build_head_matched_remote(
-            nixl_agent_meta,
-            peer_tp_rank,
-            remote_tp_size,
-            registered_layer_names=registered_layer_names,
-            peer_areas=self._fan_in_peer_areas(peer_tp_rank, remote_tp_size),
-        )
+        if grouped_plan is None:
+            blocks_data = self._build_head_matched_remote(
+                nixl_agent_meta,
+                peer_tp_rank,
+                remote_tp_size,
+                registered_layer_names=registered_layer_names,
+                peer_areas=self._fan_in_peer_areas(peer_tp_rank, remote_tp_size),
+            )
+        else:
+            blocks_data = self._build_planned_remote(
+                nixl_agent_meta, grouped_plan.regions, grouped_plan.pieces
+            )
         self._register_remote_engine_prelude(
             nixl_agent_meta, remote_tp_size, remote_dcp_size
         )
@@ -205,9 +217,10 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
             nixl_agent_meta.kv_caches_base_addr
         )
-        self._validate_remote_agent_handshake(
-            nixl_agent_meta, remote_tp_size, remote_dcp_size
-        )
+        if grouped_plan is None:
+            self._validate_remote_agent_handshake(
+                nixl_agent_meta, remote_tp_size, remote_dcp_size
+            )
 
         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
         self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
@@ -215,17 +228,12 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         )
         logger.info(
             "RBLN NIXL: head-matched %d remote desc(s) from "
-            "%s rank %d (peer TP %d, %d area(s)/%d slice(s); local TP %d, "
-            "%d area(s)/%d slice(s)).",
+            "%s rank %d (peer TP %d, local TP %d).",
             len(blocks_data),
             engine_id,
             remote_tp_rank,
             remote_tp_size,
-            areas_r,
-            slices_r,
             self.topo.tp_size,
-            areas_l,
-            slices_l,
         )
         return remote_agent_name
 
@@ -322,6 +330,8 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         remote_tp_size: int,
         registered_layer_names: tuple[str, ...] | list[str] | None = None,
         peer_areas: list[int] | None = None,
+        logical_pairs: Sequence[tuple[int, int]] | None = None,
+        frame_tokens: int | None = None,
     ) -> tuple[list[int], list[list[Piece]]]:
         """Our region ids for a peer of another TP degree, and per entry (one
         token range of a region, so an id can repeat) its pieces with that rank.
@@ -339,7 +349,9 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         another rank still names a region; the assert at the end names a stage
         that holds only latents.
         """
-        areas_l, _, _ = self._local_band(remote_tp_size)
+        grouped = logical_pairs is not None
+        frames = 1 if frame_tokens is None else self.block_size // frame_tokens
+        areas_l = self._kv_areas if grouped else self._local_band(remote_tp_size)[0]
         areas_iter = range(areas_l) if peer_areas is None else peer_areas
         # A latent is the same on every rank, so where the side sending it has
         # more ranks, of each group meeting one rank of the other side only the
@@ -356,7 +368,9 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 latent_sent = tp_ratio > 0 or remote_tp_rank % -tp_ratio == 0
         region_ids: list[int] = []
         plans: list[list[Piece]] = []
-        for logical_l, logical_r in self._logical_region_pairs(registered_layer_names):
+        if logical_pairs is None:
+            logical_pairs = self._logical_region_pairs(registered_layer_names)
+        for logical_l, logical_r in logical_pairs:
             same_everywhere = self._same_on_every_rank(logical_l)
             if same_everywhere and not latent_sent:
                 continue
@@ -377,8 +391,30 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 nixl_agent_meta, logical_l, logical_r, remote_tp_rank, remote_tp_size
             )
             ours, peer = self._area_rects(
-                nixl_agent_meta, logical_l, logical_r, remote_tp_rank, remote_tp_size
+                nixl_agent_meta,
+                logical_l,
+                logical_r,
+                remote_tp_rank,
+                remote_tp_size,
+                frame_tokens=frame_tokens,
             )
+            if frames > 1 and any(page % frames for _, _, page in peer):
+                raise RuntimeError(
+                    f"RBLN NIXL: {frames} frames do not tile the producer's "
+                    f"KV region {logical_r}."
+                )
+            peer = [(region, rect, page // frames) for region, rect, page in peer]
+            peer_pages = {region: page for region, _, page in peer}
+            peer_heads = None
+            if grouped and not same_everywhere and remote_tp_size > self.topo.tp_size:
+                first, count = self._slice_head_bounds(
+                    remote_tp_rank,
+                    remote_tp_size,
+                    self._region_kv_heads(logical_l),
+                    1,
+                    side="peer",
+                )
+                peer_heads = first, first + count
             # A peer rank holds a band of a region's heads, which is what the
             # area filter picks by; a latent is whole on every rank. A block
             # payload pairs by the heads its windows name instead: a peer rank's
@@ -388,17 +424,26 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             )
             for area_l in served:
                 region_id = logical_l * areas_l + area_l
-                pieces = pair_area(
-                    ours[area_l],
+                page = (
                     self.get_backend_aware_kv_block_len(
                         layer_idx=region_id, first_split=True, mamba_view=False
                     )
                     if windows is None
-                    else windows[0][area_l].length,
+                    else windows[0][area_l].length
+                )
+                frame_page, remainder = divmod(page, frames)
+                if remainder:
+                    raise RuntimeError(
+                        f"RBLN NIXL: {frames} frames do not tile KV region {region_id}."
+                    )
+                pieces = pair_area(
+                    ours[area_l],
+                    frame_page,
                     peer,
                     kv_per_block=self._region_halves(logical_l),
                     every_holder=self._writes_into_peer,
                     region_id=region_id,
+                    peer_heads=peer_heads,
                 )
                 if not pieces:
                     continue
@@ -410,9 +455,149 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 )
                 for tokens in sorted({x.tokens for x in pieces}):
                     region_ids.append(region_id)
-                    plans.append([x for x in pieces if x.tokens == tokens])
+                    spans = [x for x in pieces if x.tokens == tokens]
+                    if frames > 1:
+                        assert frame_tokens is not None
+                        lo, hi = tokens
+                        spans = [
+                            span._replace(
+                                local_offset=span.local_offset + frame * frame_page,
+                                remote_offset=(
+                                    span.remote_offset
+                                    + frame * peer_pages[span.remote_region]
+                                ),
+                                tokens=(
+                                    lo + frame * frame_tokens,
+                                    hi + frame * frame_tokens,
+                                ),
+                            )
+                            for frame in range(frames)
+                            for span in spans
+                        ]
+                    plans.append(spans)
         assert region_ids, f"no region of ours pairs with peer rank {remote_tp_rank}"
         return region_ids, plans
+
+    def _grouped_swa_shard_plan(
+        self,
+        meta: RblnNixlAgentMetadata,
+        remote_tp_rank: int,
+        remote_tp_size: int,
+    ) -> GroupedShardPlan:
+        self._check_head_matched_draft_tp()
+        if (
+            meta.kv_cache_layout != self.kv_cache_layout
+            or meta.block_size != self.block_size
+            or meta.physical_blocks_per_logical_kv_block != 1
+        ):
+            raise RuntimeError(
+                "RBLN NIXL: head-matched sliding-window reads require "
+                "matching KV layouts and block sizes with one physical "
+                "block per logical block."
+            )
+        if meta.packed_member_layouts:
+            raise RuntimeError(
+                "RBLN NIXL: head-matched sliding-window reads require per-layer "
+                "key/value regions on the producer."
+            )
+        if (
+            meta.block_strides != meta.block_lens
+            or any(count != meta.num_blocks for count in meta.region_num_blocks or ())
+            or self.dst_num_blocks.get(meta.engine_id, meta.num_blocks)
+            != meta.num_blocks
+        ):
+            raise RuntimeError(
+                "RBLN NIXL: head-matched sliding-window reads need contiguous "
+                "blocks and the same block count across producer stages and regions."
+            )
+        if len(meta.region_members) != len(meta.kv_caches_base_addr):
+            raise RuntimeError(
+                "RBLN NIXL: producer stage did not advertise its KV regions' layers."
+            )
+        remote_areas = len(meta.kv_area_slices[0])
+        remote_layers: defaultdict[str, list[int]] = defaultdict(list)
+        for logical, offset in enumerate(
+            range(0, len(meta.region_members), remote_areas)
+        ):
+            members = set(meta.region_members[offset])
+            if any(
+                set(area) != members
+                for area in meta.region_members[offset + 1 : offset + remote_areas]
+            ):
+                raise RuntimeError(
+                    f"RBLN NIXL: producer logical region {logical} has different "
+                    "KV layers on different chiplet areas."
+                )
+            for layer in meta.region_members[offset]:
+                remote_layers[layer].append(logical)
+
+        local_groups = self.kv_cache_config.transfer_group_index_by_layer
+        groups: defaultdict[tuple[int, int], dict[tuple[int, int], int]] = defaultdict(
+            dict
+        )
+        for layer, peer_regions in remote_layers.items():
+            local_regions = tuple(
+                dict.fromkeys(
+                    region // self._kv_areas
+                    for region in self._regions_by_layer.get(layer, ())
+                )
+            )
+            if len(local_regions) != len(peer_regions):
+                raise RuntimeError(
+                    f"RBLN NIXL: KV layer {layer!r} holds {len(local_regions)} "
+                    f"logical region(s) locally and {len(peer_regions)} on P."
+                )
+            peer_group = meta.layer_group_ids.get(layer)
+            if peer_group is None or peer_group < 0:
+                raise RuntimeError(
+                    f"RBLN NIXL: producer KV layer {layer!r} has no group."
+                )
+            frame_tokens = self._swa_kernel_blocks_by_layer.get(layer, self.block_size)
+            peer_tokens = meta.kv_frame_tokens_by_layer.get(layer)
+            if (
+                peer_tokens != frame_tokens
+                or frame_tokens <= 0
+                or self.block_size % frame_tokens
+            ):
+                raise RuntimeError(
+                    f"RBLN NIXL: KV layer {layer!r} must use matching physical "
+                    f"frames tiling the {self.block_size}-token block "
+                    f"(local {frame_tokens}, peer {peer_tokens})."
+                )
+            for pair in zip(local_regions, peer_regions):
+                group_pair = (local_groups[layer], peer_group)
+                if groups[pair].setdefault(group_pair, frame_tokens) != frame_tokens:
+                    raise RuntimeError(
+                        f"RBLN NIXL: shared KV region {pair} uses different "
+                        f"physical frames inside transfer groups {group_pair}."
+                    )
+
+        pairs_by_frame: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
+        for pair, group_frames in groups.items():
+            for frame_tokens in dict.fromkeys(group_frames.values()):
+                pairs_by_frame[frame_tokens].append(pair)
+        entries: list[tuple[int, list[Piece], tuple[int, int]]] = []
+        for frame_tokens, logical_pairs in pairs_by_frame.items():
+            regions, pieces = self._head_matched_plan(
+                meta,
+                remote_tp_rank,
+                remote_tp_size,
+                logical_pairs=logical_pairs,
+                frame_tokens=frame_tokens,
+            )
+            for region, spans in zip(regions, pieces):
+                logical = region // self._kv_areas
+                peer_logical = spans[0].remote_region // remote_areas
+                entries.extend(
+                    (region, spans, group_pair)
+                    for group_pair, tokens in groups[(logical, peer_logical)].items()
+                    if tokens == frame_tokens
+                )
+        return GroupedShardPlan(
+            [region for region, _, _ in entries],
+            [spans for _, spans, _ in entries],
+            tuple(group_pair for _, _, group_pair in entries),
+        )
 
     def _area_rects(
         self,
@@ -421,6 +606,8 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         logical_r: int,
         remote_tp_rank: int,
         remote_tp_size: int,
+        *,
+        frame_tokens: int | None = None,
     ) -> tuple[list[AreaRect], list[tuple[int, AreaRect, int]]]:
         """What each of our areas of one logical region holds, and per area of
         the peer's: its region id, what it holds, and its block length (a block
@@ -449,7 +636,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         total_heads = 1 if latent else self._region_kv_heads(logical_l)
         # Ours too: a peer of another TP degree has our block size
         # (`_validate_head_matched_handshake`).
-        block_tokens = nixl_agent_meta.block_size
+        block_tokens = frame_tokens or nixl_agent_meta.block_size
 
         def rects(axis, slice_ids, rank, tp, side):
             slices = len(set(slice_ids))
@@ -465,7 +652,12 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                     rank, tp, total_heads, cut, side=side
                 )
             if axis is ChipletSplitAxis.TOKEN:
-                span = block_tokens // slices
+                span, remainder = divmod(block_tokens, slices)
+                if remainder:
+                    raise RuntimeError(
+                        f"RBLN NIXL: {block_tokens} tokens in a KV frame do not "
+                        f"divide into {slices} {side} chiplet slices."
+                    )
                 return [
                     AreaRect((first, first + per_cut), (sid * span, (sid + 1) * span))
                     for sid in slice_ids
@@ -703,6 +895,14 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             registered_layer_names=registered_layer_names,
             peer_areas=peer_areas,
         )
+        return self._build_planned_remote(nixl_agent_meta, region_ids, plans)
+
+    def _build_planned_remote(
+        self,
+        nixl_agent_meta: RblnNixlAgentMetadata,
+        region_ids: list[int],
+        plans: list[list[Piece]],
+    ) -> np.ndarray:
         chunk_grid = self._shard_chunk_grid(
             region_ids,
             block_size=nixl_agent_meta.block_size,
@@ -739,14 +939,18 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         return np.concatenate(parts)
 
     def _check_d2d_region_pairing(
-        self, nixl_agent_meta: RblnNixlAgentMetadata, remote_tp_size: int
+        self,
+        nixl_agent_meta: RblnNixlAgentMetadata,
+        remote_tp_size: int,
+        *,
+        grouped_swa: bool = False,
     ) -> None:
         """Reject D2D peers whose region lists cannot be paired.
 
         D2D publishes one region per chiplet area, so region i is the same head
         band only at equal TP; unequal TP pairs by head range instead
-        (``_add_remote_agent_head_matched``), which a sliding window is not
-        supported with. The other refusal divides the peer's region list by its
+        (``_add_remote_agent_head_matched``). The region-count check divides
+        the peer's region list by its
         layer count, so it has to run on what the peer published: a stage wider
         than our band reaches ``add_remote_agent`` already sliced to our own
         regions per layer, which would make that division an identity.
@@ -767,7 +971,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 "P/D block sizes, and equal tensor parallel sizes unless every "
                 "one of them is banded by head or the same on every rank."
             )
-        if tp_ratio != 1 and self._shape.has_swa:
+        if tp_ratio != 1 and self._shape.has_swa and not grouped_swa:
             raise RuntimeError(
                 "RBLN NIXL D2D: sliding-window attention is not supported with "
                 f"heterogeneous tensor parallelism (tp_ratio={tp_ratio})."
@@ -783,10 +987,25 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 "split for rbln_triton_ops, so both ends of a transfer must "
                 "run under the same use_custom_kernel setting."
             )
+        if tp_ratio == 1 and self._shape.has_swa:
+            peer_frames = nixl_agent_meta.kv_frame_tokens_by_layer
+            peer_frame_layers = (
+                set(peer_frames)
+                | {layer for names in nixl_agent_meta.region_members for layer in names}
+                | set(nixl_agent_meta.registered_layer_names)
+            )
+            for layer in self._swa_kernel_blocks_by_layer.keys() & peer_frame_layers:
+                local_frame = self._swa_kernel_blocks_by_layer[layer]
+                peer_frame = peer_frames.get(layer, nixl_agent_meta.swa_kernel_block)
+                if peer_frame != local_frame:
+                    raise RuntimeError(
+                        f"RBLN NIXL D2D: sliding-window layer {layer!r} uses "
+                        f"{local_frame}-token KV frames here and {peer_frame} on "
+                        "the peer. Both sides must use the same physical frames."
+                    )
         peer_swa_block = nixl_agent_meta.swa_kernel_block
-        # Only a window range is cut by this number. Without one the lists are
-        # whole blocks of the full-attention view, which is the same shape
-        # under either geometry, so the pair is describable and stays allowed.
+        # A window-range transfer also needs a common token grid for its
+        # sub-block offsets. This check complements the per-layer frame check.
         if (
             self._window_grid_cut is not None
             and peer_swa_block
@@ -864,16 +1083,18 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             )
 
     def _check_split_axis_constraints(
-        self, nixl_agent_meta: RblnNixlAgentMetadata, remote_tp_size: int
+        self,
+        nixl_agent_meta: RblnNixlAgentMetadata,
+        remote_tp_size: int,
     ) -> None:
         """Reject peers whose chiplet areas do not mean what the pairing assumes.
 
         Equal TP pairs area k with the peer's area k, so both sides have to lay
         each region's slices over their areas alike. Unequal TP pairs areas by
         what they hold (`pair_area`), so the axes may differ -- a head cut on
-        one side, a context cut on the other -- but a context cut on both sides
-        is a pairing this code has not opened, except for a key-only latent,
-        which has no head range to disagree on.
+        one side, a context cut on the other. Two context cuts require a
+        grouped read that already validated the per-frame intersections, or a
+        key-only latent without a head range.
 
         Paired by layer name, since a pipeline stage advertises its own layers
         only. Host-bounce advertises one area a region and is not compared.
@@ -987,6 +1208,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         self._remote_shard_layer_names.pop(engine_id, None)
         self._overlapping_ranks.pop(engine_id, None)
         self._remote_pp_size.pop(engine_id, None)
+        self._pp_swa_stage_pairs.pop(engine_id, None)
         super()._cleanup_remote_engine(engine_id, log_eviction=log_eviction)
 
     def _handle_dead_engine(
@@ -1244,6 +1466,8 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         overlapping: list[int] = []
         covered: set[int] = set()
+        pp_swa_pairs: dict[int, _RegionPairs] = {}
+        pp_swa_layers: set[str] = set()
 
         with zmq_ctx(zmq.REQ, path) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 5000)  # ms; avoid hang on dead server
@@ -1264,12 +1488,20 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             # Guard on either side's pipeline, not just the peer's: the peer
             # runs none in the reverse shape, where ours is the finer one.
             local_pp = self.vllm_config.parallel_config.pipeline_parallel_size
+            pp_swa = self._shape.has_swa and (pp_size > 1 or local_pp > 1)
+            head_matched = self._is_head_matched_peer(remote_tp_size)
+            grouped_swa = self._shape.supports_grouped_swa_pull and head_matched
+            if pp_swa and (
+                not self._shape.supports_grouped_swa_pull
+                or local_pp != 1
+                or self.topo.tp_ratio(remote_tp_size) < 1
+            ):
+                raise RuntimeError(
+                    "RBLN NIXL: sliding-window attention with pipeline parallelism "
+                    "requires device-to-device whole-block pull from a pipelined "
+                    "producer into a non-pipelined consumer at equal or larger TP."
+                )
             if pp_size > 1 or local_pp > 1:
-                if self._shape.has_swa:
-                    raise RuntimeError(
-                        "RBLN NIXL: sliding-window attention combined with "
-                        "pipeline-parallel P/D is not supported."
-                    )
                 wide, narrow = max(pp_size, local_pp), min(pp_size, local_pp)
                 if wide % narrow:
                     raise RuntimeError(
@@ -1312,6 +1544,16 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                         f"{self.topo.tp_size}) is not supported."
                     )
 
+            shards: list[
+                tuple[
+                    int,
+                    int,
+                    RblnNixlAgentMetadata,
+                    list[tuple[int, int]],
+                    GroupedShardPlan | None,
+                ]
+            ] = []
+            shard_names: dict[int, tuple[str, ...]] = {}
             for pp_rank in range(pp_size):
                 for remote_tp_rank in p_remote_tp_ranks:
                     global_rank = pp_rank * remote_tp_size + remote_tp_rank
@@ -1339,47 +1581,108 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                             metadata, remote_tp_rank, remote_tp_size
                         )
                     names = tuple(metadata.registered_layer_names)
-                    self._remote_shard_layer_names[expected_engine_id][global_rank] = (
-                        names
-                    )
+                    shard_names[global_rank] = names
                     # Two overlaps, and the peer's pipeline size decides
                     # neither: which of our layers it holds, and which of our
                     # chiplet areas. Both narrow a whole-engine handle.
                     overlap = self._layer_overlap(names)
-                    covered.update(local for _, local in overlap)
-                    if not overlap:
-                        continue
-                    # The peer's stage reaches past our band, so several of our
-                    # ranks pair with it -- a count the transfer path has to
-                    # carry, since the peer frees a request's blocks by it.
-                    partial = len(overlap) < len(names)
-                    fan_in = self._is_fan_in_peer(remote_tp_size)
-
-                    head_matched = self._is_head_matched_peer(remote_tp_size)
-                    if head_matched:
-                        # Different TP degrees: pair by head range, over the
-                        # layers we share.
-                        remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = (
-                            self._add_remote_agent_head_matched(
-                                metadata,
-                                global_rank,
-                                remote_tp_size,
-                                metadata.dcp_size,
-                                registered_layer_names=names,
+                    if pp_swa or grouped_swa:
+                        stage_member_layers = {
+                            layer
+                            for members in metadata.region_members
+                            for layer in members
+                        }
+                        shared = self._regions_by_layer.keys() & stage_member_layers
+                        if pp_swa:
+                            if not shared:
+                                continue
+                            duplicate = pp_swa_layers & shared
+                            if duplicate:
+                                raise RuntimeError(
+                                    "RBLN NIXL: pipeline stages of "
+                                    f"{expected_engine_id} both advertise KV layers "
+                                    f"{sorted(duplicate)}."
+                                )
+                            pp_swa_layers.update(shared)
+                        elif missing_layers := self._regions_by_layer.keys() - shared:
+                            raise RuntimeError(
+                                f"RBLN NIXL: producer {expected_engine_id} rank "
+                                f"{remote_tp_rank} omits KV layers "
+                                f"{sorted(missing_layers)}."
                             )
-                        )
                     else:
-                        # Equal TP delegates to upstream, which needs a wider
-                        # stage trimmed to our band (_trim_agent_meta_to_layers).
-                        # The pairing check divides the peer's regions by its
-                        # layers and the trim makes that quotient our own, so it
-                        # runs first, on what the peer published.
+                        covered.update(local for _, local in overlap)
+                        if not overlap:
+                            continue
+                    grouped_plan = None
+                    if pp_swa or grouped_swa:
+                        if metadata.num_blocks != first_meta.num_blocks:
+                            raise RuntimeError(
+                                f"RBLN NIXL: producer {expected_engine_id} shard "
+                                f"{global_rank} has {metadata.num_blocks} blocks, "
+                                f"but shard {first_rank} has {first_meta.num_blocks}."
+                            )
+                        self._refuse_decode_context_parallel(metadata.dcp_size)
+                        self._check_mla_constraints(metadata, remote_tp_size)
+                        self._check_d2d_region_pairing(
+                            metadata, remote_tp_size, grouped_swa=grouped_swa
+                        )
+                    if grouped_swa:
+                        grouped_plan = self._grouped_swa_shard_plan(
+                            metadata, remote_tp_rank, remote_tp_size
+                        )
+                    shards.append(
+                        (pp_rank, remote_tp_rank, metadata, overlap, grouped_plan)
+                    )
+
+            if pp_size > 1 and not notif_agents_only:
+                missing = (
+                    sorted(self._regions_by_layer.keys() - pp_swa_layers)
+                    if pp_swa
+                    else [
+                        name
+                        for index, name in enumerate(self.local_seen_layer_names)
+                        if index not in covered
+                    ]
+                )
+                if missing:
+                    raise RuntimeError(
+                        f"RBLN NIXL: no pipeline stage of {expected_engine_id} "
+                        f"holds the KV layers {missing}."
+                    )
+            if shard_names:
+                self._remote_shard_layer_names[expected_engine_id].update(shard_names)
+            for pp_rank, remote_tp_rank, metadata, overlap, grouped_plan in shards:
+                global_rank = pp_rank * remote_tp_size + remote_tp_rank
+                names = shard_names[global_rank]
+                partial = not (pp_swa or grouped_swa) and len(overlap) < len(names)
+                fan_in = self._is_fan_in_peer(remote_tp_size)
+                if head_matched:
+                    # Different TP degrees: pair by head range, over the
+                    # layers we share.
+                    remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = (
+                        self._add_remote_agent_head_matched(
+                            metadata,
+                            global_rank,
+                            remote_tp_size,
+                            metadata.dcp_size,
+                            registered_layer_names=names,
+                            grouped_plan=grouped_plan,
+                        )
+                    )
+                else:
+                    # Equal TP delegates to upstream, which needs a wider
+                    # stage trimmed to our band (_trim_agent_meta_to_layers).
+                    # The pairing check divides the peer's regions by its
+                    # layers and the trim makes that quotient our own, so it
+                    # runs first, on what the peer published.
+                    if not pp_swa:
                         self._check_d2d_region_pairing(metadata, remote_tp_size)
-                        # Upstream holds every rank of an engine to one pairing,
-                        # and a stage pairs only its own layers. A stage is read
-                        # through the per-shard lists, so no stage's pairing stays.
-                        if pp_size > 1:
-                            self._dst_pairs.pop(metadata.engine_id, None)
+                    # Upstream's _dst_pairs holds one pairing per engine,
+                    # but each pipeline stage pairs only its own layers.
+                    if pp_size > 1:
+                        self._dst_pairs.pop(metadata.engine_id, None)
+                    try:
                         agent = self.add_remote_agent(
                             self._trim_agent_meta_to_layers(metadata, overlap)
                             if partial
@@ -1388,65 +1691,71 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                             remote_tp_size,
                             metadata.dcp_size,
                         )
+                        if pp_swa:
+                            pp_swa_pairs[global_rank] = self._dst_pairs[
+                                metadata.engine_id
+                            ]
+                    finally:
                         if pp_size > 1:
                             self._dst_pairs.pop(metadata.engine_id, None)
-                        remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = agent
+                    remote_rank_to_agent_name[(pp_rank, remote_tp_rank)] = agent
 
-                    # After the agent: registering it is what validates the
-                    # peer geometry the plan reads.
-                    peer_areas = self._fan_in_peer_areas(remote_tp_rank, remote_tp_size)
-                    plan = (
-                        self._head_matched_plan(
-                            metadata,
-                            remote_tp_rank,
-                            remote_tp_size,
-                            registered_layer_names=names,
-                            peer_areas=peer_areas,
-                        )
-                        if head_matched
-                        else None
-                    )
-                    if not self._needs_own_descriptors(
-                        pp_size=pp_size,
-                        partial=partial,
-                        fan_in=fan_in,
-                        # Upstream's handle names every region once, a block
-                        # once; an entry list that repeats one names it again,
-                        # and one that leaves a latent to another rank skips it.
-                        pieces=plan is not None
-                        and (
-                            any(len(pieces) > 1 for pieces in plan[1])
-                            or plan[0] != list(range(self.num_regions))
-                        ),
-                    ):
-                        continue
-                    self._register_shard_xfer_state(
-                        expected_engine_id,
-                        global_rank,
-                        metadata.block_size,
-                        names,
-                        peer_areas=peer_areas,
-                        plan=plan,
-                        remote_tp_size=remote_tp_size,
-                        peer_region_group_ids=metadata.region_group_ids,
-                    )
+                if pp_swa and not head_matched:
                     overlapping.append(global_rank)
-            if pp_size > 1 and not notif_agents_only:
-                missing = [
-                    name
-                    for index, name in enumerate(self.local_seen_layer_names)
-                    if index not in covered
-                ]
-                if missing:
-                    raise RuntimeError(
-                        f"RBLN NIXL: no pipeline stage of {expected_engine_id} "
-                        f"holds the KV layers {missing}."
+                    continue
+
+                # After the agent: registering it is what validates the
+                # peer geometry the plan reads.
+                peer_areas = (
+                    self._fan_in_peer_areas(remote_tp_rank, remote_tp_size)
+                    if grouped_plan is None
+                    else None
+                )
+                if grouped_plan is not None:
+                    plan = grouped_plan.regions, grouped_plan.pieces
+                elif head_matched:
+                    plan = self._head_matched_plan(
+                        metadata,
+                        remote_tp_rank,
+                        remote_tp_size,
+                        registered_layer_names=names,
+                        peer_areas=peer_areas,
                     )
+                else:
+                    plan = None
+                if grouped_plan is None and not self._needs_own_descriptors(
+                    pp_size=pp_size,
+                    partial=partial,
+                    fan_in=fan_in,
+                    # Upstream's handle names every region once, a block
+                    # once; an entry list that repeats one names it again,
+                    # and one that leaves a latent to another rank skips it.
+                    pieces=plan is not None
+                    and (
+                        any(len(pieces) > 1 for pieces in plan[1])
+                        or plan[0] != list(range(self.num_regions))
+                    ),
+                ):
+                    continue
+                self._register_shard_xfer_state(
+                    expected_engine_id,
+                    global_rank,
+                    metadata.block_size,
+                    names,
+                    peer_areas=peer_areas,
+                    plan=plan,
+                    remote_tp_size=remote_tp_size,
+                    peer_region_group_ids=metadata.region_group_ids,
+                    group_pairs=None if grouped_plan is None else grouped_plan.groups,
+                )
+                overlapping.append(global_rank)
         # Published once, not accumulated: a handshake that raises partway
         # leaves no entry, so the retry that follows starts from empty instead
         # of appending its shards a second time and reading every block twice.
         self._overlapping_ranks[expected_engine_id] = overlapping
         self._remote_pp_size[expected_engine_id] = pp_size
+        if pp_swa_pairs:
+            self._pp_swa_stage_pairs[expected_engine_id] = pp_swa_pairs
         return remote_rank_to_agent_name, best_offset
 
     def _query_agent_meta(
@@ -1593,6 +1902,46 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         groups_match = all(
             remote_groups.get(layer) == local_groups[layer] for layer in paired
         )
+        if nixl_agent_meta.pp_size > 1 and self._shape.supports_grouped_swa_pull:
+            if not groups_match:
+                raise RuntimeError(
+                    "RBLN NIXL: pipeline-parallel sliding-window reads require "
+                    "the same transfer group for each KV layer on P and D."
+                )
+            if (
+                nixl_agent_meta.block_size != self.block_size
+                or nixl_agent_meta.physical_blocks_per_logical_kv_block != 1
+                or nixl_agent_meta.kv_cache_layout != self.kv_cache_layout
+            ):
+                raise RuntimeError(
+                    "RBLN NIXL: pipeline-parallel sliding-window reads require "
+                    "matching KV layouts and block sizes with one physical "
+                    "block per logical block."
+                )
+            if any(
+                n != nixl_agent_meta.num_blocks
+                for n in nixl_agent_meta.region_num_blocks or ()
+            ):
+                raise RuntimeError(
+                    "RBLN NIXL: pipeline-parallel sliding-window reads require "
+                    "a uniform block count across the producer stage's regions."
+                )
+            for compact, local in zip(pairs.remote, pairs.local):
+                remote = pairs.remote_regions[compact]
+                peer_region, peer_area = divmod(remote, self._kv_areas)
+                local_region, local_area = divmod(local, self._kv_areas)
+                geometry = self._logical_region_geometry[local_region]
+                if (
+                    nixl_agent_meta.block_lens[remote]
+                    != self.block_len_per_layer[local]
+                    or nixl_agent_meta.kv_split_axes[peer_region] != geometry.axis
+                    or nixl_agent_meta.kv_area_slices[peer_region][peer_area]
+                    != geometry.areas[local_area].slice_id
+                ):
+                    raise RuntimeError(
+                        "RBLN NIXL: chiplet layout or block bytes differ for "
+                        f"peer region {remote} and local region {local}."
+                    )
         return replace(pairs, groups_match=groups_match)
 
     def _register_remote_engine_prelude(
@@ -1677,6 +2026,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         plan: tuple[list[int], list[list[Piece]]] | None = None,
         remote_tp_size: int = 1,
         peer_region_group_ids: list[int] | None = None,
+        group_pairs: tuple[tuple[int, int], ...] | None = None,
     ) -> None:
         """Register one peer shard's local list and what indexes into it.
 
@@ -1685,8 +2035,6 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
         region's span, which holds the entry's range: spans are read only
         without a chunk grid, where a chunk is one of our areas.
         """
-        # Compute the local region ids once and reuse them for the handler
-        # (SWA never reaches a pipelined peer: it is rejected earlier).
         if plan is None:
             region_ids = self._shard_local_region_ids(
                 registered_layer_names, peer_areas=peer_areas
@@ -1716,25 +2064,26 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 chunk_grid=chunk_grid,
             )
         self.src_xfer_handles_by_remote[key] = handle
-        self._shard_region_group_ids[(engine_id, global_rank)] = tuple(
-            self.region_group_ids[i] for i in region_ids
-        )
-        if not peer_region_group_ids:
-            raise RuntimeError(
-                f"RBLN NIXL: peer {engine_id} rank {global_rank} published no "
-                "KV group per region, so its block ids cannot be paired with "
-                "ours."
-            )
-        if plan is None:
-            peer_group_ids = self._shard_peer_group_ids(
-                registered_layer_names, peer_region_group_ids, peer_areas
-            )
+        if group_pairs is not None:
+            local_group_ids, peer_group_ids = zip(*group_pairs)
         else:
-            # A pipelined producer numbers its groups off its own stage, so an
-            # entry takes the group of the peer region it reads.
-            peer_group_ids = tuple(
-                peer_region_group_ids[entry[0].remote_region] for entry in plan[1]
+            local_group_ids = tuple(self.region_group_ids[i] for i in region_ids)
+            if not peer_region_group_ids:
+                raise RuntimeError(
+                    f"RBLN NIXL: peer {engine_id} rank {global_rank} published no "
+                    "KV group per region, so its block ids cannot be paired with "
+                    "ours."
+                )
+            peer_group_ids = (
+                self._shard_peer_group_ids(
+                    registered_layer_names, peer_region_group_ids, peer_areas
+                )
+                if pieces is None
+                else tuple(
+                    peer_region_group_ids[entry[0].remote_region] for entry in pieces
+                )
             )
+        self._shard_region_group_ids[(engine_id, global_rank)] = local_group_ids
         self._shard_peer_region_group_ids[(engine_id, global_rank)] = peer_group_ids
         self._shard_descs_per_block[(engine_id, global_rank)] = (
             (1,) * len(region_ids) if pieces is None else tuple(map(len, pieces))
@@ -1877,25 +2226,7 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
             ]
         return replace(nixl_agent_meta, **trimmed)
 
-    def _validate_head_matched_handshake(
-        self,
-        nixl_agent_meta: RblnNixlAgentMetadata,
-        remote_tp_size: int,
-        registered_layer_names: tuple[str, ...] | list[str] | None = None,
-    ) -> None:
-        """The byte invariant a peer with a different TP degree has to meet.
-
-        Upstream scales a region by heads per RANK, which holds only for its
-        one-region-per-layer model; after chiplet expansion a region is one area,
-        so the per-area ratio governs. **The two agree at P TP1 -> D TP2 and
-        diverge past it**, so the simplest asymmetric pair does not exercise this.
-
-        Region 0 is always a target layer, so sampling it says nothing about a
-        draft region -- exactly where the widths can disagree.
-
-        Host staging reaches this through a pipelined peer and never calls
-        upstream's own check, so this is its only per-head check.
-        """
+    def _check_head_matched_draft_tp(self) -> None:
         speculative_config = self.vllm_config.speculative_config
         draft = (
             None
@@ -1912,6 +2243,19 @@ class RblnNixlHandshakeMixin(RblnNixlWorkerState):
                 f"beside a target at TP {target_tp}. Run the draft at the "
                 "target's TP, or pair with a peer of the same TP."
             )
+
+    def _validate_head_matched_handshake(
+        self,
+        nixl_agent_meta: RblnNixlAgentMetadata,
+        remote_tp_size: int,
+        registered_layer_names: tuple[str, ...] | list[str] | None = None,
+    ) -> None:
+        """Match bytes per head and token in each logical region.
+
+        Upstream scales a region by heads per rank; an RBLN region is one
+        chiplet area, which can hold another fraction of the rank's heads.
+        """
+        self._check_head_matched_draft_tp()
         block_size_ratio = self.topo.block_size_ratio(nixl_agent_meta.block_size)
         if block_size_ratio != 1:
             raise RuntimeError(

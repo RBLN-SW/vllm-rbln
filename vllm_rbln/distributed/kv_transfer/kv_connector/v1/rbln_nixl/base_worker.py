@@ -126,7 +126,7 @@ class RblnNixlWorkerBase(
                 for spec in iter_layer_specs(group.kv_cache_spec)
             )
         }
-        if self._block_state_layers:
+        if self._block_state_layers or self._shape.supports_grouped_swa_pull:
             self._supports_pp_hma = True
         super().__init__(vllm_config, engine_id, transfer_config)
 
@@ -229,6 +229,7 @@ class RblnNixlWorkerBase(
         # engine_id -> the producer stages (flat global ranks) whose layers this
         # rank owns; the per-shard transfer path walks exactly these.
         self._overlapping_ranks: defaultdict[str, list[int]] = defaultdict(list)
+        self._pp_swa_stage_pairs = {}
         self._engines_to_rehandshake: set[str] = set()
         self._link_down_since = None
         self._link_down_exit_s = connector_option(vllm_config, "link_down_exit_s", 0)
@@ -263,7 +264,8 @@ class RblnNixlWorkerBase(
         # observation is the runner's; the grid adds this rank's own cut.
         self._window_grid_cut: tuple[int, int] | None = None
         self._swa_kernel_blocks: set[int] = set()
-        self._swa_group_views: list[tuple[int, tuple[int, ...]]] = []
+        self._swa_group_views: dict[str, tuple[int, tuple[int, ...]]] = {}
+        self._swa_kernel_blocks_by_layer: dict[str, int] = {}
         # Parked for the length of one upstream call (`_tail_viewed_as`); what
         # it carries is `RequestTail`.
         self._request_tail: RequestTail | None = None

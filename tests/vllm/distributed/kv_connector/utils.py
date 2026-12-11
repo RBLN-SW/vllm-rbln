@@ -956,6 +956,7 @@ def window_mode(worker: Any, ratio: int | None, *, runs: int = 1, **over) -> Non
     """
     over.setdefault("writes_into_peer", type(worker)._writes_into_peer)
     worker._shape = shape(window_ratio=ratio, **over)
+    worker.__dict__.setdefault("_swa_kernel_blocks_by_layer", {})
     if ratio is None:
         worker._swa_kernel_blocks = set()
         worker._window_grid_cut = None

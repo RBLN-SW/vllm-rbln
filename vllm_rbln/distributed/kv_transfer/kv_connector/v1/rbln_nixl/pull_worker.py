@@ -100,6 +100,10 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
             with tail:
                 return super()._read_blocks_for_req(req_id, meta)
 
+        grouped_swa = self._shape.supports_grouped_swa_pull and (
+            pp_size > 1 or self.topo.tp_ratio(remote_info.remote_tp_size) != 1
+        )
+        pp_swa_pairs = self._pp_swa_stage_pairs.get(engine_id)
         block_size_ratio = self.transfer_topo.block_size_ratio(
             remote_info.remote_block_size
         )
@@ -123,13 +127,21 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         # tail, so the last element is still the request's last block.
         n_prompt_blocks = sum(len(g) for g in remote_block_ids)
 
-        if not prefix_hit and len(remote_block_ids) != len(local_block_ids):
+        if not prefix_hit and (
+            grouped_swa or len(remote_block_ids) != len(local_block_ids)
+        ):
             assert len(local_block_ids) == len(self.kv_cache_config.transfer_groups)
             try:
                 remote_block_ids = trim_producer_to_consumer(
                     remote_block_ids,
                     local_block_ids,
-                    self._region_group_pairs(
+                    (
+                        (group, group)
+                        for pairs in pp_swa_pairs.values()
+                        for group in pairs.group
+                    )
+                    if pp_swa_pairs is not None
+                    else self._region_group_pairs(
                         engine_id,
                         self._overlapping_ranks[engine_id],
                         producer_is_peer=True,
@@ -186,7 +198,17 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
         # A failed stage means recompute, so in-flight handles are released.
         handles: list[int] = []
         for global_rank in self._overlapping_ranks[engine_id]:
-            if prefix_hit:
+            stage = pp_swa_pairs[global_rank] if pp_swa_pairs is not None else None
+            stage_groups = (
+                stage.group
+                if stage is not None
+                else self._shard_region_group_ids[(engine_id, global_rank)]
+                if grouped_swa
+                else ()
+            )
+            if prefix_hit or (
+                grouped_swa and not any(local_block_ids[g] for g in stage_groups)
+            ):
                 # Stages are tracked by the flat rank, agents by the pair it
                 # decomposes into (see add_remote_agent).
                 agent_name = self._remote_agents[engine_id][
@@ -209,33 +231,52 @@ class RblnNixlPullConnectorWorker(RblnNixlWorkerBase, NixlPullConnectorWorker):
                     self.xfer_stats.record_failed_notification()
                 continue
 
-            # Per peer, because the chunk grid is: a read reaches several
-            # producers, and there is no step where they agree on one.
-            remote_descs = self._shard_descs_for_tokens(
-                engine_id,
-                global_rank,
-                self.dst_num_blocks[engine_id],
-                remote_block_ids,
-                num_valid_tokens=valid_tokens,
-                num_prompt_blocks=n_prompt_blocks,
-                remote=True,
-            )
-            local_descs = self._shard_descs_for_tokens(
-                engine_id,
-                global_rank,
-                self.num_blocks,
-                local_block_ids,
-                num_valid_tokens=valid_tokens,
-                num_prompt_blocks=n_prompt_blocks,
-            )
+            if stage is not None:
+                # A shared region appears once per group in the pairing,
+                # using the engine-wide local and compact remote handles.
+                local_handle = self.src_xfer_handles_by_block_size[remote_block_size]
+                local_descs = self._compute_desc_ids(
+                    local_block_ids,
+                    self.num_blocks,
+                    None,
+                    1,
+                    (stage.local, stage.group),
+                )
+                remote_num_blocks = self.dst_num_blocks[engine_id]
+                remote_descs = self._compute_desc_ids(
+                    remote_block_ids,
+                    remote_num_blocks,
+                    None,
+                    1,
+                    (stage.remote, stage.group),
+                    region_num_blocks=[remote_num_blocks] * len(stage.remote_regions),
+                )
+            else:
+                local_handle = self.src_xfer_handles_by_remote[
+                    (engine_id, global_rank, remote_block_size)
+                ]
+                remote_descs = self._shard_descs_for_tokens(
+                    engine_id,
+                    global_rank,
+                    self.dst_num_blocks[engine_id],
+                    remote_block_ids,
+                    num_valid_tokens=valid_tokens,
+                    num_prompt_blocks=n_prompt_blocks,
+                    remote=True,
+                )
+                local_descs = self._shard_descs_for_tokens(
+                    engine_id,
+                    global_rank,
+                    self.num_blocks,
+                    local_block_ids,
+                    num_valid_tokens=valid_tokens,
+                    num_prompt_blocks=n_prompt_blocks,
+                )
             assert len(local_descs) == len(remote_descs), (
                 f"RBLN NIXL: {len(local_descs)} local vs {len(remote_descs)} "
                 f"remote descriptor(s) for {engine_id} rank {global_rank}; the "
                 "two lists pair by position, so a transfer would misread"
             )
-            local_handle = self.src_xfer_handles_by_remote[
-                (engine_id, global_rank, remote_block_size)
-            ]
             remote_handle = self.dst_xfer_side_handles[engine_id][global_rank]
 
             handle = None

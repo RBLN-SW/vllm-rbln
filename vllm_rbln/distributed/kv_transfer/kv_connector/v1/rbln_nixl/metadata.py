@@ -111,6 +111,8 @@ class RblnNixlAgentMetadata(NixlAgentMetadata):
     # decides -- including host staging, which never looks. Two engines whose
     # runners chose differently cut a window range differently.
     swa_kernel_block: int = 0
+    # Tokens per physical KV frame, for every layer represented by the stage.
+    kv_frame_tokens_by_layer: dict[str, int] = field(default_factory=dict)
 
     @property
     def registered_layer_names(self) -> list[str]:
@@ -300,6 +302,16 @@ class TransferShape:
     def has_window_range(self) -> bool:
         """Whether this engine's own descriptor list carries a second range."""
         return self.window_ratio is not None
+
+    @property
+    def supports_grouped_swa_pull(self) -> bool:
+        return (
+            self.has_swa
+            and not self.use_host_buffer
+            and not self.writes_into_peer
+            and not self.has_window_range
+            and not self.chunk_mode
+        )
 
     @property
     def owns_engine_lists(self) -> bool:

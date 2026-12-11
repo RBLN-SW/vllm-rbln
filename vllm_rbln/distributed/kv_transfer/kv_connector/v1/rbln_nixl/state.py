@@ -20,6 +20,7 @@ from typing import Any, ClassVar, Literal, NamedTuple
 
 import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlBaseConnectorWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _RegionPairs
 
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_nixl.metadata import (
     ChipletSplitAxis,
@@ -73,6 +74,12 @@ class AreaPlace(NamedTuple):
     slice_id: int
 
 
+class GroupedShardPlan(NamedTuple):
+    regions: list[int]
+    pieces: list[list["Piece"]]
+    groups: tuple[tuple[int, int], ...]
+
+
 class RegionGeometry(NamedTuple):
     """One logical region over its entry's chiplet areas, as the layout
     derived for the entry lays it."""
@@ -119,6 +126,7 @@ def pair_area(
     kv_per_block: int,
     every_holder: bool,
     region_id: int,
+    peer_heads: tuple[int, int] | None = None,
 ) -> list[Piece]:
     """The pieces one local area exchanges with one peer rank's areas.
 
@@ -133,6 +141,12 @@ def pair_area(
     order both descriptor lists are built in.
     """
     (lh0, lh1), (lt0, lt1) = local
+    required_h0, required_h1 = (lh0, lh1)
+    if peer_heads is not None:
+        required_h0 = max(lh0, peer_heads[0])
+        required_h1 = min(lh1, peer_heads[1])
+        if required_h0 >= required_h1:
+            return []
     holders: dict[AreaRect, list[tuple[int, int]]] = {}
     for region, rect, page in peer_areas:
         holders.setdefault(rect, []).append((region, page))
@@ -140,12 +154,12 @@ def pair_area(
     covered = 0
     for rect in sorted(holders):
         (rh0, rh1), (rt0, rt1) = rect
-        h0, h1 = max(lh0, rh0), min(lh1, rh1)
+        h0, h1 = max(required_h0, rh0), min(required_h1, rh1)
         t0, t1 = max(lt0, rt0), min(lt1, rt1)
         if h0 >= h1 or t0 >= t1:
             continue
         covered += (h1 - h0) * (t1 - t0)
-        whole = rect == local
+        whole = rect == local and (h0, h1) == (lh0, lh1)
         same_tokens = (t0, t1) == (lt0, lt1) == (rt0, rt1)
         runs = [(h0, h1)] if same_tokens else [(h, h + 1) for h in range(h0, h1)]
         for run_lo, run_hi in runs:
@@ -211,12 +225,13 @@ def pair_area(
                             (t0, t1),
                         )
                     )
-    if covered != (lh1 - lh0) * (lt1 - lt0):
+    if covered != (required_h1 - required_h0) * (lt1 - lt0):
         offered = ", ".join(
             f"{h0}..{h1 - 1} x {t0}..{t1 - 1}" for (h0, h1), (t0, t1) in sorted(holders)
         )
         raise RuntimeError(
-            f"RBLN NIXL D2D: local region {region_id} holds heads {lh0}..{lh1 - 1} "
+            f"RBLN NIXL D2D: local region {region_id} requires heads "
+            f"{required_h0}..{required_h1 - 1} from the peer "
             f"over tokens {lt0}..{lt1 - 1}, and part of that is outside the peer's "
             f"range: the areas offered ({offered}) do not cover it exactly once."
         )
@@ -407,10 +422,8 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     #: a window a block. Read off the device at registration, not derived.
     #: Empty where this rank holds no such group.
     _swa_kernel_blocks: set[int]
-    #: Per sliding-window transfer group, `(storage address, view shape)` of the
-    #: layer the group hands over, kept before the canonical filter drops it.
-    #: Registration names the device frame with it.
-    _swa_group_views: list[tuple[int, tuple[int, ...]]]
+    _swa_group_views: dict[str, tuple[int, tuple[int, ...]]]
+    _swa_kernel_blocks_by_layer: dict[str, int]
 
     #: The chiplet areas every KV entry is laid over, so transfer region
     #: `logical * _kv_areas + area` is one area of one logical region.
@@ -445,6 +458,7 @@ class RblnNixlWorkerState(NixlBaseConnectorWorker):
     _remote_shard_layer_names: defaultdict[str, dict[int, tuple[str, ...]]]
     _remote_pp_size: dict[str, int]
     _overlapping_ranks: defaultdict[str, list[int]]
+    _pp_swa_stage_pairs: dict[str, dict[int, _RegionPairs]]
     src_xfer_handles_by_remote: dict[tuple[str, int, int], int]
     _borrowed_src_handles: set[tuple[str, int, int]]
     _shard_region_group_ids: dict[tuple[str, int], tuple[int, ...]]
