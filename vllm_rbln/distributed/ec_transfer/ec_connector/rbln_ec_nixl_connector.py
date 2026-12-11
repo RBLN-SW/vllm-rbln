@@ -112,10 +112,6 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorRole,
 )
 from vllm.distributed.ec_transfer.ec_connector.example_connector import MMMeta
-from vllm.distributed.ec_transfer.ec_connector.utils import (
-    PlaceholderMetadataResolver,
-    collect_ec_item_metadata,
-)
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
@@ -287,14 +283,6 @@ class RblnECNixlConnectorScheduler(ECConnectorBase):
     def __init__(self, vllm_config: VllmConfig, role: ECConnectorRole):
         super().__init__(vllm_config=vllm_config, role=role)
         self._mm_datas_need_loads: dict[str, int] = {}
-        self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
-
-    def request_finished(self, request: Request) -> tuple[bool, dict[str, Any] | None]:
-        """Return placeholder metadata for the proxy's consumer rewrite."""
-        if not self.is_producer:
-            return False, None
-        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
-        return False, items or None
 
     def has_cache_item(self, identifier: str) -> bool:
         return self.is_consumer

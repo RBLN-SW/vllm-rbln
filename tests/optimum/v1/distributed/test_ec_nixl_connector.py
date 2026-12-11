@@ -23,6 +23,7 @@ import msgspec
 import pytest
 import torch
 import zmq
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 
 from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector import (
@@ -34,9 +35,6 @@ from vllm_rbln.distributed.ec_transfer.ec_connector.rbln_ec_nixl_connector impor
     RblnECNixlConnectorWorker,
     _allocate_transfer_buffer,
 )
-from vllm_rbln.model_executor.models.optimum.gemma4_processing import (
-    RBLNGemma4MultiModalDataParser,
-)
 
 
 @pytest.mark.parametrize("producer", [True, False])
@@ -47,11 +45,16 @@ from vllm_rbln.model_executor.models.optimum.gemma4_processing import (
         ("video", {"video_num_soft_tokens": [70, 63], "video_timestamps": [0.0, 62.5]}),
     ],
 )
-def test_request_finished_reports_placeholder_metadata(producer, modality, metadata):
-    scheduler = object.__new__(RblnECNixlConnectorScheduler)
-    scheduler._is_producer = producer
-    scheduler._metadata_resolver = SimpleNamespace(
-        fields_for=RBLNGemma4MultiModalDataParser.placeholder_metadata_fields
+def test_request_finished_does_not_publish_placeholder_metadata(
+    producer, modality, metadata
+):
+    scheduler = RblnECNixlConnectorScheduler(
+        SimpleNamespace(
+            ec_transfer_config=SimpleNamespace(
+                is_ec_producer=producer, is_ec_consumer=not producer
+            )
+        ),
+        ECConnectorRole.SCHEDULER,
     )
     items = MultiModalKwargsItems.from_hf_inputs(
         {key: [value] for key, value in metadata.items()},
@@ -68,9 +71,7 @@ def test_request_finished_reports_placeholder_metadata(producer, modality, metad
     delay_free, params = scheduler.request_finished(request)
 
     assert not delay_free
-    assert params == (
-        {"item-a": {"item_indices": [0], "metadata": metadata}} if producer else None
-    )
+    assert params is None
 
 
 def test_allocate_transfer_buffer_rejects_unsupported_dtype():
