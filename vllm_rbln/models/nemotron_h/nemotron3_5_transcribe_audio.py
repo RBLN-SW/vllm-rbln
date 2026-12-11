@@ -35,13 +35,8 @@ from vllm.model_executor.models.nemotron3_5_transcribe_audio import (
     downsample_preds,
 )
 
-_LANES = 64
 # A silence frame's score, upstream's.
 _SIL_SCORE = float("inf")
-
-
-def round_lanes(n: int) -> int:
-    return -(-n // _LANES) * _LANES
 
 
 def window_layout(tower: Nemotron3_5TranscribeAudioTower) -> tuple[int, ...]:
@@ -153,10 +148,11 @@ class _RBLNSortformerModules(nn.Module):
         sil = modules.sil_frames_per_spk
         L = S + F_ + window
         # The table rows: cache, FIFO, core, K's silence, zeros, S silence.
-        R = 1 << max(6, math.ceil(math.log2(L + sil + S + 1)))
+        # R a multiple of 64 keeps the [K, 1] broadcasts on the device.
+        R = -(-(L + sil + 1 + S) // 64) * 64
         assert R <= 1024, R
         # The speaker product halves the speakers until one is left.
-        assert K & (K - 1) == 0 and K <= _LANES, K
+        assert K & (K - 1) == 0, K
         self.S, self.F, self.K, self.L, self.R, self.sil = S, F_, K, L, R, sil
         self.zero_row = L + sil
         self.threshold = float(modules.pred_score_threshold)
@@ -181,7 +177,7 @@ class _RBLNSortformerModules(nn.Module):
         m_cache, m_fifo, m_core = region
         self.register_buffer("local", local[None], persistent=False)
 
-        # Each segment is a sum of the lengths: lengths [1, 64] @ spread.
+        # Each segment is a sum of the lengths: lengths [1, 5] @ spread.
         s_len, f_len, comp, c_len, pop = range(5)
         segments = [
             ("t", R, {s_len: m_fifo + m_core, f_len: m_core}),
@@ -196,7 +192,7 @@ class _RBLNSortformerModules(nn.Module):
             ("f_len_f", F_, {f_len: 1.0}),
             ("fc_len_f", F_, {f_len: 1.0, c_len: 1.0}),
         ]
-        spread = torch.zeros(_LANES, sum(n for _, n, _ in segments))
+        spread = torch.zeros(5, sum(n for _, n, _ in segments))
         self.segments = []
         at = 0
         for name, n, terms in segments:
@@ -206,11 +202,11 @@ class _RBLNSortformerModules(nn.Module):
             at += n
         self.register_buffer("spread", spread, persistent=False)
 
-        # The silence frames, and the disabled picks' rows in the last speaker.
+        # The silence frames, and the disabled picks' rows in the last speaker
+        # lifted from -1 to 0, above every frame upstream scores -inf.
         tail = torch.zeros(K, R)
         tail[:, L : L + sil] = _SIL_SCORE
-        threshold = self.threshold
-        tail[K - 1, R - S :] = 2.0 * max(0.5, threshold) * threshold ** (K - 1) / 64.0
+        tail[K - 1, R - S :] = 1.0
         self.register_buffer("tail", tail, persistent=False)
         self.register_buffer("j", torch.arange(S, dtype=f32)[None], persistent=False)
         self.register_buffer("jf", torch.arange(F_, dtype=f32)[None], persistent=False)
@@ -220,8 +216,7 @@ class _RBLNSortformerModules(nn.Module):
         self.register_buffer(
             "slot", torch.arange(S, dtype=f32)[:, None], persistent=False
         )
-        # The silence frames outscore every frame, so each top k grows by them.
-        self.strong_boost, self.weak_boost = strong + sil, weak + sil
+        self.strong_boost, self.weak_boost = strong, weak
 
     def speaker_probs(self, hidden: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         """Upstream's speaker_probs over one window, `valid` a [1, frames] row
@@ -252,14 +247,14 @@ class _RBLNSortformerModules(nn.Module):
             preds: [S + F + window, K] the speaker probabilities of the cache,
                 the FIFO and the core, each region at full length
             spkcache, fifo, spkcache_preds: the clip's state, valid frames
-                first; spkcache_preds [S, 64], its K speakers first
-            lengths: [64] float32, as `cache_lengths` of the window encoder
+                first; spkcache_preds [S, K]
+            lengths: [5] float32, as `cache_lengths` of the window encoder
 
         Returns:
             The new spkcache, fifo and spkcache_preds, zeros past their frames.
         """
-        S, F_, K, L, R = self.S, self.F, self.K, self.L, self.R
-        spread = lengths.reshape(1, _LANES) @ self.spread
+        S, F_, L, R = self.S, self.F, self.L, self.R
+        spread = lengths.reshape(1, 5) @ self.spread
         v = {name: spread[:, at : at + n] for name, at, n in self.segments}
 
         # The cache rows: the kept rows when the cache overflows, else the
@@ -290,7 +285,7 @@ class _RBLNSortformerModules(nn.Module):
         )
         select = (self.cols_r == cache_rows).to(table.dtype)
         new_spkcache = select.T @ table
-        preds_table = F.pad(preds, (0, _LANES - K, 0, R - L))
+        preds_table = F.pad(preds, (0, 0, 0, R - L))
         keep = own.to(table.dtype)
         new_preds = (select * (1 - keep)).T @ preds_table
         new_preds = new_preds + (select[:S] * keep).T @ spkcache_preds
@@ -315,7 +310,7 @@ class _RBLNSortformerModules(nn.Module):
 
         # exp of upstream's score: 2 q1_k prod_{j != k} q0_j, for speech only.
         preds_t = F.pad(preds.T, (0, R - L))
-        sp_t = F.pad(spkcache_preds[:, :K].T, (0, R - S))
+        sp_t = F.pad(spkcache_preds.T, (0, R - S))
         p = torch.where(use_sp, sp_t, preds_t).float()
         q1 = torch.clamp(p, min=self.threshold)
         q0 = torch.clamp(1.0 - p, min=self.threshold)
@@ -328,15 +323,17 @@ class _RBLNSortformerModules(nn.Module):
         enough = ((above * valid).sum(1, keepdim=True) >= self.min_pos).float()
         scores = scores * (1.0 - (1.0 - above) * enough)
         scores = torch.where(late, scores * self.latest, scores)
-        scores = scores * valid + self.tail
+        scores = scores * valid
         scores = self._boost_topk_scores(scores, self.strong_boost, scale_factor=2)
         scores = self._boost_topk_scores(scores, self.weak_boost, scale_factor=1)
+        scores = scores - (scores <= 0).float() + self.tail
 
         # Upstream's top S of the flat scores, then sorted, by a rank one-hot.
         picks = torch.topk(scores.reshape(1, K * R), S, dim=1, sorted=False).indices
         across = picks.expand(S, S)
         rank = (across > across.T).float().sum(0, keepdim=True)
         order = (self.slot == rank).float()
+        # An int32 to float cast runs on the host; an int16 one does not.
         return torch.remainder(picks, R).to(torch.int16).float() @ order.T
 
     @staticmethod
@@ -380,8 +377,7 @@ class _RBLNSortformerSpeakerEncoder(nn.Module):
         Args:
             features: [left + window + right, factor * n_mels] stacked mel
             cos, sin: [S + F + left + window + right, rot_dim] rotary rows
-            valid: [1, frames] the speaker sequence's frames, zeros to a
-                multiple of 64
+            valid: [1, frames] the speaker sequence's frames
             lengths, spkcache, fifo, spkcache_preds: as `update` takes them
 
         Returns:
@@ -393,7 +389,6 @@ class _RBLNSortformerSpeakerEncoder(nn.Module):
         context = modules.S + modules.F
         chunk_embs = self.pre_encode.proj(features)
         embs = torch.cat([spkcache, fifo, chunk_embs])
-        valid = valid[:, : embs.shape[0]]
         states = self.encoder(embs, cos, sin, valid.unsqueeze(0))
         hidden = modules.encoder_proj(states)
         high_res_preds = modules.speaker_probs(hidden, valid)
@@ -459,26 +454,21 @@ class RBLNAudioWindowEncoder(nn.Module):
                 left context, right-aligned, then the right context
             asr_cos, asr_sin: [left + window + right, rot_dim] rotary rows
             asr_valid: [1, 1, left + window + right] the window's frames, 1.0
-                for a valid frame and 0.0 for padding, then zeros to a
-                multiple of 64
+                for a valid frame and 0.0 for padding
             speaker_cos, speaker_sin, speaker_valid: the same over the
                 speaker sequence, `speaker_valid` as a [1, frames] row
-            cache_lengths: [64] float32, the clip's valid speaker-cache and
+            cache_lengths: [5] float32, the clip's valid speaker-cache and
                 FIFO frames, whether the cache has been compressed, the
                 window's core frames and the frames its FIFO pops into the
-                cache, then zeros
-            spkcache, fifo, spkcache_preds: the clip's speaker state,
-                spkcache_preds [S, 64] with its speakers first
+                cache
+            spkcache, fifo, spkcache_preds: the clip's speaker state
 
         Returns:
             The core frames' embeddings, then the speaker state after the window.
         """
         left, window = self.left, self.window
         # Upstream's FeatureStacking reshape runs on the host; its projection here.
-        # A mask's last dimension is a multiple of 64: a graph input whose
-        # last dimension is not is padded on the host.
         x = torch.cat([asr_context[:left], asr_core, asr_context[left:]])
-        asr_valid = asr_valid[..., : x.shape[0]]
         encoded = self.asr_encoder(
             self.encoder.asr_encoder.pre_encode.proj(x), asr_cos, asr_sin, asr_valid
         )
