@@ -447,7 +447,7 @@ def test_sampler_applies_bias_and_penalties_before_sampling(
 ):
     calls = []
 
-    def compile_graph(graph):
+    def compile_graph(graph, static_output=True):
         def run(*args):
             calls.append(graph.__name__)
             return graph(*args)
@@ -857,7 +857,8 @@ def test_whisper_prefill_batches_audio_and_constrains_language_tokens(
     monkeypatch, use_custom_sampler
 ):
     monkeypatch.setattr(
-        "vllm_rbln.v1.worker.sample.rbln_sampler._compile", lambda graph: graph
+        "vllm_rbln.v1.worker.sample.rbln_sampler._compile",
+        lambda graph, static_output=True: graph,
     )
     monkeypatch.setattr(
         torch.ops.rbln, "argmax", lambda logits: logits.argmax(dim=-1), raising=False
@@ -1336,7 +1337,7 @@ def test_dummy_sampler_run(
         "fused_penalize": fused_penalize,
     }
 
-    def compile_graph(graph):
+    def compile_graph(graph, static_output=True):
         name = graph.__name__
         return graphs[name.rsplit("_", 2)[0] if name.startswith("fused_") else name]
 

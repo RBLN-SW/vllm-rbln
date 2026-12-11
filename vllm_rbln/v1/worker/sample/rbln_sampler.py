@@ -130,7 +130,7 @@ def _fresh(t: torch.Tensor | None) -> torch.Tensor | None:
     return None if t is None else t.clone()
 
 
-def _compile(op):
+def _compile(op, static_output: bool = True):
     return compile(
         op,
         dynamic=False,
@@ -141,9 +141,9 @@ def _compile(op):
         # The ops reuse a seed buffer a loaded artifact does not restore.
         use_cache=False,
         use_direct_dispatch=True,
-        # Each output is consumed within its step. A fresh buffer would be
-        # patched into the graph, and uploaded, on every run.
-        use_static_output=True,
+        # Each output is consumed within its step. A static one is not patched
+        # into the graph and uploaded on every run, but each graph holds it.
+        use_static_output=static_output,
     )
 
 
@@ -280,7 +280,11 @@ class RBLNSampler(Sampler):
         key = (kind, *logits.shape, plan.cidx.shape[1])
         fn = self._fused_graphs.get(key)
         if fn is None:
-            fn = self._fused_graphs[key] = _compile(_fused_graph_fn(*key))
+            # Only penalize returns logits; a static output would stay pinned
+            # for every (rows, k) graph, while the others return a token a row.
+            fn = self._fused_graphs[key] = _compile(
+                _fused_graph_fn(*key), static_output=kind != "penalize"
+            )
         return fn
 
     def sample(
