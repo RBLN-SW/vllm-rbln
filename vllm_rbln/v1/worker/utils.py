@@ -46,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_rbln import envs
 from vllm_rbln.config import RBLNConfig
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import MULTI_CONNECTORS
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.kv_cache import RBLNFixedKVCacheTensor
 from vllm_rbln.v1.worker.kv_placement import ChipletMemory, Unit
@@ -333,11 +334,6 @@ DYNAMIC_KV_SUPPORTED_CONNECTORS = (
     "RBLNLMCacheConnectorV1",
     "LMCacheMPConnector",
 )
-# vLLM's wrapper for running several connectors at once. It is not itself in the
-# set above because it registers nothing of its own: `register_kv_caches` and the
-# post-resize finalize both fan out to its children, so the resize is open for it
-# exactly when it is open for every child.
-MULTI_CONNECTOR = "MultiConnector"
 
 
 def dynamic_kv_unsupported_reason(vllm_config: VllmConfig) -> str | None:
@@ -378,10 +374,11 @@ def dynamic_kv_unsupported_reason(vllm_config: VllmConfig) -> str | None:
     kv_transfer = vllm_config.kv_transfer_config
     if kv_transfer is not None:
         names = [kv_transfer.kv_connector]
-        if kv_transfer.kv_connector == MULTI_CONNECTOR:
-            # With no children the wrapper's own name stays and is reported:
-            # nothing was checked. Nesting is not walked, so a MultiConnector
-            # child reads as untried like any other name outside the set.
+        if kv_transfer.kv_connector in MULTI_CONNECTORS:
+            # A wrapper is not in the set above: it registers nothing of its own,
+            # and `register_kv_caches` and the post-resize finalize both fan out
+            # to its children. With no children its own name stays and is
+            # reported. Nesting is not walked, so a wrapper child reads as untried.
             children = kv_transfer.kv_connector_extra_config.get("connectors")
             if children:
                 names = [child.get("kv_connector", "<unnamed>") for child in children]

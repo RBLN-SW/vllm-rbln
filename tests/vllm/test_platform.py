@@ -1334,6 +1334,15 @@ class TestRejectedConfigs:
                 "MultiConnector",
                 {"connectors": [{"kv_connector": "RblnNixlPullConnector"}]},
             ),
+            (
+                "RBLNMultiConnector",
+                {
+                    "connectors": [
+                        {"kv_connector": "LMCacheMPConnector"},
+                        {"kv_connector": "RblnNixlPullConnector"},
+                    ]
+                },
+            ),
         ],
     )
     def test_a_prefill_chunk_below_the_token_budget_refuses_a_nixl_connector(

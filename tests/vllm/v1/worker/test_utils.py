@@ -1658,21 +1658,22 @@ class TestDynamicKvUnsupportedReason:
 
     def test_every_supported_connector_is_registered(self):
         # The suite conftest applies the registry, as production does. A stale
-        # MULTI_CONNECTOR would stop the fan-out and fall back just as silently.
+        # MULTI_CONNECTORS would stop the fan-out and fall back just as silently.
         for name in (
             *worker_utils.DYNAMIC_KV_SUPPORTED_CONNECTORS,
-            worker_utils.MULTI_CONNECTOR,
+            *worker_utils.MULTI_CONNECTORS,
         ):
             assert name in KVConnectorFactory._registry
 
-    def test_multi_connector_is_supported_when_every_child_is(self):
+    @pytest.mark.parametrize("wrapper", ["MultiConnector", "RBLNMultiConnector"])
+    def test_multi_connector_is_supported_when_every_child_is(self, wrapper):
         # NIXL for P/D plus lmcache-rbln for offload is the shape in use. The
         # wrapper registers nothing of its own, so what it wraps is the question.
         assert (
             dynamic_kv_unsupported_reason(
                 self._cfg(
                     kv_transfer_config=self._ktc(
-                        "MultiConnector",
+                        wrapper,
                         {"kv_connector": "RblnNixlConnector"},
                         {"kv_connector": "RBLNLMCacheConnectorV1"},
                     )

@@ -941,6 +941,7 @@ class TestKVConnectorLifecycle:
         worker.connector_kv_cache_config = SimpleNamespace(
             num_blocks=8, kv_cache_tensors=[]
         )
+        worker.paged_window_config = None
         worker.model_runner = SimpleNamespace(
             kv_cache_config=SimpleNamespace(num_blocks=3)
         )
@@ -1241,11 +1242,11 @@ class TestKVConnectorScopes:
         vllm_config = _make_vllm_config()
         worker = SimpleNamespace(
             vllm_config=vllm_config,
+            paged_window_config=None,
             model_runner=SimpleNamespace(
-                paged_window_layout=None,
                 register_kv_caches_with_connector=lambda: seen.append(
                     ("register", get_current_vllm_config())
-                ),
+                )
             ),
             dynamic_kv=SimpleNamespace(
                 apply_num_blocks=lambda n: n, defers_kv_registration=True
@@ -1270,6 +1271,7 @@ def test_the_connector_hears_of_the_cache_only_after_the_device_drains(
     worker.connector_kv_cache_config = SimpleNamespace(
         num_blocks=8, kv_cache_tensors=[]
     )
+    worker.paged_window_config = None
     worker.model_runner = SimpleNamespace(kv_cache_config=SimpleNamespace(num_blocks=8))
 
     worker.notify_kv_cache_ready()

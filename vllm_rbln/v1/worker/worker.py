@@ -62,7 +62,11 @@ from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 import vllm_rbln.envs as envs
+from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_multi_connector import (
+    RBLNMultiConnector,
+)
 from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
+    KERNEL_BLOCK_CONNECTORS,
     finalize_kv_cache_registrations,
     iter_kv_connector_names,
 )
@@ -92,18 +96,6 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-
-
-# Connectors that read a window's kernel blocks themselves. Every other one takes
-# one tensor row per block id, so it gets them as whole scheduler blocks.
-_KERNEL_BLOCK_CONNECTORS = frozenset(
-    {
-        "RblnNixlConnector",
-        "RblnNixlPullConnector",
-        "RblnNixlPushConnector",
-        "RBLNLMCacheConnectorV1",
-    }
-)
 
 
 class RBLNWorker(WorkerBase):
@@ -300,13 +292,14 @@ class RBLNWorker(WorkerBase):
         connector_config = kv_cache_config
         transfer = self.vllm_config.kv_transfer_config
         self.model_runner.paged_window_layout = None
-        if transfer is not None:
+        # RBLNMultiConnector hands its children their views itself.
+        if transfer is not None and transfer.kv_connector != "RBLNMultiConnector":
             leaves = list(
                 iter_kv_connector_names(
                     transfer.kv_connector, transfer.kv_connector_extra_config
                 )
             )
-            native = [name for name in leaves if name in _KERNEL_BLOCK_CONNECTORS]
+            native = [name for name in leaves if name in KERNEL_BLOCK_CONNECTORS]
             if len(native) < len(leaves):
                 layout = PagedWindowTransferLayout(self.vllm_config, kv_cache_config)
                 if layout.projects and native:
@@ -315,13 +308,22 @@ class RBLNWorker(WorkerBase):
                         f"{', '.join(n for n in leaves if n not in native)} as "
                         "whole blocks through a KV cache configuration of its "
                         f"own, which cannot be shared with {', '.join(native)} "
-                        "in one MultiConnector"
+                        "in one MultiConnector; use RBLNMultiConnector"
                     )
                 if layout.projects:
                     self.model_runner.paged_window_layout = layout
                     connector_config = layout.kv_cache_config
         ensure_kv_transfer_initialized(self.vllm_config, connector_config)
         self.connector_kv_cache_config = connector_config
+        # The whole-block configuration a resize retargets before registering.
+        self.paged_window_config = connector_config
+        if self.model_runner.paged_window_layout is None:
+            group = get_kv_transfer_group() if has_kv_transfer_group() else None
+            self.paged_window_config = (
+                group.paged_window_config
+                if isinstance(group, RBLNMultiConnector)
+                else None
+            )
         self.model_runner.initialize_kv_cache(
             self.dynamic_kv.shrink_for_compile(kv_cache_config)
         )
@@ -357,11 +359,8 @@ class RBLNWorker(WorkerBase):
         with set_current_vllm_config(self.vllm_config, check_compile=False):
             applied = self.dynamic_kv.apply_num_blocks(n)
             if self.dynamic_kv.defers_kv_registration and has_kv_transfer_group():
-                if (
-                    applied is not None
-                    and self.model_runner.paged_window_layout is not None
-                ):
-                    rescale_kv_cache_config(self.connector_kv_cache_config, applied)
+                if applied is not None and self.paged_window_config is not None:
+                    rescale_kv_cache_config(self.paged_window_config, applied)
                 self.model_runner.register_kv_caches_with_connector()
                 finalize_kv_cache_registrations(get_kv_transfer_group())
             return applied
@@ -375,10 +374,11 @@ class RBLNWorker(WorkerBase):
         self.synchronize_device()
         # The connector holds the config `initialize_from_config` handed it, and
         # the dynamic-KV resize reallocates from a copy of it.
-        rescale_kv_cache_config(
-            self.connector_kv_cache_config,
-            self.model_runner.kv_cache_config.num_blocks,
-        )
+        num_blocks = self.model_runner.kv_cache_config.num_blocks
+        rescale_kv_cache_config(self.connector_kv_cache_config, num_blocks)
+        paged = self.paged_window_config
+        if paged is not None and paged is not self.connector_kv_cache_config:
+            rescale_kv_cache_config(paged, num_blocks)
         # As `apply_dynamic_kv_num_blocks`: this RPC arrives outside the scope
         # `initialize_from_config` ran in, and a deferred registration may read
         # the KV layout through `get_current_vllm_config()`.
