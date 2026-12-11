@@ -456,7 +456,7 @@ class TestRejectedConfigs:
         def role(ec_role, mm_encoder_only):
             def mutate(config):
                 config.ec_transfer_config = ECTransferConfig(
-                    ec_connector="RblnECNixlConnector", ec_role=ec_role
+                    ec_connector="RblnECCPUConnector", ec_role=ec_role
                 )
                 config.model_config.multimodal_config = SimpleNamespace(
                     mm_encoder_only=mm_encoder_only
@@ -2227,6 +2227,14 @@ class TestModelImpl:
         the model sits on the EngineArgs the wrapper is called on. This one is
         an architecture optimum-rbln runs, and the suite runs on the vllm path.
         """
+        from vllm.v1.sample.ops import topk_topp_sampler
+
+        from vllm_rbln.platform import optimum_impl
+
+        monkeypatch.setattr(optimum_impl, "_vllm_config", None)
+        monkeypatch.setattr(
+            topk_topp_sampler, "apply_top_k_top_p", topk_topp_sampler.apply_top_k_top_p
+        )
         monkeypatch.setattr(platform.envs, "INHERITED_MODEL_IMPL", None)
         monkeypatch.delenv("VLLM_RBLN_USE_VLLM_MODEL", raising=False)
         monkeypatch.setenv("VLLM_RBLN_USE_DEVICE_TENSOR", "0")

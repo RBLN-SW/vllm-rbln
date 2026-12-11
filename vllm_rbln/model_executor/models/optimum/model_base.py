@@ -40,7 +40,7 @@ from vllm_rbln.utils.optimum.bucket import select_bucket_size
 from vllm_rbln.utils.optimum.configuration.rbln_config import has_packed_kv_cache
 from vllm_rbln.utils.optimum.registry import get_rbln_model_info
 
-from .ec_disaggregation import is_ec_producer_only, load_ec_model
+from .ec_disaggregation import load_ec_model
 from .model_input import KVCacheCopyError, ModelInputForRBLN
 
 logger = init_logger(__name__)
@@ -128,9 +128,8 @@ class RBLNOptimumModelBase(nn.Module):
         self.cache_config = vllm_config.cache_config
         self.init_model()
         self.batch_size = self.scheduler_config.max_num_seqs
-        if self._is_ec_producer_only():
-            # Producer has no LLM; KV cache is not meaningful. Worker's
-            # determine_available_memory() short-circuits when adapter is None.
+        if self.vllm_config.is_mm_encoder_only:
+            # An EC producer loads no language model and holds no KV cache.
             self.kv_block_adapter = None
         else:
             self.kv_block_adapter = KVCacheBlockAdapter(
@@ -159,20 +158,20 @@ class RBLNOptimumModelBase(nn.Module):
         artifact_path = additional_config.artifact_path
         optimum_overrides = additional_config.optimum_overrides
 
-        producer_only = self._is_ec_producer_only()
-        if producer_only and not additional_config.precompiled:
+        encoder_only = self.vllm_config.is_mm_encoder_only
+        if encoder_only and not additional_config.precompiled:
             raise ValueError("Encoder disaggregation requires a pre-compiled model.")
 
         if additional_config.precompiled:
             assert artifact_path is not None
             _, model_cls_name = get_rbln_model_info(self.model_config.hf_config)
             model_cls = getattr(optimum.rbln, model_cls_name)
-            if producer_only or self._is_ec_consumer_only():
+            if encoder_only or self._is_ec_consumer_only():
                 model = load_ec_model(
                     model_cls,
                     artifact_path,
                     optimum_overrides,
-                    producer_only=producer_only,
+                    producer_only=encoder_only,
                 )
             else:
                 model = model_cls.from_pretrained(
@@ -232,9 +231,6 @@ class RBLNOptimumModelBase(nn.Module):
             if hasattr(model, "get_attn_impl")
             else None
         )
-
-    def _is_ec_producer_only(self) -> bool:
-        return is_ec_producer_only(self.vllm_config)
 
     def _is_ec_consumer_only(self) -> bool:
         ec = getattr(self.vllm_config, "ec_transfer_config", None)

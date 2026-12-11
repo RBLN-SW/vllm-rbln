@@ -82,9 +82,6 @@ def validate_request(
 
 def check_and_update(vllm_config: "VllmConfig") -> None:
     from vllm_rbln.config import build_optimum_rbln_config
-    from vllm_rbln.distributed.ec_transfer.ec_connector.factory import (
-        resolve_nixl_read_grants,
-    )
     from vllm_rbln.utils.optimum.configuration import sync_vllm_and_optimum
     from vllm_rbln.utils.optimum.predicates import (
         forces_fp32_dtype,
@@ -98,9 +95,6 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
 
     global _vllm_config
 
-    if getattr(vllm_config, "ec_transfer_config", None) is not None:
-        raise ValueError("--ec-transfer-config is not supported by Optimum V2.")
-
     assert vllm_config.speculative_config is None, (
         "Speculative decoding is not supported on the optimum model impl. "
         "Set --model-impl vllm to use it."
@@ -108,6 +102,26 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
     if vllm_config.cache_config.kv_sharing_fast_prefill:
         raise ValueError(
             "--kv-sharing-fast-prefill is not supported on the optimum model impl."
+        )
+    ec_config = vllm_config.ec_transfer_config
+    if ec_config is not None:
+        if ec_config.ec_connector != "RblnECCPUConnector":
+            raise ValueError(
+                "The optimum model impl supports only the RblnECCPUConnector "
+                f"EC connector, not {ec_config.ec_connector!r}."
+            )
+        if ec_config.ec_role == "ec_both":
+            raise ValueError(
+                "ec_role 'ec_both' is not supported on the optimum model impl. "
+                "Run an 'ec_producer' and an 'ec_consumer' instead."
+            )
+    # Only an EC producer loads the encoder alone.
+    if vllm_config.is_mm_encoder_only and not (
+        ec_config is not None and ec_config.is_encode_only
+    ):
+        raise ValueError(
+            "--mm-encoder-only is supported on the optimum model impl only for "
+            "an EC producer (--ec-transfer-config with ec_role 'ec_producer')."
         )
 
     # Everything below, and the sync at the end, reads additional_config as an
@@ -125,8 +139,6 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
             "watermark_config needs the eager sampler on RBLN. Pass "
             "--no-rbln-use-custom-sampler."
         )
-
-    resolve_nixl_read_grants(vllm_config.ec_transfer_config, enable_by_default=True)
 
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
