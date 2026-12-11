@@ -92,6 +92,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.utils import (
     SupportsBlockAuxKVCaches,
     flush_deferred_loads,
     iter_kv_connectors,
+    warm_up_kv_transfers,
 )
 from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
@@ -580,19 +581,36 @@ class RBLNModelRunner:
             return
         kv_caches = self.kv_caches
         assert kv_caches is not None
-        # Every layer in layer-index order. The DSA indexer scale cache stays
-        # flat for the kernels; a connector gets [num_blocks, block_size, 1].
         self.kv_connector = RBLNKVConnector(
-            self.vllm_config,
-            {
-                name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
-                for name, cache in zip(kv_caches.names, kv_caches.caches, strict=True)
-            },
+            self.vllm_config, self._connector_kv_caches()
         )
         # Upstream's copy indexes a block on dim 0, which is not every layer's.
         get_kv_transfer_group().set_host_xfer_buffer_ops(
             partial(copy_host_device_kv_blocks, block_axes=kv_caches.block_axes)
         )
+
+    def warm_up_kv_connector_transfers(self) -> None:
+        """Let the KV connectors build their device transfer programs here.
+
+        The worker calls this on the thread that drives the model, right after
+        the model warm-up (or where it would run) and before the dynamic-KV
+        memory snapshot, so what the connectors allocate is counted when the KV
+        cache is sized. The programs depend on the KV layout, not the block
+        count, so the resize leaves them valid. See `warm_up_kv_transfers`.
+        """
+        if has_kv_transfer_group():
+            warm_up_kv_transfers(get_kv_transfer_group(), self._connector_kv_caches())
+
+    def _connector_kv_caches(self) -> dict[str, torch.Tensor]:
+        """The per-layer KV caches as connectors get them: every layer in
+        layer-index order. The DSA indexer scale cache stays flat for the
+        kernels; a connector gets [num_blocks, block_size, 1]."""
+        kv_caches = self.kv_caches
+        assert kv_caches is not None
+        return {
+            name: cache.unsqueeze(-1) if cache.dim() == 2 else cache
+            for name, cache in zip(kv_caches.names, kv_caches.caches, strict=True)
+        }
 
     def _dummy_run(
         self,

@@ -356,11 +356,16 @@ class RBLNWorker(WorkerBase):
         try:
             if (skip := compile_and_warmup_skip_reason()) is not None:
                 logger.info("Skipping compile_or_warm_up_model (%s).", skip)
+                self.model_runner.warm_up_kv_connector_transfers()
             else:
                 with self.dynamic_kv.capture_programs() as programs:
                     self.model_runner.warmup_model()
                 if programs is not None:
                     self.dynamic_kv.record_programs(programs)
+                # Outside the capture above, so the transfer programs are not
+                # taken for the model's. Before the dynamic-KV memory snapshot,
+                # so the transfer staging is counted when sizing the KV cache.
+                self.model_runner.warm_up_kv_connector_transfers()
                 # A connector that defers registration finalizes it once warm-up
                 # has run the compiled model, which is when the cache's physical
                 # views exist; under dynamic KV, after the resize instead.
