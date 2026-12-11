@@ -144,22 +144,26 @@ class _RBLNSortformerModules(nn.Module):
         self.single_hidden_to_spks = modules.single_hidden_to_spks
         self.learnable_sil_emb = modules.learnable_sil_emb
         self.upsample_factor = modules.upsample_factor
-        S, F_, K = modules.spkcache_len, modules.fifo_len, modules.n_spk
-        sil = modules.sil_frames_per_spk
-        L = S + F_ + window
-        # The table rows: cache, FIFO, core, K's silence, zeros, S silence.
-        # R a multiple of 64 keeps the [K, 1] broadcasts on the device.
-        R = -(-(L + sil + 1 + S) // 64) * 64
-        assert R <= 1024, R
+        spkcache_len, fifo_len = modules.spkcache_len, modules.fifo_len
+        n_spk, sil_frames = modules.n_spk, modules.sil_frames_per_spk
+        # Upstream's concatenated cache, FIFO and core.
+        num_frames = spkcache_len + fifo_len + window
+        # The table the new state is gathered from: those frames, each
+        # speaker's silence, zeros, then the disabled picks' silence.
+        # A multiple of 64 rows keeps the [n_spk, 1] broadcasts on the device.
+        table_rows = -(-(num_frames + sil_frames + 1 + spkcache_len) // 64) * 64
+        assert table_rows <= 1024, table_rows
         # The speaker product halves the speakers until one is left.
-        assert K & (K - 1) == 0, K
-        self.S, self.F, self.K, self.L, self.R, self.sil = S, F_, K, L, R, sil
-        self.zero_row = L + sil
-        self.threshold = float(modules.pred_score_threshold)
+        assert n_spk & (n_spk - 1) == 0, n_spk
+        self.spkcache_len, self.fifo_len, self.n_spk = spkcache_len, fifo_len, n_spk
+        self.sil_frames_per_spk = sil_frames
+        self.num_frames, self.table_rows = num_frames, table_rows
+        self.zero_row = num_frames + sil_frames
+        self.pred_score_threshold = float(modules.pred_score_threshold)
         latest = modules.scores_boost_latest
-        self.latest = math.exp(latest) if latest > 0 else 1.0
-        per_spk = S // K - sil
-        strong, weak, self.min_pos = (
+        self.latest_scale = math.exp(latest) if latest > 0 else 1.0
+        per_spk = spkcache_len // n_spk - sil_frames
+        self.strong_boost, self.weak_boost, self.min_pos_scores = (
             math.floor(per_spk * rate)
             for rate in (
                 modules.strong_boost_rate,
@@ -167,56 +171,76 @@ class _RBLNSortformerModules(nn.Module):
                 modules.min_pos_scores_rate,
             )
         )
-        f32 = torch.float32
 
-        local = torch.zeros(R)
-        region = torch.zeros(3, R)
-        for i, (start, size) in enumerate(((0, S), (S, F_), (S + F_, window))):
-            local[start : start + size] = torch.arange(size, dtype=f32)
-            region[i, start : start + size] = 1
-        m_cache, m_fifo, m_core = region
-        self.register_buffer("local", local[None], persistent=False)
+        def row(values: torch.Tensor) -> torch.Tensor:
+            return values.to(torch.float32)[None]
 
-        # Each segment is a sum of the lengths: lengths [1, 5] @ spread.
-        s_len, f_len, comp, c_len, pop = range(5)
+        # Each table row's place within its region, and the region it is in.
+        place_in_region = torch.zeros(table_rows)
+        regions = torch.zeros(3, table_rows)
+        bounds = (
+            (0, spkcache_len),
+            (spkcache_len, fifo_len),
+            (spkcache_len + fifo_len, window),
+        )
+        for i, (start, size) in enumerate(bounds):
+            place_in_region[start : start + size] = torch.arange(size)
+            regions[i, start : start + size] = 1
+        self.register_buffer("place_in_region", row(place_in_region), persistent=False)
+        in_cache, in_fifo, in_core = regions
+
+        # Each length the update reads, spread over the rows it meets by one
+        # matmul, lengths [1, 5] @ spread: a [1, 1] broadcast runs on the host.
+        cache_len, fifo_frames, compressed, core_len, pop_len = range(5)
         segments = [
-            ("t", R, {s_len: m_fifo + m_core, f_len: m_core}),
-            ("lim", R, {s_len: m_cache, f_len: m_fifo, c_len: m_core}),
-            ("s_end", R, {s_len: 1.0, pop: 1.0}),
-            ("use_sp", R, {comp: m_cache}),
-            ("s_len_s", S, {s_len: 1.0}),
-            ("f_len_s", S, {f_len: 1.0}),
-            ("s_end_s", S, {s_len: 1.0, pop: 1.0}),
-            ("comp_s", S, {comp: 1.0}),
-            ("pop_f", F_, {pop: 1.0}),
-            ("f_len_f", F_, {f_len: 1.0}),
-            ("fc_len_f", F_, {f_len: 1.0, c_len: 1.0}),
+            (
+                "place_offset",
+                table_rows,
+                {cache_len: in_fifo + in_core, fifo_frames: in_core},
+            ),
+            (
+                "region_len",
+                table_rows,
+                {cache_len: in_cache, fifo_frames: in_fifo, core_len: in_core},
+            ),
+            ("cache_end", table_rows, {cache_len: 1.0, pop_len: 1.0}),
+            ("use_cache_preds", table_rows, {compressed: in_cache}),
+            ("cache_len", spkcache_len, {cache_len: 1.0}),
+            ("fifo_frames", spkcache_len, {fifo_frames: 1.0}),
+            ("cache_end_slots", spkcache_len, {cache_len: 1.0, pop_len: 1.0}),
+            ("compressed", spkcache_len, {compressed: 1.0}),
+            ("pop_len", fifo_len, {pop_len: 1.0}),
+            ("fifo_frames_fifo", fifo_len, {fifo_frames: 1.0}),
+            ("fifo_core_end", fifo_len, {fifo_frames: 1.0, core_len: 1.0}),
         ]
         spread = torch.zeros(5, sum(n for _, n, _ in segments))
         self.segments = []
         at = 0
         for name, n, terms in segments:
-            for row, value in terms.items():
-                spread[row, at : at + n] = value
+            for length, value in terms.items():
+                spread[length, at : at + n] = value
             self.segments.append((name, at, n))
             at += n
         self.register_buffer("spread", spread, persistent=False)
 
         # The silence frames, and the disabled picks' rows in the last speaker
         # lifted from -1 to 0, above every frame upstream scores -inf.
-        tail = torch.zeros(K, R)
-        tail[:, L : L + sil] = _SIL_SCORE
-        tail[K - 1, R - S :] = 1.0
+        tail = torch.zeros(n_spk, table_rows)
+        tail[:, num_frames : num_frames + sil_frames] = _SIL_SCORE
+        tail[n_spk - 1, table_rows - spkcache_len :] = 1.0
         self.register_buffer("tail", tail, persistent=False)
-        self.register_buffer("j", torch.arange(S, dtype=f32)[None], persistent=False)
-        self.register_buffer("jf", torch.arange(F_, dtype=f32)[None], persistent=False)
         self.register_buffer(
-            "cols_r", torch.arange(R, dtype=f32)[:, None], persistent=False
+            "cache_slots", row(torch.arange(spkcache_len)), persistent=False
         )
         self.register_buffer(
-            "slot", torch.arange(S, dtype=f32)[:, None], persistent=False
+            "fifo_slots", row(torch.arange(fifo_len)), persistent=False
         )
-        self.strong_boost, self.weak_boost = strong, weak
+        self.register_buffer(
+            "table_index", row(torch.arange(table_rows)).T, persistent=False
+        )
+        self.register_buffer(
+            "rank_slots", row(torch.arange(spkcache_len)).T, persistent=False
+        )
 
     def speaker_probs(self, hidden: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         """Upstream's speaker_probs over one window, `valid` a [1, frames] row
@@ -253,23 +277,39 @@ class _RBLNSortformerModules(nn.Module):
         Returns:
             The new spkcache, fifo and spkcache_preds, zeros past their frames.
         """
-        S, F_, L, R = self.S, self.F, self.L, self.R
-        spread = lengths.reshape(1, 5) @ self.spread
-        v = {name: spread[:, at : at + n] for name, at, n in self.segments}
+        spkcache_len, fifo_len = self.spkcache_len, self.fifo_len
+        rows = lengths.reshape(1, 5) @ self.spread
+        spread = {name: rows[:, at : at + n] for name, at, n in self.segments}
+        slots = self.cache_slots
 
         # The cache rows: the kept rows when the cache overflows, else the
-        # cache grown by the FIFO's pop.
-        u = torch.clamp(self.j - v["s_len_s"], min=0.0)
-        u_row = u + S + (u >= v["f_len_s"]).float() * (F_ - v["f_len_s"])
-        pop_row = torch.where(self.j < v["s_end_s"], u_row, float(self.zero_row))
-        grown = torch.where(self.j < v["s_len_s"], self.j, pop_row)
-        kept = self._compress_spkcache(preds, spkcache_preds, v)
-        cache_rows = torch.where(v["s_end_s"] > S, kept, grown)
-        own = (cache_rows < S).float() * v["comp_s"]
+        # cache grown by the FIFO's pop, the FIFO's frames then the core's.
+        cache_len, fifo_frames = spread["cache_len"], spread["fifo_frames"]
+        cache_end = spread["cache_end_slots"]
+        popped = torch.clamp(slots - cache_len, min=0.0)
+        popped_row = (
+            popped
+            + spkcache_len
+            + (popped >= fifo_frames).float() * (fifo_len - fifo_frames)
+        )
+        popped_row = torch.where(slots < cache_end, popped_row, float(self.zero_row))
+        grown = torch.where(slots < cache_len, slots, popped_row)
+        kept = self._compress_spkcache(preds, spkcache_preds, spread)
+        cache_rows = torch.where(cache_end > spkcache_len, kept, grown)
+        # A row kept from the compressed cache takes its old predictions.
+        from_cache_preds = (cache_rows < spkcache_len).float() * spread["compressed"]
 
-        jf = self.jf + v["pop_f"]
-        jf_row = jf + S + (jf >= v["f_len_f"]).float() * (F_ - v["f_len_f"])
-        fifo_rows = torch.where(jf < v["fc_len_f"], jf_row, float(self.zero_row))
+        # The FIFO rows: what is left after the pop, FIFO frames then core's.
+        fifo_place = self.fifo_slots + spread["pop_len"]
+        fifo_frames = spread["fifo_frames_fifo"]
+        fifo_rows = (
+            fifo_place
+            + spkcache_len
+            + (fifo_place >= fifo_frames).float() * (fifo_len - fifo_frames)
+        )
+        fifo_rows = torch.where(
+            fifo_place < spread["fifo_core_end"], fifo_rows, float(self.zero_row)
+        )
 
         dim = chunk.shape[1]
         sil_row = self.learnable_sil_emb.reshape(1, dim).to(spkcache.dtype)
@@ -278,63 +318,71 @@ class _RBLNSortformerModules(nn.Module):
                 spkcache,
                 fifo,
                 chunk,
-                sil_row.expand(self.sil, dim),
-                spkcache.new_zeros(R - S - self.zero_row, dim),
-                sil_row.expand(S, dim),
+                sil_row.expand(self.sil_frames_per_spk, dim),
+                spkcache.new_zeros(self.table_rows - spkcache_len - self.zero_row, dim),
+                sil_row.expand(spkcache_len, dim),
             ]
         )
-        select = (self.cols_r == cache_rows).to(table.dtype)
+        select = (self.table_index == cache_rows).to(table.dtype)
         new_spkcache = select.T @ table
-        preds_table = F.pad(preds, (0, 0, 0, R - L))
-        keep = own.to(table.dtype)
+        preds_table = F.pad(preds, (0, 0, 0, self.table_rows - self.num_frames))
+        keep = from_cache_preds.to(table.dtype)
         new_preds = (select * (1 - keep)).T @ preds_table
-        new_preds = new_preds + (select[:S] * keep).T @ spkcache_preds
-        new_fifo = (self.cols_r == fifo_rows).to(table.dtype).T @ table
-        return new_spkcache[:S], new_fifo[:F_], new_preds[:S]
+        new_preds = new_preds + (select[:spkcache_len] * keep).T @ spkcache_preds
+        new_fifo = (self.table_index == fifo_rows).to(table.dtype).T @ table
+        return (
+            new_spkcache[:spkcache_len],
+            new_fifo[:fifo_len],
+            new_preds[:spkcache_len],
+        )
 
     def _compress_spkcache(
         self,
         preds: torch.Tensor,
         spkcache_preds: torch.Tensor,
-        v: dict[str, torch.Tensor],
+        spread: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """The rows of `update`'s table upstream's _compress_spkcache keeps, in
         its order, as a [1, S] row: `update` gathers them, so
         the overflowing and the growing cache share one gather."""
-        S, K, L, R = self.S, self.K, self.L, self.R
+        spkcache_len, n_spk = self.spkcache_len, self.n_spk
+        table_rows = self.table_rows
         # A frame's place in upstream's concatenated cache, and its validity.
-        t = self.local + v["t"]
-        valid = (self.local < v["lim"]).float() * (t < v["s_end"]).float()
-        late = t >= S
-        use_sp = v["use_sp"] > 0
+        place = self.place_in_region + spread["place_offset"]
+        valid = (self.place_in_region < spread["region_len"]).float()
+        valid = valid * (place < spread["cache_end"]).float()
+        late = place >= spkcache_len
+        use_cache_preds = spread["use_cache_preds"] > 0
 
         # exp of upstream's score: 2 q1_k prod_{j != k} q0_j, for speech only.
-        preds_t = F.pad(preds.T, (0, R - L))
-        sp_t = F.pad(spkcache_preds.T, (0, R - S))
-        p = torch.where(use_sp, sp_t, preds_t).float()
-        q1 = torch.clamp(p, min=self.threshold)
-        q0 = torch.clamp(1.0 - p, min=self.threshold)
+        preds_t = F.pad(preds.T, (0, table_rows - self.num_frames))
+        cache_preds_t = F.pad(spkcache_preds.T, (0, table_rows - spkcache_len))
+        p = torch.where(use_cache_preds, cache_preds_t, preds_t).float()
+        q1 = torch.clamp(p, min=self.pred_score_threshold)
+        q0 = torch.clamp(1.0 - p, min=self.pred_score_threshold)
         prod = q0
         while prod.shape[0] > 1:
             half = prod.shape[0] // 2
             prod = prod[:half] * prod[half:]
         scores = 2.0 * q1 * (prod / q0) * (p > 0.5).float()
         above = (scores > 1.0).float()
-        enough = ((above * valid).sum(1, keepdim=True) >= self.min_pos).float()
-        scores = scores * (1.0 - (1.0 - above) * enough)
-        scores = torch.where(late, scores * self.latest, scores)
+        enough = (above * valid).sum(1, keepdim=True) >= self.min_pos_scores
+        scores = scores * (1.0 - (1.0 - above) * enough.float())
+        scores = torch.where(late, scores * self.latest_scale, scores)
         scores = scores * valid
         scores = self._boost_topk_scores(scores, self.strong_boost, scale_factor=2)
         scores = self._boost_topk_scores(scores, self.weak_boost, scale_factor=1)
         scores = scores - (scores <= 0).float() + self.tail
 
         # Upstream's top S of the flat scores, then sorted, by a rank one-hot.
-        picks = torch.topk(scores.reshape(1, K * R), S, dim=1, sorted=False).indices
-        across = picks.expand(S, S)
+        picks = torch.topk(
+            scores.reshape(1, n_spk * table_rows), spkcache_len, dim=1, sorted=False
+        ).indices
+        across = picks.expand(spkcache_len, spkcache_len)
         rank = (across > across.T).float().sum(0, keepdim=True)
-        order = (self.slot == rank).float()
+        order = (self.rank_slots == rank).float()
         # An int32 to float cast runs on the host; an int16 one does not.
-        return torch.remainder(picks, R).to(torch.int16).float() @ order.T
+        return torch.remainder(picks, table_rows).to(torch.int16).float() @ order.T
 
     @staticmethod
     def _boost_topk_scores(
@@ -386,7 +434,7 @@ class _RBLNSortformerSpeakerEncoder(nn.Module):
         """
         modules = self.sortformer_modules
         left, window = self.left, self.window
-        context = modules.S + modules.F
+        context = modules.spkcache_len + modules.fifo_len
         chunk_embs = self.pre_encode.proj(features)
         embs = torch.cat([spkcache, fifo, chunk_embs])
         states = self.encoder(embs, cos, sin, valid.unsqueeze(0))
