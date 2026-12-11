@@ -146,15 +146,11 @@ class RBLNDeepseekV4WindowCache(_RBLNDeepseekV4Cache):
         prefill = self._blocks(scheduler.max_num_batched_tokens)
         pool = scheduler.max_num_seqs * decode + prefill
         if vllm_config.cache_config.enable_prefix_caching:
+            # Cached window pages, including retention snapshots, hold no
+            # reference once their request moves past them, so this pool
+            # evicts them in LRU order. Sizing the pool for every snapshot of
+            # every request would grow it with max_model_len / retention.
             pool *= 2
-            retention = vllm_config.cache_config.prefix_cache_retention_interval
-            if retention:
-                length = vllm_config.model_config.max_model_len
-                tail = -(-(2 * self.segment - 1) // self.block_size)
-                retained = min(
-                    length // retention * tail, -(-length // self.block_size)
-                )
-                pool += scheduler.max_num_seqs * retained
         return RBLNDeepseekV4WindowSpec(
             num_state_slots=pool + 1,
             blocks_per_request=decode,
