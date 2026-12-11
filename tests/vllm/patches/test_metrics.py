@@ -809,9 +809,8 @@ class TestPrefillReplay:
         monkeypatch.setattr(
             pm, "get_dp_group", lambda: types.SimpleNamespace(world_size=1)
         )
-        runner = _Runner(model_state=object())
+        runner = _Runner(model_state=object(), calls=calls)
         pm.load_model(runner)
-        runner.calls = calls
         return runner
 
     @staticmethod
