@@ -193,9 +193,6 @@ class RBLNEncoderGraphManager:
             budget: [spec for spec in budget_specs if spec.carried]
             for budget, budget_specs in specs.items()
         }
-        # A run's carried outputs are read by the item's next run, so the
-        # compiled encoder must not reuse their buffers.
-        self.carries_state = any(self.carried_specs.values())
         self._initial_states: dict[int, list[torch.Tensor]] = {}
         # The buffers are keyed by their entries along the inputs' axis.
         self.bucket_sizes = {

@@ -2082,6 +2082,8 @@ def test_an_encoder_that_carries_state_gets_its_own_output_buffers(
     assert static_output[encoder] is not carries_state
 
 
+
+
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):
     runner = make_model_runner(additional_config={"prefill_chunk_size": [64, 128]})
     short, _ = _step(runner, schedule_new("a", prompt_token_ids=[list(range(40))]))

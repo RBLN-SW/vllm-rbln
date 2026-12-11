@@ -340,7 +340,6 @@ def test_a_carried_input_starts_each_item_at_its_pad_and_takes_the_last_output()
 
     outputs = manager.execute({"pixel_values": None})
 
-    assert manager.carries_state
     assert seen == [0, 1, 2, 0]
     assert [output.shape[0] for output in outputs] == [10, 4]
 
