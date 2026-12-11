@@ -744,6 +744,7 @@ class TestInitializeFromConfig:
         worker.model_runner = SimpleNamespace(
             initialize_kv_cache=lambda cfg: init_calls.append(cfg),
             register_kv_caches_with_connector=lambda: None,
+            kv_multi_view_allocations=set(),
         )
         _attach_sizer(worker)
         worker.initialize_from_config(kv_cfg)
@@ -832,6 +833,8 @@ class TestCompileOrWarmUpModel:
         worker.model_runner = SimpleNamespace(
             warmup_model=warmup,
             kv_cache_config=SimpleNamespace(num_blocks=10),
+            kv_multi_view_allocations=set(),
+            kv_view_programs=[],
         )
         _attach_sizer(worker)
         return worker, calls
@@ -1105,6 +1108,7 @@ class TestDynamicKvBlockCountRpcs:
         seen: list = []
         worker = SimpleNamespace(
             vllm_config=vllm_config,
+            model_runner=SimpleNamespace(kv_view_programs=[]),
             dynamic_kv=SimpleNamespace(
                 compute_num_blocks=lambda: seen.append(get_current_vllm_config()),
                 apply_num_blocks=lambda n: seen.append(get_current_vllm_config()),
@@ -1244,7 +1248,8 @@ class TestKVConnectorScopes:
             model_runner=SimpleNamespace(
                 register_kv_caches_with_connector=lambda: seen.append(
                     ("register", get_current_vllm_config())
-                )
+                ),
+                kv_view_programs=[],
             ),
             dynamic_kv=SimpleNamespace(
                 apply_num_blocks=lambda n: n, defers_kv_registration=True

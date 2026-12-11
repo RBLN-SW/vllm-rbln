@@ -471,7 +471,12 @@ class DynamicKvSizer:
         for name, cache in zip(kv_caches.names, kv_caches.caches, strict=True):
             if name not in self.model_runner.fixed_kv_cache_tensors:
                 allocations.setdefault(kv_cache_tensor_key(cache), name)
-        selected = select_kv_inputs(programs, allocations, self.program_inputs)
+        selected = select_kv_inputs(
+            programs,
+            allocations,
+            self.program_inputs,
+            self.model_runner.kv_multi_view_allocations,
+        )
         hint_blocks = self.model_runner.kv_cache_config.num_blocks
         groups: dict[int, tuple[list[Any], Any]] = {}
         for spec, program in selected:
@@ -783,6 +788,7 @@ class DynamicKvSizer:
             mr.device,
             mr.fixed_kv_cache_tensors,
         )
+        mr.reset_kv_view_layouts()
 
         # Warm-up latched the adaptive buffer sizes at the old num_blocks;
         # without this the next forward raises "variable dim changed".

@@ -169,6 +169,7 @@ class TestComputeDynamicKvNumBlocks:
                     names=list(caches), caches=list(caches.values())
                 ),
                 fixed_kv_cache_tensors={},
+                kv_multi_view_allocations=set(),
             ),
             programs=list(programs),
             program_inputs=bindings,
@@ -527,6 +528,7 @@ class TestWarmupCapturesPrograms:
                 ),
                 kv_caches=SimpleNamespace(names=["state"], caches=[cache]),
                 fixed_kv_cache_tensors={},
+                kv_multi_view_allocations=set(),
             ),
         )
         with DynamicKvSizer.capture_programs(sizer) as programs:
@@ -893,6 +895,7 @@ class TestDynamicKvFailuresRaise:
                     num_blocks=211, kv_cache_tensors=_kv_cache_tensors(2)
                 ),
                 kv_caches=SimpleNamespace(names=[], caches=[]),
+                kv_multi_view_allocations=set(),
             ),
             programs=list(programs),
             program_inputs={},

@@ -45,6 +45,7 @@ from tests.vllm.v1.worker.utils import (
     schedule_cached,
     schedule_new,
 )
+from vllm_rbln.v1.attention.kv_cache_bindings import kv_cache_tensor_key
 from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.attn_utils import KVCaches
@@ -519,6 +520,7 @@ def _copy(
     runner = object.__new__(RBLNModelRunner)
     runner.shared_kv_cache_layers = shared or {}
     runner.aux_kv_cache_specs = aux_specs or {}
+    runner.kv_cache_tagged_layers = set()
     runner.block_tables = object()
     runner.req_states = RequestState(1, 16, 8, torch.device("cpu"))
     runner.kv_cache_config = SimpleNamespace(
@@ -731,7 +733,10 @@ def test_a_recurrent_state_views_its_page_and_its_aux_caches_follow_the_owner():
     assert caches["gdn.1.conv"].shape == (num_blocks, 3, 8)
     assert caches["gdn.1.conv"] is caches["gdn.2.conv"]
     assert caches["gdn.1.conv"].data_ptr() != caches["full.0"].data_ptr()
-    assert len(kv.bases) == 2
+    # Each shape the shared page is read in is its own input.
+    assert [tuple(base.shape) for base in kv.bases] == [
+        tuple(caches[name].shape) for name in ("full.0", "gdn.1", "gdn.1.conv")
+    ]
 
 
 def test_a_recurrent_state_of_two_tensors_is_refused():
@@ -1196,12 +1201,10 @@ class TestStep:
             NULL_BLOCK_ID,
         ]
 
-    def test_a_shared_buffer_is_bound_in_the_full_attention_shape(
-        self, make_model_runner
-    ):
+    def test_each_view_of_a_shared_buffer_is_its_own_input(self, make_model_runner):
         # A sliding-window layer ahead of a full-attention one on one buffer, its
-        # kernel on its window: the two views differ, and the graph input must
-        # be the full-attention layer's, the one the static address names.
+        # kernel on its window: the two views differ, so each is a graph input
+        # and the buffer is multi-view for host copies.
         config = make_runner_config()
         shape = dict(
             block_size=BLOCK_SIZE,
@@ -1220,11 +1223,13 @@ class TestStep:
                 ],
             ),
         )
-        infos = dict(zip(runner.kv_caches.names, runner.kv_caches.view_infos))
-        assert infos["swa.0"].view_shape != infos["full.0"].view_shape
-        assert [tuple(b.shape) for b in runner.kv_caches.bases] == [
-            infos["full.0"].view_shape
-        ]
+        caches = dict(zip(runner.kv_caches.names, runner.kv_caches.caches))
+        assert caches["swa.0"].shape != caches["full.0"].shape
+        assert caches["swa.0"].data_ptr() == caches["full.0"].data_ptr()
+        assert runner.kv_caches.bases == []
+        assert runner.kv_multi_view_allocations == {
+            kv_cache_tensor_key(caches["full.0"])
+        }
 
     def test_a_prefix_hit_s_copies_land_before_the_step(self, runner):
         # Block b holds b in every row. A sub-block hit copies the first rows of

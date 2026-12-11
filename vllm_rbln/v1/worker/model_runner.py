@@ -27,6 +27,8 @@ Two compiled functions serve every step: the forward, whose prefill and decode
 graphs the attention metadata tells apart, and `compute_logits`.
 """
 
+from collections import defaultdict
+from collections.abc import Sequence
 from contextlib import nullcontext
 from functools import partial
 from typing import Any, NamedTuple
@@ -97,7 +99,11 @@ from vllm_rbln.forward_context import set_forward_context
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.interfaces import SupportsRBLNEncoderGraph
 from vllm_rbln.v1.attention.kv_cache_bindings import (
+    ViewKey,
     build_kv_cache_forward_context_kwargs,
+    kv_cache_tensor_key,
+    kv_view_layouts_from_programs,
+    sub_block_copy_pairs,
 )
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 from vllm_rbln.v1.core.utils import (
@@ -353,6 +359,13 @@ class RBLNModelRunner:
         # Fixed-capacity caches, kept across a dynamic-KV resize.
         self.fixed_kv_cache_tensors: dict[str, torch.Tensor] = {}
         self.aux_kv_cache_specs: dict[str, RBLNBlockAuxSpec] = {}
+        # Device layout each KV view's kernel writes, by (dtype, view shape).
+        self.kv_view_layouts: dict[ViewKey, Any] = {}
+        # Allocations whose views are separate graph inputs, and the programs
+        # whose ports give each view its layout.
+        self.kv_multi_view_allocations: set[tuple] = set()
+        self.kv_view_programs: list[Any] = []
+        self.kv_cache_tagged_layers: set[str] = set()
         # Indexed by KV cache group id.
         self.attn_groups: list[list[AttentionGroup]] = []
         self.kernel_block_sizes: list[int] = []
@@ -513,6 +526,7 @@ class RBLNModelRunner:
             self.device,
             self.fixed_kv_cache_tensors,
         )
+        self.reset_kv_view_layouts()
         forward_context = self.vllm_config.compilation_config.static_forward_context
         aux_specs: dict[str, RBLNBlockAuxSpec] = {
             name: module.get_aux_cache_spec(self.vllm_config)
@@ -569,6 +583,49 @@ class RBLNModelRunner:
             len(self.kv_caches.caches),
             len(self.kv_caches.bases) or len(self.kv_caches.caches),
             kv_cache_config.num_blocks,
+        )
+
+    def reset_kv_view_layouts(self) -> None:
+        """Mark the storages read in several shapes: each view is its own graph
+        input. Fresh caches carry no layout tags; warm-up or the resize tags them."""
+        assert self.kv_caches is not None
+        shapes_by_storage: dict[Any, set[tuple[int, ...]]] = defaultdict(set)
+        for kv in self.kv_caches.caches:
+            shapes_by_storage[kv_cache_tensor_key(kv)].add(tuple(kv.shape))
+        self.kv_multi_view_allocations = {
+            key for key, shapes in shapes_by_storage.items() if len(shapes) > 1
+        }
+        self.kv_cache_tagged_layers = set()
+
+    def record_kv_view_layouts(self, programs: Sequence[Any]) -> None:
+        """Tag each KV view with the layout its own input port declares."""
+        assert self.kv_caches is not None
+        named = list(zip(self.kv_caches.names, self.kv_caches.caches, strict=True))
+        self.kv_view_programs = list(programs)
+        view_keys = {(kv.dtype, tuple(kv.shape)) for _, kv in named}
+        self.kv_view_layouts = kv_view_layouts_from_programs(programs, view_keys)
+        self.kv_cache_tagged_layers = set()
+        for name, kv in named:
+            layout = self.kv_view_layouts.get((kv.dtype, tuple(kv.shape)))
+            if layout is None or not kv.is_contiguous():
+                continue
+            torch.rbln.set_view_layout(kv, layout)
+            self.kv_cache_tagged_layers.add(name)
+        untagged = sorted(
+            name
+            for name, kv in named
+            if kv_cache_tensor_key(kv) in self.kv_multi_view_allocations
+            and name not in self.kv_cache_tagged_layers
+        )
+        if untagged:
+            raise RuntimeError(
+                "No single compiled layout for the KV views of "
+                f"{untagged}; a copy of them could not name a layout."
+            )
+        logger.info(
+            "KV view layouts from compiled ports: %d views, %d layers tagged",
+            len(self.kv_view_layouts),
+            len(self.kv_cache_tagged_layers),
         )
 
     def register_kv_caches_with_connector(self) -> None:
@@ -928,6 +985,19 @@ class RBLNModelRunner:
                     continue
                 cache = self.kv_caches.caches[self.kv_caches.positions[name]]
                 axis = self.kv_caches.block_axes[name]
+                if (
+                    num_tokens is not None
+                    and name in self.kv_cache_tagged_layers
+                    and not self.model_config.use_mla
+                ):
+                    # The tag reads each view in the layout its kernel wrote,
+                    # so only the prefix rows move.
+                    for dst_view, src_view in sub_block_copy_pairs(
+                        cache, axis, src, dst, num_tokens, per_block
+                    ):
+                        dsts.append(dst_view)
+                        srcs.append(src_view)
+                    continue
                 if per_block > 1 or num_tokens is None:
                     # A manager block is per_block kernel blocks, and only a
                     # whole one is the same bytes in every kernel's layout.
