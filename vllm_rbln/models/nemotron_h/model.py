@@ -211,17 +211,10 @@ class Nemotron3_5TranscribeForConditionalGeneration(
     def get_kv_cache_groups(
         cls, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
     ) -> list[KVCacheGroupSpec]:
-        """Upstream's groups, rearranged so the longest repeat of the layer pattern
-        that fits rolls into a compiler loop.
-
-        The j-th layers of all groups share one tensor (slot j), and the compiler
-        sees every layer on a slot as reading the one before it. A loop therefore
-        needs each position of the period in one group, iteration k of every group
-        on slot k, and no other layer on those slots. Each group takes one position
-        and lists its loop layers first, then layers outside the loop. A repeat fits
-        when every cache type's outside layers fill no more than its groups' slots
-        past the loop; the slot count and no type's group count grow.
-        """
+        """Upstream's groups, rearranged so the longest repeat of the layer
+        pattern rolls into a compiler loop: iteration k of the repeat takes slot
+        k of every group, and no layer outside the repeat shares those slots. The
+        slot count and each cache type's group count stay upstream's."""
         groups = get_kv_cache_groups(vllm_config, kv_cache_spec)
         # A KV connector keeps upstream's layout, as GLM-5.3's grouping does.
         if not groups or vllm_config.kv_transfer_config is not None:
