@@ -2098,6 +2098,46 @@ def test_the_staged_mm_embeds_take_the_model_state_s_width(make_model_runner):
     assert width != runner.model_config.get_hidden_size()
 
 
+@pytest.mark.parametrize("device_type", ["cpu", "meta"])
+def test_an_encoder_on_the_host_is_left_uncompiled(
+    make_model_runner, monkeypatch, device_type
+):
+    import vllm_rbln.v1.worker.model_runner as module
+    from vllm_rbln.v1.worker.model_states.default import DefaultModelState
+
+    model = _MultimodalModel()
+    encoder = torch.nn.Identity()
+    monkeypatch.setattr(
+        module,
+        "get_model_loader",
+        lambda load_config: SimpleNamespace(load_model=lambda **kwargs: model),
+    )
+    monkeypatch.setattr(module, "compile", lambda target, **kwargs: ("npu", target))
+    monkeypatch.setattr(module, "mark_decoder_regions", lambda model: None)
+    monkeypatch.setattr(module, "build_process_group_dict", lambda: {})
+    monkeypatch.setattr(module, "check_rbln_multimodal", lambda config, model: None)
+    monkeypatch.setattr(
+        module,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    built = []
+    state = object.__new__(DefaultModelState)
+    state.model = model
+    state.encoder_graph_manager = SimpleNamespace(
+        compile=lambda compile_fn: built.append(compile_fn(encoder))
+    )
+    state.language_model_path = ["language_model"]
+    monkeypatch.setattr(module, "init_model_state", lambda *args: state)
+    runner = make_model_runner()
+    runner.encoder_cache = object()
+    runner.device = torch.device(device_type)
+
+    runner.load_model()
+
+    assert built == ([encoder] if device_type == "cpu" else [("npu", encoder)])
+
+
 def test_a_prefill_pads_to_the_shortest_chunk_size_that_holds_it(make_model_runner):
     runner = make_model_runner(additional_config={"prefill_chunk_size": [64, 128]})
     short, _ = _step(runner, schedule_new("a", prompt_token_ids=[list(range(40))]))

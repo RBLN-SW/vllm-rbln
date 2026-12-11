@@ -470,6 +470,11 @@ class RBLNModelRunner:
             check_rbln_multimodal(self.vllm_config, self.model)
 
             def compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
+                if self.device.type == "cpu":
+                    # NOTE(RBLN): --rbln-encoder-device cpu. The model was
+                    # loaded on the host; leave the encoder uncompiled so it
+                    # runs eagerly there.
+                    return encoder
                 # The encoder's outputs leave its graph for the encoder cache.
                 return compile_graph(encoder, use_direct_dispatch=False, dtype="")
 

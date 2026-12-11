@@ -429,6 +429,13 @@ def _validate(vllm_config: "VllmConfig") -> None:
             "parallelism on RBLN."
         )
 
+    if rbln_config.encoder_device == "cpu" and not vllm_config.is_mm_encoder_only:
+        raise ValueError(
+            "--rbln-encoder-device cpu needs an encoder-only instance "
+            "(--mm-encoder-only, or an EC producer): the language model has no "
+            "host path on RBLN."
+        )
+
     if getattr(text_config, "model_type", None) == "qwen3_next":
         raise ValueError(
             "Qwen3-Next is not supported on the RBLN vLLM path yet: its "

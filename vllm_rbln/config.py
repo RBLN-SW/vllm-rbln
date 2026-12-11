@@ -71,6 +71,7 @@ ModelImpl = Literal["vllm", "optimum"]
 
 DecodeBatchBucketStrategy = Literal["exponential", "linear", "manual"]
 CompileDtype = Literal["", "float16", "bfloat16"]
+EncoderDevice = Literal["rbln", "cpu"]
 
 
 @vllm_config_dataclass
@@ -167,6 +168,11 @@ class RBLNConfig(RBLNConfigBase):
     least) and the processor upper bound for an image or a video frame, GLM-5.3
     and MiniMax-M3 the same powers of two and the processor upper bound of each
     enabled modality (an image, or a video segment for MiniMax-M3)."""
+
+    encoder_device: EncoderDevice = "rbln"
+    """Device an encoder-only instance (`--mm-encoder-only`, or an EC producer)
+    runs on. `cpu` loads the encoder on the host and runs it eagerly,
+    uncompiled, which is far slower than on an NPU."""
 
     use_w8a8: bool = False
     """Opt in to W8A8. W8A16 runs on every RBLN NPU, W8A8 only on the ones

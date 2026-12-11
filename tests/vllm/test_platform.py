@@ -482,6 +482,22 @@ class TestRejectedConfigs:
         with pytest.raises(ValueError, match="encoder-only instance"):
             reconfigure(mutate)
 
+    def test_a_host_encoder_without_an_encoder_only_instance(self, reconfigure):
+        def on_host(mm_encoder_only):
+            def mutate(config):
+                config.additional_config = replace(
+                    config.additional_config, encoder_device="cpu"
+                )
+                config.model_config.multimodal_config = SimpleNamespace(
+                    mm_encoder_only=mm_encoder_only
+                )
+
+            return mutate
+
+        with pytest.raises(ValueError, match="--rbln-encoder-device cpu"):
+            reconfigure(on_host(False))
+        reconfigure(on_host(True))
+
     def test_lora(self, reconfigure):
         with pytest.raises(ValueError, match="LoRA"):
             reconfigure(lambda config: setattr(config, "lora_config", object()))
@@ -2188,6 +2204,23 @@ class TestModelImpl:
         assert isinstance(config.additional_config, RBLNConfig)
         assert RblnPlatform.device_type == "rbln"
         assert os.environ[platform.envs.RESOLVED_MODEL_IMPL_ENV] == "vllm"
+
+    def test_a_host_encoder_names_the_host_for_the_device_config(
+        self, on_the_other_path
+    ):
+        """Upstream builds `DeviceConfig` from the platform's device type.
+
+        The wrapper names the host before that, and only for the build that asks:
+        the hook refuses this one, a language model, after the device was read.
+        """
+        with pytest.raises(ValueError, match="--rbln-encoder-device cpu"):
+            _build(model_impl="vllm", additional_config={"encoder_device": "cpu"})
+        assert RblnPlatform.device_type == "cpu"
+
+        config = _build(model_impl="vllm")
+
+        assert RblnPlatform.device_type == "rbln"
+        assert config.device_config.device_type == "rbln"
 
     def test_legacy_device_tensor_off_requires_unsetting_it(
         self, on_the_other_path, monkeypatch

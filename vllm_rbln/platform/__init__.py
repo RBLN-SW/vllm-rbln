@@ -289,6 +289,15 @@ class RblnPlatform(Platform):
             if model_impl == "vllm" and self.max_num_batched_tokens is None:
                 self.max_num_batched_tokens = RBLN_DEFAULT_MAX_NUM_BATCHED_TOKENS
             _apply_model_impl(model_impl)
+            if model_impl == "vllm" and _encoder_device(self.additional_config) == (
+                "cpu"
+            ):
+                # NOTE(RBLN): --rbln-encoder-device cpu. Upstream builds the
+                # DeviceConfig below from this, and the worker hands that device
+                # to the runner: model loading, input staging and the encoder
+                # all follow it. A spawned process re-imports this module onto
+                # `rbln` and reads the device off the config it is handed.
+                RblnPlatform.device_type = "cpu"
             # TODO(vllm-rbln>=0.14.0): delete the legacy chunk-size alias.
             if model_impl == "optimum" and self.max_num_batched_tokens is not None:
                 from vllm_rbln.config import build_optimum_rbln_config
@@ -494,6 +503,14 @@ class RblnPlatform(Platform):
             additional_kwargs["kv_cache_bases"] = kwargs["kv_cache_bases"]
 
         return additional_kwargs
+
+
+def _encoder_device(additional_config: Any) -> str | None:
+    """`encoder_device` as the arguments give it, ahead of the resolved config:
+    a mapping of field names, or a config built by the caller."""
+    if isinstance(additional_config, dict):
+        return additional_config.get("encoder_device")
+    return getattr(additional_config, "encoder_device", None)
 
 
 def _apply_model_impl(model_impl: "ModelImpl", *, publish: bool = True) -> None:
