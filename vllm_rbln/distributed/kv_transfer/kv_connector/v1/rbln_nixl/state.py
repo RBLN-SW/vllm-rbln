@@ -75,7 +75,6 @@ class AreaPlace(NamedTuple):
 
 
 class GroupedShardPlan(NamedTuple):
-    logical_pairs: tuple[tuple[int, int], ...]
     regions: list[int]
     pieces: list[list["Piece"]]
     groups: tuple[tuple[int, int], ...]
@@ -127,6 +126,7 @@ def pair_area(
     kv_per_block: int,
     every_holder: bool,
     region_id: int,
+    peer_heads: tuple[int, int] | None = None,
 ) -> list[Piece]:
     """The pieces one local area exchanges with one peer rank's areas.
 
@@ -141,6 +141,12 @@ def pair_area(
     order both descriptor lists are built in.
     """
     (lh0, lh1), (lt0, lt1) = local
+    required_h0, required_h1 = (lh0, lh1)
+    if peer_heads is not None:
+        required_h0 = max(lh0, peer_heads[0])
+        required_h1 = min(lh1, peer_heads[1])
+        if required_h0 >= required_h1:
+            return []
     holders: dict[AreaRect, list[tuple[int, int]]] = {}
     for region, rect, page in peer_areas:
         holders.setdefault(rect, []).append((region, page))
@@ -148,12 +154,12 @@ def pair_area(
     covered = 0
     for rect in sorted(holders):
         (rh0, rh1), (rt0, rt1) = rect
-        h0, h1 = max(lh0, rh0), min(lh1, rh1)
+        h0, h1 = max(required_h0, rh0), min(required_h1, rh1)
         t0, t1 = max(lt0, rt0), min(lt1, rt1)
         if h0 >= h1 or t0 >= t1:
             continue
         covered += (h1 - h0) * (t1 - t0)
-        whole = rect == local
+        whole = rect == local and (h0, h1) == (lh0, lh1)
         same_tokens = (t0, t1) == (lt0, lt1) == (rt0, rt1)
         runs = [(h0, h1)] if same_tokens else [(h, h + 1) for h in range(h0, h1)]
         for run_lo, run_hi in runs:
@@ -219,12 +225,13 @@ def pair_area(
                             (t0, t1),
                         )
                     )
-    if covered != (lh1 - lh0) * (lt1 - lt0):
+    if covered != (required_h1 - required_h0) * (lt1 - lt0):
         offered = ", ".join(
             f"{h0}..{h1 - 1} x {t0}..{t1 - 1}" for (h0, h1), (t0, t1) in sorted(holders)
         )
         raise RuntimeError(
-            f"RBLN NIXL D2D: local region {region_id} holds heads {lh0}..{lh1 - 1} "
+            f"RBLN NIXL D2D: local region {region_id} requires heads "
+            f"{required_h0}..{required_h1 - 1} from the peer "
             f"over tokens {lt0}..{lt1 - 1}, and part of that is outside the peer's "
             f"range: the areas offered ({offered}) do not cover it exactly once."
         )

@@ -304,7 +304,7 @@ class TransferShape:
         return self.window_ratio is not None
 
     @property
-    def supports_pp_swa(self) -> bool:
+    def supports_grouped_swa_pull(self) -> bool:
         return (
             self.has_swa
             and not self.use_host_buffer

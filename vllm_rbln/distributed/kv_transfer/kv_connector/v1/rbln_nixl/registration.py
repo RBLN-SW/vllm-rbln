@@ -55,7 +55,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.glm5_next.attention import kda_rank_groups
-from vllm_rbln.v1.kv_cache import RBLNBlockAuxSpec
+from vllm_rbln.v1.kv_cache import RSD_SHARDS, RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.utils import canonical_kv_layers, kv_cache_extents
 
 logger = init_logger(__name__)
@@ -65,7 +65,6 @@ logger = init_logger(__name__)
 # mirrors the rule the pinned rebel-compiler applies to its packed-KV attention
 # ops; that rule is not an interface the compiler exports, so re-check it when
 # the pin moves.
-RSD_SHARDS = 4
 _LANES = 64
 
 
@@ -104,7 +103,7 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 "RBLN NIXL: cross-layer-blocks mode is not supported with "
                 "pipeline_parallel_size > 1."
             )
-        if self._shape.has_swa and not self._shape.supports_pp_swa:
+        if self._shape.has_swa and not self._shape.supports_grouped_swa_pull:
             raise RuntimeError(
                 "RBLN NIXL: sliding-window attention with pipeline parallelism "
                 "requires device-to-device whole-block pull."
@@ -340,6 +339,17 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 if isinstance(layer_spec, MambaSpec)
                 else self.num_blocks
             )
+            frames_per_block = 1
+            if isinstance(layer_spec, SlidingWindowSpec):
+                frame_tokens = cache_or_caches.shape[self.topo.kv_token_dim]
+                frames_per_block, remainder = divmod(
+                    layer_spec.block_size, frame_tokens
+                )
+                if not frames_per_block or remainder:
+                    raise RuntimeError(
+                        f"RBLN NIXL: {layer_name} uses {frame_tokens}-token "
+                        f"frames, which do not tile its {layer_spec.block_size} tokens."
+                    )
 
             # Collect this entry's logical K/V regions.
             entry_base_addr = cache_or_caches.data_ptr()
@@ -352,11 +362,9 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 else:
                     full_block_len = physical_page_size
 
-                # A pure-SWA single group with `sliding_window < block_size`
-                # trips this: the canonical-layer fallback picks the SWA layer,
-                # whose block count is not the group's. Non-disagg is unaffected.
-                assert cache.shape[0] == num_blocks, (
-                    "All kv cache tensors must have the same number of blocks"
+                assert cache.shape[0] == num_blocks * frames_per_block, (
+                    f"{layer_name}: {cache.shape[0]} KV frames do not cover "
+                    f"{num_blocks} blocks of {frames_per_block} frame(s)"
                 )
                 # Replaces upstream's equal-size check: a spec disagreeing with
                 # what was allocated fails here instead of shifting every

@@ -13,17 +13,25 @@
 # limitations under the License.
 
 from vllm.config import VllmConfig
+from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_rbln.v1.kv_cache import RBLNDeepseekV4WindowSpec, RBLNFixedKVCacheTensor
+from vllm_rbln.v1.kv_cache import (
+    RSD_SHARDS,
+    RBLNDeepseekV4WindowSpec,
+    RBLNFixedKVCacheTensor,
+)
 
 
 def window_pool_pages(
@@ -59,8 +67,46 @@ def fixed_pool_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
     return sum(page * slots for _, page, slots in pages if slots is not None)
 
 
+def _separate_layer_pages(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
+) -> list[tuple[str, int, int | None]] | None:
+    if (pages := window_pool_pages(kv_cache_groups)) is not None:
+        return pages
+    if any(group.host_resident for group in kv_cache_groups):
+        return None
+    layers: dict[str, KVCacheSpec] = {}
+    for group in kv_cache_groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            layers.update(
+                (name, spec.kv_cache_specs[name]) for name in group.layer_names
+            )
+        else:
+            layers.update(dict.fromkeys(group.layer_names, spec))
+    if {type(spec) for spec in layers.values()} != {
+        FullAttentionSpec,
+        SlidingWindowSpec,
+    }:
+        return None
+    transfer = vllm_config.kv_transfer_config
+    if (
+        transfer is None
+        or transfer.kv_connector != "RblnNixlPullConnector"
+        or transfer.kv_buffer_device != "rbln"
+        or not current_platform.is_cr13()
+        or vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost
+    ):
+        return None
+    # With fewer heads than chiplets, kernels can shard tokens within their
+    # own frames. A full-attention page and a window view can then disagree
+    # on the physical byte range for a token slice of the same buffer.
+    if not any(spec.num_kv_heads < RSD_SHARDS for spec in layers.values()):
+        return None
+    return [(name, spec.page_size_bytes, None) for name, spec in layers.items()]
+
+
 class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
-    """Upstream's placement, except in two layouts upstream cannot express.
+    """Add RBLN layouts to upstream's cache placement.
 
     Recurrent states that the model groups onto MLA latent blocks (GLM-5.3's
     KDA): each state group's i-th layer shares the i-th MLA latent cache, and
@@ -75,7 +121,7 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def _get_pool_bytes_per_block(
         self, vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
     ) -> int | None:
-        pages = window_pool_pages(kv_cache_groups)
+        pages = _separate_layer_pages(vllm_config, kv_cache_groups)
         if pages is None:
             return None
         return sum(page for _, page, slots in pages if slots is None)
@@ -86,8 +132,8 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
         num_blocks: int,
     ) -> KVCacheConfig:
-        if (pages := window_pool_pages(kv_cache_groups)) is not None:
-            return self._window_pool_config(
+        if (pages := _separate_layer_pages(vllm_config, kv_cache_groups)) is not None:
+            return self._separate_layer_config(
                 vllm_config, kv_cache_groups, pages, num_blocks
             )
         attn_groups = [
@@ -163,7 +209,7 @@ class RBLNKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             ),
         )
 
-    def _window_pool_config(
+    def _separate_layer_config(
         self,
         vllm_config: VllmConfig,
         kv_cache_groups: list[KVCacheGroupSpec],

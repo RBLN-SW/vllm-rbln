@@ -126,7 +126,7 @@ class RblnNixlWorkerBase(
                 for spec in iter_layer_specs(group.kv_cache_spec)
             )
         }
-        if self._block_state_layers or self._shape.supports_pp_swa:
+        if self._block_state_layers or self._shape.supports_grouped_swa_pull:
             self._supports_pp_hma = True
         super().__init__(vllm_config, engine_id, transfer_config)
 
