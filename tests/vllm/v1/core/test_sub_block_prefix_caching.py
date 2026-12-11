@@ -71,6 +71,11 @@ class TestScheduleSubBlockCopyOps:
         out = sched.schedule()
         assert len(out.kv_cache_copy_ops) == 1
         assert out.kv_cache_copy_ops[0].num_tokens == 8
+        # The copied tokens are reported as a local prefix cache hit.
+        assert req1.prefill_stats.num_local_cached_tokens == 8
+        # The step writes up to token 24, past the copy, so it needs two blocks.
+        assert req1.num_computed_tokens == 24
+        assert len(out.scheduled_new_reqs[0].block_ids[0]) == 2
 
     def test_update_from_output_releases_copy_ops(self):
         # The next update_from_output releases the copy ops' source refs.
@@ -355,6 +360,42 @@ class TestSubBlockHitUnderTheSchedulerBlock:
         ]
 
 
+class TestSubBlockHitUnderPrefillLookahead:
+    # Multi-module MTP with three modules may re-prefill the last two tokens of
+    # a chunk, so neither the full block nor the sub-block index may serve them.
+    @pytest.mark.parametrize("chunk,hit", [(16, 12), (20, 16)])
+    def test_a_hit_stops_short_of_re_prefillable_tokens(self, monkeypatch, chunk, hit):
+        from vllm.config import VllmConfig
+
+        monkeypatch.setattr(
+            VllmConfig, "num_prefill_lookahead_tokens", property(lambda self: 3)
+        )
+        sched = create_rbln_scheduler(
+            enable_prefix_caching=True,
+            block_size=BLOCK_SIZE,
+            sub_block_size=SUB_BLOCK_SIZE,
+            max_num_batched_tokens=chunk,
+            max_model_len=64,
+            num_speculative_tokens=3,
+            speculative_method="mtp",
+        )
+        donor = make_request("0", list(range(40)), BLOCK_SIZE)
+        sched.add_request(donor)
+        out = sched.schedule()
+        sched.update_from_output(out, make_model_runner_output(out))
+        assert donor.num_computed_tokens == chunk
+
+        sharer = make_request("1", list(range(chunk)) + [100] * 20, BLOCK_SIZE)
+        manager = sched.kv_cache_manager
+        _, num_full, _ = manager.get_computed_blocks(sharer, sharer.num_tokens - 1)
+        match = manager.get_computed_blocks_sub_block(sharer, num_full)
+        num_sub = 0
+        if match is not None:
+            num_sub = match.num_tokens
+            manager.release_sub_block_match(match)
+        assert num_full + num_sub == hit
+
+
 class TestSubBlockMatchAgainstFullPool:
     # A match touches its source block before allocation. When no request holds
     # that block, the touch takes it out of the free queue, so the match must
@@ -414,7 +455,11 @@ class TestSubBlockMatchAgainstFullPool:
 
         assert "1" in out.num_scheduled_tokens
         assert out.kv_cache_copy_ops == []
-        assert request.num_external_computed_tokens == SUB_BLOCK_SIZE
+        # The step starts past the connector's tokens, which nothing else covers.
+        assert (
+            request.num_computed_tokens - out.num_scheduled_tokens["1"]
+            == SUB_BLOCK_SIZE
+        )
 
     def test_match_on_a_held_source_is_not_retried(self, monkeypatch):
         # Releasing a match whose source a running request holds frees no block,

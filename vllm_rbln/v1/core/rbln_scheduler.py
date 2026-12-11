@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.interfaces import supports_multimodal_embeddings
 from vllm.utils.hashing import get_hash_fn_by_name
@@ -33,6 +32,7 @@ from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import (
+    KVConnectorBlockState,
     NewRequestData,
     SchedulerOutput,
 )
@@ -40,6 +40,7 @@ from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.metrics.stats import KV_FETCH_IN_PROGRESS, KV_FETCH_WAITING_TO_START
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
@@ -118,11 +119,15 @@ class RBLNSchedulerOutput(SchedulerOutput):
 
 class RBLNScheduler(Scheduler):
     encoder_cache_manager: EncoderCacheManager
+    # Set by Scheduler.__init__, and assigned again by the schedule() copy.
+    prefill_capacity_bound: bool
+    last_prefill_step: int
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
-        # schedule() does not implement these upstream paths.
+        # schedule() keeps upstream's lines for these paths, but no RBLN model or
+        # connector takes them.
         if self.prefix_replay_tokens:
             raise NotImplementedError(
                 "RBLN does not support KV cache groups with prefix replay "
@@ -192,6 +197,7 @@ class RBLNScheduler(Scheduler):
                 sub_block_size=sub_block_size,
                 hash_fn=hash_fn,
                 use_eagle=self.use_eagle_block_drop,
+                num_prefill_lookahead=self.num_prefill_lookahead,
                 log_stats=self.log_stats,
                 enable_kv_cache_events=self.enable_kv_cache_events,
                 dcp_world_size=self.dcp_world_size,
@@ -381,6 +387,7 @@ class RBLNScheduler(Scheduler):
                 )
 
     def schedule(self, throttle_prefills: bool = False) -> RBLNSchedulerOutput:
+        self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -393,23 +400,17 @@ class RBLNScheduler(Scheduler):
         # and the "jump decoding" optimization in the future.
 
         scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        # NOTE(RBLN): The runner reads this step's phase off this dict
-        # (step_is_prefill), which holds because a step is never mixed -- all
-        # decodes, or a lone prefill. Four guards keep it that way:
-        #   (A) the running loop schedules a trailing prefill alone;
-        #   (B) that prefill then skips the waiting loop;
-        #   (C) a waiting prefill defers once anything else is admitted;
-        #   (D) an admitted waiting prefill evicts the decode batch.
-        # Relaxing any of (A)-(D), or clamping a prefill chunk to a single token,
-        # breaks that read; see the step-phase section in v1/core/utils.py for
-        # what it would cost.
+        # NOTE(RBLN): a step is all decodes or one lone prefill, and the runner
+        # reads its phase off num_scheduled_tokens (step_is_prefill). Guards
+        # (A)-(D) below keep it so; see is_prefill and step_is_prefill in utils.py.
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        # No draft slots: the drafter runs its own compiled graphs, outside the target
+        # batch.
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -419,6 +420,14 @@ class RBLNScheduler(Scheduler):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        # Whether a request scheduled this step can use the drafts proposed after
+        # it. Stays set if that request is preempted later in the step.
+        drafts_needed = not self.can_skip_drafts
+        # Whether the running batch contains any prefill requests.
+        prefill_scheduled = False
+        # Whether a waiting request was admitted with prompt left to compute.
+        # Separate from `prefill_scheduled`, which covers only the running loop.
+        prefill_admitted = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
 
@@ -427,24 +436,62 @@ class RBLNScheduler(Scheduler):
 
         self.kv_cache_manager.new_step_starts()
 
-        # NOTE(RBLN): Per-step decode-batch admission budget shared by the
-        # running loop and the waiting-loop remote-KV promotion. can_admit()
-        # enforces the hard cap (max_num_seqs // pp == compiled bucket ceiling)
-        # plus a ceil(demand/pp) soft cap that spreads decodes across
-        # microbatches. At pp == 1 the soft cap == demand (a no-op), so this is
-        # exactly the old `len(scheduled_running_reqs) >= max_num_seqs` gate.
+        # One decode-batch budget for both loops, within the compiled ceiling
+        # max_num_seqs // pp and spread over the PP microbatches.
         decode_budget = DecodeBatchBudget.for_step(
             max_num_seqs=self.max_num_running_reqs,
             pipeline_parallel_size=self._pp_size,
             demand=self._decode_demand(),
         )
 
+        # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+        # all prefill compute unless saturated.
+        defer_prefills = (
+            throttle_prefills and not self.prefill_capacity_bound
+        ) and any(not r.is_prefill_chunk for r in self.running)
+
+        # `long_prefill_token_threshold` exists to stop a long prefill from
+        # starving other requests of the token budget. When it is the only
+        # request there is nobody to starve, so let it use the whole budget.
+        num_running, num_waiting = self.get_request_counts()
+        num_eligible_reqs = num_running + num_waiting
+        long_prefill_token_threshold = (
+            self.scheduler_config.long_prefill_token_threshold
+            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
+            else 0
+        )
+        if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
+            # Floor the cap at a fair share of the input budget so it never
+            # cuts a request below max_num_batched_tokens / num requests.
+            long_prefill_token_threshold = max(
+                long_prefill_token_threshold,
+                self.scheduler_config.max_num_batched_tokens // num_eligible_reqs,
+            )
+
+        # Local prefill cadence: hold prefill until the interval since the last
+        # prefill-carrying step has elapsed, so decode runs in longer
+        # uninterrupted stretches. Mirrors the DP gate above, including its
+        # capacity escape: once a release step cannot drain the waiting queue,
+        # throttling stops (#44558, test_throttle_capacity_bound_guard_admits).
+        # Without that escape a backed-up engine holds both admissions and
+        # in-flight chunks for interval-1 of every interval steps, capping
+        # prefill at roughly one budget per interval and growing the waiting
+        # queue without bound.
+        if (
+            not defer_prefills
+            and self.local_prefill_interval > 1
+            and not self.prefill_capacity_bound
+            # This call becomes executed step num_executed_steps + 1 if it
+            # schedules anything, and last_prefill_step is stamped on the same
+            # convention below.
+            and (self.num_executed_steps + 1) - self.last_prefill_step
+            < self.local_prefill_interval
+            and any(not r.is_prefill_chunk for r in self.running)
+        ):
+            defer_prefills = True
+
         # First, schedule the RUNNING requests.
-        # NOTE(RBLN): Prioritize prefill requests. Given our constraint that the prefill
-        # batch size fixed to 1 if any prefill request is running there must be exactly
-        # one at the end of the list.
-        # Guard (A) of the no-mixed-batching invariant; see the step-phase
-        # section in v1/core/utils.py.
+        # Guard (A): a running prefill sits last in self.running and is scheduled alone.
         req_index = (
             len(self.running) - 1
             if self.running
@@ -474,6 +521,19 @@ class RBLNScheduler(Scheduler):
                 req_index += 1
                 continue
 
+            if self.current_step < request.next_decode_eligible_step:
+                # PP+async: enforce `pp_size` steps between same-req decodes
+                # to match worker-side sampled-tokens broadcast slot ring cadence.
+                req_index += 1
+                continue
+
+            if defer_prefills and request.is_prefill_chunk:
+                # DP prefill balancing: defer this in-progress prefill chunk to a
+                # cadence-aligned step; decodes still run to fill this step.
+                req_index += 1
+                continue
+
+            # The running loop also passes the runner-cache hashes.
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
@@ -485,29 +545,29 @@ class RBLNScheduler(Scheduler):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            # NOTE(RBLN): Under sync-scheduling PP + spec decode, defer a step
-            # with no reconciled base (anchor) token yet -- num_computed_tokens
-            # is optimistically advanced by the drafts, so the RAW num_new_tokens
-            # can still be draft-inflated (drafts held) or negative (post-verify
-            # overshoot). See should_defer_spec_step. Non-spec decode is untouched
-            # (its no-new-tokens case is the plain `<= 0` continue below).
+            # Under sync PP, a spec step with no reconciled base token yet waits;
+            # num_new_tokens is still draft-inflated or negative.
             if should_defer_spec_step(
                 self.num_spec_tokens, request.spec_token_ids, num_new_tokens
             ):
                 req_index += 1
                 continue
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            if 0 < long_prefill_token_threshold < num_new_tokens:
+                num_new_tokens = long_prefill_token_threshold
+            # A prefill chunk never exceeds the largest compiled prefill bucket.
             num_new_tokens = min(num_new_tokens, self._prefill_chunk_size, token_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
             num_new_tokens = min(
-                num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
+                num_new_tokens,
+                self.max_model_len
+                - request.num_computed_tokens
+                - self.num_sampled_tokens_per_step,
             )
 
-            # Cut before scheduling encoder inputs, so that only the items this
-            # chunk overlaps are scheduled.
+            # An image or video range must not straddle two steps; cut first so only the
+            # overlapped items schedule.
             if self._splits_on_mm_prefix(request):
                 num_new_tokens = self._mm_prefix_split(
                     request, request.num_computed_tokens, num_new_tokens
@@ -535,13 +595,22 @@ class RBLNScheduler(Scheduler):
                     request.num_computed_tokens,
                     num_new_tokens,
                     encoder_compute_budget,
+                    # Only a drafter that reads image embeddings looks ahead here.
                     shift_computed_tokens=self.num_prefill_lookahead,
                 )
 
+            # The Mamba split runs after the encoder caps, so a chunk the encoder
+            # shortens still ends block-aligned.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+
+            # Multi-module MTP: avoid ending a prefill chunk within
+            # num_prefill_lookahead of the prefill end.
+            num_new_tokens = self._reserve_prefill_lookahead(
+                request, request.num_computed_tokens, num_new_tokens
+            )
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -555,6 +624,8 @@ class RBLNScheduler(Scheduler):
                 # 3. The encoder cache is exhausted.
                 # 4. Insufficient budget for a block-aligned chunk in hybrid
                 #    models with mamba cache mode \"align\".
+                # 5. Insufficient budget to keep a multi-module MTP prefill
+                #    chunk out of the prefill-lookahead window.
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
@@ -568,12 +639,19 @@ class RBLNScheduler(Scheduler):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
-                        # NOTE(RBLN): Cache blocks only after scheduling is finalized.
+                        # Cache once the step is final; guard (D) can still evict this
+                        # request from it.
                         delay_cache_blocks=True,
                     )
 
                     if new_blocks is not None:
                         # The request can be scheduled.
+                        break
+
+                    if (
+                        self.connector is not None
+                        and self.connector.has_pending_block_frees()
+                    ):
                         break
 
                     # The request cannot be scheduled.
@@ -583,15 +661,26 @@ class RBLNScheduler(Scheduler):
                             self.running,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
-                        self.running.remove(preempted_req)
+                    else:
+                        preempted_req = self.running[-1]
+
+                    # A deferred free will not help with immediate allocation.
+                    if not self._request_blocks_can_be_freed(preempted_req):
+                        break
+
+                    if self.policy == SchedulingPolicy.PRIORITY:
+                        victim_index = self.running.index(preempted_req)
+                        del self.running[victim_index]
+                        if victim_index < req_index:
+                            req_index -= 1
+
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
                             scheduled_running_reqs.remove(preempted_req)
-                            # NOTE(RBLN): the victim was admitted just below its
-                            # append; un-admit it so the stale (over)count does
-                            # not make can_admit() stop admitting early.
+                            # Un-admit the victim from the decode budget.
                             decode_budget.discard()
-                            token_budget += num_scheduled_tokens.pop(preempted_req_id)
+                            restored = num_scheduled_tokens.pop(preempted_req_id)
+                            token_budget += restored
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(
@@ -605,31 +694,46 @@ class RBLNScheduler(Scheduler):
                                     for i in preempted_encoder_inputs
                                 )
                                 encoder_compute_budget += num_embeds_to_restore
-                            req_index -= 1
                     else:
                         preempted_req = self.running.pop()
 
-                    self._preempt_request(preempted_req, scheduled_timestamp)
+                    self._preempt_request(
+                        preempted_req,
+                        scheduled_timestamp,
+                        drop_stale_output=self.requires_kv_delivery,
+                    )
                     preempted_reqs.append(preempted_req)
                     if preempted_req == request:
                         # No more request to preempt. Cannot schedule this request.
                         break
 
             if new_blocks is None:
+                if (
+                    self.policy == SchedulingPolicy.PRIORITY
+                    and request.status == RequestStatus.PREEMPTED
+                ):
+                    # The request was the lowest-priority running request and
+                    # preempted itself. The requests after it have higher
+                    # priority and may still fit (it just freed its blocks);
+                    # it was removed from `self.running`, so `req_index`
+                    # already points at the next one.
+                    continue
                 # Cannot schedule this request.
                 break
 
             # Schedule the request.
             scheduled_running_reqs.append(request)
-            # NOTE(RBLN): every scheduled running req joins this step's decode
-            # batch; admit() keeps the shared budget's count == batch size so the
-            # can_admit() gate (this loop's end and the waiting loop) stops at cap.
+            # Every scheduled running request counts against the decode budget.
             decode_budget.admit()
+            prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             req_index += 1
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, request.num_computed_tokens, num_new_tokens
+            )
 
             # Speculative decode related.
             if request.spec_token_ids:
@@ -660,85 +764,110 @@ class RBLNScheduler(Scheduler):
                     duplicate_encoder_inputs,
                 )
 
-            # NOTE(RBLN): hold the running decode batch within the shared budget
-            # -- the compiled ceiling (max_num_seqs // pp) and the ceil(demand/pp)
-            # spreading cap -- to keep the PP stages balanced (avoid bubbles).
+            # Hold the decode batch within the shared budget.
             if not decode_budget.can_admit():
                 break
 
-        # Record the LoRAs in scheduled_running_reqs
+        # Record the LoRAs of all running requests, including those not
+        # scheduled in this step, which can join a later batch.
         scheduled_loras: set[int] = set()
         if self.lora_config:
             scheduled_loras = set(
                 req.lora_request.lora_int_id
-                for req in scheduled_running_reqs
+                for req in self.running
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        # NOTE(RBLN): We do not attempt to schedule a new prefill request when a running
-        # prefill request is already scheduled.
-        # Guard (B) of the no-mixed-batching invariant; see the step-phase
-        # section in v1/core/utils.py.
+        # Guard (B): a running prefill runs alone, and one left unscheduled holds
+        # the queue too: a request admitted now would sit after it in `running`.
         if (
             not preempted_reqs
-            and self._pause_state == PauseState.UNPAUSED
+            and self._pause_state != PauseState.PAUSED_ALL
             and not (
-                scheduled_running_reqs
+                self.running
                 and is_prefill(
-                    scheduled_running_reqs[0],
+                    self.running[-1],
                     strict_kv_producer=self._strict_kv_producer,
                     pooling=self._is_pooling,
                 )
             )
         ):
-            # NOTE(RBLN): refresh the token budget to determine whether we can schedule
-            # new prefill requests into the running batch.
+            # An admitted prefill evicts the decodes (guard (D)) and gets the whole
+            # budget back, so size its chunk on the full one.
             prefill_token_budget = self.max_num_scheduled_tokens
+            # A match pins its source until applied or released.
+            sub_block_match: SubBlockMatch | None = None
+            no_sub_block_req_id: str | None = None
+            if self.cache_aware_window and not defer_prefills:
+                self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            step_skipped_async_kv: deque[Request] = deque()
+            # Async loads started this step: newer than any block-holder.
+            step_started_kv_loads: list[Request] = []
 
             def skip_request(from_queue: RequestQueue) -> None:
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
-                if self._holds_kv_blocks(request_to_skip):
+                holds_blocks = self._holds_kv_blocks(request_to_skip)
+                if holds_blocks and from_queue is not self.kv_holding_waiting:
+                    step_started_kv_loads.append(request_to_skip)
+                elif holds_blocks:
                     step_skipped_kv_holding.appendleft(request_to_skip)
+                elif from_queue is self.async_kv_waiting:
+                    step_skipped_async_kv.appendleft(request_to_skip)
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
-            sub_block_match = None
-            no_sub_block_req_id: str | None = None
-
-            while token_budget > 0:
+            # Cleared once self.async_kv_waiting's head can't start a load.
+            take_async_kv = True
+            while True:
+                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+                # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
-                if num_running >= self.max_num_active_reqs:
+                loads_only = (
+                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                )
+                if not loads_only:
+                    # Requests holding KV blocks are always drained first, and are
+                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                    request_queue = self.kv_holding_waiting
+                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
+                        request_queue = self._next_waiting_queue(take_async_kv)
+                elif take_async_kv and self._pause_state == PauseState.UNPAUSED:
+                    # No running slot or token budget left: start async KV loads
+                    # only, which take neither until their KV has arrived.
+                    request_queue = self.async_kv_waiting
+                else:
                     break
-
-                request_queue = self.kv_holding_waiting or self.waiting
                 if not request_queue:
                     break
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
-                # NOTE(RBLN): gate every waiting admission by the shared decode
-                # budget so running + waiting stay within the compiled shape
-                # (max_num_seqs // pipeline_parallel_size). It rarely gates a
-                # prefill (this P/D-disagg target's waiting queue holds remote-KV
-                # decodes); when it does, the prefill just waits a few steps for a
-                # slot -- a trade, not a deadlock. Soft cap: remote-KV only.
+                # Every admission counts against the decode budget; the soft cap applies
+                # to remote-KV decodes only.
                 apply_soft_cap = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
                 if not decode_budget.can_admit(apply_soft_cap=apply_soft_cap):
                     break
 
-                if not self._handle_blocked_waiting_request(request):
+                ready_to_schedule = self._handle_blocked_waiting_request(request)
+                if not ready_to_schedule:
                     skip_request(request_queue)
                     continue
 
-                # Check that adding the request still respects the max_loras
-                # constraint.
+                if request.num_stale_output_tokens and not request.drop_stale_output:
+                    # Deliverable stale output still in flight: resuming now
+                    # could resample a position that output later delivers.
+                    # It drains within the pipeline depth.
+                    skip_request(request_queue)
+                    continue
+
+                # Check that adding the request still respects the max_loras constraint.
                 if (
                     self.lora_config
                     and request.lora_request
@@ -760,25 +889,40 @@ class RBLNScheduler(Scheduler):
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
+                    if request.resumable and self.num_hash_lookahead_tokens:
+                        # Resident KV can retain a discarded streaming token's
+                        # hash. Recomputing KV must use the current token sequence.
+                        request.block_hashes.clear()
+                        request.update_block_hashes()
                     did_prefix_cache_lookup = True
-                    # Get locally-cached tokens (full-block matches only).
+                    max_cache_hit_length = (
+                        self.aux_output_connector.max_cache_hit(request)
+                        if self.aux_output_connector is not None
+                        else None
+                    )
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
-                        # Junction to pin (Marconi-style APC) so its
-                        # sparse-retention state (Mamba block / sliding-window
-                        # tail) survives retention and serves a later hit; 0
-                        # if no uncached shared prefix was detected.
                         request.shared_prefix_boundary,
-                    ) = self.kv_cache_manager.get_computed_blocks(request)
+                        hit_diverged,
+                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        # Present a block-aligned local hit to the connector so
+                        # a strictly longer remote hit can supersede a local
+                        # sub-block tail without racing its copy-on-write.
+                        partial_tail = num_new_local_computed_tokens % self.block_size
+                        block_aligned_local = (
+                            num_new_local_computed_tokens - partial_tail
+                        )
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens
+                                request, block_aligned_local
                             )
                         )
+                        if request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
@@ -787,19 +931,72 @@ class RBLNScheduler(Scheduler):
                             skip_request(request_queue)
                             continue
 
-                        request.num_external_computed_tokens = ext_tokens
-                        num_external_computed_tokens = ext_tokens
+                        if self.prefix_replay_tokens and not (
+                            ext_tokens and self._load_restores_replay_window(request)
+                        ):
+                            # DSV41 SWA bounded replay recomputes the hit's last
+                            # window, from the block holding its first
+                            # token; the sliding-window groups retire
+                            # whole blocks below the window of the hit's
+                            # next token. Hits end on a block boundary, or
+                            # a hit ending one token short of one would
+                            # retire the block the replay starts in. A load
+                            # that carries the window replays nothing.
+                            ext_tokens -= ext_tokens % self.block_size
+                            load_kv_async = load_kv_async and ext_tokens > 0
+
+                        if partial_tail and ext_tokens > partial_tail:
+                            # Remote strictly exceeds the full local hit: drop the
+                            # sub-block tail so no CoW is needed, and let the load
+                            # cover it. Trim the partial block out of the local
+                            # computed blocks so it is not adopted from the cache.
+                            new_computed_blocks = (
+                                self.kv_cache_manager.truncate_computed_blocks(
+                                    new_computed_blocks, block_aligned_local
+                                )
+                            )
+                            num_new_local_computed_tokens = block_aligned_local
+                            num_external_computed_tokens = ext_tokens
+                        elif partial_tail:
+                            # Remote does not exceed the full local hit: keep the
+                            # local sub-block tail and load nothing external.
+                            num_external_computed_tokens = 0
+                            # Nothing to load remotely -> not an async-load step;
+                            # clearing avoids the `load_kv_async` assert below.
+                            load_kv_async = False
+                        else:
+                            num_external_computed_tokens = ext_tokens
+
+                        if self.aux_output_connector is not None:
+                            num_external_computed_tokens = (
+                                self.aux_output_connector.cap_external_hit(
+                                    request,
+                                    num_new_local_computed_tokens,
+                                    num_external_computed_tokens,
+                                )
+                            )
+                            load_kv_async &= num_external_computed_tokens > 0
+
+                        if hit_diverged and num_external_computed_tokens == 0:
+                            # No external tokens back the deeper local hit, so its
+                            # resume boundary would have no valid Mamba state.
+                            # Reconcile to the boundary every group agrees on.
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(
+                                request, max_cache_hit_length
+                            )
 
                         connector_prefix_cache_queries = (
                             request.num_tokens - num_new_local_computed_tokens
                         )
                         connector_prefix_cache_hits = num_external_computed_tokens
 
-                    # NOTE(RBLN): Arbitrate between sub-block match and KV connector.
-                    # Skipped on a preemption resume: the query above fixed the
-                    # resume point at the block-aligned local count (LMCache
-                    # asserts on it) and the connector contract allows no second
-                    # query to move it.
+                    # A sub-block hit past the full-block one wins a tie against the
+                    # connector. Not on a preemption resume: the connector query fixed
+                    # its point and allows no second query to move it.
                     resuming_with_connector = (
                         self.connector is not None
                         and request.status == RequestStatus.PREEMPTED
@@ -816,8 +1013,6 @@ class RBLNScheduler(Scheduler):
                             )
                         )
                     if num_sub_block_tokens > 0 and num_external_computed_tokens > 0:
-                        # Cancel the KV connector match in favor of the sub-block match
-                        request.num_external_computed_tokens = 0
                         num_external_computed_tokens = 0
                         load_kv_async = False
                         connector_prefix_cache_hits = 0
@@ -829,35 +1024,58 @@ class RBLNScheduler(Scheduler):
                         + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+                    # DSV41 SWA bounded replay: a KV load that carries the
+                    # window is taken as is; any other hit no longer than the
+                    # replayed window would be recomputed in full and save
+                    # nothing.
+                    window_loaded = bool(
+                        num_external_computed_tokens
+                    ) and self._load_restores_replay_window(request)
+                    if (
+                        not window_loaded
+                        and 0 < num_computed_tokens <= self.prefix_replay_tokens
+                    ):
+                        new_computed_blocks = (
+                            self.kv_cache_manager.empty_kv_cache_blocks
+                        )
+                        num_new_local_computed_tokens = 0
+                        num_external_computed_tokens = 0
+                        connector_prefix_cache_hits = 0
+                        num_computed_tokens = 0
+                        load_kv_async = False
 
-                    # Skip request with pending mm encoding prefetches
-                    if self._ec_transfer_pending(request, num_computed_tokens):
-                        # NOTE(RBLN): the next request overwrites the match, so
-                        # release it here.
-                        if sub_block_match is not None:
-                            assert isinstance(self.kv_cache_manager, RBLNKVCacheManager)
-                            self.kv_cache_manager.release_sub_block_match(
-                                sub_block_match
-                            )
-                            sub_block_match = None
+                    # Include encoder inputs needed to replay the prefix tail.
+                    ec_computed_tokens = num_computed_tokens
+                    if not window_loaded:
+                        ec_computed_tokens = max(
+                            0, num_computed_tokens - self.prefix_replay_tokens
+                        )
+                    if self._ec_transfer_pending(request, ec_computed_tokens):
+                        # The next request overwrites the match.
+                        self._release_sub_block_match(sub_block_match)
+                        sub_block_match = None
                         skip_request(request_queue)
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
-                    if request.prefill_stats is not None:
+                    if request.prefill_stats and request.num_preemptions <= 0:
                         assert num_computed_tokens <= request.num_prompt_tokens
                         request.prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
-                            # Sub-block hits are local prefix cache hits: the
-                            # tokens are copied, not recomputed.
+                            # A sub-block hit is copied, not recomputed.
                             num_local_cached_tokens=(
                                 num_new_local_computed_tokens + num_sub_block_tokens
                             ),
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
+                    self._set_kv_fetch_stage(
+                        request, KV_FETCH_WAITING_TO_START if load_kv_async else None
+                    )
                 else:
                     # KVTransfer: WAITING reqs have num_computed_tokens > 0
-                    # after async KV recvs are completed.
+                    # after async KV recvs are completed. A streaming-input
+                    # session resumes here too, carrying whatever media its
+                    # latest chunk added, so this branch needs the same gate.
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
@@ -871,61 +1089,77 @@ class RBLNScheduler(Scheduler):
                 duplicate_encoder_inputs = []
                 new_encoder_compute_budget = encoder_compute_budget
 
+                # SWA bounded replay: recompute the tail of the hit without
+                # rewriting its cached KV. An async load replays once the KV
+                # has arrived (_update_waiting_for_remote_kv).
+                num_replay_tokens = 0
+
+                if (load_kv_async and not self._admits_inflight_kv_load()) or (
+                    loads_only and not load_kv_async
+                ):
+                    # Past --max-num-inflight-kv-loads, or needs a running slot
+                    # while none is free. It waits at the head of its queue;
+                    # other queues may still admit.
+                    if request_queue is not self.async_kv_waiting:
+                        break
+                    take_async_kv = False
+                    continue
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
+                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+                    # DP prefill balancing: defer this step's local prefill
+                    # compute to a cadence-aligned step.
+                    break
                 else:
+                    # Sized on the full budget; see prefill_token_budget.
+                    request_token_budget = prefill_token_budget
+                    if did_prefix_cache_lookup:
+                        # Fresh admission: local and/or sync external hit.
+                        num_replay_tokens = self._mark_prefix_replay(
+                            request, num_computed_tokens, window_loaded
+                        )
+                        num_computed_tokens -= num_replay_tokens
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
-                    threshold = self.scheduler_config.long_prefill_token_threshold
-                    if 0 < threshold < num_new_tokens:
-                        num_new_tokens = threshold
+
+                    # A new decode joins with one token, not padded to 1 + num_spec
+                    # rows.
+
+                    if 0 < long_prefill_token_threshold < num_new_tokens:
+                        num_new_tokens = long_prefill_token_threshold
                     num_new_tokens = min(num_new_tokens, self._prefill_chunk_size)
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
                     if (
                         not self.scheduler_config.enable_chunked_prefill
-                        and num_new_tokens > token_budget
+                        and num_new_tokens > request_token_budget
+                        and not self.is_mm_encoder_only
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
                         break
 
-                    # NOTE(RBLN): Use prefill_token_budget instead of
-                    # token_budget. Running decode requests may have already
-                    # consumed part of token_budget, but they will be kicked
-                    # out when this new prefill is scheduled (see the
-                    # "disable mixed batching" block below), restoring the
-                    # full budget. Using token_budget here would clip the
-                    # first prefill chunk short (e.g. 127 instead of 128).
-                    num_new_tokens = min(num_new_tokens, prefill_token_budget)
+                    num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
 
-                    if is_prefill(
-                        request,
-                        strict_kv_producer=self._strict_kv_producer,
-                        pooling=self._is_pooling,
-                    ) and (
-                        len(scheduled_new_reqs) > 0 or len(scheduled_resumed_reqs) > 0
+                    # Guard (C). A local prefill runs alone, and guard (D) evicts only
+                    # running decodes, so it waits for the next step once a decode-ready
+                    # request was admitted here.
+                    if (
+                        is_prefill(
+                            request,
+                            strict_kv_producer=self._strict_kv_producer,
+                            pooling=self._is_pooling,
+                        )
+                        and scheduled_new_reqs
                     ):
-                        # NOTE(RBLN): Only a request that will run as a LOCAL prefill
-                        # (lone, num_reqs == 1, via the no-mixed-batching eviction
-                        # below) needs deferring. A decode-ready request (not
-                        # is_prefill) instead joins the decode batch at the block
-                        # below and is fine to co-schedule. Defer this prefill
-                        # because a decode-ready request was already admitted this
-                        # step -- in scheduled_new_reqs (status WAITING) or
-                        # scheduled_resumed_reqs (status PREEMPTED) -- and the
-                        # eviction only clears scheduled_running_reqs, so running a
-                        # local prefill now would illegally mix it with those decode
-                        # reqs. Left un-popped at the queue head, re-tried next step.
-                        # Guard (C) of the no-mixed-batching invariant
-                        # (see the step-phase section in v1/core/utils.py).
                         break
 
                     if self._splits_on_mm_prefix(request):
@@ -953,29 +1187,48 @@ class RBLNScheduler(Scheduler):
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
                         )
+
+                    # The Mamba split runs after the encoder caps; see the running loop.
+                    if self.need_mamba_block_aligned_split and num_new_tokens:
+                        num_new_tokens = self._mamba_block_aligned_split(
+                            request,
+                            num_new_tokens,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
                         if num_new_tokens == 0:
-                            # The request cannot be scheduled.
                             break
 
-                # NOTE(RBLN): an async remote load computes no chunk this step, so
-                # the split would clip its 0 tokens to 0 and break before
-                # allocation, leaving the request in WAITING forever.
-                if self.need_mamba_block_aligned_split and not load_kv_async:
-                    num_new_tokens = self._mamba_block_aligned_split(
-                        request,
-                        num_new_tokens,
-                        num_new_local_computed_tokens,
-                        num_external_computed_tokens,
+                    # Multi-module MTP: avoid ending a prefill chunk within
+                    # num_prefill_lookahead of the prefill end.
+                    num_new_tokens = self._reserve_prefill_lookahead(
+                        request, num_computed_tokens, num_new_tokens
                     )
-                    if num_new_tokens == 0:
-                        break
 
-                # Handles an edge case when P/D Disaggregation
-                # is used with Spec Decoding where an
-                # extra block gets allocated which
-                # creates a mismatch between the number
-                # of local and remote blocks.
-                limit_lookahead_tokens = load_kv_async and self.use_eagle
+                    if (
+                        request.has_encoder_inputs
+                        and not self.scheduler_config.enable_chunked_prefill
+                        and not self.is_mm_encoder_only
+                        and num_new_tokens > 0
+                        and num_new_tokens < request.num_tokens - num_computed_tokens
+                    ):
+                        # Encoder cache pressure must not split a prompt that
+                        # requires full prefill. Release references acquired by hits.
+                        self.encoder_cache_manager.free(request)
+                        num_new_tokens = 0
+
+                    if num_new_tokens == 0:
+                        # The request cannot be scheduled. Requeue it so it does
+                        # not stall the requests behind it.
+                        self._release_sub_block_match(sub_block_match)
+                        sub_block_match = None
+                        skip_request(request_queue)
+                        continue
+
+                # During async KV load, no forward pass is run yet.
+                # Allocate speculative lookahead slots later to avoid
+                # mismatching local and remote block counts.
+                limit_lookahead_tokens = load_kv_async and self.num_lookahead_tokens > 0
                 effective_lookahead_tokens = (
                     0 if limit_lookahead_tokens else self.num_lookahead_tokens
                 )
@@ -992,16 +1245,21 @@ class RBLNScheduler(Scheduler):
                         for i in encoder_inputs_to_schedule
                     )
 
-                # NOTE(RBLN): before the admission check and allocate_slots,
-                # whose get_num_blocks_to_allocate counts the boundary block
-                # noted here.
+                # No reserved_blocks for an async load; _fits_first_decode_step gates
+                # admission.
+
+                # Replayed tokens are already counted in the adopted hit; a
+                # chunk that ends inside the replayed range needs no new slots.
+                num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                # A prefill runs alone to its end, so admit it only if it holds through
+                # its first decode step. The Mamba boundary block a consumer receives is
+                # noted first, since both counts include it.
                 for manager in self._state_transfer_managers:
                     manager.track_transfer(
                         request,
                         num_new_local_computed_tokens,
                         num_external_computed_tokens,
                     )
-
                 new_blocks = None
                 if self._fits_first_decode_step(
                     request,
@@ -1009,31 +1267,28 @@ class RBLNScheduler(Scheduler):
                     num_new_local_computed_tokens=num_new_local_computed_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
                     num_encoder_tokens=num_encoder_tokens,
-                    num_lookahead_tokens=effective_lookahead_tokens,
+                    # The step needs the lookahead an async load leaves out.
+                    num_lookahead_tokens=self.num_lookahead_tokens,
                 ):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
-                        # Sub-block tokens count as tokens to compute, never as
-                        # computed: upstream contracts the computed count to
-                        # len(new_computed_blocks) * block_size, and a count that
-                        # is not block-aligned tells it the tail block is shared,
-                        # so it CoWs a block we never handed it. Only the sum is
-                        # used.
-                        num_new_tokens + num_sub_block_tokens,
+                        # Sub-block tokens are new tokens, never computed ones:
+                        # upstream reads a computed count that is not block
+                        # aligned as a shared tail block and CoWs it.
+                        num_tokens_past_hit + num_sub_block_tokens,
                         num_new_computed_tokens=num_new_local_computed_tokens,
                         new_computed_blocks=new_computed_blocks,
                         num_lookahead_tokens=effective_lookahead_tokens,
                         num_external_computed_tokens=num_external_computed_tokens,
-                        num_encoder_tokens=num_encoder_tokens,
-                        # NOTE(RBLN): Cache blocks only after scheduling is
-                        # finalized.
                         delay_cache_blocks=True,
-                        has_scheduled_reqs=bool(self.running),
-                        # NOTE(RBLN): Even when chunked prefill is enabled, we
-                        # should schedule a new prefill request only if there is
-                        # enough KV cache space to accommodate the full token
-                        # count.
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if load_kv_async and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
                         full_sequence_must_fit=True,
+                        has_scheduled_reqs=bool(self.running),
                     )
 
                 if new_blocks is None:
@@ -1043,26 +1298,21 @@ class RBLNScheduler(Scheduler):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
-
-                    # NOTE(RBLN): a match pins its source block from the lookup
-                    # on. When only the match holds it, the pin took it out of
-                    # the free queue, so the request may fit without the match;
-                    # retry it, since dropping the match also reopens the
-                    # connector arbitration above.
+                    # A match pins its source block; when only the match holds it, retry
+                    # without the match, which also reopens the connector arbitration.
                     if sub_block_match is not None:
                         frees_a_block = any(
                             gm.src_block.ref_cnt == 1
                             for gm in sub_block_match.group_matches
                         )
-                        self.kv_cache_manager.release_sub_block_match(sub_block_match)
+                        self._release_sub_block_match(sub_block_match)
                         sub_block_match = None
                         if frees_a_block:
                             no_sub_block_req_id = request_id
                             continue
                     break
 
-                # NOTE(RBLN): Apply sub-block match now that blocks are
-                # allocated (the destination block exists).
+                # Apply the match now that its destination exists.
                 if sub_block_match is not None:
                     self.kv_cache_manager.apply_sub_block_match(sub_block_match)
                     sub_block_match = None
@@ -1072,19 +1322,44 @@ class RBLNScheduler(Scheduler):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        self.kv_cache_manager.get_blocks(request_id),
-                        num_external_computed_tokens,
+                    defer_load = (
+                        load_kv_async
+                        and self.defer_async_loads
+                        and self.sched_step_seq > self.processed_step_seq
                     )
+                    if defer_load:
+                        request.last_sched_seq = self.sched_step_seq
+                        self.deferred_loads[request_id] = (
+                            self.sched_step_seq,
+                            num_external_computed_tokens,
+                            connector_prefix_cache_queries,
+                            connector_prefix_cache_hits,
+                        )
+                    else:
+                        self.connector.update_state_after_alloc(
+                            request,
+                            self.kv_cache_manager.get_blocks(request_id),
+                            num_external_computed_tokens,
+                        )
                     if (
                         self.connector_prefix_cache_stats is not None
                         and connector_prefix_cache_queries != 0
+                        and not defer_load
                     ):
+                        preempted = request.num_preemptions > 0
                         self.connector_prefix_cache_stats.record(
                             num_tokens=connector_prefix_cache_queries,
                             num_hits=connector_prefix_cache_hits,
-                            preempted=request.num_preemptions > 0,
+                            preempted=preempted,
+                            # The connector knows the tier only after the load
+                            # plan above exists.
+                            hits_by_source=(
+                                self.connector.get_external_cache_hit_sources(
+                                    request, connector_prefix_cache_hits
+                                )
+                                if connector_prefix_cache_hits and not preempted
+                                else None
+                            ),
                         )
 
                 # Record at admission so unscheduled lookups are not counted.
@@ -1094,6 +1369,12 @@ class RBLNScheduler(Scheduler):
                     )
 
                 if load_kv_async:
+                    # This path deliberately does not reach `prefill_admitted`
+                    # below, so it does not restart the prefill cadence:
+                    # `num_new_tokens` was set to 0 above, so the step carries
+                    # no prefill compute for this request. The interval is
+                    # timed from steps that actually prefilled; refreshing it
+                    # here would start the cadence from a step that did none.
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -1111,6 +1392,12 @@ class RBLNScheduler(Scheduler):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
+                    if self.aux_output_connector is not None:
+                        self.aux_output_connector.request_loading(
+                            request, num_computed_tokens
+                        )
+                    self._reserve_parked(request)
+                    self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
                     continue
 
@@ -1124,12 +1411,14 @@ class RBLNScheduler(Scheduler):
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
                     )
-                if request.status == RequestStatus.WAITING:
-                    scheduled_new_reqs.append(request)
-                elif request.status == RequestStatus.PREEMPTED:
-                    scheduled_resumed_reqs.append(request)
-                else:
+                # A resumed request is re-sent in full, like a new one: its
+                # blocks were freed and its worker state dropped at preemption.
+                if request.status not in (
+                    RequestStatus.WAITING,
+                    RequestStatus.PREEMPTED,
+                ):
                     raise RuntimeError(f"Invalid request status: {request.status}")
+                scheduled_new_reqs.append(request)
 
                 if self.lora_config and request.lora_request:
                     scheduled_loras.add(request.lora_request.lora_int_id)
@@ -1140,6 +1429,26 @@ class RBLNScheduler(Scheduler):
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                self._set_kv_fetch_stage(request, None)
+                drafts_needed = drafts_needed or not self._drafts_unused(
+                    request, num_computed_tokens, num_new_tokens
+                )
+                # Must use the SAME predicate as the deferral gate in the
+                # waiting loop (`num_computed_tokens < num_tokens - 1`).
+                # Stamping on `< num_prompt_tokens` instead let a request with
+                # exactly one token left pass the gate on a held step and still
+                # restart the interval -- which is every full prefix-cache hit,
+                # and every remote-KV resume, since those set
+                # num_computed_tokens = num_tokens - 1.
+                prefill_admitted |= num_computed_tokens < request.num_tokens - 1
+                # Track requests still prefilling after this chunk. A promoted load
+                # also stays tracked until _update_after_schedule drops it.
+                if (
+                    num_computed_tokens + num_new_tokens < request.num_tokens
+                    or request in self._parked_reservations
+                ):
+                    self._inflight_prefills.add(request)
+                self._unreserve_parked(request)
                 # Encoder-related.
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
@@ -1152,42 +1461,24 @@ class RBLNScheduler(Scheduler):
                         duplicate_encoder_inputs,
                     )
 
+                # A decode-ready request (a full local or remote hit) joins the decode
+                # batch with one token and the loop goes on. A producer widens
+                # is_prefill and never arrives here.
                 if not is_prefill(
                     request,
                     strict_kv_producer=self._strict_kv_producer,
                     pooling=self._is_pooling,
                 ):
-                    # NOTE(RBLN): A decode-ready request joins the decode batch
-                    # here, regardless of how it became decode-ready -- a FULL
-                    # remote-KV match promoted from WAITING_FOR_REMOTE_KVS, a full
-                    # local/sync prefix-cache match, etc. (A PARTIAL match leaves a
-                    # local remainder prefill -> still is_prefill -> falls through to
-                    # the no-mixed-batching eviction block below and runs as a lone
-                    # prefill, reaching decode via the running loop on a later step.)
-                    #
-                    # On a decoding role is_prefill is False only at
-                    # num_computed == num_tokens - 1, so num_new_tokens == 1 given
-                    # the earlier `assert num_new_tokens > 0`. A producer widens
-                    # is_prefill past this branch and never arrives. Sanity check.
                     assert num_new_tokens == 1, (
                         f"decode-ready request {request_id} has "
                         f"num_new_tokens={num_new_tokens} (expected 1)."
                     )
-                    # NOTE(RBLN): this decode-ready request has just joined the
-                    # decode batch (any route -- full remote-KV match or full
-                    # local prefix-cache match), so count it against the shared
-                    # per-step cap. A PARTIAL remote-KV match stays is_prefill
-                    # (not here) and is counted via the running loop next step.
                     decode_budget.admit()
-                    # The scheduled new request is added as a decoding-phase req, so
-                    # we can continue to schedule the next request.
                     continue
 
-                # NOTE(RBLN): admit this prefill by evicting all scheduled running
-                # reqs and running it alone (no mixed batching); they rejoin as
-                # decodes next step (or once its prefill finishes).
-                # Guard (D) of the no-mixed-batching invariant; see the step-phase
-                # section in v1/core/utils.py.
+                # Guard (D). The admitted prefill runs alone: the scheduled decodes
+                # leave the step, keeping their new blocks for the step they rejoin, and
+                # the prefill is the step's only one.
                 for req in scheduled_running_reqs:
                     evicted_delta = req_to_new_blocks.pop(req.request_id)
                     num_scheduled_tokens.pop(req.request_id)
@@ -1195,56 +1486,59 @@ class RBLNScheduler(Scheduler):
                         req.request_id, []
                     )
                     scheduled_encoder_inputs.pop(req.request_id, None)
-
                     self._add_pending_runner_block_delta(req.request_id, evicted_delta)
-
                 scheduled_running_reqs.clear()
-                # NOTE(RBLN): the decode batch was just evicted to make room for
-                # a prefill (no mixed batching); zero the admission count so the
-                # budget tracks the now-empty batch.
                 decode_budget.reset()
-                token_budget = prefill_token_budget
-
-                # NOTE(RBLN): we restrict the prefill batch size to 1 for now.
+                token_budget = prefill_token_budget - num_new_tokens
                 break
 
-            # NOTE(RBLN): Release any un-applied sub-block match from a
-            # break path (budget exhausted, allocation failure, etc.).
-            if sub_block_match is not None:
-                assert isinstance(self.kv_cache_manager, RBLNKVCacheManager)
-                self.kv_cache_manager.release_sub_block_match(sub_block_match)
+            # A break left a match unapplied.
+            self._release_sub_block_match(sub_block_match)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
+            for request in step_started_kv_loads:
+                self.kv_holding_waiting.add_request(request)
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
+            if step_skipped_async_kv:
+                self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+
+            # DP prefill balancing: on a step that admitted prefills (release),
+            # record whether it was capacity-bound.
+            if not defer_prefills:
+                _, num_waiting = self.get_request_counts()
+                self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        # Count this step before stamping the cadence below, so that
+        # last_prefill_step includes the step that carried the prefill.
+        if total_num_scheduled_tokens > 0:
+            self.num_executed_steps += 1
+
+        # Restart the cadence interval from any step that carried prefill,
+        # whether a new admission or a running chunk.
+        if self.local_prefill_interval > 1 and (prefill_scheduled or prefill_admitted):
+            self.last_prefill_step = self.num_executed_steps
 
         assert token_budget >= 0
         assert len(self.running) <= self.max_num_running_reqs
         # Since some requests in the RUNNING queue may not be scheduled in
         # this step, the total number of scheduled requests can be smaller than
         # len(self.running).
-        assert len(scheduled_new_reqs) + len(scheduled_resumed_reqs) + len(
-            scheduled_running_reqs
-        ) <= len(self.running)
+        assert len(scheduled_new_reqs) + len(scheduled_running_reqs) <= len(
+            self.running
+        )
 
-        # NOTE(RBLN): All allocate_slots calls above used delay_cache_blocks=True
-        # so that scheduling decisions (per-request spec decode boundary clamp,
-        # prefill kicking out running decodes) can adjust token counts without
-        # needing to undo premature caching. Now that scheduling is finalized,
-        # cache blocks and schedule sub-block indexing for all scheduled requests.
-        for req in itertools.chain(
-            scheduled_running_reqs, scheduled_new_reqs, scheduled_resumed_reqs
-        ):
+        # The step is final, so cache the blocks of every request in it, never past
+        # unverified drafts, and queue the sub-block indexing that runs once the step's
+        # KV is written.
+        for req in itertools.chain(scheduled_running_reqs, scheduled_new_reqs):
             self.kv_cache_manager.cache_blocks(
                 req,
-                # Cap at req.num_tokens to exclude unverified spec decode
-                # draft tokens, matching the upstream allocate_slots behavior.
                 min(
                     req.num_computed_tokens + num_scheduled_tokens[req.request_id],
                     req.num_tokens,
@@ -1252,17 +1546,12 @@ class RBLNScheduler(Scheduler):
             )
             if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
                 self.kv_cache_manager.schedule_sub_block_indexing(req)
-
-        # NOTE(RBLN): Reconcile block deltas already committed in the KV cache
-        # manager but not yet delivered to the model runner.
+        # New blocks of decodes guard (D) evicted earlier.
         self._drain_pending_runner_block_deltas(
-            scheduled_running_reqs,
-            req_to_new_blocks,
+            scheduled_running_reqs, req_to_new_blocks
         )
 
         # Construct the scheduler output.
-        # A resumed request is sent in full, as a new one: its blocks were freed
-        # and its runner state dropped at preemption.
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
@@ -1270,7 +1559,7 @@ class RBLNScheduler(Scheduler):
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )
-            for req in itertools.chain(scheduled_new_reqs, scheduled_resumed_reqs)
+            for req in scheduled_new_reqs
         ]
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
@@ -1281,11 +1570,25 @@ class RBLNScheduler(Scheduler):
                 req_to_new_blocks,
             )
 
-        new_block_ids_to_zero = (
-            (self.kv_cache_manager.take_new_block_ids() or None)
-            if self.needs_kv_cache_zeroing
-            else None
-        )
+        # Mamba "align" boundary states must be handed off with exact block ids;
+        # they cannot be reconstructed from a connector's append-only block
+        # table. Drained every step so stale offers cannot accumulate.
+        boundary_state_offloads = self.kv_cache_manager.take_boundary_state_offloads()
+
+        kv_connector_block_state = None
+        if self.connector is not None:
+            # Any request scheduled this step can become a connector job now,
+            # not only the ones that were allocated blocks: a store save lands
+            # on the step that fills a block, which allocated none.
+            block_state_req_ids = set(num_scheduled_tokens)
+            block_state_req_ids.update(
+                req_id for req_id in boundary_state_offloads if req_id in self.requests
+            )
+            kv_connector_block_state = KVConnectorBlockState(
+                req_ids=block_state_req_ids,
+                resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                boundary_state_offloads=boundary_state_offloads,
+            )
 
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
@@ -1307,6 +1610,23 @@ class RBLNScheduler(Scheduler):
             # The copies run with this step, the first non-empty one at or after
             # it (seq sched_step_seq + 1).
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
+        pending_kv_cache_block_copies = kv_cache_block_copies or None
+
+        # Dynamic speculative decoding: compute optimal K
+        num_spec_tokens_to_schedule = self.num_spec_tokens
+        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                len(num_scheduled_tokens)
+            ]
+
+        scheduled_encoder_input_stats = None
+        if (
+            self.log_stats
+            and self.observability_config.enable_logging_iteration_details
+        ):
+            scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(
+                scheduled_encoder_inputs
+            )
 
         scheduler_output = RBLNSchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -1315,16 +1635,23 @@ class RBLNScheduler(Scheduler):
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
-            preempted_req_ids={req.request_id for req in preempted_reqs},
+            scheduled_encoder_input_stats=scheduled_encoder_input_stats,
+            preempted_req_ids=self.reset_preempted_req_ids,
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
-            new_block_ids_to_zero=new_block_ids_to_zero,
+            encoder_input_updates=self._get_encoder_input_updates(
+                num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
+            ),
+            new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
-            kv_cache_block_copies=kv_cache_block_copies or None,
+            kv_cache_block_copies=pending_kv_cache_block_copies,
+            kv_connector_block_state=kv_connector_block_state,
+            num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            skip_drafts=not drafts_needed,
         )
 
         # Drain pending copy ops from the KV cache manager.
@@ -1342,10 +1669,15 @@ class RBLNScheduler(Scheduler):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
-            meta: KVConnectorMetadata = self.connector.build_connector_meta(
-                scheduler_output
-            )
+            meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
+
+        if self.aux_output_connector is not None:
+            scheduler_output.aux_output_connector_metadata = (
+                self.aux_output_connector.build_connector_meta(
+                    scheduler_output, self.requests
+                )
+            )
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
@@ -1353,6 +1685,9 @@ class RBLNScheduler(Scheduler):
                 scheduler_output
             )
             scheduler_output.ec_connector_metadata = ec_meta
+
+        # Connector-only block state must not be dispatched to workers.
+        scheduler_output.kv_connector_block_state = None
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
@@ -1370,23 +1705,6 @@ class RBLNScheduler(Scheduler):
         # from the previous running state are stale.
         self._pending_runner_block_deltas.pop(request.request_id, None)
         super()._preempt_request(request, timestamp, drop_stale_output)
-
-    def _update_request_with_output(
-        self, request: Request, new_token_ids: list[int], is_stale: bool = False
-    ) -> tuple[list[int], bool]:
-        result = super()._update_request_with_output(request, new_token_ids, is_stale)
-        if (
-            isinstance(
-                self.kv_cache_manager.coordinator, RBLNDeepseekV4CacheCoordinator
-            )
-            and self.num_prefill_lookahead
-            and not is_stale
-            and request.num_computed_tokens - request.num_in_flight_tokens
-            == request.num_prompt_tokens
-        ):
-            # The final prompt hash needs the first confirmed generated token.
-            self.kv_cache_manager.cache_blocks(request, request.num_prompt_tokens)
-        return result
 
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
@@ -1651,6 +1969,12 @@ class RBLNScheduler(Scheduler):
         if match is not None:
             self.kv_cache_manager.release_sub_block_match(match)
         return None, 0
+
+    def _release_sub_block_match(self, match: SubBlockMatch | None) -> None:
+        """Unpins the source blocks ``match`` pinned at lookup."""
+        if match is not None:
+            assert isinstance(self.kv_cache_manager, RBLNKVCacheManager)
+            self.kv_cache_manager.release_sub_block_match(match)
 
 
 class RBLNAsyncScheduler(RBLNScheduler, AsyncScheduler):
