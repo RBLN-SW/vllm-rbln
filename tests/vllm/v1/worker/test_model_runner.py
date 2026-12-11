@@ -1422,6 +1422,36 @@ class TestStrictKVProducer:
         assert attn["layer.0"].is_prefill
 
 
+class TestPoolingModel:
+    """A pooling request ends with its prompt, so the engine only prefills."""
+
+    @pytest.fixture
+    def runner(self, make_model_runner):
+        return make_model_runner(runner="pooling")
+
+    def test_it_compiles_no_decode_graph(self, runner):
+        assert runner.decode_graph_shapes() == []
+
+    def test_the_last_prompt_token_runs_as_a_prefill(self, runner):
+        from vllm.pooling_params import PoolingParams
+
+        scheduler_output = schedule_new(
+            "a", prompt_token_ids=[[5, 6, 7, 8]], num_scheduled_tokens=[3]
+        )
+        new_req = scheduler_output.scheduled_new_reqs[0]
+        new_req.sampling_params = None
+        new_req.pooling_params = PoolingParams(task="embed")
+        _step(runner, scheduler_output)
+        batch, attn = _step(
+            runner,
+            schedule_cached(
+                req_ids=["a"], num_computed_tokens=[3], num_scheduled_tokens={"a": 1}
+            ),
+        )
+        assert not batch.decode_graph_eligible
+        assert attn["layer.0"].is_prefill
+
+
 class TestDataParallel:
     """Rank 0 of a DP group whose peers report `peers`; the all-reduce is
     replaced, the rules that decide from it are the real ones."""
