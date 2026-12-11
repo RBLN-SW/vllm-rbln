@@ -259,6 +259,20 @@ def _token_budgets(budgets=(), audio=1, **online):
     return RBLNModel.get_rbln_encoder_token_budgets(vllm_config)
 
 
+@pytest.mark.parametrize(
+    "online",
+    [
+        # The first window's pops do not fill the cache.
+        dict(window_frames=228),
+        # The first window pops more than window_frames - fifo_len.
+        dict(spkcache_update_period=461),
+    ],
+)
+def test_a_layout_that_leaves_the_speaker_state_partly_full_is_refused(online):
+    with pytest.raises(ValueError, match="window_frames - fifo_len > spkcache_len"):
+        _token_budgets(**online)
+
+
 def test_the_encoder_compiles_one_window():
     assert _token_budgets() == [500]
     assert _token_budgets([500]) == [500]

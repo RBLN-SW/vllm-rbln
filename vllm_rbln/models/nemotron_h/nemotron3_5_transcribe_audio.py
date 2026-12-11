@@ -472,11 +472,13 @@ class RBLNAudioWindowEncoder(nn.Module):
 
     The ASR encoder takes `[left | core | right]` and the speaker encoder
     `[spkcache | fifo | left | core | right]`, each region at full length with
-    its valid frames first (the left context's last). A cache or FIFO not yet
-    full and the last window's short core leave frames missing: they are masked
-    out of attention and zeroed before the speaker head's convolution, the only
-    two places a frame reads another, and the rotary rows number the valid
-    frames alone, so the valid frames come out as upstream's packed sequence.
+    its valid frames first (the left context's last). A cache or FIFO left
+    partly full would put missing frames between valid ones, which the speaker
+    head's convolution reads as neighbours, so layouts that leave them so after
+    the first window are refused at startup. An empty cache and FIFO and the
+    last window's short core leave frames missing only at an end: they are
+    masked out of attention and zeroed before the convolution, as upstream pads,
+    and the rotary rows number the valid frames alone.
     """
 
     def __init__(self, tower: Nemotron3_5TranscribeAudioTower):

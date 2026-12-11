@@ -299,6 +299,18 @@ class Nemotron3_5TranscribeForConditionalGeneration(
             return []
         online = model_config.hf_config.audio_config["online"]
         window = online["window_frames"]
+        # The first window's pop must fill the cache and leave the FIFO full.
+        popped = window - online["fifo_len"]
+        if (
+            popped <= online["spkcache_len"]
+            or online["spkcache_update_period"] > popped
+        ):
+            raise ValueError(
+                "The RBLN Nemotron-3.5-Transcribe audio encoder needs "
+                "window_frames - fifo_len > spkcache_len and "
+                "spkcache_update_period <= window_frames - fifo_len; got "
+                f"{online}."
+            )
         budgets = vllm_config.additional_config.encoder_token_budgets
         if budgets and budgets != [window]:
             raise ValueError(
