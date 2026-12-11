@@ -507,6 +507,74 @@ class TestBuildSlidingWindowDecode:
         assert md.cache_offsets.reshape(-1).tolist() == [exp_offset]
 
 
+class TestBuildChunkedLocal:
+    # Chunks of 8 positions over blocks of 4, inside max_model_len 32.
+    TABLE = [10, 11, 12, 13, 14, 15, 16, 17]
+
+    def _builder(self, config):
+        backend = flash_attention.chunked_local_attention_backend(
+            RBLNFlashAttentionBackend, 8
+        )
+        return make_builder(
+            config,
+            spec=make_attention_spec(block_size=4),
+            builder_cls=backend.get_builder_cls(),
+        )
+
+    def test_decode_rows_start_at_their_chunk(self, cfg):
+        md = build_metadata(
+            self._builder(cfg),
+            _cam(
+                num_reqs=3,
+                query_start_loc=[0, 1, 2, 3],
+                seq_lens=[4, 10, 18],
+                block_table=[self.TABLE] * 3,
+            ),
+            torch.tensor([3, 9, 17]),
+            batch_pad=4,
+            is_prefill=False,
+        )
+        assert md.seq_lens.reshape(-1).tolist() == [3, 1, 1, 0]
+        assert md.block_tables.tolist() == [
+            [10, 11, NULL_BLOCK_ID],
+            [12, 13, NULL_BLOCK_ID],
+            [14, 15, NULL_BLOCK_ID],
+            [NULL_BLOCK_ID] * 3,
+        ]
+
+    def test_prefill_starts_at_its_chunk(self, cfg):
+        md = build_metadata(
+            self._builder(cfg),
+            _cam(
+                num_reqs=1,
+                query_start_loc=[0, 4],
+                seq_lens=[14],
+                block_table=[self.TABLE],
+            ),
+            torch.arange(10, 14),
+            batch_pad=1,
+            is_prefill=True,
+        )
+        assert md.seq_lens.reshape(-1).tolist() == [2]
+        assert md.block_tables.tolist() == [12, 13, NULL_BLOCK_ID]
+
+    def test_chunk_positions_stay_out_of_the_shared_slot(self, cfg):
+        # A full attention group of the same step reads the absolute position.
+        group_shared: dict = {}
+        full, chunked = make_builder(cfg), self._builder(cfg)
+        for builder in (full, chunked):
+            builder.set_group_shared_staging(group_shared)
+        cam = _cam(
+            num_reqs=1, query_start_loc=[0, 1], seq_lens=[10], block_table=[self.TABLE]
+        )
+        full_md, chunked_md = (
+            build_metadata(b, cam, torch.tensor([9]), batch_pad=1, is_prefill=False)
+            for b in (full, chunked)
+        )
+        assert full_md.seq_lens.reshape(-1).tolist() == [9]
+        assert chunked_md.seq_lens.reshape(-1).tolist() == [1]
+
+
 class TestBuildSlidingWindowAppend:
     def test_builds_what_a_full_attention_group_builds(self, cfg):
         # An appended cache is upstream's SlidingWindowSpec, and the window is
