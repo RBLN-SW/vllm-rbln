@@ -29,6 +29,7 @@ import torch
         ([64], None, 0, "fp8", None),
         ([64, 512], None, 64, "fp8", None),
         ([512], None, 0, "auto", None),
+        ([512], None, 0, "bf16", None),
         ([512], None, 0, "mxfp4", "indexer.*fp8"),
     ],
 )
@@ -385,6 +386,38 @@ def test_indexer_cache_specs_survive_engine_block_size_update(block_size, execut
 
     assert scale_spec.block_shape == (key_spec.block_size // key_spec.tokens_per_state,)
     assert key.get_kv_cache_spec(config) == key_spec
+
+
+@pytest.mark.parametrize(
+    "indexer_dtype,key_dtype", [("auto", torch.float8_e4m3fn), ("bf16", torch.bfloat16)]
+)
+def test_indexer_keeps_a_scale_cache_for_fp8_keys_only(
+    monkeypatch, indexer_dtype, key_dtype
+):
+    from vllm.config import set_current_vllm_config
+
+    import vllm_rbln.models.deepseek_v4.model as dsv4
+    from tests.vllm.vllm_config import make_vllm_config
+
+    monkeypatch.setattr(dsv4, "ReplicatedLinear", lambda *a, **k: torch.nn.Identity())
+    monkeypatch.setattr(
+        dsv4, "RBLNDeepseekV4Compressor", lambda *a, **k: torch.nn.Identity()
+    )
+    config = make_vllm_config(block_size=2048)
+    config.attention_config.indexer_kv_dtype = indexer_dtype
+    hf_config = SimpleNamespace(
+        index_n_heads=4,
+        index_head_dim=128,
+        index_topk=512,
+        q_lora_rank=16,
+        hidden_size=16,
+    )
+    with set_current_vllm_config(config):
+        indexer = dsv4.RBLNDeepseekV4Indexer(
+            hf_config, torch.nn.Identity(), None, "indexer"
+        )
+    assert indexer.k_cache.dtype == key_dtype
+    assert (indexer.k_scale is None) == (key_dtype == torch.bfloat16)
 
 
 def test_cache_inputs_use_names_in_the_rank_local_cache_order():
