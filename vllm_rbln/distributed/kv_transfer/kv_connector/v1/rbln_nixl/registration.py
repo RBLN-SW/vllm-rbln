@@ -14,7 +14,7 @@
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 
 import msgspec
@@ -55,6 +55,7 @@ from vllm_rbln.distributed.kv_transfer.kv_connector.v1.rbln_transfer_topology im
 )
 from vllm_rbln.logger import init_logger
 from vllm_rbln.models.glm5_next.attention import kda_rank_groups
+from vllm_rbln.v1.attention.backends.flash_attention import RBLNFlashAttentionImpl
 from vllm_rbln.v1.kv_cache import RSD_SHARDS, RBLNBlockAuxSpec
 from vllm_rbln.v1.worker.utils import canonical_kv_layers, kv_cache_extents
 
@@ -295,9 +296,14 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         logical_kv_heads: list[int | None] = []
         # How many logical regions each layer contributes, for the head bands.
         layer_regions: list[tuple[str, int]] = []
+        eager_full_entries: set[int] = set()
         kv_per_block_seen: int | None = None
         for layer_name, cache_or_caches in xfer_buffers.items():
             layer_spec = self._unwrapped_layer_spec(layer_name)
+            if isinstance(layer_spec, FullAttentionSpec) and self._uses_eager_full_kv(
+                layer_name
+            ):
+                eager_full_entries.add(cache_or_caches.data_ptr())
             cache_list = self.topo.get_transfer_cache_regions(
                 cache_or_caches, layer_spec
             )
@@ -419,7 +425,9 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
             rbln_ctx_ptr=rbln_ctx_ptr,
             **self._backend_extra,
         )
-        geometries, area_descs = self._region_geometries(regions)
+        geometries, area_descs = self._region_geometries(
+            regions, eager_full_entries=eager_full_entries
+        )
         self._registered_descs.append(
             self.nixl_wrapper.register_memory(
                 [(addr, size, device_id, "") for addr, size in area_descs],
@@ -651,8 +659,27 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
         # Republish with the chiplet geometry the region ledger cannot express.
         self._publish_handshake_metadata(agent_metadata)
 
+    def _uses_eager_full_kv(self, layer_name: str) -> bool:
+        config = self.vllm_config
+        layer = config.compilation_config.static_forward_context.get(layer_name)
+        impl = getattr(layer, "impl", None)
+        if not isinstance(impl, RBLNFlashAttentionImpl):
+            return False
+        if impl.use_custom_kernel:
+            return impl.is_normal
+        group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
+        group_spec = self.kv_cache_config.transfer_groups[group_id].kv_cache_spec
+        partitions = group_spec.max_num_blocks_per_req(config, impl.max_model_len)
+        return partitions == 1 and (
+            impl.sinks is None
+            or (impl.sinks.ndim != 5 and not impl.kv_cache_dtype.startswith("fp8"))
+        )
+
     def _region_geometries(
-        self, regions: list[tuple[torch.Tensor, Any, int, int]]
+        self,
+        regions: list[tuple[torch.Tensor, Any, int, int]],
+        *,
+        eager_full_entries: Collection[int] = (),
     ) -> tuple[list[RegionGeometry], list[tuple[int, int]]]:
         """Lay every logical region over the chiplet areas its storage sits in.
 
@@ -756,6 +783,9 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                             and (cols % _LANES == 0 or _LANES % cols == 0)
                         )
                         can_tp = heads >= shards or not cp_cuts
+                    elif base_addr in eager_full_entries:
+                        # Single-partition eager GQA uses the head-TP kernel.
+                        can_tp = True
                     else:
                         # The QK matmul carries its output channels in 64-wide
                         # blocks, so a shard of the partition has to hold one.
