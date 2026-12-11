@@ -1952,16 +1952,6 @@ class TestPpConstraints:
     def test_swa_whole_blocks_with_pp_are_allowed(self):
         self._worker(pp_size=2, has_swa=True)._check_pp_constraints()
 
-    @pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer", "kv_both"])
-    def test_swa_pp_rejects_a_dedicated_consumer_at_registration(self, kv_role):
-        w = self._worker(pp_size=2, has_swa=True)
-        w.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=kv_role)
-        if kv_role == "kv_consumer":
-            with pytest.raises(RuntimeError, match="consumer must use"):
-                w._check_pp_constraints()
-        else:
-            w._check_pp_constraints()
-
     def test_swa_window_range_with_pp_is_refused(self):
         with pytest.raises(RuntimeError, match="sliding-window attention"):
             self._worker(pp_size=2, sw_ratio=2, has_swa=True)._check_pp_constraints()

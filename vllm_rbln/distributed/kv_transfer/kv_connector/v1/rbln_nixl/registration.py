@@ -109,16 +109,6 @@ class RblnNixlRegistrationMixin(RblnNixlWorkerState):
                 "RBLN NIXL: sliding-window attention with pipeline parallelism "
                 "requires device-to-device whole-block pull."
             )
-        config = self.vllm_config.kv_transfer_config
-        if (
-            self._shape.has_swa
-            and config is not None
-            and config.kv_role == "kv_consumer"
-        ):
-            raise RuntimeError(
-                "RBLN NIXL: a sliding-window KV consumer must use "
-                "pipeline_parallel_size=1."
-            )
 
     def _layer_kv_heads(self, layer_name: str) -> int | None:
         """Model-wide KV heads of one layer, or None where no head band names it.
